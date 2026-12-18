@@ -64,8 +64,9 @@ maps the modules, the threads, the patterns they share and where platform code l
 ## Install
 
 `scripts/package.sh` builds the package for the platform it runs on into `dist/`, and CI builds
-all three on every push to `main`: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
-`satchel-Windows`). A tag starting with `v` also publishes them as a GitHub Release.
+all three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
+`satchel-Windows`). A tag starting with `v` publishes the ones CI built for the tagged commit as a
+GitHub Release (`.github/workflows/release.yml`), building them first only when CI has none.
 
 - **macOS** (Apple silicon and Intel, macOS 11 or later): unzip
   `Satchel-<version>-macos-universal.zip` and move `Satchel.app` to Applications. One binary holds
@@ -162,7 +163,9 @@ Builds are fully offline. Dependencies are vendored in `vendor/` (see `.cargo/co
 universal `Satchel.app`: this Mac's slice as usual and the other with `--target` (once:
 `rustup target add x86_64-apple-darwin` on Apple silicon), joined with `lipo`, both built for
 macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, matching the Info.plist's `LSMinimumSystemVersion`);
-`ARCH=native` builds this Mac's slice alone. `satchel --version` prints the version without a
+`ARCH=native` builds this Mac's slice alone, and `SLICE=native` or `SLICE=other` builds one slice
+and stops, which is how CI builds the two at the same time on separate runners before a third
+joins them (`NO_BUILD=1`). `satchel --version` prints the version without a
 window. CI checks both slices and their minimum version, and, best effort when its runner has
 (or can install) Rosetta, runs the Intel slice's `--version` under it; without Rosetta it
 warns and the slice is only checked, not run. The icon is drawn by
@@ -176,10 +179,14 @@ commit is pinned in `RUNE_REV`; `REV=origin/dev scripts/vendor.sh` moves the pin
 a few crates with patches of its own (`vendor/rune/vendor/`: winit, wgpu-hal, parley_engine,
 accesskit_windows), and `Cargo.toml` patches crates.io with the same copies.
 
-CI (`.github/workflows/ci.yml`) runs on every push and pull request on macOS, Linux and Windows:
-`cargo build --release --locked`, `cargo test --release --locked` and `cargo clippy -D warnings`,
-plus `cargo fmt --check` on Linux, then builds, checks and uploads each package. It clones Rune at `RUNE_REV` and gets crates from crates.io
-instead of `vendor/`.
+CI (`.github/workflows/ci.yml`) runs on every push to a branch and on pull requests from forks, as
+jobs side by side: `test` runs `cargo test --release --locked` and `cargo clippy -D warnings` on
+macOS, Linux and Windows, plus `cargo fmt --check` on Linux; `package` builds, checks and uploads
+the Linux and Windows packages; `mac slice` builds the Mac's two slices on two runners and
+`package (macos-latest)` joins and checks them. A new push to a branch stops that branch's run in
+progress (never on `main`). It clones Rune at `RUNE_REV` and gets crates from crates.io instead of
+`vendor/`; only `main` saves the build caches, and a branch that moves Rune. The OS thumbnail
+timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.
 
 ## Measuring speed
 
