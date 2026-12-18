@@ -1,0 +1,103 @@
+name: Release
+
+# A v* tag publishes the three packages as a GitHub Release. They are the ones CI already built
+# for the tagged commit (the run of the push that put it on main, usually), so tagging costs no
+# second build: the release is out as soon as that run is green, or within a minute if it
+# already is. A commit CI has no packages for (never the tip of a pushed branch, a failed run,
+# or packages past their 90 days) is built and tested here first, by the same workflow.
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PACKAGES: satchel-Linux satchel-macOS satchel-Windows
+
+jobs:
+  find:
+    name: CI's packages for this commit
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - name: Find the run
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # This commit's CI runs from a push or by hand, newest first. Not a pull request's: it
+          # builds the merge with its base, not the commit.
+          runs() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
+              --jq ".workflow_runs[] | select(.event == \"push\" or .event == \"workflow_dispatch\") | $1"
+          }
+          # A run that passed and still has all three packages.
+          complete() {
+            local names
+            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not) | .name] | join(" ")')
+            for p in $PACKAGES; do
+              case " $names " in *" $p "*) ;; *) echo "run $1 has no $p (has: $names)"; return 1 ;; esac
+            done
+          }
+          # A tag pushed together with its commit can get here before CI's run exists: six
+          # tries, 15 s apart, before giving up on one. While a run is going, wait for it (up
+          # to an hour).
+          for try in $(seq 1 240); do
+            for id in $(runs 'select(.conclusion == "success") | .id'); do
+              if complete "$id"; then
+                echo "Publishing the packages of CI run $id: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+                echo "run=$id" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+            going=$(runs 'select(.status != "completed") | .id' | head -n1)
+            if [ -n "$going" ]; then
+              echo "waiting for CI run $going"
+            elif [ -n "$(runs .id)" ] || [ "$try" -ge 6 ]; then
+              break
+            else
+              echo "no CI run for $GITHUB_SHA yet"
+            fi
+            sleep 15
+          done
+          echo "No finished CI run has this commit's packages: building them here."
+
+  # Only when there was nothing to publish: the whole of CI for the tagged commit.
+  build:
+    needs: find
+    if: needs.find.outputs.run == ''
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish
+    needs: [find, build]
+    if: ${{ !cancelled() && needs.find.result == 'success' && (needs.find.outputs.run != '' || needs.build.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      # From the CI run found above, or from this run when `build` made them.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: satchel-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ needs.find.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          test "$(find dist -type f | wc -l)" -eq 3
+          # A tag with a suffix (v0.1.0-alpha.1) is published as a pre-release.
+          pre=(); [[ "$GITHUB_REF_NAME" == *-* ]] && pre=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Satchel ${GITHUB_REF_NAME#v}" --generate-notes "${pre[@]}"

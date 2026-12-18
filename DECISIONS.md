@@ -11,6 +11,46 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-18 · CI as parallel jobs, releases from CI's packages (`ci/faster`; Review).** The
+  owner asked for CI as fast as it can be without dropping a check. Each platform's serial job
+  (fmt, build, test, clippy, then a second whole `dist` build for the package, two of them on the
+  Mac) is now jobs side by side: tests and clippy per platform, the Linux and Windows packages,
+  and the Mac's two slices on two runners, joined on a third. A run with warm caches went from
+  15.2 minutes to 7.1 with the parallel jobs alone, then to 5.0 to 5.4 with Rune's crates from
+  sccache (one job per platform before: Linux 8.9, Windows 11.3, macOS 15.0; now the longest is
+  Windows' package, 4.8 to 5.0, and the Mac package is out at 4.1 to 5.4). A cold one went from
+  about 22 to 11.1. Runs 43611035494 before; 50379257838 (cold), 50381317905 (parallel jobs),
+  50389762576 and 50392568032 (sccache) after. Undo: revert the commit. The judgment calls:
+  - **No `cargo build --release` step.** Its binary was never used, and nothing it compiled goes
+    unchecked: clippy `--all-targets` and the `dist` build compile the same non-test code, and
+    `cargo test` builds the examples. Undo: put the step back before Test.
+  - **A new push stops its branch's run in progress** (`concurrency`), so only the newest commit's
+    result is waited for and the Mac runners (five at once) aren't held by old commits. Never on
+    `main`: every commit there keeps its packages for a release. Undo: drop `concurrency`.
+  - **Pull requests from this repository's own branches get no second run**: the branch's push run
+    has already tested the same commit. Forks' pull requests still run. Undo: drop the jobs' `if`.
+  - **Only `main` saves build caches, and a branch that moves Rune.** The repository's caches share
+    10 GB and GitHub drops the least recently used: with every branch saving its own, main's were
+    evicted and main built cold (run 43609044287, 21 minutes). A branch starts from main's. Undo:
+    the "Whether this run saves its cache" step in `.github/actions/setup`.
+  - **Rune's crates from sccache** (`.github/actions/setup`), only on an exact hit of the cache
+    above. Compiled every run, Rune and the crates on its patched ones held Satchel's own build
+    back 73 to 172 s; from sccache they take 1 to 2 s each, so Satchel starts 4 to 19 s in. All
+    12 or 13 of them hit in every job, and the seven caches are about 60 MB each. After a
+    dependency change the first run fills the dependency cache and the second fills sccache's;
+    the third is the fast one. sccache's cache starts empty when `scripts/package.sh`, `ci.yml`
+    or the setup action changes too: they set the build's environment, and sccache can't see a
+    variable rustc reads by itself (`MACOSX_DEPLOYMENT_TARGET`). Undo: delete the three sccache
+    steps.
+  - **A release publishes the packages CI already built for the tagged commit**
+    (`.github/workflows/release.yml`), waiting for that run if it's still going, and builds them
+    itself through `ci.yml` only when there are none. Tags no longer start CI. Undo: the old
+    `release` job in `ci.yml`.
+  - **The OS thumbnail timings are a workflow run by hand** (`thumbnails.yml`). The step had been
+    in the release job since 90ef818 (2026-11-08), where it never ran. Undo: delete the file.
+  - **The jobs have new names** (`test (…)`, `package (…)`, `mac slice (…)`), which matters only
+    if branch protection ever requires them by name.
+
 - **2026-11-13 · Rune moved from 78d22ed to a7e2f2f, Rune's latest `dev` (657 commits;
   `chore/rune-bump`; Review).** Satchel compiled against it unchanged on all three platforms;
   the judgment calls:

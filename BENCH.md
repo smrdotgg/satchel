@@ -818,8 +818,9 @@ No change beyond noise.
 
 ### The OS's thumbnailer (`os_thumbnail_speed`, CI runners)
 
-`cargo test --release -- --ignored --nocapture os_thumbnail_speed`, run by CI's "OS thumbnail
-timings" step on GitHub's runners (run 42519157218), panel size 1024 × 1024. Videos made there with
+`cargo test --release -- --ignored --nocapture os_thumbnail_speed` on GitHub's runners (run
+42519157218, when it was a step of CI; now the "OS thumbnail timings" workflow, run by hand from
+`.github/workflows/thumbnails.yml`), panel size 1024 × 1024. Videos made there with
 ffmpeg's test pattern; the PDF is the tests' one-page PDF (619 bytes). One pass each.
 
 **Windows** (windows-latest, Windows Server 2025), `IShellItemImageFactory::GetImage`. "Generate"
