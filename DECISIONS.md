@@ -16,10 +16,11 @@ _The project was called Arbor until 14 November 2026._
   (fmt, build, test, clippy, then a second whole `dist` build for the package, two of them on the
   Mac) is now jobs side by side: tests and clippy per platform, the Linux and Windows packages,
   and the Mac's two slices on two runners, joined on a third. A run with warm caches went from
-  15.2 to 7.1 minutes (one job per platform before: Linux 8.9, Windows 11.3, macOS 15.0; now the
-  longest is Windows' package, 7.0, and the Mac package is out at 6.0), a cold one from about 22
-  to 11.1 (runs 43611035494 before; 50381317905 and 50379257838 after). Undo: revert the commit.
-  The judgment calls:
+  15.2 minutes to 7.1 with the parallel jobs alone, then to 5.0 to 5.4 with Rune's crates from
+  sccache (one job per platform before: Linux 8.9, Windows 11.3, macOS 15.0; now the longest is
+  Windows' package, 4.8 to 5.0, and the Mac package is out at 4.1 to 5.4). A cold one went from
+  about 22 to 11.1. Runs 43611035494 before; 50379257838 (cold), 50381317905 (parallel jobs),
+  50389762576 and 50392568032 (sccache) after. Undo: revert the commit. The judgment calls:
   - **No `cargo build --release` step.** Its binary was never used, and nothing it compiled goes
     unchecked: clippy `--all-targets` and the `dist` build compile the same non-test code, and
     `cargo test` builds the examples. Undo: put the step back before Test.
@@ -32,6 +33,12 @@ _The project was called Arbor until 14 November 2026._
     10 GB and GitHub drops the least recently used: with every branch saving its own, main's were
     evicted and main built cold (run 43609044287, 21 minutes). A branch starts from main's. Undo:
     the "Whether this run saves its cache" step in `.github/actions/setup`.
+  - **Rune's crates from sccache** (`.github/actions/setup`), only on an exact hit of the cache
+    above. Compiled every run, Rune and the crates on its patched ones held Satchel's own build
+    back 73 to 172 s; from sccache they take 1 to 2 s each, so Satchel starts 4 to 19 s in. All
+    12 or 13 of them hit in every job, and the seven caches are about 60 MB each. After a
+    dependency change the first run fills the dependency cache and the second fills sccache's;
+    the third is the fast one. Undo: delete the three sccache steps.
   - **A release publishes the packages CI already built for the tagged commit**
     (`.github/workflows/release.yml`), waiting for that run if it's still going, and builds them
     itself through `ci.yml` only when there are none. Tags no longer start CI. Undo: the old

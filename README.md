@@ -185,8 +185,9 @@ macOS, Linux and Windows, plus `cargo fmt --check` on Linux; `package` builds, c
 the Linux and Windows packages; `mac slice` builds the Mac's two slices on two runners and
 `package (macos-latest)` joins and checks them. A new push to a branch stops that branch's run in
 progress (never on `main`). It clones Rune at `RUNE_REV` and gets crates from crates.io instead of
-`vendor/`; only `main` saves the build caches, and a branch that moves Rune. The OS thumbnail
-timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.
+`vendor/`; only `main` saves the build caches, and a branch that moves Rune. On top of a full
+dependency cache, Rune's crates come from sccache, so Satchel's own build starts within seconds.
+The OS thumbnail timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.
 
 ## Measuring speed
 
