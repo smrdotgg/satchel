@@ -38,7 +38,10 @@ _The project was called Arbor until 14 November 2026._
     back 73 to 172 s; from sccache they take 1 to 2 s each, so Satchel starts 4 to 19 s in. All
     12 or 13 of them hit in every job, and the seven caches are about 60 MB each. After a
     dependency change the first run fills the dependency cache and the second fills sccache's;
-    the third is the fast one. Undo: delete the three sccache steps.
+    the third is the fast one. sccache's cache starts empty when `scripts/package.sh`, `ci.yml`
+    or the setup action changes too: they set the build's environment, and sccache can't see a
+    variable rustc reads by itself (`MACOSX_DEPLOYMENT_TARGET`). Undo: delete the three sccache
+    steps.
   - **A release publishes the packages CI already built for the tagged commit**
     (`.github/workflows/release.yml`), waiting for that run if it's still going, and builds them
     itself through `ci.yml` only when there are none. Tags no longer start CI. Undo: the old
