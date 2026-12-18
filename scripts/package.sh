@@ -12,6 +12,11 @@
 #   PROFILE=release scripts/package.sh # a quicker build
 #   NO_BUILD=1 scripts/package.sh      # package what target/$PROFILE already has
 #   ARCH=native scripts/package.sh     # macOS: this Mac's architecture only (no lipo)
+#   SLICE=native scripts/package.sh    # macOS: build one slice of the universal binary and stop:
+#   SLICE=other scripts/package.sh     #   this Mac's, or the other architecture's
+#
+# CI builds the two slices at the same time on two runners (SLICE), then packages them on a
+# third (NO_BUILD=1, with each binary where its build left it).
 #
 # The universal build needs the other architecture's Rust target once:
 #   rustup target add x86_64-apple-darwin    # on Apple silicon (aarch64-apple-darwin on Intel)
@@ -39,23 +44,51 @@ fi
 # macOS: both slices are built for macOS 11, the Info.plist's LSMinimumSystemVersion (Big Sur
 # is the first macOS on Apple silicon; Intel's default would be 10.12, which nothing tests).
 other=
+slice=${SLICE:-}
 if [ "$(uname -s)" = Darwin ]; then
 	export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-11.0}
 	if [ "${ARCH:-universal}" = universal ]; then
 		case "$arch" in arm64) other=x86_64-apple-darwin ;; *) other=aarch64-apple-darwin ;; esac
-		if ! rustup target list --installed 2>/dev/null | grep -qx "$other"; then
+		# Only building the other slice needs its target.
+		if [ "${NO_BUILD:-}" != 1 ] && [ "$slice" != native ] &&
+			! rustup target list --installed 2>/dev/null | grep -qx "$other"; then
 			echo "package.sh: the universal build needs: rustup target add $other (or ARCH=native)" >&2
 			exit 1
 		fi
 	fi
 fi
+case "$slice" in
+'') ;;
+native | other)
+	if [ -z "$other" ] || [ "${NO_BUILD:-}" = 1 ]; then
+		echo "package.sh: SLICE builds one slice of the universal macOS binary (not with ARCH=native or NO_BUILD=1)" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "package.sh: SLICE is native or other, not $slice" >&2
+	exit 1
+	;;
+esac
 
 if [ "${NO_BUILD:-}" != 1 ]; then
-	cargo build --profile "$profile" --locked
-	if [ -n "$other" ]; then
+	if [ "$slice" != other ]; then
+		cargo build --profile "$profile" --locked
+	fi
+	if [ -n "$other" ] && [ "$slice" != native ]; then
 		cargo build --profile "$profile" --locked --target "$other"
 	fi
 fi
+case "$slice" in
+native)
+	ls -l "target/$profile/satchel"
+	exit 0
+	;;
+other)
+	ls -l "target/$other/$profile/satchel"
+	exit 0
+	;;
+esac
 
 out=dist
 rm -rf "$out"

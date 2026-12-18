@@ -1,0 +1,78 @@
+name: Set up a build
+description: >
+  Rune at the commit in RUNE_REV, crates from crates.io, Linux's packages, the toolchain in
+  rust-toolchain.toml and the build cache. Runs after actions/checkout.
+
+inputs:
+  cache:
+    description: >
+      Names the cache. Jobs that build the same things share a name (the runner's OS and
+      architecture are added to it); jobs that build different things take different ones.
+    required: true
+  target:
+    description: A Rust target to add to the toolchain (the Mac package's Intel slice).
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # Rune at the commit pinned in RUNE_REV, crates from crates.io. Locally, .cargo/config.toml
+    # builds offline from vendor/crates; CI has no vendor/crates, so drop it here.
+    - name: Fetch Rune and use crates.io
+      shell: bash
+      run: |
+        git init -q vendor/rune
+        git -C vendor/rune fetch -q --depth 1 https://github.com/anomalyco/rune "$(cat RUNE_REV)"
+        git -C vendor/rune checkout -q FETCH_HEAD
+        rm .cargo/config.toml
+
+    # The runner's apt mirror (azure.archive.ubuntu.com) sometimes can't be resolved: three
+    # tries, then the same packages from archive.ubuntu.com (the runner's sources name it
+    # through apt-mirrors.txt; plain images, through either sources format).
+    - name: Linux packages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        get() { sudo apt-get update -q && sudo apt-get install -yq libxkbcommon-dev libwayland-dev; }
+        for try in 1 2 3; do get && exit 0; sleep 15; done
+        for f in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+          if [ -f "$f" ]; then sudo sed -i 's/azure\.archive\.ubuntu\.com/archive.ubuntu.com/g' "$f"; fi
+        done
+        get
+
+    - name: Toolchain (rust-toolchain.toml)
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        rustup toolchain install && rustc -V
+        if [ -n "$TARGET" ]; then rustup target add "$TARGET"; fi
+
+    # Who saves a cache. The repository's caches share 10 GB and GitHub drops the least recently
+    # used beyond that. While every branch that touched Cargo.toml or Cargo.lock saved its own
+    # set, main's was gone a day after it was saved and main compiled every crate again (run
+    # 43609044287, 21 minutes). So main saves, and a branch starts from main's caches without
+    # saving. The exception is a branch that moves Rune: main has nothing built against that
+    # Rune, so the branch saves its own (once per Cargo.lock) and its later pushes start warm.
+    - name: Whether this run saves its cache
+      id: save
+      shell: bash
+      run: |
+        save=false
+        if [ "$GITHUB_REF" = refs/heads/main ]; then
+          save=true
+        elif [[ "$GITHUB_REF" == refs/heads/* ]] \
+          && git fetch -q --depth 1 origin main \
+          && ! git diff --quiet FETCH_HEAD HEAD -- RUNE_REV; then
+          save=true
+        fi
+        echo "save=$save" | tee -a "$GITHUB_OUTPUT"
+
+    # Compiled dependencies, keyed by Rune's commit (and, by the action, Cargo.lock and the
+    # toolchain). Satchel itself and Rune (path dependencies inside the checkout, which the
+    # action leaves out) are compiled every run.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: rune-${{ hashFiles('RUNE_REV') }}-${{ inputs.cache }}
+        save-if: ${{ steps.save.outputs.save == 'true' }}

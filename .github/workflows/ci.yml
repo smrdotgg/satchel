@@ -1,24 +1,51 @@
 name: CI
 
+# Runs on every push to a branch, on pull requests from forks, and by hand; release.yml calls it
+# for a tagged commit that has no packages yet.
+#
+# The jobs run side by side, so a run takes as long as its slowest job, not their sum:
+#   test         fmt (Linux), the tests and clippy, per platform
+#   package      the `dist` build and the installable package, Linux and Windows
+#   mac-slice    the Mac package's two `dist` builds, one per architecture
+#   package-mac  joins the two slices into Satchel.app and checks it
+# The `dist` build (one codegen unit, LTO) compiles everything a second time, which is why it
+# has jobs of its own: behind the tests it was half of every run.
+
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a branch stops that branch's run in progress: only the newest commit's result
+# is wanted, and macOS runners are few (five at once on GitHub's free plan; a run uses three).
+# Runs on main are never stopped or queued behind each other: each commit's packages are what
+# a release of it publishes (release.yml).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
-    name: ${{ matrix.os }}
+  test:
+    name: test (${{ matrix.os }})
+    # A pull request from a branch of this repository already has that branch's push run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
     steps:
       # Files exactly as committed, LF line endings on Windows too. Rune's precompiled DXBC uber
       # shader once needed it (a CRLF checkout made every launch compile it with FXC, BENCH.md
@@ -27,48 +54,21 @@ jobs:
       - name: Check out without converting line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-
-      # Rune at the commit pinned in RUNE_REV, crates from crates.io. Locally, .cargo/config.toml
-      # builds offline from vendor/crates; CI has no vendor/crates, so drop it here.
-      - name: Fetch Rune and use crates.io
-        run: |
-          git init -q vendor/rune
-          git -C vendor/rune fetch -q --depth 1 https://github.com/anomalyco/rune "$(cat RUNE_REV)"
-          git -C vendor/rune checkout -q FETCH_HEAD
-          rm .cargo/config.toml
-
-      # The runner's apt mirror (azure.archive.ubuntu.com) sometimes can't be resolved: three
-      # tries, then the same packages from archive.ubuntu.com (the runner's sources name it
-      # through apt-mirrors.txt; plain images, through either sources format).
-      - name: Linux packages
-        if: runner.os == 'Linux'
-        run: |
-          get() { sudo apt-get update -q && sudo apt-get install -yq libxkbcommon-dev libwayland-dev; }
-          for try in 1 2 3; do get && exit 0; sleep 15; done
-          for f in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
-            if [ -f "$f" ]; then sudo sed -i 's/azure\.archive\.ubuntu\.com/archive.ubuntu.com/g' "$f"; fi
-          done
-          get
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
 
       # What the runner's registry says about its Recycle Bins (src/trash/win.rs reads it before a trash).
       - name: Recycle Bin settings
         if: runner.os == 'Windows'
         run: reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket' //s || true
 
-      - name: Toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustc -V
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: rune-${{ hashFiles('RUNE_REV') }}
-
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --check
 
-      - name: Build
-        run: cargo build --release --locked
-
+      # No `cargo build --release` first: its binary was never used, and the same code is
+      # compiled without `cfg(test)` by clippy here and by the `dist` build in the package jobs.
       - name: Test
         run: cargo test --release --locked
 
@@ -87,14 +87,25 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --all-targets -- -D warnings
 
-      # The Mac package is universal (scripts/package.sh): the Intel slice needs its target.
-      - name: Intel target (macOS)
-        if: runner.os == 'macOS'
-        run: rustup target add x86_64-apple-darwin
+  # The installable package for the platform (scripts/package.sh), from the stripped `dist`
+  # build: the tarball on Linux, the zip on Windows. Every run uploads it; a release publishes
+  # it (release.yml).
+  package:
+    name: package (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out without converting line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: dist
 
-      # The installable package for this platform (scripts/package.sh), from the stripped `dist`
-      # build: Satchel.app and its zip on macOS, the tarball on Linux, the zip on Windows. Every
-      # run uploads it; a v* tag also publishes it as a GitHub Release (the release job).
       - name: Package
         run: scripts/package.sh
 
@@ -120,8 +131,75 @@ jobs:
           $v | Format-List ProductName, FileDescription, FileVersion, ProductVersion, OriginalFilename
           if ($v.ProductName -ne 'Satchel' -or -not $v.FileVersion) { throw 'satchel.exe has no version information' }
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: satchel-${{ runner.os }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  # The Mac package is universal: an Apple silicon slice and an Intel one, each a whole `dist`
+  # build. One job each, at the same time on two Apple silicon runners (`native` is the
+  # runner's own architecture, `other` is built with --target), handed to package-mac.
+  mac-slice:
+    name: mac slice (${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            slice: native
+            cache: dist
+            bin: target/dist/satchel
+          - arch: x86_64
+            slice: other
+            cache: dist-x86_64
+            target: x86_64-apple-darwin
+            bin: target/x86_64-apple-darwin/dist/satchel
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: ${{ matrix.cache }}
+          target: ${{ matrix.target }}
+
+      - name: Build the slice
+        run: SLICE=${{ matrix.slice }} scripts/package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-slice-${{ matrix.slice }}
+          path: ${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Satchel.app and its zip from the two slices, each put back where its build left it. No
+  # toolchain here: nothing is compiled.
+  package-mac:
+    name: package (macos-latest)
+    needs: mac-slice
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-slice-native
+          path: target/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-slice-other
+          path: target/x86_64-apple-darwin/dist
+
+      # Artifacts don't keep the executable bit.
+      - name: Package
+        run: |
+          chmod +x target/dist/satchel target/x86_64-apple-darwin/dist/satchel
+          NO_BUILD=1 scripts/package.sh
+
       - name: Check the package (macOS)
-        if: runner.os == 'macOS'
         run: |
           plutil -p dist/Satchel.app/Contents/Info.plist
           codesign -dv dist/Satchel.app 2>&1 | grep -E "Identifier|Signature"
@@ -145,50 +223,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: satchel-${{ runner.os }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          name: satchel-macOS
+          path: dist/*.zip
           if-no-files-found: error
-
-  # A v* tag: the three packages become a GitHub Release.
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: satchel-*
-          path: dist
-          merge-multiple: true
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          ls -l dist
-          # A tag with a suffix (v0.1.0-alpha.1) is published as a pre-release.
-          pre=(); [[ "$GITHUB_REF_NAME" == *-* ]] && pre=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Satchel ${GITHUB_REF_NAME#v}" --generate-notes "${pre[@]}"
-
-      # Numbers for the owner's decision on full Windows thumbnail generation, which can't be
-      # cancelled (src/thumb.rs, UNCANCELLABLE_WINDOWS_THUMBNAILS): how long the shell takes for
-      # a PDF and for videos, cache-only and full. A measurement, not a check.
-      - name: OS thumbnail timings
-        if: runner.os != 'Linux'
-        continue-on-error: true
-        run: |
-          dir="$RUNNER_TEMP/thumbs" && mkdir -p "$dir"
-          if [ "$RUNNER_OS" = Windows ]; then
-            command -v ffmpeg || choco install ffmpeg -y --no-progress >/dev/null || true
-            export PATH="$PATH:/c/ProgramData/chocolatey/bin"
-          fi
-          if command -v ffmpeg; then
-            ffmpeg -loglevel error -f lavfi -i testsrc2=duration=10:size=1920x1080:rate=30 -c:v libx264 -pix_fmt yuv420p "$dir/video-1080p-10s.mp4"
-            ffmpeg -loglevel error -f lavfi -i testsrc2=duration=120:size=3840x2160:rate=30 -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$dir/video-4k-120s.mp4"
-            ffmpeg -loglevel error -f lavfi -i testsrc2=duration=10:size=1920x1080:rate=30 -c:v libvpx-vp9 -deadline realtime "$dir/video-1080p-10s.webm"
-          fi
-          ls -l "$dir"
-          SATCHEL_THUMB_DIR="$dir" cargo test --release --locked -- --ignored --nocapture os_thumbnail_speed
