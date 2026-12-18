@@ -69,10 +69,37 @@ runs:
         fi
         echo "save=$save" | tee -a "$GITHUB_OUTPUT"
 
-    # Compiled dependencies, keyed by Rune's commit (and, by the action, Cargo.lock and the
-    # toolchain). Satchel itself and Rune (path dependencies inside the checkout, which the
-    # action leaves out) are compiled every run.
+    # Compiled dependencies, keyed by Rune's commit (and, by the action, Cargo.toml, Cargo.lock
+    # and the toolchain). It leaves out Satchel and Rune: path dependencies inside the checkout,
+    # which cargo would compile again anyway (a fresh checkout's files are newer than any cache).
     - uses: Swatinem/rust-cache@v2
+      id: deps
       with:
         shared-key: rune-${{ hashFiles('RUNE_REV') }}-${{ inputs.cache }}
         save-if: ${{ steps.save.outputs.save == 'true' }}
+
+    # Rune's crates, and the few that sit on its patched ones (wgpu-core, wgpu, parley), come
+    # from sccache, which goes by what is compiled (sources, flags, the crates it links), not
+    # by file times. Compiled every run, the `rune` crate alone was 1 to 2.5 minutes that
+    # Satchel's own build waited behind, about half of every build (runs 50381317905,
+    # 50382706167). Only on top of an exact hit above: on any other run cargo compiles more
+    # than those crates, and sccache would keep a second copy of them all. So the first run
+    # after the dependencies change fills the cache above, the second fills this one, and the
+    # third is the fast one. Binaries, tests and build scripts are never cached: Satchel
+    # itself is compiled every time. The job's summary has sccache's hits and misses.
+    - name: sccache
+      if: steps.deps.outputs.cache-hit == 'true'
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: v0.21.0
+    - name: Rune's crates through sccache
+      if: steps.deps.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+    - uses: actions/cache@v4
+      if: steps.deps.outputs.cache-hit == 'true'
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: sccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${{ hashFiles('RUNE_REV', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
