@@ -2414,16 +2414,18 @@ fn drives_view_shows_disks_usage_bars_and_idles_cleanly() {
     assert!(rt.state.cur().is_drives());
 }
 
-/// A click of the mouse's Back or Forward side button at (500, 300), over the list.
-fn side_button(rt: &mut Runtime<State>, button: PointerButton) {
-    rt.pointer_move(500.0, 300.0);
-    rt.button_down(500.0, 300.0, button);
-    rt.button_up(500.0, 300.0, button);
+/// A click of a mouse button at `(x, y)`.
+fn mouse_button_at(rt: &mut Runtime<State>, (x, y): (f32, f32), button: PointerButton) {
+    rt.pointer_move(x, y);
+    rt.button_down(x, y, button);
+    rt.button_up(x, y, button);
     rt.frame(0.0);
 }
 
-/// The mouse's side buttons navigate the active pane's history (even over a row, which doesn't
-/// take them), and from a Windows drive root Back returns to This PC / Drives.
+/// The mouse's side buttons navigate the active pane's history — both directly over a row (which
+/// doesn't take them, so they bubble to the window root) and over empty list space — leave an
+/// open search, do nothing when history is empty, are ignored during inline rename and behind
+/// modal dialogs, keep primary background clicks instant/idle, and round-trip Drives / This PC.
 #[test]
 fn mouse_side_buttons_go_back_and_forward_and_return_to_drives() {
     let d = folder("side-buttons");
@@ -2431,19 +2433,67 @@ fn mouse_side_buttons_go_back_and_forward_and_return_to_drives() {
     let b = a.join("B");
     std::fs::create_dir_all(&b).unwrap();
     let mut rt = runtime(&d);
+    // Unavailable history does nothing.
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Back);
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Forward);
+    assert_eq!(rt.state.cur().cwd, d);
+
     rt.update(|s, _| s.go_to(a.clone()));
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == a);
     rt.update(|s, _| s.go_to(b.clone()));
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == b);
-    side_button(&mut rt, PointerButton::Back);
+
+    // Back over empty list space (`b` is empty) lands on `a`.
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Back);
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == a);
-    side_button(&mut rt, PointerButton::Back);
+
+    // Inline rename ignores side buttons.
+    run(&mut rt, Cmd::Rename);
+    assert!(rt.state.rename.is_some());
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Back);
+    assert!(rt.state.rename.is_some(), "side button must not cancel or navigate during rename");
+    assert_eq!(rt.state.cur().cwd, a);
+    key(&mut rt, Key::Escape, false);
+    assert!(rt.state.rename.is_none());
+
+    // Modal dialogs block side buttons (both over the modal and outside it).
+    run(&mut rt, Cmd::Palette);
+    assert!(rt.state.palette.is_some());
+    let pal = rect_of(&rt, "palette").expect("palette rect");
+    mouse_button_at(&mut rt, ((pal[0] + pal[2]) * 0.5, (pal[1] + pal[3]) * 0.5), PointerButton::Back);
+    mouse_button_at(&mut rt, (500.0, 500.0), PointerButton::Back);
+    assert!(rt.state.palette.is_some(), "side button must not dismiss modal");
+    assert_eq!(rt.state.cur().cwd, a, "side button must not navigate behind modal");
+    key(&mut rt, Key::Escape, false);
+    assert!(rt.state.palette.is_none());
+
+    // Open search: Back leaves the search without popping folder history.
+    run(&mut rt, Cmd::Search);
+    assert!(rt.state.cur().searching());
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Back);
+    assert!(!rt.state.cur().searching(), "Back leaves search");
+    assert_eq!(rt.state.cur().cwd, a);
+
+    // Back directly over a row ("B" in `a`) bubbles to the root and lands on `d`.
+    let on_row_b = row_centre(&mut rt, "B");
+    mouse_button_at(&mut rt, on_row_b, PointerButton::Back);
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == d);
-    side_button(&mut rt, PointerButton::Forward);
+
+    // Forward directly over a row ("A" in `d`) bubbles to the root and returns to `a`, then `b`.
+    let on_row_a = row_centre(&mut rt, "A");
+    mouse_button_at(&mut rt, on_row_a, PointerButton::Forward);
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == a);
-    side_button(&mut rt, PointerButton::Forward);
+    let on_row_b = row_centre(&mut rt, "B");
+    mouse_button_at(&mut rt, on_row_b, PointerButton::Forward);
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == b);
-    // Back from a drive root reaches This PC / Drives, selecting the drive it came from;
+
+    // A primary click on empty chrome (status bar) is a no-op that never animates or wakes idle.
+    let status = rect_of(&rt, "status").expect("status rect");
+    mouse_button_at(&mut rt, ((status[0] + status[2]) * 0.5, (status[1] + status[3]) * 0.5), PointerButton::Primary);
+    assert_eq!(rt.state.cur().cwd, b);
+    assert!(!rt.frame(1.0), "primary click on empty chrome must leave window idle with no animation");
+
+    // Back from a drive root opened from This PC / Drives returns there with that drive selected;
     // Forward returns to the root.
     run(&mut rt, Cmd::GoDrives);
     until(&mut rt, |s| {
@@ -2452,10 +2502,10 @@ fn mouse_side_buttons_go_back_and_forward_and_return_to_drives() {
     let target = rt.state.cur().selected_drive().unwrap().path.clone();
     key(&mut rt, Key::Enter, false);
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == target);
-    side_button(&mut rt, PointerButton::Back);
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Back);
     until(&mut rt, |s| !s.is_loading() && s.cur().is_drives());
     assert_eq!(rt.state.cur().selected_drive().map(|dr| dr.path.as_path()), Some(target.as_path()));
-    side_button(&mut rt, PointerButton::Forward);
+    mouse_button_at(&mut rt, (500.0, 300.0), PointerButton::Forward);
     until(&mut rt, |s| !s.is_loading() && s.cur().cwd == target);
     let _ = std::fs::remove_dir_all(&d);
 }

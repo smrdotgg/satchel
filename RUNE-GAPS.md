@@ -25,6 +25,26 @@ shader at every launch (the first entry).
 
 ---
 
+## Extra mouse buttons (`Back`/`Forward`) cannot be handled without also catching primary clicks
+
+- **Feature:** mouse Back/Forward side buttons navigating history (`src/view/mod.rs`,
+  `src/app/dispatch.rs`).
+- **What Rune is missing:** an extra-buttons-only press handler (like `El::on_middle_press`, or a
+  way for `El::pointer_buttons` to exclude `PointerButton::Primary`). In Rune's `takes_button`
+  (`runtime/input/gesture.rs`), `PointerButton::Primary` is always included whenever `on_press` /
+  `on_background_press_tx` is attached.
+- **What we did instead:** attached `.pointer_buttons([PointerButton::Back, PointerButton::Forward])`
+  with `.on_background_press_tx` at the window root (`src/view/mod.rs`), and ignored non-Back/Forward
+  buttons in `State::mouse_nav` (`src/app/dispatch.rs`) after calling `tx.instant()`.
+- **What users lose:** every primary click on empty non-pane chrome (status bar, sidebar
+  background, separators, panel margins) hits the root and runs a no-op press commit instead of
+  missing hit targets, and the root container carries `Action::Click` in AccessKit (omitted from
+  the tree only while the root stays unlabeled).
+- **Suggested Rune change:** either an `El::on_extra_press` / `El::on_button_press(buttons, f)`
+  that fires only for the listed non-primary buttons without opting the element into primary
+  presses, or a way for `pointer_buttons` to replace rather than extend the default `[Primary]`
+  mask.
+
 ## Linux: every launch compiles the bigger Windfoil uber shader before the first frame
 
 - **Feature:** cold start on Linux (NORTHSTAR: under 30 ms).
