@@ -792,13 +792,26 @@ impl State {
         if let Some(v) = self.volume_loader.take()
             && v != self.volumes
         {
-            // The other windows show the same list, without reading it themselves.
+            // The other windows show the same list, without reading it themselves; any pane
+            // showing Drives reloads to reflect added or removed disks.
             let list = std::rc::Rc::new(v.clone());
             self.shared.tell_others(self.win, || {
                 let list = list.clone();
-                Box::new(move |s, _| s.volumes.clone_from(&list))
+                Box::new(move |s, _| {
+                    s.volumes.clone_from(&list);
+                    for p in &mut s.panes {
+                        if p.f.is_drives() {
+                            crate::app::reload_folder(&mut p.f, Vec::new(), false);
+                        }
+                    }
+                })
             });
             self.volumes = v;
+            for p in &mut self.panes {
+                if p.f.is_drives() {
+                    crate::app::reload_folder(&mut p.f, Vec::new(), false);
+                }
+            }
             changed = true;
         }
         if let Some((name, r)) = self.eject_job.take() {

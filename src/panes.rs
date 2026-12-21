@@ -348,6 +348,10 @@ impl State {
             self.note = Some(crate::app::IN_OTHER_SEARCH.into());
             return;
         }
+        if dst.f.is_drives() {
+            self.note = Some("Open a folder in the other pane first".into());
+            return;
+        }
         if src.f.drag_updating(i) {
             self.note = Some(crate::app::UPDATING.into());
             return;

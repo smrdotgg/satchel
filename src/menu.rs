@@ -12,16 +12,40 @@ use rune::{Key, KeyEvent, PointerPress, Tx};
 use crate::app::State;
 use crate::commands::Cmd;
 
-/// What a menu row does: a command, something to do with a sidebar item, or opening the
-/// selection with one of the apps Open With listed.
+/// What a menu row does: a command, something to do with a sidebar item, a drive card, or
+/// opening the selection with one of the apps Open With listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
     Cmd(Cmd),
     /// Sidebar item `usize` (favorites first, then volumes).
     Place(PlaceAct, usize),
+    /// A drive card in the Drives view (`State::menu_drive`).
+    Drive(DriveAct),
     /// App `usize` of the list the menu was built with.
     OpenWith(usize),
 }
+
+/// What a drive card's context menu can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveAct {
+    Open,
+    NewTab,
+    NewWindow,
+    AddToSidebar,
+    Eject,
+    CopyPath,
+    Reveal,
+}
+
+const DRIVE_ACTS: [(DriveAct, &str); 7] = [
+    (DriveAct::Open, "open"),
+    (DriveAct::NewTab, "tab"),
+    (DriveAct::NewWindow, "window"),
+    (DriveAct::AddToSidebar, "add"),
+    (DriveAct::Eject, "eject"),
+    (DriveAct::CopyPath, "copy_path"),
+    (DriveAct::Reveal, "reveal"),
+];
 
 /// What a sidebar item's menu can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +77,7 @@ impl Act {
         match self {
             Act::Cmd(c) => c.id().to_string(),
             Act::Place(a, i) => format!("side.{}:{i}", PLACE_ACTS.iter().find(|(p, _)| *p == a).map_or("open", |(_, n)| n)),
+            Act::Drive(a) => format!("drive.{}", DRIVE_ACTS.iter().find(|(d, _)| *d == a).map_or("open", |(_, n)| n)),
             Act::OpenWith(i) => format!("openwith:{i}"),
         }
     }
@@ -60,6 +85,9 @@ impl Act {
     pub fn from_id(id: &str) -> Option<Act> {
         if let Some(i) = id.strip_prefix("openwith:") {
             return i.parse().ok().map(Act::OpenWith);
+        }
+        if let Some(name) = id.strip_prefix("drive.") {
+            return DRIVE_ACTS.iter().find(|(_, n)| *n == name).map(|&(a, _)| Act::Drive(a));
         }
         if let Some((name, i)) = id.strip_prefix("side.").and_then(|r| r.split_once(':')) {
             let a = PLACE_ACTS.iter().find(|(_, n)| *n == name)?.0;

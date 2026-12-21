@@ -59,6 +59,9 @@ impl State {
         if self.open_with.is_some() {
             return self.open_with_key(ev, tx);
         }
+        if self.updates.is_some() {
+            return self.update_key(ev, tx);
+        }
         // In a search with the results focused, ⌫ edits the query (as typing does, below).
         let m = ev.mods;
         if self.cur().searching() && ev.key == Key::Backspace && !m.cmd && !m.ctrl && !m.alt {
@@ -74,11 +77,19 @@ impl State {
         if self.edit_filter(ev, tx) {
             return true;
         }
-        // In a grid view (icons, tiles), ← and → move along the grid (⇧ extends); ⌘↑ and ⌘↓
-        // still go up and open, as Finder's icon view does.
-        if self.cur().view.is_grid() && matches!(ev.key, Key::Left | Key::Right) && !m.cmd && !m.ctrl && !m.alt {
+        // In a grid view (icons, tiles) or Drives view, ← and → move along the grid (⇧ extends
+        // in file grids); ⌘↑ and ⌘↓ still go up and open.
+        if (self.cur().view.is_grid() || self.cur().is_drives()) && matches!(ev.key, Key::Left | Key::Right) && !m.cmd && !m.ctrl && !m.alt
+        {
             let dx = if ev.key == Key::Left { -1 } else { 1 };
-            self.cur_mut().step_grid(dx, 0, m.shift, tx);
+            if self.cur().is_drives() {
+                let cols = self.cur().grid_cols.get().max(1);
+                if let Some(d) = self.cur_mut().drives.as_mut() {
+                    d.step(cols, dx, 0);
+                }
+            } else {
+                self.cur_mut().step_grid(dx, 0, m.shift, tx);
+            }
             return true;
         }
         if let Some(mut cmd) = self.keymap.find(|c| c.matches_tx(ev, tx)) {
@@ -183,10 +194,51 @@ impl State {
         let pane = &self.panes[self.active];
         let when = |cond: bool, why: &'static str| cond.then_some(why);
         let searching = f.searching();
+        let on_drives = f.is_drives();
+        let drive_selected = f.selected_drive();
         // An item showing a label (its rename on its way, or landed while the listing was
         // shared): nothing acts on it until the folder is read again.
         if acts_on_items(cmd, self) && f.updating() {
             return Some(UPDATING);
+        }
+        if on_drives {
+            const NEED_DRIVE: &str = "Open a drive first";
+            return match cmd {
+                Open | Into => when(drive_selected.is_none(), "Select a drive first"),
+                Parent => Some("Already at the top"),
+                Back => when(f.back.is_empty(), "Nothing to go back to"),
+                Forward => when(f.fwd.is_empty(), "Nothing to go forward to"),
+                GoDrives => Some(if cfg!(windows) { "Already showing This PC" } else { "Already showing Drives" }),
+                GoTrash => when(self.trash_place.is_none(), "The Recycle Bin is a shell folder Satchel can't show: open it in Explorer"),
+                Clear => when(!self.owns_job() && f.filter.is_empty() && !f.goto && self.note.is_none(), "Nothing to clear"),
+                Up | Down | PageUp | PageDown | First | Last => when(drive_selected.is_none(), "No drives"),
+                CopyPath | Reveal | SidebarAdd | OpenInNewWindow => when(drive_selected.is_none(), "Select a drive first"),
+                Eject => when(self.ejecting.is_some(), "Already ejecting a volume")
+                    .or(when(busy, "Wait for the file operation to finish, then eject"))
+                    .or(when(!drive_selected.is_some_and(|d| d.eject), "This drive can't be ejected")),
+                Undo => when(busy, busy_why).or(when(self.shared.undo.borrow().is_empty(), "Nothing to undo")),
+                Redo => when(busy, busy_why).or(when(self.shared.redo.borrow().is_empty(), "Nothing to redo")),
+                Cancel => when(!busy, "No file operation is running")
+                    .or(when(!self.owns_job(), "The file operation is running in another window: cancel it there")),
+                EmptyTrash => when(busy, busy_why),
+                Jump => when(!self.shared.history.borrow().enabled, "Jump is turned off in the settings (jump.enabled)"),
+                CloseTab => when(!self.split() && pane.tabs.len() == 1 && self.windows() < 2, "This is the only tab"),
+                NextTab | PrevTab => when(pane.tabs.len() == 1, "There's only one tab here"),
+                ReopenTab => when(self.closed.is_empty(), "No closed tabs to reopen"),
+                MoveTabLeft => {
+                    when(pane.tabs.len() == 1, "There's only one tab here").or(when(pane.tab == 0, "This is already the first tab"))
+                }
+                MoveTabRight => when(pane.tabs.len() == 1, "There's only one tab here")
+                    .or(when(pane.tab + 1 == pane.tabs.len(), "This is already the last tab")),
+                MoveTabOther | OtherPane => when(!self.split(), NOT_SPLIT),
+                Place1 | Place2 | Place3 | Place4 | Place5 | Place6 | Place7 | Place8 | Place9 => {
+                    when(cmd.place().is_some_and(|i| i >= self.place_count()), "No sidebar place there")
+                }
+                MakeDefault | RestoreDefault => when(self.handler_job.is_pending(), "Already changing the default for folders"),
+                ClosePreview => when(self.preview.is_none(), "The preview isn't open"),
+                GoTo | Reload | Palette | OpenSettings | ReloadSettings | CheckUpdates | NewTab | NewWindow | Split | ClearJump => None,
+                _ => Some(NEED_DRIVE),
+            };
         }
         match cmd {
             // Start a file operation.
@@ -217,6 +269,7 @@ impl State {
                 .or(when(busy, busy_why))
                 .or(when(nothing, "Select an item first"))
                 .or(when(self.other().is_some_and(Folder::searching), IN_OTHER_SEARCH))
+                .or(when(self.other().is_some_and(Folder::is_drives), "Open a folder in the other pane first"))
                 .or(when(self.other().is_some_and(|o| o.shows(&f.cwd, f.dir_id)), "Both panes show the same folder")),
             // Paste always shows as available otherwise: Rune can't ask the clipboard what it
             // holds without reading it (RUNE-GAPS.md). Pasting nothing says so.
@@ -227,7 +280,9 @@ impl State {
                 .or(when(!self.owns_job(), "The file operation is running in another window: cancel it there")),
             Open | Copy | Cut | Rename | BatchRename => when(nothing, "Select an item first"),
             Into => when(!f.selected().is_some_and(|e| e.is_dir), "Select a folder first"),
-            Parent => when(searching, "Leave the search first (Esc)").or(when(f.cwd.parent().is_none(), "Already at the top")),
+            Parent => {
+                when(searching, "Leave the search first (Esc)").or(when(f.cwd.parent().is_none() && !cfg!(windows), "Already at the top"))
+            }
             // In a search, Back leaves it.
             Back => when(!searching && f.back.is_empty(), "Nothing to go back to"),
             Forward => when(f.fwd.is_empty(), "Nothing to go forward to"),
@@ -283,9 +338,9 @@ impl State {
             ShowOriginal => when(!f.selected().is_some_and(|e| e.is_link), "Select a symbolic link first"),
             MakeDefault | RestoreDefault => when(self.handler_job.is_pending(), "Already changing the default for folders"),
             Reveal | CopyPath | Info | SidebarAdd => None,
-            GoTo | Reload | Palette | OpenSettings | ReloadSettings | Hidden | SortReverse | NewTab | NewWindow | Split | ClearJump
-            | Search | FoldersFirst | ColumnOptions | ColumnKind | ColumnExtension | ColumnSize | ColumnModified | ColumnCreated
-            | ColumnPermissions => None,
+            GoTo | GoDrives | Reload | Palette | OpenSettings | ReloadSettings | CheckUpdates | Hidden | SortReverse | NewTab
+            | NewWindow | Split | ClearJump | Search | FoldersFirst | ColumnOptions | ColumnKind | ColumnExtension | ColumnSize
+            | ColumnModified | ColumnCreated | ColumnPermissions => None,
         }
     }
 
@@ -311,9 +366,12 @@ impl State {
                 v => format!("Compress {} Items", v.len()).into(),
             },
             Cmd::Info if self.info.is_some() => "Close Get Info".into(),
-            Cmd::Eject => match self.volume_here().and_then(|v| self.volumes.get(v)) {
-                Some(v) => format!("Eject “{}”", v.name).into(),
-                None => cmd.title().into(),
+            Cmd::Eject => match self.cur().selected_drive().filter(|d| d.eject) {
+                Some(d) => format!("Eject “{}”", d.name).into(),
+                None => match self.volume_here().and_then(|v| self.volumes.get(v)) {
+                    Some(v) => format!("Eject “{}”", v.name).into(),
+                    None => cmd.title().into(),
+                },
             },
             _ => match cmd.place().and_then(|i| self.place_at(i)) {
                 Some((name, _)) => format!("Go to {name}").into(),
@@ -365,6 +423,10 @@ impl State {
         match cmd {
             Open => self.open_selected(),
             Into => {
+                if self.cur().is_drives() {
+                    self.open_selected();
+                    return;
+                }
                 // The selected folder (never a cursor ⌘-clicked off the selection).
                 let f = self.cur_mut();
                 if let Some(row) = f.selected_row() {
@@ -379,14 +441,15 @@ impl State {
             GoTo => {
                 self.leave_search(self.active, tx);
                 let f = self.cur_mut();
-                let mut p = fs::pretty(&f.cwd);
-                if !p.ends_with(std::path::MAIN_SEPARATOR) {
+                let mut p = if f.is_drives() { String::new() } else { fs::pretty(&f.cwd) };
+                if !p.is_empty() && !p.ends_with(std::path::MAIN_SEPARATOR) {
                     p.push(std::path::MAIN_SEPARATOR);
                 }
                 f.filter = p;
                 f.goto = true;
                 f.refilter(None);
             }
+            GoDrives => self.go_drives(tx),
             Reload if self.cur().searching() => {
                 self.refresh_volumes();
                 self.restart_search(self.active, tx);
@@ -410,7 +473,9 @@ impl State {
                 }
             }
             Eject => {
-                if let Some(v) = self.volume_here().and_then(|v| self.volumes.get(v)).cloned() {
+                if let Some(d) = self.cur().selected_drive().filter(|d| d.eject).cloned() {
+                    self.eject(d.to_volume());
+                } else if let Some(v) = self.volume_here().and_then(|v| self.volumes.get(v)).cloned() {
                     self.eject(v);
                 }
             }
@@ -426,6 +491,7 @@ impl State {
             SelectKind => self.select_kind(tx),
             OpenSettings => self.open_settings(),
             ReloadSettings => self.reload_settings(),
+            CheckUpdates => self.open_updates(),
             MakeDefault => self.change_default(crate::handler::Change::Make),
             RestoreDefault => self.change_default(crate::handler::Change::Restore),
             Clear => {
@@ -498,6 +564,20 @@ impl State {
             EmptyTrash => self.empty_trash(),
             CopyToOther => self.send_to_other_pane(false),
             MoveToOther => self.send_to_other_pane(true),
+            Up | Down | PageUp | PageDown | First | Last if self.cur().is_drives() => {
+                let cols = self.cur().grid_cols.get().max(1);
+                if let Some(d) = self.cur_mut().drives.as_mut() {
+                    match cmd {
+                        Up => d.step(cols, 0, -1),
+                        Down => d.step(cols, 0, 1),
+                        PageUp => d.step(cols, 0, -3),
+                        PageDown => d.step(cols, 0, 3),
+                        First => d.select(0),
+                        Last => d.select(d.visible.len().saturating_sub(1)),
+                        _ => {}
+                    }
+                }
+            }
             Up | Down | PageUp | PageDown | ExtendUp | ExtendDown | ExtendPageUp | ExtendPageDown if self.cur().view.is_grid() => {
                 // A row at a time, or a page of rows (as many as a list page's height holds).
                 let cell_h = self.cur().view.geom(self.icon_size, f32::MAX).map_or(24.0, |g| g.cell[1]);

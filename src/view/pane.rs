@@ -31,17 +31,21 @@ pub(super) fn pane(s: &State, p: &Pane, c: Ctx, cx: &mut Cx<State>) -> El {
     if let Some(search) = &f.search {
         col = col.child(hr(l)).child(search_bar(f, search, c));
     }
-    // Only the list view has columns to sort by from headers (the sort commands still work);
-    // a search shows its results as a list in every view.
-    let columns = f.view == crate::grid::ViewMode::Columns && !f.searching();
-    if f.view == crate::grid::ViewMode::List || (f.searching() && !f.view.is_grid()) {
-        col = col.child(hr(l)).child(header(f, c));
-    }
-    col = if columns {
-        col.child(hr(l)).child(super::columns::columns(s, f, c, cx, active_row(s)))
+    if f.is_drives() {
+        col = col.child(hr(l)).child(super::drives::drives_view(s, f, c));
     } else {
-        col.child(hr(l)).child(list(f, c, active_row(s)))
-    };
+        // Only the list view has columns to sort by from headers (the sort commands still work);
+        // a search shows its results as a list in every view.
+        let columns = f.view == crate::grid::ViewMode::Columns && !f.searching();
+        if f.view == crate::grid::ViewMode::List || (f.searching() && !f.view.is_grid()) {
+            col = col.child(hr(l)).child(header(f, c));
+        }
+        col = if columns {
+            col.child(hr(l)).child(super::columns::columns(s, f, c, cx, active_row(s)))
+        } else {
+            col.child(hr(l)).child(list(f, c, active_row(s)))
+        };
+    }
     if c.split.is_some() {
         // The active pane: a thin accent line along its top (its selection is in the accent
         // colour too, the other pane's in grey).
@@ -129,7 +133,8 @@ pub(super) fn pathbar(f: &Folder, l: Look, width: f32) -> El {
         }
         crumbs = crumbs.child(crumb(c.label, format!("crumb-{i}"), c.target, i + 1 == n));
     }
-    row()
+    let can_up = !f.is_drives() && (f.cwd.parent().is_some() || cfg!(windows)) && !f.searching();
+    let mut bar = row()
         .key("pathbar")
         .role("toolbar")
         .label("Navigation")
@@ -141,11 +146,13 @@ pub(super) fn pathbar(f: &Folder, l: Look, width: f32) -> El {
         .center_y()
         .child(nav("‹", "nav-back", !f.back.is_empty() || f.searching(), Cmd::Back))
         .child(nav("›", "nav-fwd", !f.fwd.is_empty(), Cmd::Forward))
-        .child(nav("↑", "nav-up", f.cwd.parent().is_some() && !f.searching(), Cmd::Parent))
+        .child(nav("↑", "nav-up", can_up, Cmd::Parent))
         .child(el().w(6.0))
-        .child(crumbs)
-        .child(el().w(6.0))
-        .child(view_toggle(f, l))
+        .child(crumbs);
+    if !f.is_drives() {
+        bar = bar.child(el().w(6.0)).child(view_toggle(f, l));
+    }
+    bar
 }
 
 /// The path bar's view switch: As List, As Icons, As Columns and As Tiles, the tab's own one
@@ -220,6 +227,9 @@ pub(super) struct Crumb {
 }
 
 pub(super) fn crumbs_of(path: &std::path::Path) -> Vec<Crumb> {
+    if crate::drives::is_drives(path) {
+        return vec![Crumb { label: crate::drives::TITLE.into(), target: crate::drives::path(), sep: false }];
+    }
     let parts: Vec<Part> = path
         .components()
         .filter_map(|c| match c {

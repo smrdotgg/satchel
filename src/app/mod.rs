@@ -230,6 +230,8 @@ pub struct State {
     pub ejecting: Option<String>,
     /// Open With's box, while it's open, and the worker reading its apps (`openwith.rs`).
     pub open_with: Option<crate::openwith::OpenWithBox>,
+    /// In-app updates modal, while it's open (`update.rs`). Dropping cancels any in-flight check/download.
+    pub updates: Option<crate::update::UpdateBox>,
     pub(crate) apps_loader: crate::openwith::AppsLoader,
     pub(crate) next_open_with: u64,
     pub(crate) launch_job: Latest<Result<(), String>>,
@@ -237,6 +239,8 @@ pub struct State {
     pub(crate) menu_apps: Option<(Vec<crate::openwith::Chosen>, Vec<crate::openwith::Handler>)>,
     /// The sidebar item a menu was opened on, when it's a volume: (its index then, the volume).
     pub(crate) menu_volume: Option<(usize, crate::volumes::Volume)>,
+    /// The drive a context menu was opened on in the Drives view.
+    pub(crate) menu_drive: Option<crate::drives::Drive>,
     /// Get Info's panel, while it's open (`info.rs`).
     pub info: Option<crate::info::Info>,
     pub(crate) meta_loader: crate::info::MetaLoader,
@@ -377,22 +381,23 @@ impl State {
 
     fn boot(boot: Booting, wait: std::time::Duration) -> State {
         let deadline = std::time::Instant::now() + wait;
-        let (mut start, mut listing) = (None, None);
-        while start.is_none() || listing.is_none() {
+        let (mut start, mut listing, mut boot_drives) = (None, None, None);
+        while start.is_none() || (listing.is_none() && boot_drives.is_none()) {
             match boot.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
                 Ok(Boot::Start(s)) => start = Some(s),
                 Ok(Boot::Listing(_, l)) => listing = Some(l),
+                Ok(Boot::Drives(d)) => boot_drives = Some(d),
                 Err(_) => break,
             }
         }
-        // Without the settings yet: the defaults, in the folder Satchel was started in, until
-        // they land (`land_start`).
+        // Without the settings yet: the defaults, in the default start location until they land
+        // (`land_start`).
         let (config, cwd, places, note, custom, leftover, cols) = match start {
             Some(mut s) => {
                 let seen = s.leftovers.take();
                 (s.config, s.start, s.places, s.note, s.custom, seen, Some(s.cols))
             }
-            None => (Config::default(), std::env::current_dir().unwrap_or_else(|_| fs::home()), Vec::new(), None, false, None, None),
+            None => (Config::default(), default_start_dir(cfg!(windows)), Vec::new(), None, false, None, None),
         };
         let mut side = crate::sidebar::Side::new(if cfg!(test) { None } else { crate::sidebar::file_path() });
         side.custom = custom;
@@ -413,8 +418,13 @@ impl State {
         s.note = note;
         s.take_leftovers(leftover);
         let f = &mut s.panes[0].f;
-        match listing {
-            Some(first) => match first.result {
+        match (listing, boot_drives) {
+            (_, Some(drives)) => {
+                let mut d = crate::drives::Drives::new(drives, None);
+                d.ask_spaces();
+                f.drives = Some(d);
+            }
+            (Some(first), None) => match first.result {
                 Ok(v) => {
                     f.entries = std::sync::Arc::new(v);
                     f.dir_id = first.dir_id;
@@ -422,7 +432,7 @@ impl State {
                 Err(e) => s.note = Some(s.note.take().map_or(e.clone(), |n| format!("{e} · {n}"))),
             },
             // The folder is slow: open on an empty list showing "Loading…", like any navigation.
-            None => {
+            (None, None) => {
                 let req = crate::folder::next_request();
                 f.pending = Some(crate::folder::Pending {
                     req,
@@ -528,11 +538,13 @@ impl State {
             eject_job: Latest::default(),
             ejecting: None,
             open_with: None,
+            updates: None,
             apps_loader: Latest::default(),
             next_open_with: 0,
             launch_job: Latest::default(),
             menu_apps: None,
             menu_volume: None,
+            menu_drive: None,
             info: None,
             meta_loader: Latest::default(),
             next_info: 0,
@@ -645,9 +657,13 @@ impl State {
         crate::window::open(s, self.win);
     }
 
-    /// The folder "Open in New Window" opens: the one item selected, when it's a folder.
+    /// The folder "Open in New Window" opens: the one item selected, when it's a folder (or
+    /// the selected drive in the Drives view).
     pub(crate) fn folder_to_open(&self) -> Option<PathBuf> {
         let f = self.cur();
+        if f.is_drives() {
+            return f.selected_drive().map(|d| d.path.clone());
+        }
         match f.targets().as_slice() {
             [e] if e.is_dir && !f.labelled(e) => Some(f.cwd.join(&e.os)),
             _ => None,
@@ -663,9 +679,15 @@ impl State {
         {
             self.land(0, a, &mut Tx::default());
         }
-        for p in &self.panes {
+        for p in &mut self.panes {
             p.f.loader.set_waker(waker.clone());
             p.f.free_inbox.set_waker(waker.clone());
+            if let Some(d) = p.f.drives.as_mut() {
+                d.inbox.set_waker(waker.clone());
+                // Land any drive spaces that already finished during window creation so frame 1
+                // has their usage bars immediately without waiting for a wake.
+                d.poll_spaces();
+            }
         }
         self.settings_loader.set_waker(waker.clone());
         self.shared.set_waker(self.win, waker.clone());
@@ -702,7 +724,7 @@ impl State {
         // The first folder's volume's free space, when its listing was in before the window
         // (the startup read): one call on a worker, now that its answer can wake the window.
         for p in &mut self.panes {
-            if p.f.pending.is_none() && p.f.free.is_none() {
+            if !p.f.is_drives() && p.f.pending.is_none() && p.f.free.is_none() {
                 p.f.ask_free();
             }
         }
@@ -787,17 +809,36 @@ impl State {
 
     pub fn parent(&mut self) {
         let f = self.cur();
+        if f.is_drives() {
+            return;
+        }
         if let Some(p) = f.cwd.parent() {
             let came_from = f.cwd.file_name().map(|n| n.to_os_string());
             self.go(p.to_path_buf(), Nav::New, came_from);
+        } else if cfg!(windows) {
+            let came_from = f.cwd.as_os_str().to_os_string();
+            self.go(crate::drives::path(), Nav::New, Some(came_from));
+        }
+    }
+
+    /// Opens the Drives ("This PC" on Windows) view in the active pane.
+    pub fn go_drives(&mut self, tx: &mut Tx) {
+        self.leave_search(self.active, tx);
+        if !self.cur().is_drives() {
+            self.go(crate::drives::path(), Nav::New, None);
         }
     }
 
     pub fn go_back(&mut self) {
         let f = self.cur();
         if let Some(p) = f.back.last().cloned() {
-            let came_from = f.cwd.file_name().map(|n| n.to_os_string());
-            let select = if f.cwd.parent() == Some(p.as_path()) { came_from } else { None };
+            let select = if crate::drives::is_drives(&p) {
+                Some(f.cwd.as_os_str().to_os_string())
+            } else if f.cwd.parent() == Some(p.as_path()) {
+                f.cwd.file_name().map(|n| n.to_os_string())
+            } else {
+                None
+            };
             self.go(p, Nav::Back, select);
         }
     }
@@ -854,6 +895,12 @@ impl State {
             return;
         }
         let f = self.cur();
+        if f.is_drives() {
+            if let Some(p) = f.selected_drive().map(|d| d.path.clone()) {
+                self.go(p, Nav::New, None);
+            }
+            return;
+        }
         let targets: Vec<(PathBuf, bool)> = f.targets().iter().map(|e| (f.cwd.join(&e.os), e.is_dir)).collect();
         if let [(path, true)] = targets.as_slice() {
             let p = path.clone();
@@ -872,7 +919,12 @@ impl State {
 
     pub fn reveal_selected(&mut self) {
         let f = self.cur();
-        let path = f.selected().map_or_else(|| f.cwd.clone(), |e| f.cwd.join(&e.os));
+        let path = if f.is_drives() {
+            let Some(p) = f.selected_drive().map(|d| d.path.clone()) else { return };
+            p
+        } else {
+            f.selected().map_or_else(|| f.cwd.clone(), |e| f.cwd.join(&e.os))
+        };
         if let Err(err) = fs::reveal(&path) {
             self.note = Some(format!("Couldn't reveal: {err}"));
         }
@@ -898,13 +950,16 @@ impl State {
             }
         }
         // Free space, asked when a folder's listing landed: only an answer for the folder the
-        // active pane shows changes the status bar.
+        // active pane shows changes the status bar. And per-drive space for panes on Drives.
         for ix in 0..self.panes.len() {
             let f = &mut self.panes[ix].f;
             if let Some((path, free)) = f.free_inbox.take() {
                 let shown = ix == self.active && path == f.cwd && !f.is_loading();
                 changed |= shown && f.free.as_ref() != Some(&(path.clone(), free));
                 f.free = Some((path, free));
+            }
+            if let Some(d) = f.drives.as_mut() {
+                changed |= d.poll_spaces();
             }
         }
         if let Some(c) = self.settings_loader.take() {
@@ -943,6 +998,7 @@ impl State {
         changed |= self.poll_cols_writer();
         changed |= self.poll_volumes();
         changed |= self.poll_open_with();
+        changed |= self.poll_updates();
         changed |= self.poll_info();
         changed |= self.poll_completion();
         changed |= self.poll_history();
@@ -981,6 +1037,15 @@ impl State {
                     let ix = self.panes.iter().position(|p| req.is_some() && p.f.pending.as_ref().map(|p| p.req) == req);
                     if let (Some(ix), Some(req)) = (ix, req) {
                         changed |= self.land(ix, Answer::new(req, sort, listing), tx);
+                    }
+                }
+                Ok(Boot::Drives(drives)) => {
+                    self.boot = None;
+                    let req = self.boot_req.take();
+                    let ix = self.panes.iter().position(|p| req.is_some() && p.f.pending.as_ref().map(|p| p.req) == req);
+                    if let (Some(ix), Some(req)) = (ix, req) {
+                        let sort = self.panes[ix].f.sort;
+                        changed |= self.land(ix, Answer::drives(req, sort, drives), tx);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -1058,6 +1123,71 @@ impl State {
         let active = ix == self.active;
         let f = &mut self.panes[ix].f;
         let Some(mut p) = f.pending.take_if(|p| p.req == a.req && p.path == a.listing.path) else { return false };
+        if let Some(drives) = a.drives.take() {
+            self.lands += 1;
+            let keep = p.select.first().map(PathBuf::from).or_else(|| f.selected_drive().map(|d| d.path.clone()));
+            let old = std::mem::replace(&mut f.cwd, p.path.clone());
+            let moved = old != f.cwd;
+            f.dir_id = None;
+            f.entries = std::sync::Arc::default();
+            f.visible = std::sync::Arc::default();
+            f.marked.clear();
+            f.labels.clear();
+            f.reread = false;
+            f.sel = 0;
+            f.anchor = 0;
+            f.none = false;
+            f.drop_target = None;
+            f.grid_rows = None;
+            f.tiles = None;
+            f.cols = None;
+            f.col_uid = None;
+            f.free = None;
+            match p.nav {
+                Nav::New => {
+                    f.back.push(old);
+                    f.fwd.clear();
+                }
+                Nav::Back => {
+                    f.back.pop();
+                    f.fwd.push(old);
+                }
+                Nav::Forward => {
+                    f.fwd.pop();
+                    f.back.push(old);
+                }
+                Nav::Fresh => {
+                    f.back.clear();
+                    f.fwd.clear();
+                }
+                Nav::Reload | Nav::Show => {}
+            }
+            let navigated = matches!(p.nav, Nav::New | Nav::Back | Nav::Forward | Nav::Fresh);
+            if navigated {
+                f.filter.clear();
+                f.goto = false;
+            }
+            let mut d = crate::drives::Drives::new(drives, self.waker.clone());
+            let q = if f.path_mode() { "" } else { &f.filter };
+            d.refilter(q, keep.as_deref());
+            d.ask_spaces();
+            f.drives = Some(d);
+            f.bump();
+            if p.nav == Nav::Show {
+                tx.scroll_to_instant(f.list_key(), 0.0, p.scroll);
+            } else if moved {
+                tx.scroll_to_instant(f.list_key(), 0.0, 0.0);
+            }
+            if active {
+                if navigated {
+                    self.note = None;
+                }
+                self.rename = None;
+                tx.set_title(title(&self.cur().cwd));
+            }
+            self.sync_preview();
+            return true;
+        }
         // A column made active brings its element and rows, for its own request only.
         let adopted = f.adopted.take().filter(|d| d.req == p.req);
         let (adopt_uid, adopt_rows) = adopted.map_or((None, None), |d| (Some(d.uid), d.rows));
@@ -1124,6 +1254,7 @@ impl State {
             }
             Ok(mut entries) => {
                 self.lands += 1;
+                f.drives = None;
                 // The sort changed while it was being read.
                 if a.sort != f.sort {
                     match marks.as_mut() {
@@ -1528,6 +1659,7 @@ impl State {
             }
         }
         self.close_batch(&mut Tx::default());
+        self.close_updates();
         self.info = None;
     }
 
@@ -1540,6 +1672,7 @@ impl State {
         self.close_pick(tx);
         self.close_batch(tx);
         self.close_open_with();
+        self.close_updates();
     }
 }
 
@@ -1598,6 +1731,9 @@ pub fn typed_targets(text: &str) -> Vec<PathBuf> {
 }
 
 pub fn title(p: &Path) -> String {
+    if crate::drives::is_drives(p) {
+        return crate::drives::TITLE.into();
+    }
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 

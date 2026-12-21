@@ -227,3 +227,12 @@ fn any_crumbs_keep_the_current_folder() {
         }
     });
 }
+
+#[test]
+fn drives_crumb_shows_title() {
+    let c = crumbs_of(&crate::drives::path());
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].label, crate::drives::TITLE);
+    assert_eq!(c[0].target, crate::drives::path());
+    assert!(!c[0].sep);
+}

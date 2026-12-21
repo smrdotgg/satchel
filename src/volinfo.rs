@@ -70,16 +70,90 @@ impl Inbox {
     }
 }
 
-/// A folder waiting for its volume's free space.
-struct Waiter {
-    req: u64,
-    path: PathBuf,
-    inbox: Weak<Inbox>,
+/// Where a Drives view's space answers land, and which generation it still wants.
+#[derive(Default)]
+pub struct DrivesInbox {
+    /// The generation whose answers are wanted; 0: none.
+    want: AtomicU64,
+    got: Mutex<Vec<(u64, PathBuf, Option<crate::fs::DiskSpace>)>>,
+    waker: Mutex<Option<rune::Waker>>,
+}
+
+impl DrivesInbox {
+    pub fn set_waker(&self, w: rune::Waker) {
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+    }
+
+    /// No answers are wanted any more (left Drives, tab hidden, or superseded by a reload).
+    pub fn forget(&self) {
+        self.want.store(0, Relaxed);
+        self.got.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The wanted answers that have arrived so far.
+    pub fn take_all(&self) -> Vec<(PathBuf, Option<crate::fs::DiskSpace>)> {
+        let want = self.want.load(Relaxed);
+        let all = std::mem::take(&mut *self.got.lock().unwrap_or_else(|e| e.into_inner()));
+        all.into_iter().filter(|(r, _, _)| *r == want).map(|(_, p, s)| (p, s)).collect()
+    }
+
+    fn wants(&self, req: u64) -> bool {
+        req != 0 && self.want.load(Relaxed) == req
+    }
+
+    fn deliver(&self, req: u64, path: PathBuf, space: Option<crate::fs::DiskSpace>) {
+        if !self.wants(req) {
+            return;
+        }
+        self.got.lock().unwrap_or_else(|e| e.into_inner()).push((req, path, space));
+        let w = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(w) = w {
+            w();
+        }
+    }
+}
+
+/// How a volume query is deduplicated: by device number for a folder's status bar, or by root
+/// path for the Drives view.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum VolKey {
+    Dev(u64),
+    Path(PathBuf),
+}
+
+/// Someone waiting for a volume's space.
+enum Waiter {
+    Folder { req: u64, path: PathBuf, inbox: Weak<Inbox> },
+    Drive { req: u64, path: PathBuf, inbox: Weak<DrivesInbox> },
 }
 
 impl Waiter {
     fn wanted(&self) -> bool {
-        self.inbox.upgrade().is_some_and(|i| i.wants(self.req))
+        match self {
+            Waiter::Folder { req, inbox, .. } => inbox.upgrade().is_some_and(|i| i.wants(*req)),
+            Waiter::Drive { req, inbox, .. } => inbox.upgrade().is_some_and(|i| i.wants(*req)),
+        }
+    }
+
+    fn path(&self) -> &PathBuf {
+        match self {
+            Waiter::Folder { path, .. } | Waiter::Drive { path, .. } => path,
+        }
+    }
+
+    fn deliver(self, space: Option<crate::fs::DiskSpace>) {
+        match self {
+            Waiter::Folder { req, path, inbox } => {
+                if let Some(inbox) = inbox.upgrade() {
+                    inbox.deliver((req, path, space.map(|s| s.free)));
+                }
+            }
+            Waiter::Drive { req, path, inbox } => {
+                if let Some(inbox) = inbox.upgrade() {
+                    inbox.deliver(req, path, space);
+                }
+            }
+        }
     }
 }
 
@@ -88,9 +162,9 @@ struct Queue {
     /// Threads running (at most [`THREADS`]).
     threads: usize,
     /// Volumes with a query in flight, and who gets its answer.
-    running: HashMap<u64, Vec<Waiter>>,
+    running: HashMap<VolKey, Vec<Waiter>>,
     /// Volumes waiting for a thread, oldest first, and who asked.
-    waiting: VecDeque<(u64, Vec<Waiter>)>,
+    waiting: VecDeque<(VolKey, Vec<Waiter>)>,
 }
 
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
@@ -113,64 +187,85 @@ pub fn ask(inbox: &Arc<Inbox>, device: Option<u64>, path: PathBuf) -> Started {
     let req = REQUEST.fetch_add(1, Relaxed);
     inbox.want.store(req, Relaxed);
     let Some(device) = device else { return Started::Unknown };
-    let waiter = Waiter { req, path, inbox: Arc::downgrade(inbox) };
+    let waiter = Waiter::Folder { req, path, inbox: Arc::downgrade(inbox) };
+    enqueue(VolKey::Dev(device), waiter)
+}
+
+/// Asks for total and free space for each drive root in `paths`, sharing the same bounded
+/// [`THREADS`] worker pool, superseding any earlier batch for `inbox`. Returns how many drives
+/// were queued (0 if `paths` is empty).
+pub fn ask_drives(inbox: &Arc<DrivesInbox>, paths: Vec<PathBuf>) -> usize {
+    let req = REQUEST.fetch_add(1, Relaxed);
+    inbox.got.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    inbox.want.store(req, Relaxed);
+    let count = paths.len();
+    for path in paths {
+        let key = VolKey::Path(path.clone());
+        let waiter = Waiter::Drive { req, path, inbox: Arc::downgrade(inbox) };
+        let _ = enqueue(key, waiter);
+    }
+    count
+}
+
+fn enqueue(key: VolKey, waiter: Waiter) -> Started {
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     // What nobody wants any more (this inbox's older queries, folders gone) leaves the queue.
     q.waiting.retain_mut(|(_, w)| {
         w.retain(Waiter::wanted);
         !w.is_empty()
     });
-    if let Some(w) = q.running.get_mut(&device) {
+    if let Some(w) = q.running.get_mut(&key) {
         w.push(waiter);
         return Started::Yes;
     }
-    if let Some((_, w)) = q.waiting.iter_mut().find(|(d, _)| *d == device) {
+    if let Some((_, w)) = q.waiting.iter_mut().find(|(k, _)| *k == key) {
         w.push(waiter);
         return Started::Waiting;
     }
     if q.threads >= THREADS {
-        q.waiting.push_back((device, vec![waiter]));
+        q.waiting.push_back((key, vec![waiter]));
         return Started::Waiting;
     }
-    let path = waiter.path.clone();
-    q.running.insert(device, vec![waiter]);
+    let path = waiter.path().clone();
+    q.running.insert(key.clone(), vec![waiter]);
     q.threads += 1;
     drop(q);
-    if std::thread::Builder::new().name("satchel-volume".into()).spawn(move || run(device, path)).is_err() {
+    let run_key = key.clone();
+    if std::thread::Builder::new().name("satchel-volume".into()).spawn(move || run(run_key, path)).is_err() {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         q.threads -= 1;
-        q.running.remove(&device);
+        q.running.remove(&key);
     }
     Started::Yes
 }
 
 /// A thread: its volume's query, then whichever volume waited longest, then it ends.
-fn run(mut device: u64, mut path: PathBuf) {
+fn run(mut key: VolKey, mut path: PathBuf) {
     crate::search::background();
     loop {
-        let wanted = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).running.get(&device).is_some_and(|w| w.iter().any(Waiter::wanted));
-        let free = if wanted { crate::fs::free_space(&path) } else { None };
+        let wanted = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).running.get(&key).is_some_and(|w| w.iter().any(Waiter::wanted));
+        let space = if wanted { crate::fs::volume_space(&path) } else { None };
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        for w in q.running.remove(&device).unwrap_or_default() {
-            if wanted && let Some(inbox) = w.inbox.upgrade() {
-                inbox.deliver((w.req, w.path, free));
+        for w in q.running.remove(&key).unwrap_or_default() {
+            if wanted {
+                w.deliver(space);
             }
         }
         let next = loop {
             match q.waiting.pop_front() {
-                Some((d, mut w)) => {
+                Some((k, mut w)) => {
                     w.retain(Waiter::wanted);
                     if let Some(first) = w.first() {
-                        break Some((d, first.path.clone(), w));
+                        break Some((k, first.path().clone(), w));
                     }
                 }
                 None => break None,
             }
         };
         match next {
-            Some((d, p, w)) => {
-                q.running.insert(d, w);
-                (device, path) = (d, p);
+            Some((k, p, w)) => {
+                q.running.insert(k.clone(), w);
+                (key, path) = (k, p);
             }
             None => {
                 q.threads -= 1;
@@ -196,7 +291,7 @@ pub(crate) fn hanging() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 pub(crate) fn in_flight(device: u64) -> bool {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).running.contains_key(&device)
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).running.contains_key(&VolKey::Dev(device))
 }
 
 #[cfg(test)]

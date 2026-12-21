@@ -90,6 +90,18 @@ GitHub Release (`.github/workflows/release.yml`), building them first only when 
 
 Installing never makes Satchel the default for anything. That's a command:
 
+### In-app updates
+
+Click the version footer at the bottom of the sidebar (`v0.1.0 · Updates`), or run **"Check for
+Updates…"** from the command palette, to check GitHub Releases for a newer build. Nothing checks
+in the background or at startup (no polling, no startup network calls). When a newer release is
+available, **"Download & Install"** downloads the platform package over HTTPS with progress,
+verifies and extracts it with Satchel's archive reader (or `ditto` on macOS for `.app` bundles),
+atomically replaces the binary or app bundle with rollback on failure (Windows renames the
+running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch), and offers
+**"Restart Satchel"**. `[updates] include_prereleases` in `config.toml` controls whether
+alpha/beta releases are offered (on by default while Satchel is in `0.1.x`).
+
 ### Make Satchel the default for folders
 
 **"Make Satchel the Default for Folders…"** (in the palette) has other apps open folders in Satchel,
@@ -463,7 +475,16 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   only with Full Disk Access; the status bar says how to grant it). Right-click it for
   **Empty the Trash…**. Windows has none: the Recycle Bin is a shell folder, not one Satchel can
   list. "Go to the Trash" in the palette does the same.
-- **Locations**: on macOS what's mounted in `/Volumes` (not the boot volume's alias, or a
+- **Locations**: starts with **This PC** (on Windows; **Drives** on macOS and Linux), which shows
+  every mounted disk as a card with its capacity and a storage usage bar (blue normally, red at
+  or above 90% used — matching Windows Explorer). On Windows, Satchel opens in **This PC** by
+  default when launched without a folder; on macOS and Linux it opens at your current or home
+  folder (set `start_folder = "drives"` in `config.toml` to open Drives on any platform, or
+  `start_folder = "~"` on Windows to start at Home). Pressing Backspace / ↑ from a drive root
+  (`C:\`) on Windows goes up to This PC; double-clicking or pressing Enter on a drive opens it,
+  typing filters drives by name, and ⌘R (or plugging/unplugging a drive) refreshes the list and
+  each drive's space on background threads without blocking the UI. Below it are the mounted
+  volumes: on macOS what's mounted in `/Volumes` (not the boot volume's alias, or a
   folder left there with nothing mounted); on Linux the mounts under `/media/$USER`,
   `/run/media/$USER`, `/media` and `/mnt` from `/proc/self/mounts` (not the kernel's own file
   systems); on Windows the drive letters, with each drive's label (not asked of network drives,
@@ -999,11 +1020,13 @@ Every command, with its default keys (generated from `src/commands.rs`; a test k
 | Show in Finder / Explorer / file manager | ⌘↩ | Ctrl+Enter | `nav.reveal` |
 | Show Original |  |  | `nav.show_original` |
 | Go to the Trash / Recycle Bin |  |  | `nav.trash` |
+| Go to Drives / This PC |  |  | `nav.drives` |
 | Open With… |  |  | `file.open_with` |
 | Get Info | ⌘I | Ctrl+I | `file.info` |
 | Command Palette | ⌘K, ⇧⌘P | Ctrl+K, Ctrl+Shift+P | `app.palette` |
 | Open Settings File | ⌘, | Ctrl+, | `app.settings` |
 | Reload Settings |  |  | `app.reload_settings` |
+| Check for Updates… |  |  | `app.check_updates` |
 | Make Satchel the Default for Folders… |  |  | `app.make_default` |
 | Restore the System Default for Folders… |  |  | `app.restore_default` |
 | Clear Filter and Selection | ⎋ | Esc | `app.clear` |
@@ -1189,7 +1212,7 @@ show_hidden = false        # show hidden files in new windows (⌘. toggles)
 sort = "name"              # "name", "kind", "size", "modified" or "created"
 sort_descending = false    # default: size and the dates sort largest and newest first
 folders_first = true       # folders above files under any sort ("Folders First" toggles it)
-start_folder = "~"         # when none is given on the command line
+start_folder = "~"         # when none is given on the command line (or "drives" for This PC / Drives)
 places = ["~", "~/Projects", "/"]   # the sidebar's default favorites (until you change them in Satchel)
 
 [jump]
@@ -1205,6 +1228,9 @@ cross_devices = false      # Search in This Folder also walks file systems mount
 [view]
 default = "list"           # how new tabs show their folder: "list", "icons", "columns" or "tiles"
 icon_size = "medium"       # the icon view's icons to start with: "small", "medium" or "large"
+
+[updates]
+include_prereleases = true # offer alpha/beta releases in "Check for Updates…"
 
 [keys]
 "file.trash" = ["cmd+backspace", "delete"]   # replaces the command's default keys

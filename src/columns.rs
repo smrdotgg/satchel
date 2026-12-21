@@ -469,7 +469,7 @@ impl State {
         // read again once it shows.
         let covered = self.split() && ix != self.active && self.panel_docked();
         let f = &self.panes[ix].f;
-        if f.view != ViewMode::Columns || f.searching() {
+        if f.view != ViewMode::Columns || f.searching() || f.is_drives() {
             let f = &mut self.panes[ix].f;
             f.col_uid = None;
             return f.cols.take().is_some();

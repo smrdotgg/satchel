@@ -593,6 +593,9 @@ impl State {
     /// Keeps the panel on the active pane's selection (called with `sync_preview`). Open, it's
     /// a comparison of five numbers; closed, a `None` check. True when it changed.
     pub(crate) fn sync_info(&mut self) -> bool {
+        if self.cur().is_drives() {
+            return self.info.take().is_some();
+        }
         let Some(i) = &self.info else { return false };
         if i.key == self.info_key() && i.dir == self.cur().cwd {
             return false;

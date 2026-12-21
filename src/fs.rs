@@ -844,10 +844,34 @@ pub fn shown_ext(e: &Entry) -> &str {
     }
 }
 
-/// The space free to this user on the volume holding `path`, in bytes: one `statvfs`
+/// Total and user-available space on a volume, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// Total capacity of the volume in bytes.
+    pub total: u64,
+    /// Space available to this user in bytes.
+    pub free: u64,
+}
+
+impl DiskSpace {
+    /// Bytes used (`total - free`, saturating).
+    pub fn used(self) -> u64 {
+        self.total.saturating_sub(self.free)
+    }
+
+    /// Fraction of the volume used, clamped to `0.0..=1.0`.
+    pub fn used_fraction(self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        (self.used() as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// The total and user-available space on the volume holding `path`, in bytes: one `statvfs`
 /// (`GetDiskFreeSpaceExW` on Windows). `None` when it can't be read. Run on a worker: a dead
 /// network volume can hold it up.
-pub fn free_space(path: &Path) -> Option<u64> {
+pub fn volume_space(path: &Path) -> Option<DiskSpace> {
     #[cfg(test)]
     free_reads::count(path);
     #[cfg(unix)]
@@ -859,20 +883,25 @@ pub fn free_space(path: &Path) -> Option<u64> {
             return None;
         }
         #[allow(clippy::unnecessary_cast)] // the fields' types differ by platform
-        Some(st.f_bavail as u64 * st.f_frsize as u64)
+        let frsize = st.f_frsize as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let total = (st.f_blocks as u64).saturating_mul(frsize);
+        #[allow(clippy::unnecessary_cast)]
+        let free = (st.f_bavail as u64).saturating_mul(frsize);
+        Some(DiskSpace { total, free })
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
         let w = crate::ffi::wide(path);
-        let mut avail = 0u64;
+        let (mut avail, mut total) = (0u64, 0u64);
         // SAFETY: `w` is NUL-terminated; the out-pointers are valid or null (not wanted).
-        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
-        (ok != 0).then_some(avail)
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, std::ptr::null_mut()) };
+        (ok != 0).then_some(DiskSpace { total, free: avail })
     }
 }
 
-/// Tests: which threads read each folder's free space ([`free_space`]), in order.
+/// Tests: which threads read each folder's volume space ([`volume_space`]), in order.
 #[cfg(test)]
 pub(crate) mod free_reads {
     use std::collections::HashMap;
@@ -1055,8 +1084,11 @@ pub fn expand(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-/// Shows `p` with the home folder as `~`.
+/// Shows `p` with the home folder as `~` (or the Drives title for the Drives view).
 pub fn pretty(p: &Path) -> String {
+    if crate::drives::is_drives(p) {
+        return crate::drives::TITLE.into();
+    }
     let h = home();
     match p.strip_prefix(&h) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
@@ -1544,10 +1576,11 @@ mod tests {
     }
 
     #[test]
-    fn free_space_is_read_for_the_volume() {
+    fn volume_space_is_read_for_the_volume() {
         let d = std::env::temp_dir();
-        assert!(free_space(&d).is_some_and(|n| n > 0), "the temp folder's disk has room");
-        assert_eq!(free_space(Path::new("/no/such/folder/anywhere")), None);
+        let space = volume_space(&d).expect("the temp folder's disk has volume space");
+        assert!(space.total > 0 && space.free > 0 && space.used() <= space.total, "the temp folder's disk has room");
+        assert_eq!(volume_space(Path::new("/no/such/folder/anywhere")), None);
     }
 
     /// The columns cost a listing no memory: an entry is the size it was before them (its

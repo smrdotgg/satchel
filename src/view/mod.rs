@@ -18,6 +18,7 @@ use crate::search::Search;
 
 mod batch;
 mod columns;
+mod drives;
 mod grid;
 mod list;
 mod overlays;
@@ -68,6 +69,7 @@ impl Ctx {
 
 #[derive(Clone, Copy)]
 struct Look {
+    dark: bool,
     t: Theme,
     accent: Color,
     sel_text: Color,
@@ -78,6 +80,7 @@ struct Look {
 fn look(dark: bool) -> Look {
     let t = tok::theme(dark);
     Look {
+        dark,
         t,
         accent: tok::accent(0, dark),
         sel_text: Color::WHITE,
@@ -226,6 +229,8 @@ fn root(s: &State, cx: &mut Cx<State>) -> El {
         window.child(batch_view(s, b, l))
     } else if let Some(o) = &s.open_with {
         window.child(open_with_view(o, l))
+    } else if let Some(u) = &s.updates {
+        window.child(update_view(u, l))
     } else {
         window
     }
@@ -284,6 +289,17 @@ fn status(s: &State, l: Look) -> El {
         return bar
             .child(text(hint).font(SMALL).color(l.t.text_secondary.alpha(0.7)).a11y_hidden())
             .child(text(format!("{picked}{line}")).font(NUM).color(l.t.text_secondary).truncate().min_w(0.0).shrink());
+    }
+    if f.is_drives() {
+        let count = match &f.drives {
+            Some(d) if d.visible.len() == d.items.len() => {
+                let n = d.items.len();
+                format!("{n} drive{}", if n == 1 { "" } else { "s" })
+            }
+            Some(d) => format!("{} of {} drives", d.visible.len(), d.items.len()),
+            None => String::new(),
+        };
+        return bar.child(text(count).key("counts").font(NUM).color(l.t.text_secondary));
     }
     let hidden = f.entries.len() - f.entries.iter().filter(|e| !e.hidden).count();
     let count = if f.visible.len() == f.entries.len() || (!f.show_hidden && f.visible.len() + hidden == f.entries.len()) {

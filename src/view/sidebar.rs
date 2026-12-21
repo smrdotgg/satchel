@@ -43,13 +43,34 @@ pub(super) fn sidebar(s: &State, l: Look, under_titlebar: bool) -> El {
     if let Some(path) = &s.trash_place {
         c = c.child(trash_row(s, path, l));
     }
-    if !s.volumes.is_empty() {
-        c = c.child(section("Locations"));
-        for i in s.places.len()..s.place_count() {
-            c = c.child(place_row(s, i, l));
-        }
+    c = c.child(section("Locations")).child(drives_row(s, l));
+    for i in s.places.len()..s.place_count() {
+        c = c.child(place_row(s, i, l));
     }
-    outer.child(c)
+    outer.child(c).child(hr(l)).child(version_footer(l))
+}
+
+/// Subtle bottom-of-sidebar footer aligned with the 28 pt status bar: shows the current
+/// version and opens the Updates modal on click.
+fn version_footer(l: Look) -> El {
+    let ver = format!("v{}", crate::update::current_version());
+    row()
+        .key("version-button")
+        .role("button")
+        .label(format!("Satchel {ver} — Check for Updates"))
+        .w_full()
+        .h(28.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .hover(l.t.hover)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(|s: &mut State, tx| {
+            tx.instant();
+            s.open_updates();
+        })
+        .child(text(ver).font(NUM).color(l.t.text_secondary).grow(1.0).min_w(0.0))
+        .child(text("Updates").font(SMALL).color(l.t.text_secondary.alpha(0.75)))
 }
 
 /// Sidebar item `i` (favorites first, then volumes): a click goes there, a right-click opens
@@ -120,6 +141,28 @@ pub(super) fn place_row(s: &State, i: usize, l: Look) -> El {
         _ if here => item.fill(l.t.control_off),
         _ => item.hover(l.t.hover),
     }
+}
+
+/// The Drives / This PC entry at the top of Locations: opens the Drives view showing all
+/// mounted disks and their usage bars.
+pub(super) fn drives_row(s: &State, l: Look) -> El {
+    let here = s.cur().is_drives();
+    let item = row()
+        .key("place-drives")
+        .role("option")
+        .focus_selected(here)
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(5.0)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(|s: &mut State, tx| {
+            tx.instant();
+            s.go_drives(tx);
+        })
+        .child(text(crate::drives::TITLE).font(BODY).color(l.t.text).truncate().grow(1.0).min_w(0.0));
+    if here { item.fill(l.t.control_off) } else { item.hover(l.t.hover) }
 }
 
 /// The Trash (Linux's home trash, macOS's `~/.Trash`; none on Windows): below the favorites,

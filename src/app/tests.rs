@@ -2756,3 +2756,64 @@ fn a_listing_landing_in_a_split_copies_nothing() {
         assert!(times[1] < times[0] * 2, "split {:?}, one pane {:?}", times[1], times[0]);
     }
 }
+
+/// Default startup location: Windows opens This PC (Drives); macOS and Linux open a folder.
+#[test]
+fn default_start_opens_drives_on_windows_and_folder_elsewhere() {
+    assert!(crate::drives::is_drives(&default_start_dir(true)));
+    assert!(!crate::drives::is_drives(&default_start_dir(false)));
+    let c = Config::parse("[general]\nstart_folder = \"drives\"\n", rune::KeyPlatform::Linux);
+    assert!(c.errors.is_empty(), "{:?}", c.errors);
+    assert_eq!(c.settings.start_folder, Some(crate::drives::path()));
+    let c2 = Config::parse("[general]\nstart_folder = \"this_pc\"\n", rune::KeyPlatform::Windows);
+    assert!(c2.errors.is_empty(), "{:?}", c2.errors);
+    assert_eq!(c2.settings.start_folder, Some(crate::drives::path()));
+}
+
+/// Booting directly into Drives lists the machine's disks, streams their space off the UI
+/// thread, navigates into a drive and back, survives tab switches and splits, and refuses
+/// file-only commands cleanly.
+#[test]
+fn booting_into_drives_lists_disks_streams_space_and_navigates() {
+    let boot = Booting::spawn(Duration::ZERO, || settings_for(crate::drives::path(), Settings::default()));
+    let mut s = State::boot(boot, Duration::from_secs(5));
+    assert!(s.cur().is_drives());
+    let until = Instant::now() + Duration::from_secs(10);
+    while !s.cur().drives.as_ref().is_some_and(|d| !d.items.is_empty() && !d.spaces_pending()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+        s.poll(&mut Tx::default());
+    }
+    let d = s.cur().drives.as_ref().unwrap();
+    let first = d.selected().expect("a drive selected").clone();
+    assert!(first.space.is_some_and(|sp| sp.total > 0), "space streamed in: {first:?}");
+    // File-only commands are refused cleanly on Drives.
+    for cmd in [Cmd::Trash, Cmd::Delete, Cmd::NewFolder, Cmd::NewFile, Cmd::Paste, Cmd::Rename, Cmd::Search] {
+        assert!(s.unavailable(cmd).is_some(), "{cmd:?} should be unavailable on Drives");
+    }
+    assert!(s.unavailable(Cmd::GoDrives).is_some(), "already on Drives");
+    assert!(s.unavailable(Cmd::Open).is_none());
+    // GoTo opens an empty field rather than the internal sentinel.
+    s.run(Cmd::GoTo, &mut Tx::default());
+    assert!(s.cur().goto && s.cur().filter.is_empty());
+    s.run(Cmd::Clear, &mut Tx::default());
+    // Opening a drive navigates to its root; Back returns to Drives; Forward returns to it.
+    s.run(Cmd::Open, &mut Tx::default());
+    settle_all(&mut s);
+    assert_eq!(s.cur().cwd, first.path);
+    assert!(!s.cur().is_drives());
+    s.run(Cmd::Back, &mut Tx::default());
+    settle_all(&mut s);
+    assert!(s.cur().is_drives());
+    // Tab switch preserves Drives and reloads fresh.
+    s.run(Cmd::NewTab, &mut Tx::default());
+    s.go_to(fs::home());
+    settle_all(&mut s);
+    assert!(!s.cur().is_drives());
+    s.show_tab(0, 0, &mut Tx::default());
+    settle_all(&mut s);
+    assert!(s.cur().is_drives());
+    // Split on Drives works and doesn't crash.
+    s.run(Cmd::Split, &mut Tx::default());
+    assert_eq!(s.panes.len(), 2);
+    assert!(s.cur().is_drives());
+}

@@ -11,6 +11,31 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-21 · Drives ("This PC") view and in-app updates (Review).**
+  - **Drives / This PC view (`src/drives.rs`, `src/view/drives.rs`):** On Windows, launching
+    Satchel without a folder argument (or `start_folder`) now opens **This PC**, showing each
+    drive ("Local Disk (C:)", "Data (D:)", etc.) as a card with its capacity and a storage usage
+    bar (blue below 90% used, red at or above 90%, matching Explorer). On macOS and Linux,
+    Satchel still opens at the current/home directory; **Drives** is always one click away at the
+    top of the sidebar's Locations (and via `Go to Drives` / `start_folder = "drives"`). On
+    Windows, pressing Up/Backspace from a drive root (`C:\`) navigates up to This PC. Space
+    queries share `volinfo.rs`'s 4-thread pool (below normal priority, skipping network drives so
+    disconnected shares never stall local drives or cold start), and leaving Drives cancels any
+    pending space answers (NORTHSTAR: no caching, no polling, first paint never waits). Undo:
+    revert `drives.rs`, `view/drives.rs`, and the `default_start_dir` / sidebar / dispatch wiring.
+  - **In-app updates (`src/update.rs`, `view/overlays.rs::update_view`, `view/sidebar.rs::version_footer`):**
+    Shows the current version in a clickable `v0.1.0 · Updates` footer at the bottom of the
+    sidebar (and via `Check for Updates…` in the command palette). **On-demand only, no
+    background polling or startup network call (Review):** satisfies NORTHSTAR's "No polling" and
+    "Pay only for what you use" rules and keeps cold start untouched. Uses built-in `curl`
+    (`curl.exe` on Windows with `CREATE_NO_WINDOW`, `wget` fallback on Linux) over HTTPS-only,
+    verifies and extracts updates using Satchel's own CRC-checked `archive::zip` / `archive::tar`
+    (and `ditto` for `.app` bundles on macOS) with zero new crates, swaps the binary/bundle
+    atomically with rollback on failure (Windows renames the running `.exe` to `.exe.old` and
+    cleans it up on the next launch in `boot`), and offers one-click Restart. `[updates]
+    include_prereleases` defaults to `true` while Satchel is in `0.1.x` pre-release. Undo:
+    revert `update.rs` and its UI/command wiring.
+
 - **2026-12-18 · CI as parallel jobs, releases from CI's packages (`ci/faster`; Review).** The
   owner asked for CI as fast as it can be without dropping a check. Each platform's serial job
   (fmt, build, test, clippy, then a second whole `dist` build for the package, two of them on the

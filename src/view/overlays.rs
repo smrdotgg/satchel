@@ -101,6 +101,178 @@ pub(super) fn open_with_view(o: &crate::openwith::OpenWithBox, l: Look) -> El {
     overlay_layer("open-with-layer", panel)
 }
 
+/// In-app Updates modal (`update.rs`): shows the current version, checks GitHub Releases on
+/// demand, downloads and installs the update with progress, and restarts Satchel.
+pub(super) fn update_view(u: &crate::update::UpdateBox, l: Look) -> El {
+    use crate::update::Phase;
+    let cur = format!("v{}", crate::update::current_version());
+    let btn = |label: &'static str, key: &'static str, primary: bool, on_press: fn(&mut State, &mut rune::Tx)| {
+        let mut b = text(label)
+            .key(key)
+            .role("button")
+            .font(TextStyle::new(13.0, 500.0))
+            .px(14.0)
+            .py(6.0)
+            .radius(6.0)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut State, tx| {
+                tx.instant();
+                on_press(s, tx);
+            });
+        b = if primary { b.color(Color::WHITE).fill(l.accent) } else { b.color(l.t.text).fill(l.t.control_off).hover(l.t.hover) };
+        b
+    };
+    let link_btn = |label: &'static str, key: &'static str, url: String| {
+        text(label)
+            .key(key)
+            .role("button")
+            .font(TextStyle::new(13.0, 500.0))
+            .color(l.t.text)
+            .px(14.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(l.t.control_off)
+            .hover(l.t.hover)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |_: &mut State, tx| {
+                tx.instant();
+                let _ = tx.open_url(&url);
+            })
+    };
+
+    let head = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(text("Satchel Updates").font(TextStyle::new(15.0, 600.0)).color(l.t.text).grow(1.0).min_w(0.0))
+        .child(text(cur.clone()).font(NUM).color(l.t.text_secondary).px(8.0).py(2.0).radius(4.0).fill(l.t.control_off));
+
+    let mut content = col().w_full().gap(10.0);
+    let mut actions = row().key("update-buttons").w_full().pt(6.0).gap(8.0).center_y();
+
+    match &u.phase {
+        Phase::Checking => {
+            content = content
+                .child(text("Checking GitHub Releases for updates…").role("status").font(BODY).color(l.t.text_secondary).wrap().w_full());
+            actions = actions.child(el().grow(1.0)).child(btn("Cancel", "update-close", false, |s, _| s.close_updates()));
+        }
+        Phase::UpToDate { latest, url } => {
+            let detail = match latest {
+                Some(v) => format!("You're running {cur}. Latest published release: v{v}."),
+                None => format!("You're running {cur}. No newer release was found."),
+            };
+            content = content
+                .child(text("Satchel is up to date.").role("status").font(TextStyle::new(13.5, 500.0)).color(l.t.text))
+                .child(text(detail).font(BODY).color(l.t.text_secondary).wrap().w_full());
+            actions = actions
+                .child(link_btn("Open Releases", "update-releases", url.clone()))
+                .child(el().grow(1.0))
+                .child(btn("Check Again", "update-recheck", false, |s, _| s.check_updates_again()))
+                .child(btn("Done", "update-close", true, |s, _| s.close_updates()));
+        }
+        Phase::Available(rel) => {
+            let mut title_row = row().w_full().center_y().gap(8.0).child(
+                text(format!("Satchel v{} is available", rel.version)).role("status").font(TextStyle::new(13.5, 600.0)).color(l.t.text),
+            );
+            if rel.prerelease {
+                title_row =
+                    title_row.child(text("Pre-release").font(SMALL).color(l.accent).px(6.0).py(1.0).radius(4.0).fill(l.accent.alpha(0.14)));
+            }
+            content = content.child(title_row);
+            let meta = match (&rel.asset, rel.published.is_empty()) {
+                (Some(a), false) if a.size > 0 => format!("Released {} · {}", rel.published, fs::fmt_size(a.size)),
+                (Some(a), true) if a.size > 0 => format!("Download size: {}", fs::fmt_size(a.size)),
+                (None, _) => "No automatic package for this platform — download from GitHub Releases.".into(),
+                (_, false) => format!("Released {}", rel.published),
+                _ => String::new(),
+            };
+            if !meta.is_empty() {
+                content = content.child(text(meta).font(SMALL).color(l.t.text_secondary));
+            }
+            if !rel.notes.is_empty() {
+                content = content.child(
+                    col()
+                        .w_full()
+                        .max_h(140.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(6.0)
+                        .fill(l.t.bg)
+                        .border(1.0, l.t.separator)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(text(rel.notes.clone()).font(SMALL).color(l.t.text_secondary).wrap().w_full()),
+                );
+            }
+            actions = actions.child(link_btn("Release Notes", "update-releases", rel.html_url.clone())).child(el().grow(1.0));
+            actions = actions.child(btn("Later", "update-close", false, |s, _| s.close_updates()));
+            if rel.asset.is_some() {
+                actions = actions.child(btn("Download & Install", "update-install", true, |s, _| s.install_update()));
+            }
+        }
+        Phase::Downloading { release, done, total } => {
+            let progress_line = if *total > 0 {
+                let pct = ((*done as f64 / *total as f64).clamp(0.0, 1.0) * 100.0).round() as u32;
+                format!("{} of {} ({pct}%)", fs::fmt_size(*done), fs::fmt_size(*total))
+            } else if *done > 0 {
+                format!("Downloaded {}", fs::fmt_size(*done))
+            } else {
+                "Starting download…".into()
+            };
+            let frac = if *total > 0 { (*done as f64 / *total as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            let mut bar = row().w_full().h(8.0).radius(3.0).fill(l.t.control_off).border(1.0, l.t.separator).a11y_hidden();
+            if frac > 0.0 {
+                let fill = frac.max(0.02);
+                bar = bar
+                    .child(el().grow(fill).min_w(2.0).h_full().radius(2.0).fill(l.accent))
+                    .child(el().grow((1.0 - fill).max(0.0)).min_w(0.0).h_full());
+            }
+            content = content
+                .child(text(format!("Downloading Satchel v{}…", release.version)).font(BODY).color(l.t.text))
+                .child(bar)
+                .child(text(progress_line).font(NUM).color(l.t.text_secondary));
+            actions = actions.child(el().grow(1.0)).child(btn("Cancel", "update-close", false, |s, _| s.close_updates()));
+        }
+        Phase::Installing { version } => {
+            content = content.child(text(format!("Installing Satchel v{version}…")).role("status").font(BODY).color(l.t.text));
+            actions = actions.child(el().grow(1.0));
+        }
+        Phase::ReadyToRestart { version, .. } => {
+            content = content
+                .child(text(format!("Satchel v{version} is installed.")).role("status").font(TextStyle::new(13.5, 600.0)).color(l.t.text))
+                .child(text("Restart Satchel to start using the new version.").font(BODY).color(l.t.text_secondary).wrap().w_full());
+            actions = actions.child(el().grow(1.0)).child(btn("Later", "update-close", false, |s, _| s.close_updates())).child(btn(
+                "Restart Satchel",
+                "update-restart",
+                true,
+                |s, tx| s.restart_after_update(tx),
+            ));
+        }
+        Phase::Error { message, url } => {
+            content = content
+                .child(text("Couldn't complete the update.").role("alert").font(TextStyle::new(13.5, 600.0)).color(l.t.text))
+                .child(text(message.clone()).font(BODY).color(l.t.text_secondary).wrap().w_full());
+            actions = actions
+                .child(link_btn("Open Releases", "update-releases", url.clone()))
+                .child(el().grow(1.0))
+                .child(btn("Close", "update-close", false, |s, _| s.close_updates()))
+                .child(btn("Try Again", "update-recheck", true, |s, _| s.check_updates_again()));
+        }
+    }
+
+    let panel = overlay_card("updates", "Satchel Updates", 440.0, l, |s: &mut State| s.close_updates())
+        .focusable(true)
+        .no_focus_ring()
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| s.update_key(ev, tx))
+        .px(20.0)
+        .py(18.0)
+        .gap(12.0)
+        .child(head)
+        .child(hr(l))
+        .child(content)
+        .child(actions);
+    overlay_layer("updates-layer", panel)
+}
+
 /// Rows the palette shows before it scrolls.
 pub(super) const PALETTE_ROWS: f32 = 12.0;
 pub(super) const PALETTE_ROW_H: f32 = 28.0;

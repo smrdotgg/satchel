@@ -276,7 +276,7 @@ impl State {
     pub(crate) fn grid_on_screen(&self, ix: usize) -> bool {
         let f = &self.panes[ix].f;
         let covered = self.split() && ix != self.active && self.panel_docked();
-        f.view.is_grid() && !f.visible.is_empty() && !covered
+        !f.is_drives() && f.view.is_grid() && !f.visible.is_empty() && !covered
     }
 
     /// Whether the preview or Get Info is open as the docked panel (taking the other pane's

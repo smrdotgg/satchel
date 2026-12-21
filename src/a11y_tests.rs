@@ -2378,3 +2378,77 @@ fn column_options_opens_the_header_menu_from_the_keyboard() {
     assert!(!rt.state.cols().shown(crate::listcols::Field::Kind), "Enter on Kind hid it");
     assert!(rt.state.menu.is_none());
 }
+
+/// The Drives ("This PC" on Windows) view: reachable from the sidebar and palette, exposes
+/// each drive card with its name and space summary to assistive technology, opens a drive on
+/// Enter and goes back on Back, and draws nothing once idle.
+#[test]
+fn drives_view_shows_disks_usage_bars_and_idles_cleanly() {
+    let d = folder("drives-view");
+    let mut rt = runtime(&d);
+    run(&mut rt, Cmd::GoDrives);
+    until(&mut rt, |s| {
+        s.cur().is_drives() && !s.is_loading() && s.cur().drives.as_ref().is_some_and(|dr| !dr.items.is_empty() && !dr.spaces_pending())
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let place = find(&tree, "place-drives").expect("sidebar Drives entry");
+    assert_eq!(place["name"].as_str(), Some(crate::drives::TITLE));
+    assert!(states(place).contains(&"selected"), "Drives selected in sidebar");
+    let list = find(&tree, "list-0").expect("drives listbox");
+    assert_eq!(list["role"], "list-box");
+    assert_eq!(list["name"].as_str(), Some(crate::drives::TITLE));
+    let mut options = Vec::new();
+    all(list, "list-box-option", &mut options);
+    assert!(!options.is_empty(), "at least one drive card shown");
+    let first_name = options[0]["name"].as_str().unwrap_or_default();
+    assert!(first_name.contains("free of"), "space summary shown on drive card: {first_name:?}");
+    assert_idle(&mut rt, "drives view");
+    // Enter opens the selected drive; Back returns to Drives.
+    let target = rt.state.cur().selected_drive().unwrap().path.clone();
+    key(&mut rt, Key::Enter, false);
+    until(&mut rt, |s| !s.is_loading() && !s.cur().is_drives());
+    assert_eq!(rt.state.cur().cwd, target);
+    run(&mut rt, Cmd::Back);
+    until(&mut rt, |s| !s.is_loading() && s.cur().is_drives());
+    assert!(rt.state.cur().is_drives());
+}
+
+/// The in-app Updates modal: version button in the sidebar footer, available-update card with
+/// Download & Install button, Esc closes it cleanly, and an idle window draws nothing.
+#[test]
+fn updates_modal_shows_version_and_update_actions() {
+    use crate::update::{Asset, AvailableRelease, Phase, UpdateBox};
+    let d = folder("updates-modal");
+    let mut rt = runtime(&d);
+    let tree = rt.accessibility_json();
+    let ver_btn = find(&tree, "version-button").expect("sidebar version footer button");
+    assert!(ver_btn["name"].as_str().is_some_and(|n| n.contains(crate::update::current_version())), "{ver_btn}");
+    run(&mut rt, Cmd::CheckUpdates);
+    assert!(rt.state.updates.is_some());
+    // Simulate an available release landing in the modal.
+    rt.update(|s, _| {
+        s.updates = Some(UpdateBox::for_test(Phase::Available(AvailableRelease {
+            version: "0.9.0".into(),
+            tag: "v0.9.0".into(),
+            title: "Satchel 0.9.0".into(),
+            html_url: crate::update::RELEASES_PAGE.into(),
+            notes: "- Faster drives view".into(),
+            prerelease: false,
+            published: "2026-12-21".into(),
+            asset: Some(Asset {
+                name: "satchel-0.9.0-windows-x86_64.zip".into(),
+                url: "https://github.com/smrdotgg/satchel/releases/download/v0.9.0/satchel-0.9.0-windows-x86_64.zip".into(),
+                size: 8_500_000,
+            }),
+        })));
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let modal = find(&tree, "updates").expect("updates modal");
+    let install = find(modal, "update-install").expect("Download & Install button");
+    assert_eq!(install["name"].as_str(), Some("Download & Install"));
+    assert_idle(&mut rt, "updates modal");
+    key(&mut rt, Key::Escape, false);
+    assert!(rt.state.updates.is_none(), "Esc closes updates modal");
+}

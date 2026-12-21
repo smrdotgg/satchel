@@ -383,6 +383,16 @@ impl State {
     fn sync_panels(&mut self) -> bool {
         // Get Info's panel follows the selection the same way.
         let info = self.sync_info() | self.sync_column_preview();
+        if self.cur().is_drives() {
+            let had = self.preview.take().is_some();
+            if had {
+                self.col_preview = false;
+                if let Some(w) = &self.preview_worker {
+                    w.cancel();
+                }
+            }
+            return info | had;
+        }
         let Some(p) = &mut self.preview else { return info };
         let f = &self.panes[self.active].f;
         let target = match (f.selected(), &p.target) {

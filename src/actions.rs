@@ -36,6 +36,12 @@ impl State {
 
     /// ⌘⇧C: the selected path as text.
     pub fn copy_path(&mut self, tx: &mut Tx) {
+        if self.cur().is_drives() {
+            let Some(p) = self.cur().selected_drive().map(|d| d.path.display().to_string()) else { return };
+            self.note = Some(format!("Copied {p}"));
+            tx.copy(p);
+            return;
+        }
         let paths = self.target_paths();
         let text = if paths.is_empty() {
             self.cur().cwd.display().to_string()
@@ -774,6 +780,40 @@ impl State {
         self.show_menu(items, None, press, tx);
     }
 
+    /// Right-click on drive card `i` in the Drives view.
+    pub fn drive_menu(&mut self, i: usize, press: PointerPress, tx: &mut Tx) {
+        use crate::menu::DriveAct;
+        let drive = {
+            let Some(d) = self.cur_mut().drives.as_mut() else { return };
+            d.select(i);
+            d.selected().cloned()
+        };
+        let Some(drive) = drive else { return };
+        let listed = self.places.iter().any(|(_, q)| *q == drive.path);
+        let can_eject = drive.eject && self.ejecting.is_none() && !self.busy();
+        let ejectable = drive.eject;
+        self.menu_drive = Some(drive);
+        let item = |a: DriveAct, title: &str, on: bool| Some((Act::Drive(a), title.to_string(), on));
+        let mut items = vec![
+            item(DriveAct::Open, "Open", true),
+            item(DriveAct::NewTab, "Open in New Tab", true),
+            item(DriveAct::NewWindow, Cmd::OpenInNewWindow.title(), true),
+            None,
+            item(DriveAct::AddToSidebar, "Add to Favorites", !listed),
+        ];
+        if ejectable {
+            items.push(item(DriveAct::Eject, "Eject", can_eject));
+        }
+        items.extend([None, item(DriveAct::CopyPath, "Copy Path", true), item(DriveAct::Reveal, crate::commands::REVEAL, true)]);
+        self.show_menu(items, None, press, tx);
+    }
+
+    /// Right-click on empty space in the Drives view.
+    pub fn drives_empty_menu(&mut self, press: PointerPress, tx: &mut Tx) {
+        let items = vec![Some((Act::Cmd(Cmd::Reload), Cmd::Reload.title().into(), true))];
+        self.show_menu(items, None, press, tx);
+    }
+
     /// Sidebar item `i`'s menu: open it, and edit the favorites or eject the volume.
     pub(crate) fn sidebar_menu_items(&self, i: usize) -> Vec<Option<(Act, String, bool)>> {
         use crate::menu::PlaceAct;
@@ -864,6 +904,30 @@ impl State {
                     && let Some(h) = apps.get(i).cloned()
                 {
                     self.launch_with(h, files);
+                }
+            }
+            Act::Drive(a) => {
+                use crate::menu::DriveAct;
+                let Some(drive) = self.menu_drive.take() else { return };
+                match a {
+                    DriveAct::Open => self.go(drive.path, crate::folder::Nav::New, None),
+                    DriveAct::NewTab => {
+                        self.new_tab(tx);
+                        self.go(drive.path, crate::folder::Nav::New, None);
+                    }
+                    DriveAct::NewWindow => self.open_window(drive.path),
+                    DriveAct::AddToSidebar => self.add_favorites(vec![drive.path], None),
+                    DriveAct::Eject => self.eject(drive.to_volume()),
+                    DriveAct::CopyPath => {
+                        let text = drive.path.display().to_string();
+                        self.note = Some(format!("Copied {text}"));
+                        tx.copy(text);
+                    }
+                    DriveAct::Reveal => {
+                        if let Err(err) = crate::fs::reveal(&drive.path) {
+                            self.note = Some(format!("Couldn't reveal: {err}"));
+                        }
+                    }
                 }
             }
             Act::Place(a, i) => match a {

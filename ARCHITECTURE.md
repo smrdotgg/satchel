@@ -51,13 +51,14 @@ A folder is a module whose parts got their own files; `mod.rs` holds its interfa
 | | `batch.rs`, `rename.rs` | Batch Rename's dialog; its rules (pure functions) |
 | | `complete.rs` | Tab completion in go-to mode |
 | | `info.rs`, `openwith/` | Get Info (and its streaming total); Open With (per platform, `xdg.rs`) |
-| | `sidebar.rs`, `volumes.rs` | Favorites and their file; Locations and Eject |
+| | `sidebar.rs`, `volumes.rs`, `drives.rs` | Favorites and their file; Locations and Eject; Drives / This PC view and its space bars |
+| | `update.rs` | In-app updates: on-demand GitHub Releases check, HTTPS download with progress, archive verify/extract, atomic binary/bundle swap and restart |
 | | `marked.rs` | The rows on screen with running sums of their sizes, and the selection as bits over them, with its totals |
-| | `volinfo.rs` | The status bar's free space: at most four threads, one query in flight per volume |
+| | `volinfo.rs` | Volume space reads (status bar's free space and Drives view's capacity/usage): at most four threads, one query in flight per volume |
 | | `listcols.rs` | The list's columns after the name: which show, their widths, how they fit a pane, `columns.toml` and its writer, the header's drag |
 | Platform glue | `handler/` | Making Satchel the default for folders, and restoring (`linux.rs`, `windows.rs`, `mac.rs`) |
 | | `incoming/` | Folders other apps send (`mac.rs` Apple events, `linux.rs` D-Bus, `windows.rs` a pipe) |
-| UI | `view/` | Every element: root and status bar (`mod.rs`), `sidebar`, `pane` (path bar, tabs, view switch), `list` (rows, item presses and drags, the selection rectangle), `grid` (the icon and tiles views, type icons), `columns` (the column view), `panels`, `overlays`, `batch` |
+| UI | `view/` | Every element: root and status bar (`mod.rs`), `sidebar`, `pane` (path bar, tabs, view switch), `drives` (This PC / Drives cards and usage bars), `list` (rows, item presses and drags, the selection rectangle), `grid` (the icon and tiles views, type icons), `columns` (the column view), `panels`, `overlays`, `batch` |
 | Shared | `bounded.rs`, `persist.rs`, `mounts.rs`, `dirfd.rs`, `ffi.rs`, `fs.rs` | See [Patterns](#patterns-to-reuse); folder reads, sorting, formatting |
 | | `gpu.rs` | The window's GPU made early: Rune's prewarm (macOS) and warm-up (Linux); nothing on Windows, where Rune draws the first frame on the CPU |
 | Tooling | `timing.rs`, `coldstart.rs` | Opt-in speed logs (`SATCHEL_TIMING`, `SATCHEL_TIMING_FILE`, the bench); the cold-start probes' clock and line, shared with `examples/win32_hello.rs` and `examples/rune_hello.rs`; `examples/gpu_probe.rs` times Rune's GPU setup phase by phase |

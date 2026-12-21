@@ -597,6 +597,12 @@ impl State {
     /// selected (from the listing: no disk I/O).
     pub fn add_to_sidebar(&mut self) {
         let f = self.cur();
+        if f.is_drives() {
+            if let Some(p) = f.selected_drive().map(|d| d.path.clone()) {
+                self.add_favorites(vec![p], None);
+            }
+            return;
+        }
         let picked: Vec<PathBuf> = f.targets().iter().filter(|e| e.is_dir).map(|e| f.cwd.join(&e.os)).collect();
         let dirs = if picked.is_empty() { vec![f.cwd.clone()] } else { picked };
         self.add_favorites(dirs, None);

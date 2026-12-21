@@ -36,6 +36,8 @@ pub(super) enum Boot {
     Start(Box<Start>),
     /// The first folder, sorted by this.
     Listing(Sort, Listing),
+    /// The Drives / This PC view (default on Windows, or when `start_folder = "drives"`).
+    Drives(Vec<crate::drives::Drive>),
 }
 
 /// The startup read: a thread reading the settings, then the first folder, sending each as it
@@ -50,6 +52,9 @@ impl Booting {
         let slow = std::time::Duration::from_millis(SLOW_FIRST_READ_MS.load(std::sync::atomic::Ordering::Relaxed));
         Booting::spawn(slow, || {
             let config = Config::load();
+            if !cfg!(test) {
+                crate::update::cleanup_old_exe();
+            }
             let (start, note) = start_dir(&config.settings);
             // The user's favorites (sidebar.toml), or the defaults.
             let fav = crate::sidebar::load(crate::sidebar::file_path().as_deref());
@@ -85,7 +90,11 @@ impl Booting {
             if !slow.is_zero() {
                 std::thread::sleep(slow);
             }
-            send(Boot::Listing(sort, fs::list(dir, sort)));
+            if crate::drives::is_drives(&dir) {
+                send(Boot::Drives(crate::drives::list()));
+            } else {
+                send(Boot::Listing(sort, fs::list(dir, sort)));
+            }
         });
         Booting { rx, waker }
     }
@@ -114,19 +123,29 @@ pub fn read_first_folder() {
     }
 }
 
-/// The folder named on the command line, else the settings' start folder, else the current
-/// one (or home when launched from `/`). Also a note when the start folder isn't there.
+/// The folder named on the command line, else the settings' start folder, else This PC
+/// (drives) on Windows or the current folder (home when launched from `/`) on macOS and Linux.
+/// Also a note when the start folder isn't there.
 pub(super) fn start_dir(s: &Settings) -> (PathBuf, Option<String>) {
     if let Some(p) = std::env::args_os().skip(1).map(PathBuf::from).find(|p| p.is_dir()) {
         return (p, None);
     }
     let mut note = None;
     if let Some(p) = &s.start_folder {
-        if p.is_dir() {
+        if crate::drives::is_drives(p) || p.is_dir() {
             return (p.clone(), None);
         }
         note = Some(format!("Settings: start_folder {} isn't a folder", fs::pretty(p)));
     }
-    let dir = std::env::current_dir().ok().filter(|p| p != Path::new("/")).unwrap_or_else(fs::home);
+    let dir = default_start_dir(cfg!(windows));
     (dir, note)
+}
+
+/// Default startup location when neither a CLI folder nor `start_folder` is given:
+/// Drives ("This PC") on Windows; current folder (or home when launched from `/`) elsewhere.
+pub(super) fn default_start_dir(windows: bool) -> PathBuf {
+    if windows {
+        return crate::drives::path();
+    }
+    std::env::current_dir().ok().filter(|p| p != Path::new("/")).unwrap_or_else(fs::home)
 }

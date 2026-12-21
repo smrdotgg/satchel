@@ -92,6 +92,8 @@ pub const PERMISSIONS_COLUMN: &str =
 /// "Empty Trash…" and "Go to Trash", by each platform's name for it.
 pub const EMPTY_TRASH: &str = if cfg!(windows) { "Empty the Recycle Bin…" } else { "Empty the Trash…" };
 pub const GO_TRASH: &str = if cfg!(windows) { "Go to the Recycle Bin" } else { "Go to the Trash" };
+/// "Go to This PC" on Windows, "Go to Drives" elsewhere.
+pub const GO_DRIVES: &str = if cfg!(windows) { "Go to This PC" } else { "Go to Drives" };
 
 commands! {
     Open "nav.open" "Open", ["enter", "cmd+o", "cmd+down", "alt+down"];
@@ -107,11 +109,13 @@ commands! {
     Reveal "nav.reveal" REVEAL, ["cmd+enter"];
     ShowOriginal "nav.show_original" "Show Original", [];
     GoTrash "nav.trash" GO_TRASH, [];
+    GoDrives "nav.drives" GO_DRIVES, [];
     OpenWith "file.open_with" "Open With…", [];
     Info "file.info" "Get Info", ["cmd+i"];
     Palette "app.palette" "Command Palette", ["cmd+k", "cmd+shift+p"];
     OpenSettings "app.settings" "Open Settings File", ["cmd+comma"];
     ReloadSettings "app.reload_settings" "Reload Settings", [];
+    CheckUpdates "app.check_updates" "Check for Updates…", [];
     MakeDefault "app.make_default" "Make Satchel the Default for Folders…", [];
     RestoreDefault "app.restore_default" "Restore the System Default for Folders…", [];
     Clear "app.clear" "Clear Filter and Selection", ["escape"];
@@ -388,6 +392,7 @@ pub fn markdown_table() -> String {
                 let title = match cmd {
                     Cmd::Reveal => "Show in Finder / Explorer / file manager",
                     Cmd::GoTrash => "Go to the Trash / Recycle Bin",
+                    Cmd::GoDrives => "Go to Drives / This PC",
                     Cmd::EmptyTrash => "Empty the Trash / Recycle Bin…",
                     Cmd::ColumnPermissions => "Show or Hide the Permissions (Windows: Attributes) Column",
                     _ => cmd.title(),

@@ -145,6 +145,8 @@ pub struct Answer {
     /// The selection it was asked to keep ([`Kept`], [`Pick::Chosen`]), found on the worker
     /// by name and identity: the names, and the cursor's (`Pending::select`, `Pending::cursor`).
     pub chosen: Option<(Vec<OsString>, Option<OsString>)>,
+    /// Drives listing when `listing.path` is the Drives view sentinel (`drives::is_drives`).
+    pub drives: Option<Vec<crate::drives::Drive>>,
 }
 
 /// What a read is to select once it lands, worked out on its worker.
@@ -199,11 +201,28 @@ impl Kept {
 
 impl Answer {
     pub fn new(req: u64, sort: Sort, listing: Listing) -> Answer {
-        Answer { req, sort, listing, marks: None, chosen: None }
+        Answer { req, sort, listing, marks: None, chosen: None, drives: None }
+    }
+
+    pub fn drives(req: u64, sort: Sort, drives: Vec<crate::drives::Drive>) -> Answer {
+        Answer {
+            req,
+            sort,
+            listing: Listing { path: crate::drives::path(), result: Ok(Vec::new()), missing: false, dir_id: None },
+            marks: None,
+            chosen: None,
+            drives: Some(drives),
+        }
     }
 
     /// The listing's read of `path`, selecting what `pick` says once it lands (on the worker).
     fn read(req: u64, sort: Sort, path: PathBuf, pick: Pick, stop: &AtomicBool) -> Option<Answer> {
+        if crate::drives::is_drives(&path) {
+            if stop.load(Relaxed) {
+                return None;
+            }
+            return Some(Answer::drives(req, sort, crate::drives::list()));
+        }
         let mut a = Answer::new(req, sort, fs::list_until(path, sort, stop)?);
         a.pick(pick);
         Some(a)
@@ -443,6 +462,8 @@ pub struct Folder {
     /// the answer to the newest query lands ([`Folder::ask_free`], `volinfo.rs`).
     pub(crate) free: Option<(PathBuf, Option<u64>)>,
     pub(crate) free_inbox: Arc<crate::volinfo::Inbox>,
+    /// Drives view state while this folder is showing This PC / Drives (`drives.rs`).
+    pub drives: Option<crate::drives::Drives>,
 }
 
 /// What a column made the active folder brings besides its listing.
@@ -512,7 +533,18 @@ impl Folder {
             adopted: None,
             free: None,
             free_inbox,
+            drives: None,
         }
+    }
+
+    /// True when this tab is showing the Drives / This PC view.
+    pub fn is_drives(&self) -> bool {
+        crate::drives::is_drives(&self.cwd)
+    }
+
+    /// The selected drive when showing the Drives view.
+    pub fn selected_drive(&self) -> Option<&crate::drives::Drive> {
+        self.drives.as_ref()?.selected()
     }
 
     /// Stops the read in flight (its answer could only be stale now) and arms a flag for the
@@ -771,6 +803,25 @@ impl Folder {
         // The selection exactly (in display order, so it reads back the same), and the cursor
         // apart: it may be off the selection. With their identities, so an item renamed while
         // the tab is hidden is found under its new name.
+        if self.is_drives() {
+            let select = self.selected_drive().map(|d| vec![d.path.as_os_str().to_os_string()]).unwrap_or_default();
+            return TabMemo {
+                path: self.cwd.clone(),
+                back: self.back.clone(),
+                fwd: self.fwd.clone(),
+                none: select.is_empty(),
+                select,
+                cursor: None,
+                scroll: self.scroll.get(),
+                filter: self.filter.clone(),
+                goto: self.goto,
+                sort: self.sort,
+                sort_set: self.sort_set,
+                search: None,
+                view: self.view,
+                ids: Ids::default(),
+            };
+        }
         let cursor = self.cursor();
         let items: Vec<&Entry> = if self.marked.is_empty() { cursor.filter(|_| !self.none).into_iter().collect() } else { self.targets() };
         let ids = Ids { select: items.iter().map(|e| e.id).collect(), cursor: cursor.and_then(|e| e.id) };
@@ -808,6 +859,7 @@ impl Folder {
         self.cols = None;
         self.col_uid = None;
         self.adopted = None;
+        self.drives = None;
         self.entries = Arc::default();
         self.visible = Arc::default();
         self.labels.clear();
@@ -844,13 +896,22 @@ impl Folder {
     /// The same folder as `other`, as a second pane opened on it: its listing as on screen,
     /// the cursor on the same name, no history or filter.
     pub fn same_as(id: u64, other: &Folder, waker: Option<rune::Waker>) -> Folder {
-        let mut f = Folder::new(id, other.cwd.clone(), other.sort, other.show_hidden, waker);
+        let mut f = Folder::new(id, other.cwd.clone(), other.sort, other.show_hidden, waker.clone());
         f.sort_set = other.sort_set;
         f.view = other.view;
         f.dir_id = other.dir_id;
         f.free = other.free.clone();
         // A search's results stay its own: the new pane reads the folder.
-        if other.is_loading() || other.searching() {
+        if other.is_drives() {
+            if other.is_loading() {
+                f.request(crate::drives::path(), Nav::Reload, Vec::new(), false);
+            } else if let Some(d) = &other.drives {
+                let mut nd = crate::drives::Drives::new(d.items.clone(), waker);
+                nd.sel = d.sel.min(nd.visible.len().saturating_sub(1));
+                nd.ask_spaces();
+                f.drives = Some(nd);
+            }
+        } else if other.is_loading() || other.searching() {
             f.request(other.cwd.clone(), Nav::Reload, Vec::new(), false);
         } else {
             f.entries = other.entries.clone();
@@ -868,6 +929,16 @@ impl Folder {
     /// otherwise the first name starting with the filter, else the first row. The selection
     /// stays on the items it was on, those still shown.
     pub fn refilter(&mut self, select: Option<&OsStr>) {
+        if self.drives.is_some() {
+            let path_mode = self.path_mode();
+            let q = if path_mode { String::new() } else { self.filter.clone() };
+            if let Some(d) = self.drives.as_mut() {
+                let keep = select.map(Path::new).or_else(|| d.selected().map(|x| x.path.as_path())).map(Path::to_path_buf);
+                d.refilter(&q, keep.as_deref());
+            }
+            self.bump();
+            return;
+        }
         self.carry_marks();
         self.refilter_carried(select);
     }
@@ -1502,6 +1573,15 @@ impl Folder {
         self.filter.push_str(text);
         // A path opens the go-to field; anything else is a filter (and closes it).
         self.goto = self.path_mode();
+        if self.drives.is_some() {
+            let q = if self.path_mode() { "" } else { &self.filter };
+            let keep = if self.path_mode() { self.selected_drive().map(|d| d.path.clone()) } else { None };
+            if let Some(d) = self.drives.as_mut() {
+                d.refilter(q, keep.as_deref());
+            }
+            self.bump();
+            return;
+        }
         // Typing chooses again: nothing of the old selection is carried (a filter selects the
         // row it finds; go-to keeps the cursor where it was). A choice like a click: a reload
         // asked for before brings back nothing of what was selected then.

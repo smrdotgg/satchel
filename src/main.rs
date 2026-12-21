@@ -25,6 +25,7 @@ mod delete;
 #[cfg(unix)]
 mod dirfd;
 mod draglog;
+mod drives;
 mod ffi;
 mod folder;
 #[cfg(test)]
@@ -63,6 +64,7 @@ mod thumb;
 mod tiles;
 mod timing;
 mod trash;
+mod update;
 mod view;
 mod volinfo;
 mod volumes;

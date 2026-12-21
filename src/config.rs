@@ -49,6 +49,8 @@ pub struct Settings {
     pub view_default: crate::grid::ViewMode,
     /// `[view] icon_size`: how big the icon view's icons start.
     pub icon_size: crate::grid::IconSize,
+    /// `[updates] include_prereleases`: offer pre-releases (alpha/beta) when checking for updates.
+    pub updates_include_prereleases: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +66,7 @@ impl Default for Settings {
             search_cross_devices: false,
             view_default: crate::grid::ViewMode::List,
             icon_size: crate::grid::IconSize::Medium,
+            updates_include_prereleases: true,
         }
     }
 }
@@ -133,15 +136,16 @@ impl Config {
                 ("select", Some(t)) => select(t, &mut settings, &mut errors, &line),
                 ("search", Some(t)) => search(t, &mut settings, &mut errors, &line),
                 ("view", Some(t)) => view(t, &mut settings, &mut errors, &line),
+                ("updates", Some(t)) => updates(t, &mut settings, &mut errors, &line),
                 ("keys", Some(t)) => keys = key_table(t, &mut errors, &line),
-                ("general" | "jump" | "search" | "select" | "view" | "keys", None) => {
+                ("general" | "jump" | "search" | "select" | "view" | "updates" | "keys", None) => {
                     errors.push(format!("line {at}: '{name}' should be a section: [{name}]"))
                 }
                 (_, _) if GENERAL.contains(&name) => {
                     errors.push(format!("line {at}: '{name}' belongs under [general]"));
                 }
                 _ => errors.push(format!(
-                    "line {at}: unknown section '{name}' (sections are [general], [jump], [search], [select], [view] and [keys])"
+                    "line {at}: unknown section '{name}' (sections are [general], [jump], [search], [select], [view], [updates] and [keys])"
                 )),
             }
         }
@@ -220,8 +224,9 @@ fn general(t: &dyn TableLike, s: &mut Settings, errors: &mut Vec<String>, line: 
             },
             "start_folder" => match item.as_str() {
                 Some("") => s.start_folder = None,
+                Some(p) if crate::drives::is_setting(p) => s.start_folder = Some(crate::drives::path()),
                 Some(p) => s.start_folder = Some(fs::expand(p)),
-                None => bad("a folder path in quotes, like \"~/Projects\""),
+                None => bad("a folder path in quotes, like \"~/Projects\", or \"drives\""),
             },
             "places" => match item.as_array().map(|a| a.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>()) {
                 Some(Some(v)) if v.is_empty() => s.places = None,
@@ -296,6 +301,17 @@ fn view(t: &dyn TableLike, s: &mut Settings, errors: &mut Vec<String>, line: &dy
                 None => errors.push(format!("line {at}: icon_size should be \"small\", \"medium\" or \"large\"")),
             },
             _ => errors.push(format!("line {at}: unknown setting '{name}' under [view] (settings are default, icon_size)")),
+        }
+    }
+}
+
+fn updates(t: &dyn TableLike, s: &mut Settings, errors: &mut Vec<String>, line: &dyn Fn(Option<std::ops::Range<usize>>) -> usize) {
+    for (name, item) in t.iter() {
+        let at = line(t.key(name).and_then(|k| k.span()));
+        match (name, item.as_bool()) {
+            ("include_prereleases", Some(b)) => s.updates_include_prereleases = b,
+            ("include_prereleases", None) => errors.push(format!("line {at}: include_prereleases should be true or false")),
+            _ => errors.push(format!("line {at}: unknown setting '{name}' under [updates] (settings are include_prereleases)")),
         }
     }
 }
@@ -443,8 +459,9 @@ pub fn template() -> String {
          # turns it off or on in a window until Satchel quits.\n\
          # folders_first = true\n\
          \n\
-         # The folder to open when none is given on the command line. Empty: the current folder,\n\
-         # or your home folder when Satchel is started from the desktop.\n\
+         # The folder to open when none is given on the command line. Empty: This PC (drives) on\n\
+         # Windows, or the current folder (your home folder from the desktop) on macOS and Linux.\n\
+         # Set to \"drives\" to open the Drives view on any platform.\n\
          # start_folder = \"~\"\n\
          \n\
          # Sidebar places, replacing the automatic list. Empty: the automatic list.\n\
@@ -478,6 +495,10 @@ pub fn template() -> String {
          # Whether Select by Pattern tells capitals apart. Without this line, it does on Linux and\n\
          # doesn't on macOS and Windows, as their usual file systems do.\n\
          # case_sensitive = CASE_DEFAULT\n\
+         \n\
+         [updates]\n\
+         # Offer pre-releases (alpha/beta) when checking for updates.\n\
+         # include_prereleases = true\n\
          \n\
          [keys]\n\
          # Each command's keys. A list replaces the command's default keys; [] unbinds it.\n\
@@ -709,7 +730,7 @@ mod tests {
             c.errors,
             [
                 "line 1: 'show_hidden' belongs under [general]",
-                "line 2: unknown section 'colors' (sections are [general], [jump], [search], [select], [view] and [keys])"
+                "line 2: unknown section 'colors' (sections are [general], [jump], [search], [select], [view], [updates] and [keys])"
             ]
         );
     }
