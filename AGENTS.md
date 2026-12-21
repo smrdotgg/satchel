@@ -24,4 +24,8 @@ Recording permission prompts. GUI checks go through the project manager's Codex 
 When the owner is away, don't block on questions: pick the recommended option, carry on, and
 record it in [`DECISIONS.md`](DECISIONS.md) so it can be reviewed and undone.
 
+**Satchel has a dossier.** It lives in the `dossier` app under the name `satchel` and holds what
+earlier sessions learned — decisions, releases, naming, signing and launch history. Wake it before
+you start, and note anything lasting there before you finish.
+
 See `README.md` for build commands and keys, and `ARCHITECTURE.md` for the source layout.
