@@ -11,6 +11,17 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-21 · Mouse Back/Forward side buttons (Review).** The mouse's Back and Forward
+  buttons (the Logitech side buttons browsers use) now run Go Back / Go Forward on the active
+  pane, from anywhere over the window, including over a row. The window root listens for those
+  two extra buttons only; files and panes keep their normal primary clicks. They follow the
+  same history as the Back/Forward commands, so from a drive root on Windows Back returns to
+  This PC with the drive still selected, and Forward returns to the root. Dialogs are modal
+  and ignore them, and an inline rename keeps them out until it ends. Rune supports
+  `PointerButton::Back`/`Forward` on all three platforms, so no RUNE-GAPS entry. Undo: remove
+  the root `pointer_buttons` handler in `src/view/mod.rs` and `State::mouse_nav` in
+  `src/app/dispatch.rs`.
+
 - **2026-12-21 · Drives ("This PC") view and in-app updates (Review).**
   - **Drives / This PC view (`src/drives.rs`, `src/view/drives.rs`):** On Windows, launching
     Satchel without a folder argument (or `start_folder`) now opens **This PC**, showing each

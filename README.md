@@ -273,7 +273,9 @@ Typing, outside the palette:
 Off macOS, ⌘ is Ctrl. Mouse: click to select, ⇧-click and ⌘-click to select several,
 double-click to open, click a breadcrumb or place to jump there (in a narrow pane the
 leading folders fold into “…”, which opens the deepest hidden one), click a column header to sort
-(click again to reverse). Right-click opens a context menu: native on macOS and Windows, and on
+(click again to reverse). The mouse's **Back** and **Forward** side buttons go back and forward
+in the active pane's history, exactly as Go Back and Go Forward do (including from a drive root
+on Windows to This PC). Right-click opens a context menu: native on macOS and Windows, and on
 Linux, where Rune has none, Satchel's own in the window with the same items (↑↓, Home, End or a
 letter move, Enter or Space runs, Esc or a click outside closes; see `RUNE-GAPS.md`). Drag rows
 out to Finder or other apps (macOS). A row let go where nothing takes it (a folder row in the same

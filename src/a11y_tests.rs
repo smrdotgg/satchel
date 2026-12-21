@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use rune::{AccessibilityLink, App, AppSpec, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{AccessibilityLink, App, AppSpec, Env, Key, KeyEvent, Mods, PointerButton, Runtime};
 use serde_json::Value;
 
 use crate::app::State;
@@ -2412,6 +2412,52 @@ fn drives_view_shows_disks_usage_bars_and_idles_cleanly() {
     run(&mut rt, Cmd::Back);
     until(&mut rt, |s| !s.is_loading() && s.cur().is_drives());
     assert!(rt.state.cur().is_drives());
+}
+
+/// A click of the mouse's Back or Forward side button at (500, 300), over the list.
+fn side_button(rt: &mut Runtime<State>, button: PointerButton) {
+    rt.pointer_move(500.0, 300.0);
+    rt.button_down(500.0, 300.0, button);
+    rt.button_up(500.0, 300.0, button);
+    rt.frame(0.0);
+}
+
+/// The mouse's side buttons navigate the active pane's history (even over a row, which doesn't
+/// take them), and from a Windows drive root Back returns to This PC / Drives.
+#[test]
+fn mouse_side_buttons_go_back_and_forward_and_return_to_drives() {
+    let d = folder("side-buttons");
+    let a = d.join("A");
+    let b = a.join("B");
+    std::fs::create_dir_all(&b).unwrap();
+    let mut rt = runtime(&d);
+    rt.update(|s, _| s.go_to(a.clone()));
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == a);
+    rt.update(|s, _| s.go_to(b.clone()));
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == b);
+    side_button(&mut rt, PointerButton::Back);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == a);
+    side_button(&mut rt, PointerButton::Back);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == d);
+    side_button(&mut rt, PointerButton::Forward);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == a);
+    side_button(&mut rt, PointerButton::Forward);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == b);
+    // Back from a drive root reaches This PC / Drives, selecting the drive it came from;
+    // Forward returns to the root.
+    run(&mut rt, Cmd::GoDrives);
+    until(&mut rt, |s| {
+        s.cur().is_drives() && !s.is_loading() && s.cur().drives.as_ref().is_some_and(|dr| !dr.items.is_empty() && !dr.spaces_pending())
+    });
+    let target = rt.state.cur().selected_drive().unwrap().path.clone();
+    key(&mut rt, Key::Enter, false);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == target);
+    side_button(&mut rt, PointerButton::Back);
+    until(&mut rt, |s| !s.is_loading() && s.cur().is_drives());
+    assert_eq!(rt.state.cur().selected_drive().map(|dr| dr.path.as_path()), Some(target.as_path()));
+    side_button(&mut rt, PointerButton::Forward);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == target);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The in-app Updates modal: version button in the sidebar footer, available-update card with

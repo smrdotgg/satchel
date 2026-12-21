@@ -6,6 +6,22 @@ use super::*;
 use crate::grid::ViewMode;
 
 impl State {
+    /// The mouse's Back and Forward side buttons: the same as Go Back and Go Forward on the
+    /// active pane (leaving a search, going back from a drive root to This PC / Drives, and so
+    /// on). Ignored while renaming, and dialogs are modal so Rune gives them the click first.
+    pub fn mouse_nav(&mut self, button: rune::PointerButton, tx: &mut Tx) {
+        let cmd = match button {
+            rune::PointerButton::Back => Cmd::Back,
+            rune::PointerButton::Forward => Cmd::Forward,
+            _ => return,
+        };
+        if self.rename.is_some() || self.unavailable(cmd).is_some() {
+            return;
+        }
+        tx.instant();
+        self.run(cmd, tx);
+    }
+
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // A key after the leftover note came: it's been seen.
         self.forget_leftovers();
