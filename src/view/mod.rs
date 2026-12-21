@@ -234,6 +234,15 @@ fn root(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         window
     }
+    // The mouse's Back and Forward side buttons work anywhere over the window, not just over
+    // a button or a pane. The root background press lets them hear the click without becoming a
+    // primary control (a row or pane under the pointer doesn't opt in, so the press bubbles
+    // here).
+    .pointer_buttons([PointerButton::Back, PointerButton::Forward])
+    .on_background_press_tx(|s: &mut State, tx| {
+        let button = tx.button();
+        s.mouse_nav(button, tx);
+    })
 }
 
 fn hr(l: Look) -> El {

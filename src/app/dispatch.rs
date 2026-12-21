@@ -6,6 +6,26 @@ use super::*;
 use crate::grid::ViewMode;
 
 impl State {
+    /// The mouse's Back and Forward side buttons: the same as Go Back and Go Forward on the
+    /// active pane (leaving a search, returning to This PC / Drives when it's on the history
+    /// stack, and so on). Ignored while renaming, and dialogs are modal so Rune keeps clicks from
+    /// reaching the root. Rune's `pointer_buttons` is additive over `Primary` (see
+    /// `RUNE-GAPS.md`), so primary clicks on empty chrome also land here as no-ops; `tx.instant()`
+    /// runs first so none of them ever commit with Rune's default `Commit::Animate`.
+    pub fn mouse_nav(&mut self, button: rune::PointerButton, tx: &mut Tx) {
+        tx.instant();
+        let cmd = match button {
+            rune::PointerButton::Back => Cmd::Back,
+            rune::PointerButton::Forward => Cmd::Forward,
+            _ => return,
+        };
+        if self.rename.is_some() || self.unavailable(cmd).is_some() {
+            return;
+        }
+        self.forget_leftovers();
+        self.run(cmd, tx);
+    }
+
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // A key after the leftover note came: it's been seen.
         self.forget_leftovers();
