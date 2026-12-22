@@ -1,0 +1,29 @@
+/// What Open With, the folder default and incoming folders call from other parts of Satchel, just
+/// enough of it to build and test them alone. Delete this file once the real ones are in.
+namespace satchel.pattern
+
+@derive(Copy, Eq)
+pub enum Case { Sensitive, Insensitive }
+
+pub struct Glob { priv text: str }
+
+pub fn Glob.name(text: str, case: Case) -> Glob fails { satchel.Refused } { Glob { text: text.clone() } }
+
+pub fn Glob.matches(g: Glob, name: str) -> bool { matches_from(g.text, name) }
+
+priv fn matches_from(g: [u8], n: [u8]) -> bool {
+    if g.len() == 0 { return n.len() == 0 }
+    if g[0] == '*' {
+        for i in 0..=n.len() { if matches_from(g[1..], n[i..]) { return true } }
+        return false
+    }
+    if n.len() == 0 { return false }
+    if g[0] == '[' {
+        let end = std.bytes.find_byte(g, 1, g.len(), ']')
+        if end < g.len() {
+            for i in 1..end { if g[i] == n[0] { return matches_from(g[end + 1..], n[1..]) } }
+            return false
+        }
+    }
+    (g[0] == '?' || g[0] == n[0]) && matches_from(g[1..], n[1..])
+}
