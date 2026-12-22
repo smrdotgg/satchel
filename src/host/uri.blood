@@ -1,0 +1,106 @@
+/// Lists of files as text, the way Linux desktops pass them in drags and on the clipboard.
+///
+/// A list with anything but this machine's files in it, or with a line nobody can read, is refused
+/// whole: moving nine of the ten things someone dropped is worse than moving none.
+namespace satchel.host
+
+const FILE: [u8; 5] = b"file:"
+
+/// Letters, digits and what a path may hold unescaped in a URI, as other file managers write it.
+priv fn plain(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.bytes.find_byte_opt(b"/-._~!$&'()*+,=:@", b) is .Some(_)
+}
+
+pub fn push_uri(mut out: std.bytes.Bytes, path: std.path.OsPath) {
+    out.push_str("file://")
+    for b in path.view_of() {
+        if plain(b) { out.push_byte(b) } else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+}
+
+priv fn nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// The path a `file:` URI names. `host` is this machine's name: the drag protocol asks for it in
+/// the URI, though most programs leave it out.
+pub fn from_uri(uri: [u8], host: [u8]) -> Option<std.path.OsPath> {
+    if uri.len() < 6 || !uri[0..5].eq(FILE) { return .None }
+    let at: u64 = 5
+    if uri.len() >= 7 && uri[5] == '/' && uri[6] == '/' {
+        at = 7
+        while at < uri.len() && uri[at] != '/' { at += 1 }
+        let named = uri[7..at]
+        if named.len() > 0 && !named.eq(b"localhost") && !named.eq(host) { return .None }
+    }
+    if at >= uri.len() || uri[at] != '/' { return .None }
+    let out = std.bytes.Bytes.with_capacity(uri.len() - at)
+    while at < uri.len() {
+        let b = uri[at]
+        at += 1
+        if b == '%' {
+            if at + 2 > uri.len() { return .None }
+            let .Some(hi) = nibble(uri[at]) else { return .None }
+            let .Some(lo) = nibble(uri[at + 1]) else { return .None }
+            at += 2
+            b = hi * 16 + lo
+            // A slash or a NUL inside a name would name another file than the one meant.
+            if b == '/' || b == 0 { return .None }
+        }
+        if b == 0 { return .None }
+        out.push_byte(b)
+    }
+    .Some(std.path.OsPath.from_owned_bytes(move out))
+}
+
+/// `text/uri-list`.
+pub fn uri_list(files: [std.path.OsPath]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in files { push_uri(mut out, f); out.push_str("\r\n") }
+    move out
+}
+
+/// The files of a `text/uri-list`; none if it's refused.
+pub fn from_uri_list(text: [u8], host: [u8]) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text[end] != '\n' && text[end] != '\r' && text[end] != 0 { end += 1 }
+        let line = text[at..end]
+        at = end + 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        if from_uri(line, host) is .Some(p) { out.push(move p) } else { return [] }
+    }
+    move out
+}
+
+/// `x-special/gnome-copied-files`, which tells a cut from a copy.
+pub fn copied_files(files: [std.path.OsPath], cut: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if cut { "cut" } else { "copy" })
+    for f in files { out.push_byte('\n'); push_uri(mut out, f) }
+    move out
+}
+
+/// What an `x-special/gnome-copied-files` holds, and whether it was cut.
+pub fn from_copied_files(text: [u8], host: [u8]) -> (Vec<std.path.OsPath>, bool) {
+    let end = text.find_byte(0, text.len(), '\n')
+    let word = text[0..end]
+    let cut = word.eq(b"cut")
+    if end >= text.len() || !(cut || word.eq(b"copy")) { return ([], false) }
+    (from_uri_list(text[end + 1..], host), cut)
+}
+
+/// The paths as text, one to a line, for programs that take no files.
+pub fn as_lines(files: [std.path.OsPath]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in files {
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_str(f.to_str_lossy())
+    }
+    move out
+}

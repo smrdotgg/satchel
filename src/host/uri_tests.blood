@@ -1,0 +1,65 @@
+namespace satchel.host
+
+fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+priv fn text_of(b: std.bytes.Bytes) -> str { b.to_str() ?? "not text" }
+
+test "a path becomes a URI and comes back the same" {
+    for p in ["/a", "/home/me/My File (1).txt", "/tmp/50% off?#x;y", "/ü/日本", "/a//b/", "/new\nline"] {
+        let u = std.bytes.Bytes.new()
+        push_uri(mut u, os(p))
+        let back = from_uri(u, "")
+        assert back is .Some(q) && q == os(p)
+    }
+    let u = std.bytes.Bytes.new()
+    push_uri(mut u, os("/a b/ü%"))
+    assert text_of(u) == "file:///a%20b/%C3%BC%25"
+}
+
+test "a name that isn't UTF-8 survives" {
+    let p = std.path.OsPath.from_bytes(b"/tmp/\xff\xfe.txt")
+    let list = uri_list([p.clone()])
+    assert text_of(list) == "file:///tmp/%FF%FE.txt\r\n"
+    let back = from_uri_list(list, "")
+    assert back.len() == 1 && back[0] == p
+}
+
+test "the forms other programs write" {
+    assert from_uri("file:/a/b", "") is .Some(p) && p == os("/a/b")
+    assert from_uri("file://localhost/a", "") is .Some(p) && p == os("/a")
+    assert from_uri("file://box/a", "box") is .Some(p) && p == os("/a")
+    assert from_uri("file:///a%2fb", "") is .None
+    assert from_uri("file:///a%00b", "") is .None
+    assert from_uri("file://other/a", "box") is .None
+    assert from_uri("file:///a%2", "") is .None
+    assert from_uri("file:///a%zz", "") is .None
+    assert from_uri("file:a", "") is .None
+    assert from_uri("file://", "") is .None
+    assert from_uri("file:", "") is .None
+    assert from_uri("http://x/a", "") is .None
+}
+
+test "a list with a comment, bare newlines and a NUL at the end" {
+    let got = from_uri_list("# hello\nfile:///a\nfile:///b%20c\r\n\0", "")
+    assert got.len() == 2
+    assert got[1] == os("/b c")
+}
+
+test "a list with anything else in it is refused whole" {
+    assert from_uri_list("file:///a\r\nhttp://x/b\r\n", "").len() == 0
+    assert from_uri_list("file:///a\r\nfile:///%zz\r\n", "").len() == 0
+    assert from_uri_list("", "").len() == 0
+}
+
+test "cut and copy are told apart" {
+    let files = [os("/a b"), os("/c")]
+    assert text_of(copied_files(files, true)) == "cut\nfile:///a%20b\nfile:///c"
+    assert text_of(copied_files(files, false)) == "copy\nfile:///a%20b\nfile:///c"
+    let (got, cut) = from_copied_files(copied_files(files, true), "")
+    assert cut && got == files.to_vec()
+    let (again, was) = from_copied_files("copy\nfile:///c\n", "")
+    assert !was && again.len() == 1
+    let (none, no) = from_copied_files("move\nfile:///c", "")
+    assert !no && none.len() == 0
+    let (bare, _) = from_copied_files("cut", "")
+    assert bare.len() == 0
+}
