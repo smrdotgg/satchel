@@ -1,0 +1,147 @@
+/// Every user action, in one table (`commands/table.blood`): a stable id (`file.trash`), a title
+/// ("Move to Trash") and its default keys. Key dispatch, the command palette (`palette.blood`), the
+/// context menu, the settings file's keys (`config.blood`) and the README's key table all read it.
+///
+/// Keys are written as in the settings file: `cmd` is ⌘ on macOS and Ctrl elsewhere; `ctrl`, `alt`,
+/// `shift` and `super` name those keys (see [`parse_chord`]).
+namespace satchel.commands
+
+/// "Show in Finder" and its equivalents.
+pub const REVEAL: str =
+    if std.os.target() is .MacOs { "Show in Finder" } else if std.os.target() is .Windows { "Show in Explorer" } else { "Show in File Manager" }
+
+/// The Permissions column's command: Windows has attributes rather than permissions.
+pub const PERMISSIONS_COLUMN: str =
+    if std.os.target() is .Windows { "Show or Hide the Attributes Column" } else { "Show or Hide the Permissions Column" }
+
+/// "Empty Trash…" and "Go to Trash", by each platform's name for it.
+pub const EMPTY_TRASH: str = if std.os.target() is .Windows { "Empty the Recycle Bin…" } else { "Empty the Trash…" }
+pub const GO_TRASH: str = if std.os.target() is .Windows { "Go to the Recycle Bin" } else { "Go to the Trash" }
+/// "Go to This PC" on Windows, "Go to Drives" elsewhere.
+pub const GO_DRIVES: str = if std.os.target() is .Windows { "Go to This PC" } else { "Go to Drives" }
+
+/// The stable id the settings file binds keys to.
+pub fn Cmd.id(c: Cmd) -> str { row_of(c).id }
+
+/// The title the palette and the context menu show.
+pub fn Cmd.title(c: Cmd) -> str { row_of(c).title }
+
+pub fn Cmd.from_id(id: str) -> Option<Cmd> {
+    for c in Cmd.ALL { if c.id() == id { return .Some(c) } }
+    .None
+}
+
+/// Commands that can't be undone. Running one asks first, in Satchel's one dialog, and only its
+/// destructive button runs it.
+pub fn Cmd.permanent(c: Cmd) -> bool { c is .ClearJump | .Delete | .EmptyTrash }
+
+/// Commands that ask first: the permanent ones, and those that change how the system behaves
+/// (undone by their counterpart, which the dialog names).
+pub fn Cmd.asks(c: Cmd) -> bool { c.permanent() || c is .MakeDefault | .RestoreDefault }
+
+/// The keys it has on `platform` when the settings file doesn't bind it, in settings syntax. Most
+/// keys are the same everywhere; a few follow each platform's convention (Delete Permanently is ⌥⌘⌫
+/// on macOS, as in Finder, and Shift+Delete elsewhere, as in Explorer).
+pub fn Cmd.default_keys_on(c: Cmd, platform: KeyPlatform) -> Vec<str> {
+    let keys = row_of(c).keys
+    let out: Vec<str> = []
+    if keys.is_empty() { return out }
+    let mac = platform is .Mac
+    for k in keys.split(" ") {
+        let (here, skip): (bool, u64) =
+            if k.starts_with("mac:") { (mac, 4) } else if k.starts_with("pc:") { (!mac, 3) } else if k.starts_with("win:") { (platform is .Windows, 4) } else { (true, 0) }
+        if !here { continue }
+        let key: view str = k[skip..]
+        out.push(key.to_owned())
+    }
+    out
+}
+
+/// [`Cmd.default_keys_on`] this platform.
+pub fn Cmd.default_keys(c: Cmd) -> Vec<str> { c.default_keys_on(KeyPlatform.current()) }
+
+/// For `place.N`, the sidebar place's index (N − 1).
+pub fn Cmd.place(c: Cmd) -> Option<u64> {
+    match c {
+        .Place1 => .Some(0)
+        .Place2 => .Some(1)
+        .Place3 => .Some(2)
+        .Place4 => .Some(3)
+        .Place5 => .Some(4)
+        .Place6 => .Some(5)
+        .Place7 => .Some(6)
+        .Place8 => .Some(7)
+        .Place9 => .Some(8)
+        _ => .None
+    }
+}
+
+/// Reads a chord in settings syntax: `cmd` (also `mod`, `command`, `primary`) is ⌘ on macOS and Ctrl
+/// elsewhere; `ctrl`, `alt` (`option`), `shift` and `super` (`win`, `meta`) name those keys. Keys are
+/// a character (`a`, `.`, `[`) or a name (`enter`, `backspace`, `delete`, `up`, `pageup`, `f2`,
+/// `comma`, `space`; see [`Chord`]). Case and spaces don't matter.
+///
+/// A chord's own syntax reads `cmd` as the logo key on every platform, which would make `cmd+c` the
+/// Windows key on Windows, so `cmd` becomes its `mod` here.
+pub fn parse_chord(s: str) -> Chord fails { satchel.Refused } {
+    let spelled = ""
+    let first = true
+    for part in satchel.casing.lower(satchel.words.trim(s)).split("+") {
+        if !first { spelled.push("+") }
+        first = false
+        let p = satchel.words.trim(part)
+        spelled.push(if p == "cmd" || p == "command" { "mod" } else { p })
+    }
+    match (try Chord.parse(spelled)) {
+        .Ok(c) => c
+        .Err(_) => fail satchel.Refused { say: "'$s' isn't a key chord (try \"cmd+shift+n\", \"delete\" or \"f2\")" }
+    }
+}
+
+/// A chord in settings syntax, as `parse_chord` reads it back: the primary modifier is "cmd" there.
+pub fn chord_spec(c: Chord) -> str { spec_with(c, "cmd") }
+
+/// A chord and the command it runs.
+@derive(Copy, Eq, Show)
+pub struct Bind { pub chord: Chord, pub cmd: Cmd }
+
+/// Which keys run which command. Built from the defaults and the settings file (`config.Config`);
+/// each chord belongs to at most one command.
+@derive(Eq, Show)
+pub struct Keymap { priv binds: Vec<Bind> }
+
+/// The default keys.
+pub fn Keymap.defaults() -> Keymap {
+    let binds: Vec<Bind> = []
+    for cmd in Cmd.ALL {
+        for k in cmd.default_keys() {
+            // A test parses every default.
+            if (try parse_chord(k)) is .Ok(chord) { binds.push(Bind { chord, cmd }) }
+        }
+    }
+    Keymap { binds }
+}
+
+pub fn Keymap.from_binds(move binds: Vec<Bind>) -> Keymap { Keymap { binds } }
+
+/// The command whose chord `matches` says the key is.
+pub fn Keymap.find(k: Keymap, matches: (Chord) -> bool) -> Option<Cmd> {
+    for b in k.binds { if matches(b.chord) { return .Some(b.cmd) } }
+    .None
+}
+
+/// `cmd`'s chords, the main one first.
+pub fn Keymap.chords(k: Keymap, cmd: Cmd) -> Vec<Chord> {
+    let out: Vec<Chord> = []
+    for b in k.binds { if b.cmd == cmd { out.push(b.chord) } }
+    out
+}
+
+/// `cmd`'s main chord as this platform draws it ("⇧⌘N", "Ctrl+Shift+N"), or "".
+pub fn Keymap.label(k: Keymap, cmd: Cmd) -> str { match k.shortcut(cmd) { .Some(c) => c.label(), .None => "" } }
+
+/// `cmd`'s main chord, for a menu to show beside it.
+pub fn Keymap.shortcut(k: Keymap, cmd: Cmd) -> Option<Chord> {
+    for b in k.binds { if b.cmd == cmd { return .Some(b.chord) } }
+    .None
+}

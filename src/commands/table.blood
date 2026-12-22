@@ -1,0 +1,173 @@
+/// The command table: each command once in [`Cmd`], once in [`Cmd.ALL`] and once in `row_of`.
+namespace satchel.commands
+
+/// A user action. See `commands.blood`.
+@derive(Copy, Eq, Show, Hash, std.Draw)
+pub enum Cmd {
+    Open, Into, Parent, Back, Forward, GoTo, Jump, Search, ClearJump, Reload, Reveal, ShowOriginal,
+    GoTrash, GoDrives, OpenWith, Info, Palette, Settings, OpenSettings, ReloadSettings,
+    CheckUpdates, MakeDefault, RestoreDefault, Clear,
+    Copy, Cut, Paste, PasteMove, CopyToOther, MoveToOther, CopyPath, Duplicate, MakeLink, Rename,
+    BatchRename, NewFolder, NewFile, Compress, Extract, Trash, Delete, PutBack, EmptyTrash, Undo,
+    Redo, Cancel,
+    Up, Down, PageUp, PageDown, First, Last, ExtendUp, ExtendDown, ExtendPageUp, ExtendPageDown,
+    ExtendFirst, ExtendLast, SelectAll, SelectPattern, InvertSelection, SelectKind,
+    Hidden, SortName, SortKind, SortSize, SortModified, SortCreated, SortReverse, FoldersFirst,
+    TogglePreview, ClosePreview, AsList, AsIcons, AsColumns, AsTiles, LargerIcons, SmallerIcons,
+    ColumnKind, ColumnExtension, ColumnSize, ColumnModified, ColumnCreated, ColumnPermissions,
+    ResetColumns, ColumnOptions,
+    NewWindow, OpenInNewWindow, NewTab, CloseTab, NextTab, PrevTab, ReopenTab, MoveTabLeft,
+    MoveTabRight, MoveTabOther, Split, OtherPane,
+    SidebarAdd, SidebarRemove, Eject,
+    Place1, Place2, Place3, Place4, Place5, Place6, Place7, Place8, Place9,
+}
+
+/// Every command, in the order the palette lists them.
+pub const Cmd.ALL: [Cmd; 110] = [
+    .Open, .Into, .Parent, .Back, .Forward, .GoTo, .Jump, .Search, .ClearJump, .Reload, .Reveal,
+    .ShowOriginal, .GoTrash, .GoDrives, .OpenWith, .Info, .Palette, .Settings, .OpenSettings,
+    .ReloadSettings, .CheckUpdates, .MakeDefault, .RestoreDefault, .Clear,
+    .Copy, .Cut, .Paste, .PasteMove, .CopyToOther, .MoveToOther, .CopyPath, .Duplicate, .MakeLink,
+    .Rename, .BatchRename, .NewFolder, .NewFile, .Compress, .Extract, .Trash, .Delete, .PutBack,
+    .EmptyTrash, .Undo, .Redo, .Cancel,
+    .Up, .Down, .PageUp, .PageDown, .First, .Last, .ExtendUp, .ExtendDown, .ExtendPageUp,
+    .ExtendPageDown, .ExtendFirst, .ExtendLast, .SelectAll, .SelectPattern, .InvertSelection,
+    .SelectKind,
+    .Hidden, .SortName, .SortKind, .SortSize, .SortModified, .SortCreated, .SortReverse,
+    .FoldersFirst, .TogglePreview, .ClosePreview, .AsList, .AsIcons, .AsColumns, .AsTiles,
+    .LargerIcons, .SmallerIcons, .ColumnKind, .ColumnExtension, .ColumnSize, .ColumnModified,
+    .ColumnCreated, .ColumnPermissions, .ResetColumns, .ColumnOptions,
+    .NewWindow, .OpenInNewWindow, .NewTab, .CloseTab, .NextTab, .PrevTab, .ReopenTab, .MoveTabLeft,
+    .MoveTabRight, .MoveTabOther, .Split, .OtherPane,
+    .SidebarAdd, .SidebarRemove, .Eject,
+    .Place1, .Place2, .Place3, .Place4, .Place5, .Place6, .Place7, .Place8, .Place9,
+]
+
+/// What the table says of a command: its id, its title, and its default keys separated by spaces.
+/// `mac:` before a key makes it macOS's only, `pc:` Windows' and Linux's only, `win:` Windows' only
+/// (see [`Cmd.default_keys_on`]).
+priv struct Row { id: str, title: str, keys: str }
+
+priv fn row(move id: str, move title: str, move keys: str) -> Row { Row { id, title, keys } }
+
+/// The one place a command is described. A command without a line here doesn't compile.
+priv fn row_of(c: Cmd) -> Row {
+    match c {
+        .Open => row("nav.open", "Open", "enter cmd+o cmd+down alt+down")
+        .Into => row("nav.into", "Open Folder", "right")
+        .Parent => row("nav.parent", "Go to Parent Folder", "left backspace cmd+up alt+up")
+        .Back => row("nav.back", "Go Back", "cmd+[ alt+left")
+        .Forward => row("nav.forward", "Go Forward", "cmd+] alt+right")
+        .GoTo => row("nav.goto", "Go to Path…", "cmd+l")
+        .Jump => row("nav.jump", "Jump to Folder…", "cmd+j")
+        .Search => row("nav.search", "Search in This Folder…", "cmd+f")
+        .ClearJump => row("nav.clear_jump_history", "Clear Jump History…", "")
+        .Reload => row("nav.reload", "Reload", "cmd+r")
+        .Reveal => row("nav.reveal", REVEAL.clone(), "cmd+enter")
+        .ShowOriginal => row("nav.show_original", "Show Original", "")
+        .GoTrash => row("nav.trash", GO_TRASH.clone(), "")
+        .GoDrives => row("nav.drives", GO_DRIVES.clone(), "")
+        .OpenWith => row("file.open_with", "Open With…", "")
+        .Info => row("file.info", "Get Info", "cmd+i")
+        .Palette => row("app.palette", "Command Palette", "cmd+k cmd+shift+p")
+        .Settings => row("app.settings", "Settings…", "cmd+comma")
+        .OpenSettings => row("app.settings_file", "Open Settings File", "")
+        .ReloadSettings => row("app.reload_settings", "Reload Settings", "")
+        .CheckUpdates => row("app.check_updates", "Check for Updates…", "")
+        .MakeDefault => row("app.make_default", "Make Satchel the Default for Folders…", "")
+        .RestoreDefault => row("app.restore_default", "Restore the System Default for Folders…", "")
+        .Clear => row("app.clear", "Clear Filter and Selection", "escape")
+
+        .Copy => row("file.copy", "Copy", "cmd+c")
+        .Cut => row("file.cut", "Cut", "cmd+x")
+        .Paste => row("file.paste", "Paste", "cmd+v")
+        .PasteMove => row("file.paste_move", "Move Here (Paste and Move)", "cmd+alt+v")
+        .CopyToOther => row("file.copy_to_other", "Copy to Other Pane", "f5")
+        .MoveToOther => row("file.move_to_other", "Move to Other Pane", "f6")
+        .CopyPath => row("file.copy_path", "Copy Path", "cmd+shift+c cmd+alt+c")
+        .Duplicate => row("file.duplicate", "Duplicate", "cmd+d")
+        .MakeLink => row("file.make_link", "Make Symbolic Link", "")
+        .Rename => row("file.rename", "Rename…", "f2 cmd+shift+r")
+        .BatchRename => row("file.batch_rename", "Batch Rename…", "")
+        .NewFolder => row("file.new_folder", "New Folder", "cmd+shift+n")
+        .NewFile => row("file.new_file", "New File", "cmd+alt+n")
+        .Compress => row("file.compress", "Compress", "")
+        .Extract => row("file.extract", "Extract Here", "")
+        .Trash => row("file.trash", "Move to Trash", "cmd+backspace delete")
+        .Delete => row("file.delete", "Delete Permanently…", "mac:cmd+alt+backspace pc:shift+delete")
+        .PutBack => row("file.put_back", "Put Back", "")
+        .EmptyTrash => row("file.empty_trash", EMPTY_TRASH.clone(), "")
+        .Undo => row("file.undo", "Undo", "cmd+z")
+        .Redo => row("file.redo", "Redo", "cmd+shift+z win:ctrl+y")
+        .Cancel => row("file.cancel", "Cancel File Operation", "")
+
+        .Up => row("select.up", "Move Up", "up")
+        .Down => row("select.down", "Move Down", "down")
+        .PageUp => row("select.page_up", "Move Up a Page", "pageup")
+        .PageDown => row("select.page_down", "Move Down a Page", "pagedown")
+        .First => row("select.first", "Move to First", "home")
+        .Last => row("select.last", "Move to Last", "end")
+        .ExtendUp => row("select.extend_up", "Extend Selection Up", "shift+up")
+        .ExtendDown => row("select.extend_down", "Extend Selection Down", "shift+down")
+        .ExtendPageUp => row("select.extend_page_up", "Extend Selection Up a Page", "shift+pageup")
+        .ExtendPageDown => row("select.extend_page_down", "Extend Selection Down a Page", "shift+pagedown")
+        .ExtendFirst => row("select.extend_first", "Extend Selection to First", "shift+home")
+        .ExtendLast => row("select.extend_last", "Extend Selection to Last", "shift+end")
+        .SelectAll => row("select.all", "Select All", "cmd+a")
+        .SelectPattern => row("select.pattern", "Select by Pattern…", "cmd+s")
+        .InvertSelection => row("select.invert", "Invert Selection", "cmd+shift+i")
+        .SelectKind => row("select.kind", "Select All of This Kind", "")
+
+        .Hidden => row("view.hidden", "Show or Hide Hidden Files", "cmd+. cmd+shift+.")
+        .SortName => row("view.sort_name", "Sort by Name", "")
+        .SortKind => row("view.sort_kind", "Sort by Kind", "")
+        .SortSize => row("view.sort_size", "Sort by Size", "")
+        .SortModified => row("view.sort_modified", "Sort by Date Modified", "")
+        .SortCreated => row("view.sort_created", "Sort by Date Created", "")
+        .SortReverse => row("view.sort_reverse", "Reverse Sort Order", "")
+        .FoldersFirst => row("view.folders_first", "Keep Folders First (Toggle)", "")
+        .TogglePreview => row("view.preview", "Quick Preview (Toggle)", "space")
+        .ClosePreview => row("view.close_preview", "Close Preview", "")
+        .AsList => row("view.as_list", "As List", "cmd+alt+1")
+        .AsIcons => row("view.as_icons", "As Icons", "cmd+alt+2")
+        .AsColumns => row("view.as_columns", "As Columns", "cmd+alt+3")
+        .AsTiles => row("view.as_tiles", "As Tiles", "cmd+alt+4")
+        .LargerIcons => row("view.larger_icons", "Larger Icons", "cmd+plus cmd+equal")
+        .SmallerIcons => row("view.smaller_icons", "Smaller Icons", "cmd+minus")
+        .ColumnKind => row("view.column_kind", "Show or Hide the Kind Column", "")
+        .ColumnExtension => row("view.column_extension", "Show or Hide the Extension Column", "")
+        .ColumnSize => row("view.column_size", "Show or Hide the Size Column", "")
+        .ColumnModified => row("view.column_modified", "Show or Hide the Date Modified Column", "")
+        .ColumnCreated => row("view.column_created", "Show or Hide the Date Created Column", "")
+        .ColumnPermissions => row("view.column_permissions", PERMISSIONS_COLUMN.clone(), "")
+        .ResetColumns => row("view.reset_columns", "Reset Columns", "")
+        .ColumnOptions => row("view.column_options", "Column Options…", "")
+
+        .NewWindow => row("window.new", "New Window", "cmd+n")
+        .OpenInNewWindow => row("window.open_folder", "Open in New Window", "")
+        .NewTab => row("tab.new", "New Tab", "cmd+t")
+        .CloseTab => row("tab.close", "Close Tab", "cmd+w")
+        .NextTab => row("tab.next", "Next Tab", "ctrl+tab cmd+shift+]")
+        .PrevTab => row("tab.previous", "Previous Tab", "ctrl+shift+tab cmd+shift+[")
+        .ReopenTab => row("tab.reopen", "Reopen Closed Tab", "cmd+shift+t")
+        .MoveTabLeft => row("tab.move_left", "Move Tab Left", "ctrl+shift+pageup")
+        .MoveTabRight => row("tab.move_right", "Move Tab Right", "ctrl+shift+pagedown")
+        .MoveTabOther => row("tab.move_to_other_pane", "Move Tab to Other Pane", "cmd+shift+backslash")
+        .Split => row("pane.split", "Split View (Toggle)", "cmd+backslash")
+        .OtherPane => row("pane.switch", "Switch to Other Pane", "tab")
+
+        .SidebarAdd => row("sidebar.add", "Add to Sidebar", "")
+        .SidebarRemove => row("sidebar.remove", "Remove from Sidebar", "")
+        .Eject => row("volume.eject", "Eject", "cmd+e")
+
+        .Place1 => row("place.1", "Go to Place 1", "cmd+1")
+        .Place2 => row("place.2", "Go to Place 2", "cmd+2")
+        .Place3 => row("place.3", "Go to Place 3", "cmd+3")
+        .Place4 => row("place.4", "Go to Place 4", "cmd+4")
+        .Place5 => row("place.5", "Go to Place 5", "cmd+5")
+        .Place6 => row("place.6", "Go to Place 6", "cmd+6")
+        .Place7 => row("place.7", "Go to Place 7", "cmd+7")
+        .Place8 => row("place.8", "Go to Place 8", "cmd+8")
+        .Place9 => row("place.9", "Go to Place 9", "cmd+9")
+    }
+}
