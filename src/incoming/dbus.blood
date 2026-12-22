@@ -1,0 +1,279 @@
+/// D-Bus messages as bytes: just what serving one interface and asking the bus three things needs.
+///
+/// Messages come from other programs. Every length is checked against what's there before it's
+/// used, so a message that lies about itself is refused and never read past its end.
+namespace satchel.incoming
+
+/// What kind of message it is.
+pub const CALL: u8 = 1
+pub const RETURN: u8 = 2
+pub const ERROR: u8 = 3
+
+/// A flag on a call whose sender wants no answer.
+pub const NO_REPLY: u8 = 1
+
+/// The most a message, and the list of its header's fields, may hold: the protocol's own limits.
+priv const MOST: u64 = 0x800_0000
+priv const MOST_FIELDS: u64 = 0x400_0000
+/// How deep one value may hold others; the protocol's limit, too.
+priv const DEEPEST: u64 = 64
+
+/// One message, to send or as it came. An empty text stands for a field that isn't there.
+@derive(Eq, Default)
+pub struct Message {
+    pub kind: u8 = 1
+    pub flags: u8 = 0
+    pub serial: u32 = 0
+    /// Which message this answers; 0 for none.
+    pub reply_to: u32 = 0
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub error: str = ""
+    pub destination: str = ""
+    pub sender: str = ""
+    /// The types of what's in `body`.
+    pub signature: str = ""
+    pub body: Vec<u8> = []
+    /// Whether the numbers in `body` have their high byte first.
+    pub big: bool = false
+}
+
+/// What [`parse`] found at the start of what has arrived.
+pub enum Parsed {
+    /// Not all of it is here yet.
+    More
+    /// Not a message: nothing after it can be trusted either.
+    Bad
+    /// A message, and how many bytes it took.
+    Got(Message, u64)
+}
+
+/// A place in a message's bytes. Every step checks that what it reads is there.
+@derive(Copy)
+priv struct At { at: u64, end: u64, big: bool }
+
+priv fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+priv fn At.align(mut c: At, to: u64) -> Option<()> {
+    let next = up(c.at, to)
+    if next > c.end { return .None }
+    c.at = next
+    .Some(())
+}
+
+priv fn At.skip(mut c: At, n: u64) -> Option<()> {
+    if n > c.end - c.at { return .None }
+    c.at += n
+    .Some(())
+}
+
+priv fn At.byte(mut c: At, b: [u8]) -> Option<u8> {
+    c.skip(1)?
+    .Some(b[c.at - 1])
+}
+
+priv fn At.number(mut c: At, b: [u8]) -> Option<u32> {
+    c.align(4)?
+    c.skip(4)?
+    .Some(number(b, c.at - 4, c.big))
+}
+
+/// Text of `n` bytes and the NUL after it.
+priv fn At.chars(mut c: At, b: [u8], n: u64) -> Option<str> {
+    let from = c.at
+    c.skip(n)?
+    if c.byte(b)? != 0u8 { return .None }
+    let text = b[from..from + n]
+    if std.bytes.find_byte(text, 0, n, 0u8) < n { return .None }
+    (try std.text.from_utf8_slice(text)).ok()
+}
+
+priv fn At.text(mut c: At, b: [u8]) -> Option<str> {
+    let n = c.number(b)?.to_u64()
+    c.chars(b, n)
+}
+
+priv fn At.signature(mut c: At, b: [u8]) -> Option<str> {
+    let n = c.byte(b)?.to_u64()
+    c.chars(b, n)
+}
+
+priv fn number(b: [u8], at: u64, big: bool) -> u32 {
+    let n: u32 = 0
+    for i in 0..4 { n = (n << 8) | b[if big { at + i } else { at + 3 - i }].to_u32() }
+    n
+}
+
+/// How the value of type `t` is lined up; `None` for no type there is.
+priv fn alignment(t: u8) -> Option<u64> {
+    match t {
+        'y' | 'g' | 'v' => .Some(1)
+        'n' | 'q' => .Some(2)
+        'b' | 'i' | 'u' | 'h' | 's' | 'o' | 'a' => .Some(4)
+        'x' | 't' | 'd' | '(' | '{' => .Some(8)
+        _ => .None
+    }
+}
+
+/// Where the type that starts at `i` in `sig` ends.
+priv fn type_end(sig: [u8], i: u64, depth: u64) -> Option<u64> {
+    if i >= sig.len() || depth > DEEPEST { return .None }
+    let _ = alignment(sig[i])?
+    match sig[i] {
+        'a' => type_end(sig, i + 1, depth + 1)
+        '(' | '{' => {
+            let close: u8 = if sig[i] == '(' { ')' } else { '}' }
+            let j = i + 1
+            while j < sig.len() && sig[j] != close { j = type_end(sig, j, depth + 1)? }
+            if j >= sig.len() { .None } else { .Some(j + 1) }
+        }
+        _ => .Some(i + 1)
+    }
+}
+
+/// Steps over a value of the type that starts at `i` in `sig`, and says where the next type starts.
+priv fn At.skip_value(mut c: At, b: [u8], sig: [u8], i: u64, depth: u64) -> Option<u64> {
+    let end = type_end(sig, i, depth)?
+    match sig[i] {
+        's' | 'o' => { let _ = c.text(b)? }
+        'g' => { let _ = c.signature(b)? }
+        'v' => {
+            let inner = c.signature(b)?
+            if c.skip_value(b, inner, 0, depth + 1)? != inner.len() { return .None }
+        }
+        'a' => {
+            let n = c.number(b)?.to_u64()
+            c.align(alignment(sig[i + 1])?)?
+            c.skip(n)?
+        }
+        '(' | '{' => {
+            c.align(8)?
+            let j = i + 1
+            while j + 1 < end { j = c.skip_value(b, sig, j, depth + 1)? }
+        }
+        one => {
+            let n = alignment(one)?
+            c.align(n)?
+            c.skip(n)?
+        }
+    }
+    .Some(end)
+}
+
+/// The message at the start of `b`.
+pub fn parse(b: [u8]) -> Parsed {
+    if b.len() < 16 { return .More }
+    let big = b[0] == 'B'
+    if (!big && b[0] != 'l') || b[1] == 0u8 || b[3] != 1u8 { return .Bad }
+    let fields = number(b, 12, big).to_u64()
+    if fields > MOST_FIELDS || number(b, 8, big) == 0u32 { return .Bad }
+    let body = up(16 + fields, 8)
+    let size = body + number(b, 4, big).to_u64()
+    if size > MOST { return .Bad }
+    if b.len() < size { return .More }
+    let m = Message { kind: b[1], flags: b[2], serial: number(b, 8, big), big }
+    let c = At { at: 16, end: 16 + fields, big }
+    while c.at < c.end { if field(b, mut c, mut m) is .None { return .Bad } }
+    m.body = b[body..size].to_vec()
+    .Got(move m, size)
+}
+
+/// Reads one of the header's fields into `m`. One this doesn't know is stepped over, as the
+/// protocol asks.
+priv fn field(b: [u8], mut c: At, mut m: Message) -> Option<()> {
+    c.align(8)?
+    let code = c.byte(b)?
+    let sig = c.signature(b)?
+    let want = match code {
+        0u8 => return .None
+        1u8 => "o"
+        2u8 | 3u8 | 4u8 | 6u8 | 7u8 => "s"
+        5u8 | 9u8 => "u"
+        8u8 => "g"
+        _ => ""
+    }
+    if want != "" && sig != want { return .None }
+    match code {
+        1u8 => m.path = c.text(b)?
+        2u8 => m.interface = c.text(b)?
+        3u8 => m.member = c.text(b)?
+        4u8 => m.error = c.text(b)?
+        5u8 => m.reply_to = c.number(b)?
+        6u8 => m.destination = c.text(b)?
+        7u8 => m.sender = c.text(b)?
+        8u8 => m.signature = c.signature(b)?
+        _ => if c.skip_value(b, sig, 0, 0)? != sig.len() { return .None }
+    }
+    .Some(())
+}
+
+/// Lines `out` up for the next value.
+priv fn pad(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0u8) } }
+
+pub fn push_text(mut out: std.bytes.Bytes, s: str) {
+    pad(mut out, 4)
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn push_signature(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+/// `m` as it goes to the bus. Its `body` must have the low bytes first.
+pub fn encode_message(m: Message) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let start: [u8; 4] = ['l', m.kind, m.flags, 1u8]
+    out.push_bytes(start)
+    out.push_u32_le(m.body.len().to_u32())
+    out.push_u32_le(m.serial)
+    out.push_u32_le(0)
+    push_field(mut out, 1u8, "o", m.path)
+    push_field(mut out, 2u8, "s", m.interface)
+    push_field(mut out, 3u8, "s", m.member)
+    push_field(mut out, 4u8, "s", m.error)
+    push_field(mut out, 6u8, "s", m.destination)
+    if m.reply_to != 0u32 { push_code(mut out, 5u8, "u"); pad(mut out, 4); out.push_u32_le(m.reply_to) }
+    if m.signature != "" { push_code(mut out, 8u8, "g"); push_signature(mut out, m.signature) }
+    let fields = out.len() - 16
+    out.put_u32_le(12, fields.to_u32())
+    pad(mut out, 8)
+    out.push_bytes(m.body)
+    out
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, code: u8, sig: str, text: str) {
+    if text != "" { push_code(mut out, code, sig); push_text(mut out, text) }
+}
+
+priv fn push_code(mut out: std.bytes.Bytes, code: u8, sig: str) {
+    pad(mut out, 8)
+    out.push_byte(code)
+    push_signature(mut out, sig)
+}
+
+/// A list of texts, then a text (`ass`): what every method of a file manager takes. `None` when the
+/// message holds anything else.
+pub fn uris_and_token(m: Message) -> Option<(Vec<str>, str)> {
+    if m.signature != "ass" { return .None }
+    let c = At { at: 0, end: m.body.len(), big: m.big }
+    let n = c.number(m.body)?.to_u64()
+    if n > c.end - c.at { return .None }
+    let list = At { at: c.at, end: c.at + n, big: m.big }
+    let uris: Vec<str> = []
+    while list.at < list.end { uris.push(list.text(m.body)?) }
+    c.skip(n)?
+    let token = c.text(m.body)?
+    if c.at != c.end { return .None }
+    .Some((move uris, move token))
+}
+
+/// The number a message holds and nothing else.
+pub fn one_number(m: Message) -> Option<u32> {
+    if m.signature != "u" || m.body.len() != 4 { return .None }
+    .Some(number(m.body, 0, m.big))
+}

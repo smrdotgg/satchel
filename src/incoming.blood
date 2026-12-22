@@ -1,4 +1,169 @@
+/// Folders other apps ask Satchel to show, whether it's running or they launch it.
+///
+/// - **Windows and Linux** pass a folder on the command line (`satchel.exe "%1"`, the `.desktop`
+///   file's `%F`), which the first window opens.
+/// - **Windows**: a second `satchel.exe <folder>` hands its folders to the running Satchel over a
+///   named pipe and exits before opening a window (`incoming/windows.blood`); the running one opens
+///   each in a new tab. A thread waits on the pipe (blocking, never polling).
+/// - **macOS** sends an "open documents" Apple event instead, to the running app or the one it
+///   launched for it ("Open With → Satchel", `open -a Satchel dir`, Satchel as the default for
+///   folders). `ui` has no way to hear of it, so Satchel installs its own handler, when AppKit says
+///   it's about to finish launching (`incoming/mac.blood`).
+/// - **Linux** also serves `org.freedesktop.FileManager1` on the session bus while Satchel is the
+///   default for folders (`incoming/linux.blood`), so "Show in folder" from browsers and other apps
+///   opens a tab in the running Satchel, or the bus starts one through the activation file
+///   `satchel.handler` writes. It's served only while that file is Satchel's: opting out stops it.
+///
+/// Whatever comes ends up in the [`Inbox`], which the window's thread empties. A folder opens in a
+/// new tab of the active pane, and items open in their folder, selected.
 namespace satchel.incoming
-pub struct Bus { pub address: str }
-pub fn Bus.from_env() -> Bus needs { std.sys.Env, satchel.Os } { Bus { address: std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "" } }
-pub fn reload_config(bus: Bus) needs { satchel.Os } { let _ = bus }
+
+/// What another app asked for.
+@derive(Eq)
+pub enum Show {
+    Folder(std.path.OsPath)
+    /// These names, selected in this folder.
+    Items(std.path.OsPath, Vec<std.path.OsPath>)
+}
+
+/// Folders as themselves, anything else (or everything, with `items`) selected in its folder,
+/// items of one folder together, in the order asked. Looks at the disk: off the UI thread.
+pub fn classify(paths: Vec<std.path.OsPath>, items: bool) -> Vec<Show> needs { satchel.Os } {
+    let out: Vec<Part> = []
+    for p in paths {
+        let .Some((dir, name)) = split(p) else { out.push(Part { dir: p.clone(), whole: true }); continue }
+        if !items && is_dir(p) { out.push(Part { dir: p.clone(), whole: true }); continue }
+        let at = out.len()
+        for i in 0..out.len() { if !out[i].whole && out[i].dir == dir { at = i; break } }
+        if at == out.len() { out.push(Part { dir: move dir }) }
+        out[at].names.push(move name)
+    }
+    let shows: Vec<Show> = []
+    for part in move out {
+        let Part { dir, names, whole } = move part
+        shows.push(if whole { .Folder(move dir) } else { .Items(move dir, move names) })
+    }
+    shows
+}
+
+/// A [`Show`] still being put together: `dir` itself, or `names` in it.
+priv struct Part { dir: std.path.OsPath, names: Vec<std.path.OsPath> = [], whole: bool = false }
+
+/// The folder `p` is in and its name there; `None` for one that has neither, like `/` or `..`.
+/// `/a/b/` and `/a/b/.` are `b` in `/a` too.
+priv fn split(p: std.path.OsPath) -> Option<(std.path.OsPath, std.path.OsPath)> {
+    let b = p.view_of()
+    let end = b.len()
+    while end > 1 && (is_sep(b[end - 1]) || (b[end - 1] == '.' && is_sep(b[end - 2]))) { end -= 1 }
+    let whole = std.path.OsPath.from_bytes(b[0..end])
+    let name = whole.file_name()?
+    if name == b".." || name == b"." { return .None }
+    .Some((std.path.OsPath.from_bytes(whole.parent()?), std.path.OsPath.from_bytes(name)))
+}
+
+priv fn is_sep(c: u8) -> bool { std.path.is_sep_in(std.path.host_flavor(), c) }
+
+priv fn is_dir(p: std.path.OsPath) -> bool needs { satchel.Os } {
+    if (try std.sys.Fs.stat_os(p)).ok() is .Some(s) { s.kind is .Dir } else { false }
+}
+
+/// The local path a `file://` URI names (`file:///a%20b` → `/a b`), or `None` for another
+/// scheme or host, a fragment (`#…`), or an escaped NUL or `/` (a separator inside a name),
+/// which GLib refuses too. A `%` not followed by two hex digits is itself.
+pub fn file_uri_path(uri: str) -> Option<std.path.OsPath> {
+    let b: [u8] = uri
+    if !std.bytes.starts_with(b, "file://") { return .None }
+    let slash = std.bytes.find_byte(b, 7, b.len(), '/')
+    if slash >= b.len() { return .None }
+    let host = b[7..slash]
+    if host.len() != 0 && host != b"localhost" { return .None }
+    if std.bytes.find_byte(b, slash, b.len(), '#') < b.len() { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = slash
+    while i < b.len() {
+        if escaped(b, i) is .Some(v) {
+            if v == 0u8 || v == '/' { return .None }
+            out.push_byte(v)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    .Some(std.path.OsPath.from_owned_bytes(move out))
+}
+
+/// The byte the `%XX` at `i` stands for.
+priv fn escaped(b: [u8], i: u64) -> Option<u8> {
+    if b[i] != '%' || i + 2 >= b.len() { return .None }
+    .Some(hex(b[i + 1])? * 16u8 + hex(b[i + 2])?)
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+/// One request: what to show, and the activation token the asking app passed, if any, which lets
+/// the window come to the front.
+@derive(Eq)
+pub struct Ask { pub shows: Vec<Show>, pub token: Option<str> }
+
+/// Where requests wait for the window's thread. Whoever listens holds a handle of its own.
+pub linear struct Inbox {
+    priv asks: Shared<std.sync.Channel<Ask>>
+    priv bell: satchel.host.Bell
+}
+
+/// `bell` is what the window's thread waits on; it rings for each request.
+pub fn Inbox.new(bell: satchel.host.Bell) -> Inbox {
+    Inbox { asks: Shared.new(std.sync.Channel.unbounded<Ask>()), bell }
+}
+
+pub fn Inbox.share(i: Inbox) -> Inbox { Inbox { asks: i.asks.share(), bell: i.bell } }
+
+pub fn Inbox.release(move i: Inbox) {
+    let Inbox { asks, bell: _ } = move i
+    Shared.release_with(move asks) { move c => std.sync.Channel.release(move c) }
+}
+
+/// Leaves a request and wakes the window's thread. One that shows nothing isn't worth waking for.
+pub fn Inbox.post(i: Inbox, move shows: Vec<Show>, move token: Option<str>) needs { satchel.Os } {
+    if shows.is_empty() { return }
+    let ask: Option<Ask> = .Some(Ask { shows: move shows, token: move token })
+    i.asks.with { c => if std.mem.take(mut ask) is .Some(a) { let _ = c.send(move a) } }
+    i.bell.ring(0)
+}
+
+/// The next request, without waiting.
+pub fn Inbox.take(i: Inbox) -> Option<Ask> {
+    match move i.asks.with({ c => c.try_recv() }) {
+        .Ok(ask) => .Some(move ask)
+        .Err(_) => .None
+    }
+}
+
+/// What listening needs from the environment, read on the main thread.
+pub struct Env {
+    pub bus: Bus
+    /// The user's data folder, where the activation file is.
+    pub data_home: Option<std.path.OsPath>
+    /// The name of the user's pipe on Windows.
+    pub pipe: str
+}
+
+pub fn Env.read() -> Env needs { std.sys.Env, satchel.Os } {
+    Env { bus: Bus.from_env(), data_home: satchel.handler.data_home(), pipe: pipe_name(std.sys.Env.var("USERNAME") ?? "") }
+}
+
+/// Starts listening for requests to the running app (see the top of this file). On Windows a
+/// thread blocked on the pipe, a handler on macOS, and on Linux a thread that waits until Satchel is
+/// the default for folders and then on the bus.
+pub fn listen(inbox: Inbox, env: Env) -> Recheck needs { satchel.Os } {
+    if std.os.target() is .MacOs { install(inbox.share()) }
+    if std.os.target() is .Windows { serve(env.pipe, inbox.share()) }
+    if std.os.target() is .Linux { return follow(inbox.share(), env.bus, env.data_home) }
+    Recheck {}
+}

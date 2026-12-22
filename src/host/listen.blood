@@ -10,6 +10,8 @@ pub linear enum Listen {
     Reap { pid: i32 }
     /// Windows' Open With dialog for `file` to be answered.
     OpenWith { file: std.path.OsPath }
+    /// The session bus, for folders other programs ask for.
+    Bus { to: satchel.incoming.FileManager }
 }
 
 @target(os: "linux", os: "macos", os: "windows")
@@ -30,6 +32,9 @@ pub fn reap(pid: i32) needs { satchel.Os } { let _ = listen(.Reap { pid }) }
 
 /// Shows Windows' Open With dialog for `file`, on a thread of its own.
 pub fn ask_open_with(file: std.path.OsPath) needs { satchel.Os } { let _ = listen(.OpenWith { file: file.clone() }) }
+
+/// Serves the session bus, on a thread of its own.
+pub fn serve_bus(move to: satchel.incoming.FileManager) needs { satchel.Os } { let _ = listen(.Bus { to: move to }) }
 
 /// Starts a thread for `what`; `false` when the system has none to give.
 priv fn listen(move what: Listen) -> bool needs { satchel.Os } {
@@ -61,6 +66,7 @@ priv fn Listen.run(move what: Listen) needs { satchel.Os } {
     match move what {
         .Reap { pid } => { let _ = satchel.openwith.wait_for(pid) }
         .OpenWith { file } => { let shown = move file; satchel.openwith.show_dialog(shown) }
+        .Bus { to } => { let bus = move to; bus.run(); bus.release() }
     }
 }
 
@@ -69,5 +75,6 @@ priv fn Listen.release(move what: Listen) {
     match move what {
         .Reap { pid } => { let _ = pid }
         .OpenWith { file } => { let _ = file }
+        .Bus { to } => satchel.incoming.FileManager.release(move to)
     }
 }

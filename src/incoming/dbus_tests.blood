@@ -1,0 +1,212 @@
+/// Messages as bytes, honest and not.
+namespace satchel.incoming
+
+priv fn call_with(member: str, uris: [str], token: str) -> Message {
+    let list = std.bytes.Bytes.new()
+    for u in uris { push_text(mut list, u) }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(list.len().to_u32())
+    b.push_bytes(list.view_of())
+    push_text(mut b, token)
+    Message { serial: 7, path: OBJECT_PATH, interface: INTERFACE, member: member.clone(), signature: "ass", body: b.into_vec() }
+}
+
+priv fn whole(b: [u8]) -> Option<Message> {
+    match move parse(b) { .Got(m, size) => if size == b.len() { .Some(move m) } else { .None }, _ => .None }
+}
+
+priv fn is_bad(b: [u8]) -> bool { parse(b) is .Bad }
+priv fn is_more(b: [u8]) -> bool { parse(b) is .More }
+
+priv fn error_of(m: Message) -> str {
+    match answer(m) { .Refuse { error, .. } => error.clone(), _ => "" }
+}
+
+test "a message comes back as it was written" {
+    let m = call_with("ShowItems", ["file:///a", "file:///b%20c"], "token")
+    m.destination = ":1.5"
+    m.flags = NO_REPLY
+    let b = encode_message(m)
+    assert whole(b.view_of()) == .Some(m.clone())
+    assert uris_and_token(m) == .Some((["file:///a", "file:///b%20c"], "token"))
+    let back = Message { kind: ERROR, serial: 2, reply_to: 9, error: "org.example.No", signature: "s", body: [0u8, 0u8, 0u8, 0u8, 0u8] }
+    assert whole(encode_message(back).view_of()) == .Some(back.clone())
+    // Two in a row are read one at a time.
+    let two = encode_message(m)
+    two.push_bytes(encode_message(back).view_of())
+    let .Got(first, size) = parse(two.view_of()) else { assert false; return }
+    assert first == m
+    assert whole(two.view_range(size, two.len())) == .Some(move back)
+}
+
+test "every beginning of a message waits for the rest" {
+    let b = encode_message(call_with("ShowFolders", ["file:///tmp"], ""))
+    for n in 0..b.len() { assert is_more(b.view_range(0, n)) }
+}
+
+/// A message with its high bytes first, as a program on another machine's kind would write it.
+test "numbers with the high byte first" {
+    let b: Vec<u8> = ['B', 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 24u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 9u8]
+    b.append_copy(b"\x08\x01g\x00\x03ass\x00")
+    // To the next eight.
+    b.append_copy(b"\x00\x00\x00\x00\x00\x00\x00")
+    b.append_copy(b"\x00\x00\x00\x0b\x00\x00\x00\x06file:/\x00\x00\x00\x00\x00\x00\x00")
+    b[7] = (b.len() - 32).to_u8()
+    let m = whole(b)
+    assert m is .Some(_)
+    if m is .Some(got) {
+        assert got.serial == 5u32
+        assert uris_and_token(got) == .Some((["file:/"], ""))
+    }
+}
+
+test "a message that lies about its lengths is refused" {
+    let good = encode_message(call_with("ShowFolders", ["file:///tmp"], "t")).into_vec()
+    // The body, then the header's fields, said to be far longer than any message may be.
+    for at in [4u64, 12] {
+        let b = good.clone()
+        for i in 0..4 { b[at + i] = 0xffu8 }
+        assert is_bad(b)
+    }
+    // Just at the limit: a wait for more, not a trap.
+    let b = good.clone()
+    for i in 0..4 { b[4 + i] = 0u8 }
+    b[7] = 7u8
+    assert is_more(b)
+    // Not this protocol, another version of it, no kind, no number.
+    for (at, x) in [(0u64, 120u8), (3u64, 2u8), (1u64, 0u8), (8u64, 0u8)] {
+        let b = good.clone()
+        b[at] = x
+        assert is_bad(b)
+    }
+    // The first field's own text, longer than the header.
+    let b = good.clone()
+    b[21] = 0xffu8
+    assert is_bad(b)
+    // A path that isn't a path, by its type.
+    let b = good.clone()
+    b[18] = 's'
+    assert is_bad(b)
+}
+
+test "arguments that don't add up are refused, not guessed at" {
+    for (at, x) in [(0u64, 0xffu8), (3u64, 0xffu8), (4u64, 0xffu8), (7u64, 0xffu8), (4u64, 10u8), (0u64, 0u8), (0u64, 13u8)] {
+        let m = call_with("ShowFolders", ["file:///tmp"], "t")
+        m.body[at] = x
+        assert uris_and_token(m) is .None
+        assert error_of(m) == "org.freedesktop.DBus.Error.InvalidArgs"
+    }
+    let m = call_with("ShowFolders", ["file:///tmp"], "t")
+    for n in 0..m.body.len() {
+        let short = m.clone()
+        short.body.truncate(n)
+        assert uris_and_token(short) is .None
+    }
+    // More than was asked for, text that isn't text, a NUL inside it.
+    let long = m.clone()
+    long.body.push(0u8)
+    assert uris_and_token(long) is .None
+    for x in [0xffu8, 0u8] {
+        let odd = m.clone()
+        odd.body[8] = x
+        assert uris_and_token(odd) is .None
+    }
+    let other = m.clone()
+    other.signature = "s"
+    assert uris_and_token(other) is .None
+}
+
+test "a field nobody here knows is stepped over" {
+    // Field 40, a variant holding a list of pairs, then the path.
+    let fields = std.bytes.Bytes.new()
+    fields.push_bytes(b"\x28\x01v\x00\x05a{sv}\x00")
+    pad(mut fields, 4)
+    fields.push_u32_le(16)
+    pad(mut fields, 8)
+    push_text(mut fields, "k")
+    fields.push_bytes(b"\x01u\x00")
+    fields.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+    fields.push_bytes(b"\x01\x01o\x00\x01\x00\x00\x00/\x00")
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"l\x01\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00")
+    b.push_u32_le(fields.len().to_u32())
+    b.push_bytes(fields.view_of())
+    pad(mut b, 8)
+    let got = whole(b.view_of())
+    assert got is .Some(_)
+    if got is .Some(m) { assert m.path == "/" }
+}
+
+test "values nested without end are refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"l\x01\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x28")
+    for _ in 0..5000 { b.push_bytes(b"\x01v\x00") }
+    b.put_u32_le(12, (b.len() - 16).to_u32())
+    pad(mut b, 8)
+    assert is_bad(b.view_of())
+    for sig in ["a", "(", "(s", "a{", "z", ")", ""] { assert type_end(sig, 0, 0) is .None }
+    assert type_end("a(sa{sv})u", 0, 0) == .Some(9)
+}
+
+/// Whatever comes, reading it and answering it never traps.
+test "messages with bytes changed, cut or made up never trap" {
+    let bad = satchel.prop.check("dbus_any", 20000) { mut r =>
+        let b = encode_message(call_with(r.pick(["ShowFolders", "ShowItems", "x"]), ["file:///tmp", "file:///a%20b"], "t")).into_vec()
+        if r.one_in(8) { b = r.bytes(200) }
+        for _ in 0..r.below(6) {
+            if b.len() != 0 {
+                let at = r.below(b.len())
+                b[at] = r.byte()
+            }
+        }
+        if r.one_in(4) { b.truncate(r.below(b.len() + 1)) }
+        match parse(b) {
+            .Got(m, size) => { let _ = answer(m); size <= b.len() && size >= 16 }
+            _ => true
+        }
+    }
+    assert bad is .None
+}
+
+test "calls are answered as a file manager would, and anything else with an error" {
+    let m = call_with("ShowFolders", ["file:///tmp"], "t")
+    match answer(m) {
+        .Show { uris, token, items } => { assert uris == ["file:///tmp"]; assert token == "t"; assert !items }
+        _ => assert false
+    }
+    for name in ["ShowItems", "ShowItemProperties"] {
+        match answer(call_with(name, [], "")) { .Show { items, .. } => assert items, _ => assert false }
+    }
+    let no = "org.freedesktop.DBus.Error."
+    assert error_of(call_with("ShowEverything", [], "")) == "${no}UnknownMethod"
+    let other = m.clone(); other.interface = "org.freedesktop.DBus.Properties"
+    assert error_of(other) == "${no}UnknownInterface"
+    let other = m.clone(); other.path = "/elsewhere"
+    assert error_of(other) == "${no}UnknownObject"
+    let other = m.clone(); other.path = "/org"
+    assert error_of(other) == "${no}UnknownInterface"
+    for (path, interface, member) in [("", INTERFACE, "ShowItems"), (OBJECT_PATH, "", "ShowItems"), (OBJECT_PATH, INTERFACE, "")] {
+        assert error_of(Message { path: path.clone(), interface: interface.clone(), member: member.clone() }) == "${no}Failed"
+    }
+    assert answer(Message { path: "/anywhere", interface: PEER, member: "Ping" }) is .Pong
+    for (path, has) in [("/", "<node name=\"org\"/>"), ("/org", "<node name=\"freedesktop\"/>"), ("/org/freedesktop", "<node name=\"FileManager1\"/>"), (OBJECT_PATH, "<method name=\"ShowItemProperties\">")] {
+        match answer(Message { path: path.clone(), interface: INTROSPECT, member: "Introspect" }) {
+            .Say(text) => { assert text.contains(has); assert text.ends_with("</node>\n") }
+            _ => assert false
+        }
+    }
+}
+
+test "the bus's address is read as it's written" {
+    let there = places("unix:path=/run/user/1000/bus")
+    assert there == [b"\x01\x00/run/user/1000/bus\x00".to_vec()]
+    let both = places("tcp:host=localhost,port=1;unix:abstract=/tmp/dbus-x,guid=0a;unix:guid=1,path=/a%20b")
+    assert both == [b"\x01\x00\x00/tmp/dbus-x".to_vec(), b"\x01\x00/a b\x00".to_vec()]
+    assert places("").is_empty()
+    assert places("unix:").is_empty()
+    assert places("unix:path=").is_empty()
+    assert places("unix:path=/a%00b").is_empty()
+    let long = "x".repeat(108)
+    assert places("unix:path=$long").is_empty()
+    assert escape(b"/run/a b,c;\xff") == "/run/a%20b%2cc%3b%ff"
+}
