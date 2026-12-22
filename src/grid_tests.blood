@@ -1,0 +1,89 @@
+namespace satchel.grid
+
+/// Item `i`'s rectangle (x, y, w, h) in content points: its cell less the inset.
+priv fn item_rect(g: Geom, i: u64) -> [f32; 4] {
+    let (r, c) = (i / g.cols, i % g.cols)
+    let (w, h) = (g.cell[0], g.cell[1])
+    [PAD + c.to_f32() * w + INSET, r.to_f32() * h + INSET, w - 2.0 * INSET, h - 2.0 * INSET]
+}
+
+/// The first and one-past-last rows a viewport from `top` to `top + h` (content points) shows any
+/// part of, of `n` items' rows.
+priv fn rows_in(g: Geom, top: f32, h: f32, n: u64) -> (u64, u64) {
+    let rows = g.rows(n)
+    (std.num.min(std.f32.floor(top / g.cell[1]).to_u64(), rows), std.num.min(std.f32.ceil((top + h) / g.cell[1]).to_u64(), rows))
+}
+
+test "columns fit the width" {
+    let g = Geom.new(.Medium, 2.0 * PAD + 116.0 * 5.0 + 115.0)
+    assert g.cols == 5
+    // Always one column.
+    assert Geom.new(.Large, 40.0).cols == 1 && Geom.new(.Large, -5.0).cols == 1 && Geom.new(.Large, std.f32.NAN).cols == 1
+    assert Geom.new(.Small, std.f32.MAX).cols > 1
+    assert Geom.new(.Small, std.f32.MAX).rows(5) == 1
+    assert g.rows(11) == 3
+    assert g.rows(0) == 0
+    assert g.height(11) == 360.0
+    assert item_rect(g, 6) == [PAD + 116.0 + INSET, 120.0 + INSET, 116.0 - 2.0 * INSET, 120.0 - 2.0 * INSET]
+    // A viewport from 130 to 250 shows rows 1 and 2 (row 1 spans 120..240).
+    assert rows_in(g, 130.0, 120.0, 100) == (1, 3)
+    assert rows_in(g, 120.0, 120.0, 100) == (1, 2)
+    // Clamped to the rows there are.
+    assert rows_in(g, 0.0, 10_000.0, 11) == (0, 3)
+}
+
+test "arrows move by cell and row" {
+    // 4 columns, 10 items: rows [0..4), [4..8), [8, 9].
+    assert step(5, 4, 10, 1, 0) == 6
+    // Left from a row's start goes to the row before's end.
+    assert step(4, 4, 10, -1, 0) == 3
+    // The last item stays, and the first.
+    assert step(9, 4, 10, 1, 0) == 9
+    assert step(0, 4, 10, -1, 0) == 0
+    assert step(1, 4, 10, 0, 1) == 5
+    assert step(5, 4, 10, 0, -1) == 1
+    // Up from the first row stays.
+    assert step(2, 4, 10, 0, -1) == 2
+    // Down into a shorter last row: its last item. Down from the last row stays.
+    assert step(6, 4, 10, 0, 1) == 9
+    assert step(9, 4, 10, 0, 1) == 9
+    // A page down past the end: the last row. A page up past the start: the first row, same column.
+    assert step(1, 4, 10, 0, 20) == 9
+    assert step(9, 4, 10, 0, -20) == 1
+    assert step(3, 4, 0, 1, 0) == 0
+    // Before the first layout there can be any number of columns.
+    assert step(3, std.u64.MAX, 10, 0, 1) == 3 && step(3, 0, 10, 0, 1) == 4 && step(30, 4, 10, 0, 0) == 9
+}
+
+test "sizes step and parse" {
+    assert IconSize.Small.step(1) == .Some(.Medium)
+    assert IconSize.Large.step(1) == .None
+    assert IconSize.Small.step(-1) == .None
+    assert IconSize.Medium.step(-1) == .Some(.Small) && IconSize.Medium.step(0) == .None
+    assert IconSize.named("large") == .Some(.Large)
+    assert ViewMode.named("icons") == .Some(.Icons) && ViewMode.named("grid") == .Some(.Icons)
+    assert ViewMode.named("columns") == .Some(.Columns)
+    assert ViewMode.named("tiles") == .Some(.Tiles)
+    assert ViewMode.named("gallery") == .None
+    for v in [ViewMode.List, .Icons, .Columns, .Tiles] { assert ViewMode.named(v.id()) == .Some(v) }
+    for s in [IconSize.Small, .Medium, .Large] { assert IconSize.named(s.id()) == .Some(s) }
+    assert ViewMode.Tiles.is_grid() && ViewMode.Icons.is_grid()
+    assert !ViewMode.Columns.is_grid() && !ViewMode.List.is_grid()
+}
+
+test "tiles fill the row" {
+    // 2 × 248 fits in 600 less the padding; each tile takes half of what's there.
+    let g = Geom.tiles(600.0)
+    assert g.cols == 2
+    assert g.cell == [std.f32.floor((600.0 - 2.0 * PAD) / 2.0), TILE_H]
+    // Always one column; too narrow, and the tile keeps its width (the list clips).
+    assert Geom.tiles(100.0).cols == 1
+    assert Geom.tiles(100.0).cell[0] == TILE_W
+    assert Geom.tiles(std.f32.MAX).cell[0] == TILE_W
+    // One size whatever the icon size.
+    assert ViewMode.Tiles.geom(.Large, 600.0) == .Some(g)
+    assert ViewMode.Columns.geom(.Large, 600.0) == .None
+    assert ViewMode.Tiles.icon(.Large) == TILE_ICON && ViewMode.Icons.icon(.Large) == 128.0
+    // The 2-D arrows work on it as on the icon view's.
+    assert step(0, g.cols, 5, 0, 1) == 2
+}
