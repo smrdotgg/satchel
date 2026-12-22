@@ -1,0 +1,265 @@
+namespace satchel.pattern
+
+priv fn m(p: str, s: str) -> bool fails { satchel.Refused } { Glob.name(p, .Sensitive)?.matches(s) }
+priv fn mi(p: str, s: str) -> bool fails { satchel.Refused } { Glob.name(p, .Insensitive)?.matches(s) }
+priv fn at(p: str, s: str) -> bool fails { satchel.Refused } { Glob.path(p, "/home/me", .Sensitive)?.matches(s) }
+priv fn toks(p: str) -> Vec<Tok> {
+    let work: u64 = 0
+    tokens(scalars(p), false, mut work)
+}
+
+test "stars and question marks" {
+    assert m("*.jpg", "a.jpg")? && m("*.jpg", ".jpg")? && !m("*.jpg", "a.jpeg")? && !m("*.jpg", "a.jpg.txt")?
+    assert m("IMG_*", "IMG_0001.HEIC")? && !m("IMG_*", "xIMG_1")?
+    assert m("*", "")? && m("*", "anything")? && m("**", "x")?
+    assert m("a*b*c", "aXbYc")? && m("a*b*c", "abbbc")? && !m("a*b*c", "acb")?
+    assert m("?", "é")? && !m("?", "")? && !m("?", "ab")? && m("??.txt", "ab.txt")?
+    assert m("*a", "aaaa")? && m("*ab", "aab")? && !m("*ab", "aba")?
+    // A name matches whole.
+    assert m("report", "report")? && !m("report", "report.pdf")?
+}
+
+test "classes" {
+    assert m("[abc].txt", "b.txt")? && !m("[abc].txt", "d.txt")?
+    assert m("file[0-9]", "file7")? && !m("file[0-9]", "filex")?
+    assert m("[!abc]", "d")? && !m("[!abc]", "a")? && m("[^0-9]x", "ax")?
+    assert m("[]]", "]")? && m("[*]", "*")? && !m("[*]", "a")?
+    // An unclosed class is literal.
+    assert m("[ab", "[ab")?
+}
+
+/// Patterns of literals and stars take plain string tests; the rest the general matcher, a byte at
+/// a time for ASCII. All three agree.
+test "fast paths agree with the general matcher" {
+    let names = ["", "a", "a.jpg", "IMG_1.jpg", "IMG_.jpg", "xIMG_1.jpgx", "draft-final", "ünï.jpg", "ab", "aXbYc"]
+    let work: u64 = 0
+    for pat in ["*.jpg", "IMG_*", "IMG_*.jpg", "*draft*", "a", "*", "a*b*c", "*a?b*", "[a-z]*", "ü*", "*.j?g"] {
+        let g = Glob.name(pat, .Sensitive)?
+        for n in names {
+            let (general, ascii) = (false, false)
+            for a in g.alts {
+                general = general || match_name(a.toks, n, .Sensitive, mut work)
+                if std.text.is_ascii(n) && a.ascii { ascii = ascii || match_name_ascii(a.toks, n, .Sensitive, mut work) } else { ascii = general }
+            }
+            assert g.matches(n) == general
+            assert ascii == general
+        }
+    }
+    assert fast_of(toks("IMG_*.jpg")) == .Some(.Affix { a: "IMG_", b: ".jpg" })
+    assert fast_of(toks("*.jpg")) == .Some(.Suffix(".jpg"))
+    assert fast_of(toks("a?*")) == .None
+    // An empty piece between stars is no piece.
+    assert fast_of(toks("IMG_*1**.jpg")) == .Some(.Pieces { a: "IMG_", mids: [.Char('1')], b: ".jpg" })
+    // Pieces in order, not overlapping the prefix or suffix, and found anywhere between.
+    assert m("a*b*c", "abc")? && m("a*b*c", "axxbyyc")? && m("*é*ü*", "xéyüz")?
+    assert !m("a*b*c", "acb")? && !m("ab*b*ba", "aba")? && !m("a*bb*c", "abc")? && !m("*x*y*", "yx")?
+    assert m("ab*b*ba", "abbba")? && m("*aa*aa*", "aaaa")? && !m("*aa*aa*", "aaa")?
+    // "IMG_*IMG_" needs both ends to fit without overlapping.
+    assert !m("IMG_*IMG_", "IMG_")?
+}
+
+test "braces" {
+    let g = Glob.name("*.{png,jpg}", .Sensitive)?
+    assert g.matches("a.png") && g.matches("b.jpg") && !g.matches("c.gif") && !g.matches("d.{png,jpg}")
+    assert m("{a,b{c,d}}x", "bdx")? && m("{a,b{c,d}}x", "ax")? && !m("{a,b{c,d}}x", "bx")?
+    assert m("{,pre}fix", "fix")? && m("{,pre}fix", "prefix")?
+    // An unclosed brace is literal, and a brace in a class isn't a group.
+    assert m("{x", "{x")?
+    assert m("[{]a,b}", "{a,b}")?
+    let many = try { let _ = Glob.name("{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b}", .Sensitive)?; "" } catch { satchel.Refused { say } => move say }
+    assert many == "More than 256 alternatives in {…}"
+}
+
+test "alternatives come in the order they're written" {
+    let work: u64 = 0
+    let got = expand_braces(scalars("{a,b{c,d}}{1,2}"), mut work)?
+    let words: Vec<str> = []
+    for p in got {
+        let w = ""
+        for c in p { w.push_scalar(c) }
+        words.push(move w)
+    }
+    assert std.text.join(words, " ") == "a1 a2 bc1 bc2 bd1 bd2"
+}
+
+test "case rules" {
+    assert !m("*.JPG", "a.jpg")? && !m("img_*", "IMG_1")?
+    assert mi("*.JPG", "a.jpg")? && mi("img_*", "IMG_1")? && mi("[A-C]*", "beta")? && mi("[a-c]*", "Beta")?
+    assert !mi("[!A-C]*", "beta")?
+    assert Glob.name("*.JPG", .Insensitive)?.matches_folded("photo.jpg")
+    assert (Case.platform() is .Insensitive) == (std.os.target() is .MacOs | .Windows)
+    assert Case.from_setting(.Some(true)) == .Sensitive
+    assert Case.from_setting(.Some(false)) == .Insensitive
+    assert Case.from_setting(.None) == Case.platform()
+}
+
+test "paths" {
+    assert at("/tmp/*", "/tmp/x")? && !at("/tmp/*", "/tmp/x/y")? && !at("/tmp/*", "/tmp")?
+    assert at("/tmp/**", "/tmp/x/y")? && at("/tmp/**", "/tmp")? && !at("/tmp/**", "/tmpx")?
+    assert at("**/node_modules/**", "/a/b/node_modules/c")? && at("**/node_modules", "/x/node_modules")?
+    assert !at("/a/?", "/a//")? && at("/a/?", "/a/b")?
+    assert at("~/Downloads/*", "/home/me/Downloads/x")? && at("~", "/home/me")? && at(" ~/x ", "/home/me/x")?
+    assert at("~x/*", "~x/y")?
+    assert Glob.path("/TMP/**", "/home/me", .Insensitive)?.matches("/tmp/a")
+}
+
+/// The plainest possible matcher, for checking the fast ones: tries every split.
+priv fn naive(toks: [Tok], s: [u32], case: Case, path: bool) -> bool {
+    if toks.len() == 0 { return s.len() == 0 }
+    if toks[0] is .Star | .Deep {
+        let deep = path && toks[0] is .Deep
+        for k in 0..=s.len() {
+            if !deep && path && k > 0 && is_sep(s[k - 1]) { return false }
+            if naive(toks[1..], s[k..], case, path) { return true }
+        }
+        return false
+    }
+    s.len() > 0 && one(toks[0], s[0], case, path) && naive(toks[1..], s[1..], case, path)
+}
+
+/// Any pattern against any name: the fast paths, the byte-wise matcher and the general one all
+/// agree with the naive matcher, for both case rules, names and paths.
+test "any glob matches as the naive matcher does" {
+    let pats = ["*", "**", "?", "a", "b", "A", ".", "/", "[ab]", "[!a]", "[a-c]", "[", "]", "{", "}", ",", "{a,b}", "é", "ß", "İ", "-"]
+    let subjects = ["a", "b", "A", "B", ".", "/", "c", "é", "É", "ß", "İ", "i\u{307}", "-", "[", "*"]
+    let work: u64 = 0
+    let bad = satchel.prop.check("glob_agree", 4000) { mut r =>
+        let pat = r.joined(pats, 8)
+        let subj = r.joined(subjects, 10)
+        let same = true
+        for round in 0u64..4 {
+            let case: Case = if round < 2 { .Sensitive } else { .Insensitive }
+            let path = round % 2 == 1
+            let built = try { Option.Some(build(pat, case, path, mut work)?) } catch { _ => .None }
+            if built is .Some(g) {
+                let chars = scalars(if case is .Insensitive { satchel.casing.lower(subj) } else { subj.clone() })
+                let want = for a in g.alts { if naive(a.toks, chars, case, path) { break true } } else { false }
+                if g.matches(subj) != want { same = false }
+            }
+        }
+        same
+    }
+    assert bad == .None
+}
+
+/// The most work matching `s` against `g` can take: linear in the subject for each alternative,
+/// never exponential or quadratic in it.
+///
+/// - A name, `t` tokens against `n` bytes: the greedy matchers turn their loop at most
+///   `(n + 1)(t + 1) + 1` times, as only the last star is ever gone back to, where it starts
+///   never moves back, each going back moves it on, and between two the tokens only go forward.
+///   The byte-wise one's skips look at each byte at most once, and its last skip at most the rest:
+///   `2n`. The plain string tests are linear. All within `2(n + 2)(t + 2)`.
+/// - A path: two passes over a row of `n + 1` per token, and two rows: `2(n + 1)(t + 1)`.
+priv fn match_bound(g: Glob, s: str) -> u64 {
+    let sum: u64 = 0
+    for a in g.alts {
+        let t = a.toks.len()
+        sum += if g.whole_path { 2 * (std.text.char_count(s) + 1) * (t + 1) } else { 2 * (s.len() + 2) * (t + 2) }
+    }
+    sum
+}
+
+/// Whether `g` misses `s` within its bound of work.
+priv fn misses_in_bounds(g: Glob, s: str) -> bool {
+    let work: u64 = 0
+    !matches_counted(g, s, mut work) && work <= match_bound(g, s)
+}
+
+/// Patterns that make a backtracking matcher take exponential time, against names and paths far
+/// longer than real ones: each answers within its bound of work. Work is counted, not timed, so a
+/// loaded machine can't fail it.
+test "pathological globs are bounded" {
+    let long = "a".repeat(10_000)
+    let accented = "${long}é"
+    for pat in ["*a*a*a*a*a*b", "*a*a*a*a*a*a*a*a*a*a*a*a*b*", "?*?*?*?*?*?*?*b", "*[ab]*[ab]*[ab]*[ab]*c", "IMG_*a*a*a*a*b.jpg"] {
+        for round in 0u64..2 {
+            let g = Glob.name(pat, if round == 0 { .Sensitive } else { .Insensitive })?
+            assert misses_in_bounds(g, long)
+            // The general matcher too.
+            assert misses_in_bounds(g, accented)
+        }
+    }
+    let deep = "/aaaa".repeat(2_000)
+    for pat in ["/**a**a**a**a**b", "/*/*/*/*/*/*/b/**", "**/a*a*a*a*b"] {
+        assert misses_in_bounds(Glob.path(pat, "/", .Sensitive)?, deep)
+    }
+}
+
+/// A brace bomb stops at the limit. Each pass over the worklist costs at most `6(L + 1)` for a
+/// pattern of `L` characters (finding where its first group closes, splitting it in two, and the
+/// alternative's tokens). Each split adds one item waiting and each answer takes one away, and the
+/// expansion is refused past `MAX_ALTS` answers or `4 MAX_ALTS` waiting, so there are at most
+/// `6 MAX_ALTS + 2` passes, where all 2³⁰ would be exponential.
+///
+/// Deep or unclosed braces and classes take at most `L²`, as `MAX_LEN` says: an unclosed `{` looks
+/// to the end once (`L²/2` for all of them, `L²/4` between classes); each of `L/2` nested groups is
+/// found, split and peeled in three passes over what's left (`3L²/4`); where a class closes is
+/// looked up, not scanned for. Cubic would be `L³`.
+test "pathological patterns are bounded" {
+    let bomb = "{a,b}".repeat(30)
+    let work: u64 = 0
+    let refused = try { let _ = build(bomb, .Sensitive, false, mut work)?; false } catch { satchel.Refused { .. } => true }
+    assert refused
+    assert work <= (6 * MAX_ALTS + 2) * 6 * (bomb.len() + 1)
+    let half = MAX_LEN / 2
+    let deep = "${"{".repeat(half - 1)}x${"}".repeat(half - 1)}"
+    for pat in [move deep, "{".repeat(MAX_LEN), "[".repeat(MAX_LEN), "[{".repeat(half)] {
+        let (len, steps): (u64, u64) = (std.text.char_count(pat), 0)
+        let g = build(pat, .Sensitive, false, mut steps)?
+        let _ = matches_counted(g, "x", mut steps)
+        assert steps <= len * len
+    }
+}
+
+/// `jump.exclude` is matched on the UI thread against every folder visited, and Windows' main
+/// thread has 1 MB of stack and long paths up to 32,767 characters. Nothing here calls itself, so
+/// these answer whatever the stack.
+test "the longest paths and the deepest braces" {
+    let deep = "/abcd".repeat(6_500)
+    assert deep.len() > 32_000
+    assert !at("**/node_modules/**", deep)? && !at("/**a**a**a**b", deep)? && !at("/*/**/x*", deep)?
+    assert at("**/abcd", deep)?
+    let half = MAX_LEN / 2 - 1
+    assert m("${"{".repeat(half)}x${"}".repeat(half)}", "x")?
+    assert m("{a}".repeat(MAX_LEN / 3), "a".repeat(MAX_LEN / 3))?
+}
+
+/// A pattern over `MAX_LEN` characters is refused at once: before any of the parsing work.
+test "an absurdly long pattern is refused at once" {
+    let work: u64 = 0
+    let why = try { let _ = path_counted("{".repeat(1_048_576), "/", .Sensitive, mut work)?; "" } catch { satchel.Refused { say } => move say }
+    assert why == "The pattern is longer than 4096 characters"
+    assert work == 0
+    assert m("é".repeat(MAX_LEN), "é".repeat(MAX_LEN))?
+}
+
+/// Matching every name of a 50k folder must fit well inside a frame. The names are lowercased
+/// first, as a listing's `Entry.lower` is, and each count is checked, so a pattern that matches
+/// nothing can't pass for a fast one.
+@tag("speed")
+test "50,000 names match well inside a frame" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let names: Vec<str> = []
+        for i in 0u64..50_000 {
+            let n = "img_"
+            n.push_u64_pad_start(i, 5, std.text.Char(48))
+            n.push(" some longer name part.")
+            n.push(["jpg", "png", "txt"][i % 3])
+            names.push(move n)
+        }
+        for (pat, want) in [("*.jpg", 16_667u64), ("IMG_*1*.{png,jpg}", 15_844u64), ("*a*b*c*d*", 0u64)] {
+            let g = Glob.name(pat, .Insensitive)?
+            // The best of 20, so a busy machine's noise doesn't decide.
+            let (best, n) = (std.u64.MAX, 0u64)
+            for _ in 0..20 {
+                let t = std.sys.Clock.now()
+                n = 0
+                for s in names { if g.matches_folded(s) { n += 1 } }
+                best = std.num.min(best, std.sys.Clock.now() - t)
+            }
+            std.sys.Stdio.write_out("$pat: $n of 50k in ${best / 1000} µs (best of 20)\n")?
+            assert n == want
+        }
+    }
+}

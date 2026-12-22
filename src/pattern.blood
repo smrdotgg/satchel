@@ -1,0 +1,565 @@
+/// Glob patterns, for Select by Pattern (names) and `jump.exclude` (paths). No regex: globs cover
+/// what selecting files needs.
+///
+/// - `*` any run of characters, `?` one character, `[abc]`, `[a-z]` and `[!abc]` (or `[^abc]`)
+///   one character from (or not from) a set, `{png,jpg}` either alternative (nested braces
+///   work; at most [`MAX_ALTS`] expansions).
+/// - A name has to match whole: `IMG_*` is a prefix, `*.jpg` a suffix.
+/// - Paths (`Glob.path`): `*` and `?` stay within one folder name, `**` crosses folders, and a
+///   pattern ending in `/**` also matches the folder itself. On Windows `\` and `/` are one.
+/// - No escapes (a backslash is a path separator on Windows): `[*]` matches a literal `*`.
+///   An unclosed `[` or `{` is literal.
+/// - Case: [`Case.platform`] is insensitive on macOS and Windows and sensitive on Linux, as
+///   each platform's usual file system is.
+namespace satchel.pattern
+
+/// The most alternatives one pattern's braces may expand to.
+pub const MAX_ALTS: u64 = 256
+
+/// The longest pattern, in characters: more than any name or path (Linux's `PATH_MAX` is 4096
+/// bytes). Finding where braces and classes close takes time growing with the square of the
+/// length when they never do, so an absurd pattern (a damaged `jump.exclude`, which the startup
+/// read compiles) is refused rather than left to run for minutes.
+pub const MAX_LEN: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Case { Sensitive, Insensitive }
+
+/// What this platform's usual file system does: APFS and NTFS ignore case, ext4 doesn't.
+pub fn Case.platform() -> Case { if std.os.target() is .MacOs | .Windows { .Insensitive } else { .Sensitive } }
+
+/// The setting (`true`: sensitive), or the platform's default.
+pub fn Case.from_setting(sensitive: Option<bool>) -> Case {
+    match sensitive {
+        .Some(yes) => if yes { .Sensitive } else { .Insensitive }
+        .None => Case.platform()
+    }
+}
+
+/// First and last of a run of characters.
+@derive(Copy, Eq, Show)
+priv struct Span { from: u32, to: u32 }
+
+@derive(Eq, Show)
+priv enum Tok {
+    Lit(u32)
+    One
+    Star
+    /// `**`: any run, separators included (paths only; in a name it's `*`).
+    Deep
+    Class { neg: bool, items: Vec<Span> }
+    /// A path separator (paths only).
+    Sep
+}
+
+/// A name pattern of only literals and stars, matched with plain string tests: most
+/// patterns people type (`*.jpg`, `IMG_*`, `IMG_*.jpg`, `*draft*`).
+@derive(Eq, Show)
+priv enum Fast {
+    Exact(str)
+    Prefix(str)
+    Suffix(str)
+    Contains(str)
+    Affix { a: str, b: str }
+    /// More stars, anchored by a prefix or suffix (`IMG_*1*.jpg`): pieces that must follow one
+    /// another in order between them. Finding each piece at its first place after the last is
+    /// always right when only stars come between, so this is linear, where the general matcher
+    /// backtracks on every near miss. Unanchored ones (`*a*b*c*`) stay with the general matcher.
+    Pieces { a: str, mids: Vec<Piece>, b: str }
+}
+
+/// A literal between two stars: one ASCII character (found with a byte search, far cheaper per
+/// name than setting up a substring search), or anything else.
+@derive(Eq, Show)
+priv enum Piece { Char(u8), Str(str) }
+
+/// The string tests for `toks`, when they are enough.
+priv fn fast_of(toks: [Tok]) -> Option<Fast> {
+    let stars = [i for i in 0..toks.len() if toks[i] is .Star | .Deep]
+    let n = toks.len()
+    if stars.len() == 0 { return .Some(.Exact(literal(toks)?)) }
+    let (first, last) = (stars[0], stars[stars.len() - 1])
+    if stars.len() == 1 {
+        let (a, b) = (literal(toks[..first])?, literal(toks[first + 1..])?)
+        return .Some(if first == 0 { .Suffix(move b) } else if first == n - 1 { .Prefix(move a) } else { .Affix { a: move a, b: move b } })
+    }
+    if stars.len() == 2 && first == 0 && last == n - 1 { return .Some(.Contains(literal(toks[1..n - 1])?)) }
+    if first == 0 && last == n - 1 { return .None }
+    let mids: Vec<Piece> = []
+    for k in 1..stars.len() {
+        let m = literal(toks[stars[k - 1] + 1..stars[k]])?
+        if m.len() == 1 { mids.push(.Char(m.byte(0))) } else if m.len() > 1 { mids.push(.Str(move m)) }
+    }
+    .Some(.Pieces { a: literal(toks[..first])?, mids: move mids, b: literal(toks[last + 1..])? })
+}
+
+/// The text of tokens that are all literals.
+priv fn literal(toks: [Tok]) -> Option<str> {
+    let out = ""
+    for t in toks {
+        if t is .Lit(c) { out.push_scalar(c) } else { return .None }
+    }
+    .Some(move out)
+}
+
+/// Work is counted (a character looked at, a loop turned) in `work`, so tests bound the work
+/// itself, which a busy machine can't stretch as it stretches time. Each matcher counts in a
+/// local and adds it once: no cost to speak of.
+priv fn fast_matches(f: Fast, s: [u8], mut work: u64) -> bool {
+    work += s.len() + 1
+    match f {
+        .Exact(x) => std.bytes.eq(s, x)
+        .Prefix(x) => std.bytes.starts_with(s, x)
+        .Suffix(x) => std.bytes.ends_with(s, x)
+        .Contains(x) => x.len() == 0 || (x.len() <= s.len() && std.bytes.find(s, 0, s.len(), x) < s.len())
+        .Affix { a, b } => s.len() >= a.len() + b.len() && std.bytes.starts_with(s, a) && std.bytes.ends_with(s, b)
+        .Pieces { a, mids, b } => {
+            if s.len() < a.len() + b.len() || !std.bytes.starts_with(s, a) || !std.bytes.ends_with(s, b) { return false }
+            let (at, end) = (a.len(), s.len() - b.len())
+            for m in mids {
+                let (found, len) = match m {
+                    .Char(c) => (std.bytes.find_byte(s, at, end, c), 1u64)
+                    .Str(x) => (std.bytes.find(s, at, end, x), x.len())
+                }
+                // Each search starts where the last ended: what it passes over, it never sees again.
+                if found == end {
+                    work += end - at + 1
+                    return false
+                }
+                work += found + len - at + 1
+                at = found + len
+            }
+            true
+        }
+    }
+}
+
+priv struct Alt {
+    toks: Vec<Tok>
+    fast: Option<Fast>
+    /// Every token is ASCII, so an ASCII name can be matched byte by byte.
+    ascii: bool
+}
+
+pub struct Glob {
+    priv alts: Vec<Alt>
+    priv sort: Case
+    priv whole_path: bool
+}
+
+/// A pattern for one name.
+pub fn Glob.name(pattern: str, case: Case) -> Glob fails { satchel.Refused } {
+    let work: u64 = 0
+    build(pattern, case, false, mut work)?
+}
+
+/// A pattern for a whole path (`jump.exclude`); `~` at the start is the home folder, `home`.
+pub fn Glob.path(pattern: str, home: str, case: Case) -> Glob fails { satchel.Refused } {
+    let work: u64 = 0
+    path_counted(pattern, home, case, mut work)?
+}
+
+priv fn path_counted(pattern: str, home: str, case: Case, mut work: u64) -> Glob fails { satchel.Refused } {
+    build(expand(pattern.trim(), home), case, true, mut work)?
+}
+
+/// `p` with a leading `~` as `home`. `~\` only on Windows: elsewhere a backslash is part of a name.
+priv fn expand(p: str, home: str) -> str {
+    if p == "~" { return home.clone() }
+    if !p.starts_with("~/") && !(std.os.target() is .Windows && p.starts_with("~\\")) { return p.clone() }
+    std.path.OsPath.from_str(home).join_str(p[2..]).to_str_lossy()
+}
+
+priv fn build(pattern: str, case: Case, path: bool, mut work: u64) -> Glob fails { satchel.Refused } {
+    if std.text.char_count(pattern) > MAX_LEN { fail satchel.Refused { say: "The pattern is longer than $MAX_LEN characters" } }
+    let folded = if case is .Insensitive { satchel.casing.lower(pattern) } else { pattern.clone() }
+    let alts: Vec<Alt> = []
+    for p in expand_braces(scalars(folded), mut work)? {
+        alts.push(alt(tokens(p, path, mut work), path))
+        // "dir/**" matches "dir" too.
+        let n = p.len()
+        if path && n > 3 && p[n - 1] == '*' && p[n - 2] == '*' && (p[n - 3] == '/' || p[n - 3] == '\\') {
+            alts.push(alt(tokens(p[..n - 3], path, mut work), path))
+        }
+    }
+    Glob { alts, sort: case, whole_path: path }
+}
+
+priv fn alt(move toks: Vec<Tok>, path: bool) -> Alt {
+    let fast: Option<Fast> = if path { .None } else { fast_of(toks) }
+    let ascii = for t in toks {
+        let plain = match t {
+            .Lit(c) => c < 128
+            .Class { items, .. } => for r in items { if r.from >= 128 || r.to >= 128 { break false } } else { true }
+            .One | .Star | .Deep | .Sep => true
+        }
+        if !plain { break false }
+    } else { true }
+    Alt { toks: move toks, fast: move fast, ascii }
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        let u: u32 = c.c
+        out.push(u)
+        i += c.len
+    }
+    out
+}
+
+pub fn Glob.case(g: Glob) -> Case { g.sort }
+
+/// Whether `s` (a name, or a path for a path pattern) matches.
+pub fn Glob.matches(g: Glob, s: str) -> bool {
+    let work: u64 = 0
+    matches_counted(g, s, mut work)
+}
+
+priv fn matches_counted(g: Glob, s: str, mut work: u64) -> bool {
+    if g.sort is .Insensitive { folded_counted(g, satchel.casing.lower(s), mut work) } else { folded_counted(g, s, mut work) }
+}
+
+/// [`Glob.matches`] for a subject already lowercased (`satchel.casing.lower`) when the pattern
+/// ignores case, as a listing's `Entry.lower` is: no allocation per name.
+pub fn Glob.matches_folded(g: Glob, s: str) -> bool {
+    let work: u64 = 0
+    folded_counted(g, s, mut work)
+}
+
+priv fn folded_counted(g: Glob, s: str, mut work: u64) -> bool {
+    if g.whole_path {
+        let chars = scalars(s)
+        for a in g.alts { if match_path(a.toks, chars, g.sort, mut work) { return true } }
+        return false
+    }
+    // Asked only when an alternative needs it.
+    let ascii: Option<bool> = .None
+    for a in g.alts {
+        let hit = match a.fast {
+            .Some(f) => fast_matches(f, s, mut work)
+            .None => {
+                let plain = ascii ?? std.text.is_ascii(s)
+                ascii = .Some(plain)
+                if plain && a.ascii { match_name_ascii(a.toks, s, g.sort, mut work) } else { match_name(a.toks, s, g.sort, mut work) }
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// `{a,b}` expanded into each alternative (nested ones too), at most [`MAX_ALTS`], in order.
+/// A worklist rather than recursion: a pattern can hold a couple of thousand groups.
+priv fn expand_braces(move pattern: Vec<u32>, mut work: u64) -> Vec<Vec<u32>> fails { satchel.Refused } {
+    let out: Vec<Vec<u32>> = []
+    // Patterns still to expand, the next one last.
+    let todo: Vec<Vec<u32>> = []
+    todo.push(move pattern)
+    while todo.try_pop() is .Some(p) {
+        match first_group(p, mut work) {
+            .None => {
+                out.push(p.clone())
+                if out.len() > MAX_ALTS { fail too_many() }
+            }
+            .Some(g) => {
+                // Each one waiting can only add alternatives: past the limit, it's refused.
+                if todo.len() + g.commas.len() + 1 > MAX_ALTS * 4 { fail too_many() }
+                // The first alternative goes last, to be the next one out.
+                let to = g.end
+                for k in 0..=g.commas.len() {
+                    let at = g.commas.len() - k
+                    let from = if at == 0 { g.open + 1 } else { g.commas[at - 1] + 1 }
+                    let next: Vec<u32> = Vec.with_capacity(p.len())
+                    for c in p[..g.open] { next.push(c) }
+                    for c in p[from..to] { next.push(c) }
+                    for c in p[g.end + 1..] { next.push(c) }
+                    work += next.len() + 1
+                    todo.push(move next)
+                    to = from - 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn too_many() -> satchel.Refused { satchel.Refused { say: "More than $MAX_ALTS alternatives in {…}" } }
+
+/// A `{…}`: where it opens and closes, and its top-level commas.
+priv struct Group { open: u64, end: u64, commas: Vec<u64> }
+
+/// The first top-level `{` that closes (skipping `[...]` classes).
+priv fn first_group(p: [u32], mut work: u64) -> Option<Group> {
+    let next = closes(p, mut work)
+    let (w, i): (u64, u64) = (0, 0)
+    while i < p.len() {
+        w += 1
+        if p[i] == '[' {
+            i = (class_end(p, next, i) ?? i) + 1
+            continue
+        }
+        if p[i] == '{' {
+            let g = brace_end(p, next, i, mut work)
+            if g is .Some(_) {
+                work += w
+                return move g
+            }
+        }
+        i += 1
+    }
+    work += w
+    .None
+}
+
+/// The group opening at `open`: the `}` matching it, and the top-level commas between them.
+priv fn brace_end(p: [u32], next: [u64], open: u64, mut work: u64) -> Option<Group> {
+    let commas: Vec<u64> = []
+    let (depth, i, w): (u64, u64, u64) = (0, open + 1, 0)
+    while i < p.len() {
+        w += 1
+        let c = p[i]
+        if c == '[' {
+            i = (class_end(p, next, i) ?? i) + 1
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            if depth == 0 {
+                work += w
+                return .Some(Group { open, end: i, commas: move commas })
+            }
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            commas.push(i)
+        }
+        i += 1
+    }
+    work += w
+    .None
+}
+
+/// For each position in `p`, the first `]` at or after it (`p.len()`: none), so finding
+/// where a class ends takes no scan: one that never closes would otherwise make every `[` and
+/// `{` after it look to the end of the pattern again.
+priv fn closes(p: [u32], mut work: u64) -> Vec<u64> {
+    work += p.len() + 1
+    let next = Vec.filled(p.len() + 1, p.len())
+    let j = p.len()
+    while j > 0 {
+        j -= 1
+        next[j] = if p[j] == ']' { j } else { next[j + 1] }
+    }
+    next
+}
+
+/// The `]` closing the class at `open` (`next` from [`closes`]). A `]` right after `[` or `[!`
+/// is a member.
+priv fn class_end(p: [u32], next: [u64], open: u64) -> Option<u64> {
+    let i = open + 1
+    if i < p.len() && (p[i] == '!' || p[i] == '^') { i += 1 }
+    if i < p.len() && p[i] == ']' { i += 1 }
+    if next[i] < p.len() { .Some(next[i]) } else { .None }
+}
+
+priv fn is_sep(c: u32) -> bool { c == '/' || (std.os.target() is .Windows && c == '\\') }
+
+priv fn tokens(p: [u32], path: bool, mut work: u64) -> Vec<Tok> {
+    let next = closes(p, mut work)
+    // Each turn of the loop consumes at least one character (a class, all of its own).
+    work += p.len() + 1
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '*' {
+            // Runs of stars are one.
+            let from = i
+            while i < p.len() && p[i] == '*' { i += 1 }
+            out.push(if path && i - from >= 2 { .Deep } else { .Star })
+            continue
+        }
+        if c == '[' {
+            if class_end(p, next, i) is .Some(end) {
+                out.push(class(p[i + 1..end]))
+                i = end + 1
+                continue
+            }
+        }
+        out.push(if c == '?' { .One } else if path && is_sep(c) { .Sep } else { .Lit(c) })
+        i += 1
+    }
+    out
+}
+
+/// What's between a class's brackets.
+priv fn class(p: [u32]) -> Tok {
+    let neg = p[0] == '!' || p[0] == '^'
+    let items: Vec<Span> = []
+    let j: u64 = if neg { 1 } else { 0 }
+    while j < p.len() {
+        if j + 2 < p.len() && p[j + 1] == '-' {
+            items.push(Span { from: p[j], to: p[j + 2] })
+            j += 3
+        } else {
+            items.push(Span { from: p[j], to: p[j] })
+            j += 1
+        }
+    }
+    .Class { neg, items: move items }
+}
+
+priv fn within(items: [Span], c: u32) -> bool { for r in items { if r.from <= c && c <= r.to { break true } } else { false } }
+
+/// One character against a non-star token. In a path, `?` and classes never match a separator.
+priv fn one(t: Tok, c: u32, case: Case, path: bool) -> bool {
+    match t {
+        .Lit(l) => l == c
+        .Sep => is_sep(c)
+        .One => !(path && is_sep(c))
+        .Class { neg, items } => {
+            if path && is_sep(c) { return false }
+            let hit = within(items, c)
+            // The subject is lowercased; `[A-Z]` should still match it.
+            if !hit && case is .Insensitive {
+                for u in satchel.casing.capitals(std.text.Char(c)) { if u != 0 && within(items, u) { hit = true } }
+            }
+            hit != neg
+        }
+        .Star | .Deep => true
+    }
+}
+
+/// Where a match can go back to: the token after the last star, and where in the name that star's
+/// run ends now.
+@derive(Copy)
+priv struct Back { tok: u64, at: u64 }
+
+/// A name against tokens: the classic greedy match, going back to the last star on a
+/// mismatch. Linear for most patterns, with no allocation.
+priv fn match_name(toks: [Tok], s: str, case: Case, mut work: u64) -> bool {
+    let (ti, si, w): (u64, u64, u64) = (0, 0, 0)
+    let back: Option<Back> = .None
+    let hit = loop {
+        w += 1
+        if ti < toks.len() {
+            if toks[ti] is .Star | .Deep {
+                ti += 1
+                back = .Some(Back { tok: ti, at: si })
+                continue
+            }
+            if si < s.len() {
+                let c = std.text.decode_char(s, si)
+                if one(toks[ti], c.c, case, false) {
+                    ti += 1
+                    si += c.len
+                    continue
+                }
+            }
+        } else if si == s.len() {
+            break true
+        }
+        // Mismatch: let the last star take one more character.
+        let .Some(b) = back else { break false }
+        if b.at >= s.len() { break false }
+        si = b.at + std.text.decode_char(s, b.at).len
+        ti = b.tok
+        back = .Some(Back { tok: ti, at: si })
+    }
+    work += w
+    hit
+}
+
+/// [`match_name`] for an ASCII name and ASCII tokens: the same, a byte at a time.
+priv fn match_name_ascii(toks: [Tok], s: [u8], case: Case, mut work: u64) -> bool {
+    // Turns of the loop, and bytes the skips look at.
+    let (ti, si, w): (u64, u64, u64) = (0, 0, 0)
+    let back: Option<Back> = .None
+    let hit = loop {
+        w += 1
+        if ti < toks.len() {
+            if toks[ti] is .Star | .Deep {
+                ti += 1
+                let at = skip(toks, ti, s, si)
+                w += at - si
+                if at == s.len() && ti < toks.len() && toks[ti] is .Lit(_) { break false }
+                si = at
+                back = .Some(Back { tok: ti, at: si })
+                continue
+            }
+            if si < s.len() && one(toks[ti], s[si].to_u32(), case, false) {
+                ti += 1
+                si += 1
+                continue
+            }
+        } else if si == s.len() {
+            break true
+        }
+        let .Some(b) = back else { break false }
+        if b.at >= s.len() { break false }
+        ti = b.tok
+        si = skip(toks, ti, s, b.at + 1)
+        w += si - b.at - 1
+        if si == s.len() && ti < toks.len() && toks[ti] is .Lit(_) { break false }
+        back = .Some(Back { tok: ti, at: si })
+    }
+    work += w
+    hit
+}
+
+/// Where a star's run can end, from `from` on: with a literal next (token `ti`), straight at its
+/// next occurrence, or the end when there's none.
+priv fn skip(toks: [Tok], ti: u64, s: [u8], from: u64) -> u64 {
+    if ti < toks.len() && toks[ti] is .Lit(c) { std.bytes.find_byte(s, from, s.len(), c.to_u8()) } else { from }
+}
+
+/// A path against tokens, where `*` can't cross a separator and `**` can. The greedy match
+/// can't go back past a star that stopped at a separator, so this goes token by token over every
+/// position at once: `can[i]` says the tokens so far match the path's first `i` characters. No
+/// recursion (a path can be 32,767 characters on Windows, whose main thread has 1 MB of stack),
+/// two rows of memory, and time tokens × length, stopping early once nothing can match.
+priv fn match_path(toks: [Tok], s: [u32], case: Case, mut work: u64) -> bool {
+    let n = s.len()
+    work += 2 * (n + 1)
+    let can = Vec.filled(n + 1, false)
+    let next = Vec.filled(n + 1, false)
+    can[0] = true
+    for t in toks {
+        // A pass over the row, and a look for anything still matching.
+        work += 2 * (n + 1)
+        let any = false
+        match t {
+            // Any run within a folder name: from each reachable point, on to the next separator.
+            .Star => {
+                next[0] = can[0]
+                any = can[0]
+                for i in 1..=n {
+                    next[i] = can[i] || (next[i - 1] && !is_sep(s[i - 1]))
+                    any = any || next[i]
+                }
+            }
+            // Any run at all.
+            .Deep => {
+                next[0] = can[0]
+                any = can[0]
+                for i in 1..=n {
+                    next[i] = can[i] || next[i - 1]
+                    any = any || next[i]
+                }
+            }
+            .Lit(_) | .One | .Class { .. } | .Sep => {
+                next[0] = false
+                for i in 1..=n {
+                    next[i] = can[i - 1] && one(t, s[i - 1], case, true)
+                    any = any || next[i]
+                }
+            }
+        }
+        std.mem.swap(mut can, mut next)
+        if !any { return false }
+    }
+    can[n]
+}
