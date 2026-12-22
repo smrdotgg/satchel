@@ -1,0 +1,281 @@
+/// Key chords: "cmd+shift+t" as data, matched against a key the window reports and drawn as each
+/// platform draws it. `Primary` is the platform's main modifier (⌘ on macOS, Ctrl elsewhere); the
+/// others name keys. Both sides of a match resolve to the keys held on the platform, so "mod+b" and
+/// "ctrl+b" are the same chord on Windows and Linux, and different ones (⌘B and ⌃B) on macOS.
+namespace satchel.commands
+
+priv const PRIMARY: u8 = 1
+priv const CTRL: u8 = 2
+priv const ALT: u8 = 4
+priv const SHIFT: u8 = 8
+priv const SUPER: u8 = 16
+
+/// The platform whose keyboard conventions a chord resolves and draws with.
+@derive(Copy, Eq, Show, Hash)
+pub enum KeyPlatform {
+    /// ⌘ is the primary modifier; Control is a separate key. Glyph labels: "⇧⌘T".
+    Mac,
+    /// Ctrl is the primary modifier. Word labels: "Ctrl+Shift+T", the logo key is "Win".
+    Windows,
+    /// Ctrl is the primary modifier. Word labels, the logo key is "Super".
+    Linux,
+}
+
+/// The platform this build runs on.
+pub fn KeyPlatform.current() -> KeyPlatform {
+    if std.os.target() is .MacOs { return .Mac }
+    if std.os.target() is .Windows { return .Windows }
+    .Linux
+}
+
+/// One modifier as a chord names it.
+@derive(Copy, Eq, Show, Hash)
+pub enum ChordMod {
+    /// "mod": ⌘ on macOS, Ctrl elsewhere.
+    Primary,
+    /// "ctrl": the Control key. Off macOS it is the primary modifier, so it equals `Primary`.
+    Ctrl,
+    /// "alt": Option on macOS.
+    Alt,
+    Shift,
+    /// "super": the logo key (Windows key, Super); ⌘ on macOS, where it equals `Primary`.
+    Super,
+}
+
+priv fn ChordMod.bit(m: ChordMod) -> u8 {
+    match m { .Primary => PRIMARY, .Ctrl => CTRL, .Alt => ALT, .Shift => SHIFT, .Super => SUPER }
+}
+
+/// The key a chord ends in. A character is the one the key types without Shift ('t', '[',
+/// '1', ','), lowercase; name the unshifted key and add `shift` ("mod+shift+[", not "mod+{").
+@derive(Copy, Eq, Show, Hash)
+pub enum ChordKey {
+    Char(u32),
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Left,
+    Right,
+    Up,
+    Down,
+    /// F1 through F24.
+    Function(u8),
+    ContextMenu,
+    PrintScreen,
+    ScrollLock,
+    Pause,
+}
+
+/// A key with modifiers. `parse` is case-insensitive and ignores spaces around each "+"; modifiers
+/// are `mod` (`primary`), `ctrl` (`control`), `alt` (`option`, `opt`), `shift` and `super` (`cmd`,
+/// `command`, `meta`, `win`, `logo`: the logo key itself). Keys are a character or a name: `enter`
+/// (`return`), `tab`, `escape` (`esc`), `backspace`, `delete` (`del`), `insert`, `home`, `end`,
+/// `pageup`, `pagedown`, `left`/`right`/`up`/`down` (`arrowleft`, …), `space`, `plus`, `comma`, the
+/// punctuation names (`minus`, `bracketleft`, …), `f1`–`f24`, `contextmenu` (`menu`), `printscreen`,
+/// `scrolllock` and `pause`. "{" and "}" read as Shift with "[" and "]", the keys that type them on a
+/// US layout. `spec` writes it back ("mod+shift+t").
+@derive(Copy, Eq, Show, Hash)
+pub struct Chord { priv mods: u8, priv ends: ChordKey }
+
+/// The key alone; add modifiers with `with`. The key is kept as parsing would write it: a character
+/// lowercased, '{' and '}' as Shift with '[' and ']', a tab, newline, escape, backspace or delete
+/// character as that key, and a function key within F1–F24.
+pub fn Chord.new(key: ChordKey) -> Chord {
+    match key {
+        .Char('{') => Chord { mods: SHIFT, ends: .Char('[') }
+        .Char('}') => Chord { mods: SHIFT, ends: .Char(']') }
+        .Char('\t') => Chord { mods: 0, ends: .Tab }
+        .Char('\n') => Chord { mods: 0, ends: .Enter }
+        .Char('\r') => Chord { mods: 0, ends: .Enter }
+        .Char(0x1b) => Chord { mods: 0, ends: .Escape }
+        .Char(8) => Chord { mods: 0, ends: .Backspace }
+        .Char(0x7f) => Chord { mods: 0, ends: .Delete }
+        .Char(c) => Chord { mods: 0, ends: .Char(lower(c)) }
+        .Function(n) => Chord { mods: 0, ends: .Function(std.num.clamp(n, 1, 24)) }
+        _ => Chord { mods: 0, ends: key }
+    }
+}
+
+/// This chord with `m` held too.
+pub fn Chord.with(c: Chord, m: ChordMod) -> Chord { Chord { mods: c.mods | m.bit(), ends: c.ends } }
+
+/// The key, a character lowercased.
+pub fn Chord.key(c: Chord) -> ChordKey { c.ends }
+
+/// Whether the chord names `m`, as written (before it's resolved for a platform).
+pub fn Chord.has(c: Chord, m: ChordMod) -> bool { c.mods & m.bit() != 0 }
+
+pub fn Chord.parse(s: str) -> Chord fails { satchel.Refused } {
+    let parts = s.split("+")
+    let n = parts.len()
+    let mods: u8 = 0
+    let key: Option<ChordKey> = .None
+    // A lone "+" is the plus key. After a modifier it has to be named: "mod+plus".
+    if n == 2 && satchel.words.trim(parts[0]).is_empty() && satchel.words.trim(parts[1]).is_empty() {
+        key = .Some(.Char('+'))
+        n = 0
+    }
+    for i in 0..n {
+        let part = satchel.casing.lower(satchel.words.trim(parts[i]))
+        if modifier_named(part) is .Some(m) {
+            if key is .Some(_) || mods & m.bit() != 0 { fail not_a_chord(s) }
+            mods |= m.bit()
+            continue
+        }
+        if key is .Some(_) { fail not_a_chord(s) }
+        key = key_named(part)
+        if key is .None { fail not_a_chord(s) }
+    }
+    let .Some(k) = key else { fail not_a_chord(s) }
+    let c = Chord.new(k)
+    Chord { mods: mods | c.mods, ends: c.ends }
+}
+
+priv fn not_a_chord(s: str) -> satchel.Refused { satchel.Refused { say: "invalid key chord: $s" } }
+
+priv fn key_named(name: str) -> Option<ChordKey> {
+    if key_named_word(name) is .Some(k) { return .Some(k) }
+    if char_named(name) is .Some(c) { return .Some(.Char(c)) }
+    if function_named(name) is .Some(n) { return if n >= 1 && n <= 24 { .Some(.Function(n.to_u8())) } else { .None } }
+    if name.is_empty() { return .None }
+    let c = std.text.decode_char(name, 0)
+    if c.len == name.len() { .Some(.Char(lower(c.c))) } else { .None }
+}
+
+/// The number of "f12", when that's how `name` reads: no sign, no zero in front, at most 255.
+priv fn function_named(name: str) -> Option<u64> {
+    if name.len() < 2 || name.len() > 4 || name.byte(0) != 'f' || name.byte(1) == '0' { return .None }
+    let n: u64 = 0
+    for i in 1..name.len() {
+        let d = name.byte(i)
+        if d < '0' || d > '9' { return .None }
+        n = n * 10 + (d - '0').to_u64()
+    }
+    if n <= 255 { .Some(n) } else { .None }
+}
+
+/// `c` lowercased when that is one character.
+priv fn lower(c: u32) -> u32 {
+    let .Some(ch) = std.text.Char.check(c) else { return c }
+    if c == 0x130 { c } else { std.text.lower_char(ch) }
+}
+
+/// Whether `c` is a letter or a digit.
+priv fn is_word(c: u32) -> bool { std.text.Char.check(c) is .Some(ch) && std.text.is_alphanumeric(ch) }
+
+/// Whether `self` and `other` are the same keys on `platform`: "mod+b" and "ctrl+b" are on Windows
+/// and Linux, not on macOS. For conflict checks in the settings file's keys.
+pub fn Chord.same_keys(c: Chord, other: Chord, platform: KeyPlatform) -> bool {
+    c.ends == other.ends && fold(c.mods, platform) == fold(other.mods, platform)
+}
+
+/// `bits` with the modifiers that are one key on `platform` merged: Ctrl into the primary off macOS,
+/// the logo key into it on macOS.
+priv fn fold(bits: u8, platform: KeyPlatform) -> u8 {
+    let same = if platform is .Mac { SUPER } else { CTRL }
+    if bits & same != 0 { bits & ~same | PRIMARY } else { bits }
+}
+
+/// The modifiers this chord needs on `platform`, in label order: ⌃⌥⇧⌘ on macOS, where `Super` folds
+/// into `Primary`; Ctrl, Alt, Shift, Super elsewhere, where `Ctrl` does.
+pub fn Chord.mods_on(c: Chord, platform: KeyPlatform) -> Vec<ChordMod> {
+    let bits = fold(c.mods, platform)
+    let order: [ChordMod; 4] = if platform is .Mac { [.Ctrl, .Alt, .Shift, .Primary] } else { [.Primary, .Alt, .Shift, .Super] }
+    let out: Vec<ChordMod> = []
+    for m in order { if bits & m.bit() != 0 { out.push(m) } }
+    out
+}
+
+// ---- matching -----------------------------------------------------------------------------------
+
+/// Whether the key the window reports is this chord on this platform: the same keys held, no more
+/// and no fewer, and the same key. Letters match either case, and a shifted character also matches
+/// the key that types it unshifted on a US layout ('{' for "shift+[").
+pub fn Chord.matches(c: Chord, key: ui.KeyIn, mods: ui.Mods) -> bool { c.matches_on(key, mods, KeyPlatform.current()) }
+
+/// [`Chord.matches`] with `platform`'s conventions, and the key as a window there reports it.
+pub fn Chord.matches_on(c: Chord, key: ui.KeyIn, mods: ui.Mods, platform: KeyPlatform) -> bool {
+    let (want, held) = (fold(c.mods, platform), held_on(mods, platform))
+    let .Char(asked) = c.ends else { return want == held && named(key) == .Some(c.ends) }
+    let .Some(typed) = typed(key) else { return false }
+    // A chord on a shifted character ("mod+plus") is that character with or without the Shift that
+    // types it: Ctrl+Shift+= on a US layout, Ctrl++ on a German one. Space types itself either way.
+    let shifts_in = held == want | SHIFT && asked != ' ' && !is_word(asked)
+    if reports_base(mods, platform) {
+        // The key's own character, whatever Shift would make of it: ⇧⌘[ arrives as '['.
+        if want == held { return typed == asked || (mods.shift && us_unshifted(asked) == .Some(typed)) }
+        return shifts_in && us_unshifted(asked) == .Some(typed)
+    }
+    // The character with Shift applied: Ctrl+Shift+[ arrives as '{'.
+    if want == held { return typed == asked || (mods.shift && us_unshifted(typed) == .Some(asked)) }
+    shifts_in && typed == asked
+}
+
+/// Whether a window on `platform` reports a key held with `mods` as the character it types without
+/// Shift. Linux always applies Shift, and so does everything typed as plain text.
+priv fn reports_base(mods: ui.Mods, platform: KeyPlatform) -> bool {
+    match platform {
+        .Mac => mods.cmd || mods.opt || mods.ctrl
+        .Windows => mods.cmd || mods.ctrl
+        .Linux => false
+    }
+}
+
+/// The keys `m` says are held, as chord bits for `platform`. A window reports the primary modifier
+/// as `cmd` everywhere; `ctrl` is Control on macOS and the logo key elsewhere.
+priv fn held_on(m: ui.Mods, platform: KeyPlatform) -> u8 {
+    let bits: u8 = 0
+    if m.cmd { bits |= PRIMARY }
+    if m.ctrl { bits |= if platform is .Mac { CTRL } else { SUPER } }
+    if m.opt { bits |= ALT }
+    if m.shift { bits |= SHIFT }
+    bits
+}
+
+/// The one character `key` types, lowercased.
+priv fn typed(key: ui.KeyIn) -> Option<u32> {
+    match key {
+        .Space => .Some(' ')
+        .Char(c) => .Some(lower(c))
+        _ => .None
+    }
+}
+
+/// The named chord key `key` is.
+priv fn named(key: ui.KeyIn) -> Option<ChordKey> {
+    match key {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F(n) => .Some(.Function(n))
+        .Space => .None
+        .Char(_) => .None
+        .Hotkey(_) => .None
+    }
+}
+
+/// The key that types `c` with Shift on a US layout.
+priv fn us_unshifted(c: u32) -> Option<u32> {
+    for i in 0..US_SHIFTED.len() { if US_SHIFTED[i].to_u32() == c { return .Some(US_PLAIN[i].to_u32()) } }
+    .None
+}
+
+priv const US_SHIFTED: [u8; 21] = b"~!@#$%^&*()_+{}|:\"<>?"
+priv const US_PLAIN: [u8; 21] = b"`1234567890-=[]\\;',./"
