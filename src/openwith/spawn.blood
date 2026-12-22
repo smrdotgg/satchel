@@ -1,0 +1,145 @@
+/// Starting other programs. A file's name goes to them byte for byte, text or not, which is why
+/// this doesn't use `std.sys.Command`: it takes text only.
+namespace satchel.openwith
+
+/// `posix_spawn_file_actions_t`, with room for every system's.
+@derive(Copy)
+@repr(C)
+pub struct SpawnActions { priv words: [u64; 12] }
+
+/// `posix_spawnattr_t`, likewise.
+@derive(Copy)
+@repr(C)
+pub struct SpawnAttrs { priv words: [u64; 48] }
+
+/// `sigset_t`: signal `n` is bit `n - 1` of the first word.
+@derive(Copy)
+@repr(C)
+pub struct SignalSet { priv words: [u64; 16] }
+
+@derive(Copy)
+@repr(C)
+pub struct PipeEnds { priv read: i32, priv write: i32 }
+
+@target(os: "linux", os: "macos")
+pub shareable extern service Spawn {
+    /// Answers the error's number itself, 0 for none.
+    fn spawnp(mut pid: i32, file: std.ffi.CStr, actions: Option<SpawnActions>, attrs: Option<SpawnAttrs>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawnp";
+    fn wait(pid: i32, mut status: i32, how: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn attrs_init(mut attrs: SpawnAttrs) -> i32 = "posix_spawnattr_init";
+    fn attrs_destroy(mut attrs: SpawnAttrs) -> i32 = "posix_spawnattr_destroy";
+    fn attrs_flags(mut attrs: SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn attrs_mask(mut attrs: SpawnAttrs, mut mask: SignalSet) -> i32 = "posix_spawnattr_setsigmask";
+    fn attrs_default(mut attrs: SpawnAttrs, mut set: SignalSet) -> i32 = "posix_spawnattr_setsigdefault";
+    fn actions_init(mut actions: SpawnActions) -> i32 = "posix_spawn_file_actions_init";
+    fn actions_destroy(mut actions: SpawnActions) -> i32 = "posix_spawn_file_actions_destroy";
+    fn actions_open(mut actions: SpawnActions, fd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
+    fn actions_dup(mut actions: SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    @target(os: "linux")
+    fn pipe(mut ends: PipeEnds, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+/// `POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK`.
+priv const SIGNALS: i16 = 12
+/// `O_CLOEXEC`, so no other program started meanwhile keeps the pipe open.
+priv const CLOEXEC: i32 = 0x80000
+
+/// Starts `argv[0]` (found on the `PATH` when it's a bare name) with the rest as its arguments and
+/// `vars` as its environment. It runs on its own from there.
+pub fn start(argv: Vec<std.path.OsPath>, vars: Vec<std.path.OsPath>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        satchel.host.reap(spawn(argv, vars, .None)?)
+    }
+}
+
+/// What the program wrote, once it ends; `None` if it couldn't run or said it failed.
+pub fn output(argv: Vec<std.path.OsPath>, vars: Vec<std.path.OsPath>) -> Option<std.bytes.Bytes> needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return .None }
+    let ends = PipeEnds { read: -1, write: -1 }
+    let _ = (try Spawn.pipe(mut ends, CLOEXEC)).ok()?
+    let child = (try spawn(argv, vars, .Some(ends.write))).ok()
+    let _ = Spawn.close(ends.write)
+    let said = std.bytes.Bytes.new()
+    if child is .Some(_) { read_all(ends.read, mut said) }
+    let _ = Spawn.close(ends.read)
+    let well = if child is .Some(pid) { wait_for(pid) == .Some(0) } else { false }
+    if well { .Some(move said) } else { .None }
+}
+
+priv fn read_all(fd: i32, mut into: std.bytes.Bytes) needs { satchel.Os } {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let part: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = try { satchel.host.Posix.read(fd, mut part)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return } }
+        if n <= 0 { return }
+        into.push_bytes(part[0..n.to_u64()])
+    }
+}
+
+/// Waits for the program `pid`, which Satchel started, to end; its status (0 is "all went well").
+pub fn wait_for(pid: i32) -> Option<i32> needs { satchel.Os } {
+    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    let status: i32 = 0
+    loop {
+        try { let _ = Spawn.wait(pid, mut status, 0)?; return .Some(status) } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { return .None }
+        }
+    }
+}
+
+/// Starts the program with nothing to read and what it writes going to `out`, or with Satchel's own
+/// input and output when there's no `out`.
+priv fn spawn(argv: Vec<std.path.OsPath>, vars: Vec<std.path.OsPath>, out: Option<i32>) -> i32 needs { satchel.Os } fails { satchel.fs.IoError } {
+    if !(std.os.target() is .Linux | .MacOs) || argv.is_empty() { fail satchel.fs.IoError.from_raw(std.os.EINVAL) }
+    let pid: i32 = 0
+    let code = provide { std.mem.Arena } {
+        match (pointers(argv), pointers(vars)) {
+            (.Some(args), .Some(env)) => spawn_raw(mut pid, args, env, out)
+            _ => std.os.EINVAL
+        }
+    }
+    if code != 0 { fail satchel.fs.IoError.from_raw(code) }
+    pid
+}
+
+priv fn spawn_raw(mut pid: i32, args: Vec<std.ffi.CStr>, env: Vec<std.ffi.CStr>, out: Option<i32>) -> i32 needs { satchel.Os } {
+    if !(std.os.target() is .Linux | .MacOs) { return std.os.ENOSYS }
+    let argv = addresses(args)
+    let envp = addresses(env)
+    // The app starts with every signal as it is by default: Satchel's own way with them (it ignores
+    // a closed pipe) isn't the app's.
+    let attrs = SpawnAttrs { words: [0; 48] }
+    let _ = Spawn.attrs_init(mut attrs)
+    let none = SignalSet { words: [0; 16] }
+    let pipe = SignalSet { words: [0; 16] }
+    pipe.words[0] = 1 << (std.sys.SIGPIPE.to_u64() - 1)
+    let _ = Spawn.attrs_mask(mut attrs, mut none)
+    let _ = Spawn.attrs_default(mut attrs, mut pipe)
+    let _ = Spawn.attrs_flags(mut attrs, SIGNALS)
+    let actions = SpawnActions { words: [0; 12] }
+    let _ = Spawn.actions_init(mut actions)
+    if out is .Some(fd) {
+        let _ = Spawn.actions_open(mut actions, 0, c"/dev/null", 0, 0)
+        let _ = Spawn.actions_dup(mut actions, fd, 1)
+        let _ = Spawn.actions_open(mut actions, 2, c"/dev/null", 1, 0)
+    }
+    let code = Spawn.spawnp(mut pid, args[0], .Some(actions), .Some(attrs), argv, envp)
+    let _ = Spawn.actions_destroy(mut actions)
+    let _ = Spawn.attrs_destroy(mut attrs)
+    code
+}
+
+/// Each as a C string; `None` when one holds a NUL, which can't be passed.
+priv fn pointers(list: Vec<std.path.OsPath>) -> Option<Vec<std.ffi.CStr>> needs { std.mem.Arena } {
+    let out: Vec<std.ffi.CStr> = []
+    for p in list { out.push((try std.ffi.CStr.from_bytes(p.view_of())).ok()?) }
+    .Some(out)
+}
+
+/// The array of addresses C reads up to a zero.
+priv fn addresses(list: Vec<std.ffi.CStr>) -> Vec<u64> {
+    let out = [c.as_ptr() for c in list]
+    out.push(0)
+    out
+}

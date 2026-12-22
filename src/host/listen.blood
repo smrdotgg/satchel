@@ -1,0 +1,66 @@
+/// Threads that wait for something outside Satchel, for as long as it takes: an app Satchel
+/// started to end, another program to ask for a folder. Each has a thread of its own and sleeps in
+/// the kernel, so it never holds up the workers and nothing wakes on a timer.
+namespace satchel.host
+
+/// What a listening thread waits for.
+pub linear enum Listen {
+    /// The process `pid`, started by Satchel, to end: until someone asks how it ended it stays in
+    /// the system's table.
+    Reap { pid: i32 }
+}
+
+@target(os: "linux", os: "macos", os: "windows")
+pub shareable extern service Listener {
+    @target(os: "linux", os: "macos")
+    fn create(mut id: u64, attr: u64, start: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create";
+    @target(os: "linux", os: "macos")
+    fn detach(id: u64) -> i32 = "pthread_detach";
+    @target(os: "windows")
+    fn create_thread(security: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    @target(os: "windows")
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    @c_symbol("satchel_listener") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// Waits for the process `pid` to end, on a thread of its own.
+pub fn reap(pid: i32) needs { satchel.Os } { let _ = listen(.Reap { pid }) }
+
+/// Starts a thread for `what`; `false` when the system has none to give.
+priv fn listen(move what: Listen) -> bool needs { satchel.Os } {
+    let arg = match move std.hot.try_box_new_shared<Listen>(move what) {
+        .Ok(at) => at
+        .Err(back) => { Listen.release(move back); return false }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let id: u64 = 0
+        if Listener.create(mut id, 0, Listener.entry(), arg) == 0 { let _ = Listener.detach(id); return true }
+    }
+    if std.os.target() is .Windows {
+        let handle = Listener.create_thread(0, 0, Listener.entry(), arg, 0, 0)
+        if handle != 0 { let _ = Listener.close(handle); return true }
+    }
+    Listen.release(std.hot.box_into_inner<Listen>(arg))
+    false
+}
+
+@c_fn("satchel_listener")
+pub fn listener_main(arg: u64) -> u64 {
+    if arg == 0 { return 0 }
+    let what = std.hot.box_into_inner<Listen>(arg)
+    provide { satchel.Live, std.Unsafe } { Listen.run(move what) }
+    0
+}
+
+priv fn Listen.run(move what: Listen) needs { satchel.Os } {
+    match move what {
+        .Reap { pid } => { let _ = satchel.openwith.wait_for(pid) }
+    }
+}
+
+/// What a thread that never started was to wait for.
+priv fn Listen.release(move what: Listen) {
+    match move what {
+        .Reap { pid } => { let _ = pid }
+    }
+}

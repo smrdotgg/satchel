@@ -1,0 +1,169 @@
+/// Which apps open a file on a freedesktop.org desktop: its MIME type, then who says they take it.
+namespace satchel.openwith
+
+/// What the environment says about where apps are and which ones the user prefers. Read on the main
+/// thread and handed to the workers: the environment isn't safe to read on any other.
+pub struct Env {
+    pub config_home: std.path.OsPath
+    pub config_dirs: Vec<std.path.OsPath>
+    pub data_home: std.path.OsPath
+    pub data_dirs: Vec<std.path.OsPath>
+    /// `XDG_CURRENT_DESKTOP`, lowercase (for `$desktop-mimeapps.list`).
+    pub desktops: Vec<str>
+    /// The language app names are shown in, as `de_DE.UTF-8`.
+    pub lang: str
+    pub path: Option<std.path.OsPath>
+    /// Every variable, as `name=value`: what the apps started get.
+    pub vars: Vec<std.path.OsPath>
+}
+
+pub fn Env.read() -> Env needs { std.sys.Env } {
+    let home = path_var("HOME") ?? std.path.OsPath.from_str("/")
+    Env {
+        config_home: set_path("XDG_CONFIG_HOME") ?? home.join_str(".config")
+        config_dirs: dirs_var("XDG_CONFIG_DIRS", "/etc/xdg")
+        data_home: set_path("XDG_DATA_HOME") ?? home.join_str(".local/share")
+        data_dirs: dirs_var("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+        desktops: desktops_of(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "")
+        lang: lang_var()
+        path: path_var("PATH")
+        vars: [named(v) for v in std.sys.Env.vars_bytes()]
+    }
+}
+
+priv fn path_var(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) { .Some(b) => .Some(std.path.OsPath.from_owned_bytes(move b)), .None => .None }
+}
+
+/// [`path_var`], where an empty one counts as none.
+priv fn set_path(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let p = path_var(name)?
+    if p.is_empty() { .None } else { .Some(move p) }
+}
+
+priv fn dirs_var(name: str, default: str) -> Vec<std.path.OsPath> needs { std.sys.Env } {
+    dirs_in(set_path(name) ?? std.path.OsPath.from_str(default))
+}
+
+/// The full paths in a list with `:` between them.
+pub fn dirs_in(list: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let raw = list.view_of()
+    let out: Vec<std.path.OsPath> = []
+    let from: u64 = 0
+    while from < raw.len() {
+        let end = std.bytes.find_byte(raw, from, raw.len(), ':')
+        if raw[from] == '/' { out.push(std.path.OsPath.from_bytes(raw[from..end])) }
+        from = end + 1
+    }
+    out
+}
+
+pub fn desktops_of(list: str) -> Vec<str> { [d.lower() for d in list.split(":") if !d.is_empty()] }
+
+priv fn lang_var() -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] { if std.sys.Env.var(name) is .Some(v) { return v } }
+    ""
+}
+
+priv fn named(v: std.sys.EnvEntryBytes) -> std.path.OsPath {
+    let out = std.bytes.Bytes.with_capacity(v.key.len() + v.value.len() + 1)
+    out.push_bytes(v.key.view_of())
+    out.push_byte('=')
+    out.push_bytes(v.value.view_of())
+    std.path.OsPath.from_owned_bytes(move out)
+}
+
+priv fn read(p: std.path.OsPath) -> Option<str> needs { satchel.Os } { (try std.sys.Fs.read_text_os(p)).ok() }
+
+/// The file's MIME type: `xdg-mime` if it's installed, else the MIME database's globs, else
+/// text or not by its first bytes. `data` is each data folder, the user's first.
+pub fn mime_of(file: std.path.OsPath, data: Vec<std.path.OsPath>, env: Env) -> str needs { satchel.Os } {
+    if satchel.volumes.find_program("xdg-mime", env.path) is .Some(tool) {
+        let ask: Vec<std.path.OsPath> = [tool.clone(), std.path.OsPath.from_str("query"), std.path.OsPath.from_str("filetype"), file.clone()]
+        if output(ask, env.vars) is .Some(said) {
+            let all = std.text.from_utf8_lossy(said.view_of())
+            let kind = trim(all.split(";")[0]).to_owned()
+            if kind.contains("/") { return kind }
+        }
+    }
+    let name = std.text.from_utf8_lossy(file.file_name() ?? [])
+    let best: Option<(u32, str)> = .None
+    for d in data {
+        let .Some(globs) = read(d.join_str("mime/globs2")) else { continue }
+        let .Some(hit) = mime_from_globs(globs, name) else { continue }
+        let better = if best is .Some(b) { hit.0 > b.0 } else { true }
+        if better { best = .Some(move hit) }
+    }
+    if move best is .Some(b) { return b.1.clone() }
+    let head = first_bytes(file)
+    if head.len() == 0 || satchel.preview.sniff_text(head.view_of(), head.len() == HEAD) is .Some(_) { "text/plain" } else { "application/octet-stream" }
+}
+
+priv const HEAD: u64 = 8192
+
+/// Up to [`HEAD`] bytes from the start of the file; none if it can't be read.
+priv fn first_bytes(file: std.path.OsPath) -> std.bytes.Bytes needs { satchel.Os } {
+    let into = std.bytes.Bytes.new()
+    // Without waiting: a named pipe with nobody writing to it would hold this up for good.
+    let .Some(fd) = (try std.sys.Fs.open_os(file, .ReadNonBlock)).ok() else { return into }
+    let _ = (try std.sys.Fs.read_at(fd, 0, HEAD, mut into)).ok()
+    std.sys.Fs.close_quiet(move fd)
+    into
+}
+
+pub fn list_linux(file: std.path.OsPath, env: Env) -> Vec<Handler> needs { satchel.Os } fails { satchel.Refused } {
+    let data: Vec<std.path.OsPath> = [env.data_home.clone()]
+    for d in env.data_dirs { data.push(d.clone()) }
+    let mime = mime_of(file, data, env)
+    let apps = [d.join_str("applications") for d in data]
+    // mimeapps.list, the user's first (the spec's order).
+    let lists: Vec<std.path.OsPath> = []
+    push_lists(mut lists, env.config_home, env.desktops)
+    for dir in env.config_dirs { push_lists(mut lists, dir, env.desktops) }
+    for dir in apps { push_lists(mut lists, dir, env.desktops) }
+    let mimeapps: Vec<MimeApps> = []
+    for p in lists { if read(p) is .Some(text) { mimeapps.push(parse_mimeapps(text)) } }
+    let caches = [cache_or_scan(d, env.lang) for d in apps]
+    let out = resolve(mime, mimeapps, caches, { id => find_desktop(apps, id, env.lang) })
+    // Text of any kind opens in a text editor too.
+    if mime.starts_with("text/") && mime != "text/plain" {
+        for h in resolve("text/plain", mimeapps, caches, { id => find_desktop(apps, id, env.lang) }) {
+            if !out.any({ o => o.id == h.id }) { out.push(Handler { name: h.name.clone(), id: h.id.clone(), default: false, exec: h.exec.clone() }) }
+        }
+    }
+    if out.is_empty() { fail satchel.Refused { say: "No apps are set up to open $mime files" } }
+    out
+}
+
+/// The association files in `dir`, a desktop's own first.
+priv fn push_lists(mut lists: Vec<std.path.OsPath>, dir: std.path.OsPath, desktops: Vec<str>) {
+    for d in desktops { lists.push(dir.join_str("$d-mimeapps.list")) }
+    lists.push(dir.join_str("mimeapps.list"))
+}
+
+/// A desktop file by id, in the first applications folder that has it (`a-b.desktop` may
+/// be `a/b.desktop`).
+priv fn find_desktop(apps: Vec<std.path.OsPath>, id: str, lang: str) -> Option<Desktop> needs { satchel.Os } {
+    for p in desktop_paths(apps, id) { if read(p) is .Some(text) { return parse_desktop(text, lang) } }
+    .None
+}
+
+/// The folder's `mimeinfo.cache`, or its desktop files' `MimeType` lines when it has none.
+priv fn cache_or_scan(dir: std.path.OsPath, lang: str) -> Vec<(str, Vec<str>)> needs { satchel.Os } {
+    if read(dir.join_str("mimeinfo.cache")) is .Some(text) { return parse_mimeinfo_cache(text) }
+    let out: Vec<(str, Vec<str>)> = []
+    let .Some(at) = (try dir.to_str()).ok() else { return out }
+    let .Some(found) = (try std.sys.Fs.list(at)).ok() else { return out }
+    for e in found {
+        if !e.name.ends_with(".desktop") || e.name == ".desktop" { continue }
+        let .Some(text) = read(dir.join_str(e.name)) else { continue }
+        let .Some(d) = parse_desktop(text, lang) else { continue }
+        for m in d.mimes { note_app(mut out, m, e.name) }
+    }
+    out
+}
+
+priv fn note_app(mut out: Vec<(str, Vec<str>)>, mime: str, id: str) {
+    for entry in mut out { if entry.0 == mime { entry.1.push(id.clone()); return } }
+    out.push((mime.clone(), [id.clone()]))
+}
