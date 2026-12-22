@@ -1,4 +1,209 @@
+/// Windows: drive letters, volume names, ejecting through the volume's own device, and a hidden
+/// window that hears of drives coming and going.
 namespace satchel.volumes
-priv fn win_list() -> Vec<Volume> needs { satchel.Os } { [] }
-priv fn win_volume_guid(path: std.path.OsPath) -> Option<str> needs { satchel.Os } { .None }
-priv fn win_eject(path: std.path.OsPath) needs { satchel.Os } fails { EjectError } { fail EjectError.Changed }
+
+/// A pointer that may be nothing, for arguments that are left out.
+@derive(Copy)
+@repr(transparent)
+pub struct WinNull { priv raw: u64 }
+
+/// `WNDCLASSA`.
+@repr(C)
+pub struct WindowClass {
+    pub style: u32 = 0, pub proc: u64, pub class_extra: i32 = 0, pub window_extra: i32 = 0, pub instance: u64,
+    pub icon: u64 = 0, pub cursor: u64 = 0, pub background: u64 = 0, pub menu: u64 = 0, pub name: u64,
+}
+
+/// `MSG`.
+@derive(Copy)
+@repr(C)
+pub struct WinMessage { pub window: u64 = 0, pub kind: u32 = 0, pub w: u64 = 0, pub l: i64 = 0, pub time: u32 = 0, pub x: i32 = 0, pub y: i32 = 0 }
+
+/// Each `[u16]` or `[u8]` path or name ends with a NUL.
+@target(os: "windows")
+pub shareable extern service WinVolumes {
+    fn last_error() -> u32 = "GetLastError";
+    fn format_message(flags: u32, source: Option<WinNull>, code: u32, lang: u32, @ptr mut into: [u16], len: u32, args: Option<WinNull>) -> u32 = "FormatMessageW";
+    fn error_mode(mode: u32, old: Option<WinNull>) -> i32 = "SetThreadErrorMode";
+    fn drives() -> u32 = "GetLogicalDrives";
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn volume_info(@ptr root: [u16], @ptr mut name: [u16], len: u32, serial: Option<WinNull>, longest: Option<WinNull>, flags: Option<WinNull>, system: Option<WinNull>, system_len: u32) -> i32 = "GetVolumeInformationW";
+    fn volume_path(@ptr path: [u16], @ptr mut into: [u16], len: u32) -> i32 = "GetVolumePathNameW";
+    fn volume_name(@ptr mount: [u16], @ptr mut into: [u16], len: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
+    fn open(@ptr path: [u16], access: u32, share: u32, security: Option<WinNull>, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn device_io(h: u64, code: u32, @ptr input: Option<[u8]>, in_len: u32, into: Option<WinNull>, out_len: u32, mut got: u32, at: Option<WinNull>) -> i32 = "DeviceIoControl";
+
+    fn thread(security: Option<WinNull>, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, arg: Option<WinNull>, flags: u32, id: Option<WinNull>) -> u64 = "CreateThread";
+    fn module(name: Option<WinNull>) -> u64 = "GetModuleHandleW";
+    fn register(class: WindowClass) -> u16 = "RegisterClassA";
+    fn window(extended: u32, @ptr class: [u8], @ptr title: [u8], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExA";
+    fn set_data(window: u64, at: i32, value: i64) -> i64 = "SetWindowLongPtrA";
+    fn data(window: u64, at: i32) -> i64 = "GetWindowLongPtrA";
+    fn usual(window: u64, kind: u32, w: u64, l: i64) -> i64 = "DefWindowProcA";
+    fn next(mut into: WinMessage, window: u64, from: u32, to: u32) -> i32 = "GetMessageA";
+    fn send(message: WinMessage) -> i64 = "DispatchMessageA";
+    @c_symbol("satchel_devices") fn devices() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("satchel_device_proc") fn device_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+priv const NO_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+
+/// `s` as NUL-terminated UTF-16; a lone half of a surrogate pair, which a name may hold, stays one.
+priv fn wide_z(p: std.path.OsPath) -> Option<Vec<u16>> {
+    if p.has_nul() { return .None }
+    let out = (try std.utf16.wtf8_to_utf16(p.view_of())).ok()?
+    out.push(0)
+    .Some(out)
+}
+
+/// The text in `units`, up to a NUL if there is one.
+priv fn from_wide(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[..n])
+}
+
+/// The GUID path (`\\?\Volume{…}\`) of the volume `path` is on: its mount point (a drive root, or a
+/// folder a volume is mounted in), then that volume's name.
+priv fn win_volume_guid(path: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return .None }
+    let root: [u16; 261] = [0u16; 261]
+    if WinVolumes.volume_path(wide_z(path)?, mut root, 261) == 0 { return .None }
+    let name: [u16; 64] = [0u16; 64]
+    if WinVolumes.volume_name(root, mut name, 64) == 0 { return .None }
+    .Some(from_wide(name))
+}
+
+/// `SEM_FAILCRITICALERRORS`.
+priv const QUIET: u32 = 1
+
+priv fn win_list() -> Vec<Volume> needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return [] }
+    // A card reader or disc drive with nothing in it answers "not ready" rather than asking the
+    // user to insert a disk (this thread only).
+    let _ = WinVolumes.error_mode(QUIET, .None)
+    let mask = WinVolumes.drives()
+    let kinds: Vec<u32> = []
+    let labels: Vec<Option<str>> = []
+    for i: u32 in 0..26 {
+        let on = (mask >> i) & 1 != 0
+        let kind = if on { win_kind(i) } else { 0 }
+        // A disconnected network drive can take seconds to say what it's called.
+        labels.push(if on && kind != DRIVE_REMOTE { win_label(i) } else { .None })
+        kinds.push(kind)
+    }
+    from_drives(mask, { l => kinds[(l - 'A').to_u64()] }) { l, _ => labels[(l - 'A').to_u64()].clone() }
+}
+
+/// The root folder of drive number `i`, as NUL-terminated UTF-16.
+priv fn win_root(i: u32) -> Vec<u16> { [65 + i.to_u16(), ':', '\\', 0] }
+
+priv fn win_kind(i: u32) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    WinVolumes.drive_type(win_root(i))
+}
+
+priv fn win_label(i: u32) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return .None }
+    let name: [u16; 261] = [0u16; 261]
+    if WinVolumes.volume_info(win_root(i), mut name, 261, .None, .None, .None, .None, 0) == 0 { return .None }
+    .Some(from_wide(name))
+}
+
+/// Windows' own words for error `code`, with its number.
+priv fn win_text(code: u32) -> str needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return "" }
+    let into: [u16; 1024] = [0u16; 1024]
+    // From the system, with no inserts filled in.
+    let n = WinVolumes.format_message(0x1200, .None, code, 0, mut into, 1024, .None)
+    let said = std.utf16.utf16_to_utf8_lossy(into[..n.to_u64()]).trim_end()
+    if said.is_empty() { "OS Error $code (os error $code)" } else { "$said (os error $code)" }
+}
+
+/// `GENERIC_READ | GENERIC_WRITE`.
+priv const READ_WRITE: u32 = 0xc000_0000
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE`.
+priv const SHARED: u32 = 3
+priv const OPEN_EXISTING: u32 = 3
+priv const LOCK_VOLUME: u32 = 0x0009_0018
+priv const DISMOUNT_VOLUME: u32 = 0x0009_0020
+priv const MEDIA_REMOVAL: u32 = 0x002d_4804
+priv const EJECT_MEDIA: u32 = 0x002d_4808
+priv const ACCESS_DENIED: u32 = 5
+priv const SHARING_VIOLATION: u32 = 32
+
+priv fn win_eject(path: std.path.OsPath) needs { satchel.Os } fails { EjectError } {
+    if !(std.os.target() is .Windows) { return }
+    let letter = if path.is_empty() { "?" } else { std.text.from_utf8_lossy(path.view_of()[..1]) }
+    let .Some(dev) = wide_z(std.path.OsPath.from_str("\\\\.\\$letter:")) else { fail EjectError.Changed }
+    let h = WinVolumes.open(dev, READ_WRITE, SHARED, .None, OPEN_EXISTING, 0, 0)
+    if h == NO_HANDLE { fail EjectError.Failed { why: win_text(WinVolumes.last_error()) } }
+    defer { let _ = WinVolumes.close(h) }
+    let got: u32 = 0
+    if WinVolumes.device_io(h, LOCK_VOLUME, .None, 0, .None, 0, mut got, .None) == 0 {
+        let e = WinVolumes.last_error()
+        if e == ACCESS_DENIED || e == SHARING_VIOLATION { fail EjectError.InUse }
+        fail EjectError.Failed { why: win_text(e) }
+    }
+    if WinVolumes.device_io(h, DISMOUNT_VOLUME, .None, 0, .None, 0, mut got, .None) == 0 {
+        fail EjectError.Failed { why: win_text(WinVolumes.last_error()) }
+    }
+    // `PREVENT_MEDIA_REMOVAL`: false, so it may be taken out. A drive that has no such lock says no.
+    let allow: [u8; 1] = [0u8]
+    let _ = WinVolumes.device_io(h, MEDIA_REMOVAL, .Some(allow), 1, .None, 0, mut got, .None)
+    if WinVolumes.device_io(h, EJECT_MEDIA, .None, 0, .None, 0, mut got, .None) == 0 {
+        fail EjectError.Failed { why: win_text(WinVolumes.last_error()) }
+    }
+}
+
+/// `GWLP_USERDATA`.
+priv const USER_DATA: i32 = -21
+priv const WM_DEVICECHANGE: u32 = 0x0219
+/// `DBT_DEVICEARRIVAL` and `DBT_DEVICEREMOVECOMPLETE`.
+priv const ARRIVED: u64 = 0x8000
+priv const REMOVED: u64 = 0x8004
+
+/// Starts [`devices_main`] on a thread of its own, which sleeps in `GetMessage`.
+priv fn win_watch(move seen: Seen) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { seen.release(); return }
+    let at = match std.hot.try_box_new_shared<Seen>(move seen) {
+        .Ok(at) => at
+        .Err(back) => { back.release(); return }
+    }
+    let thread = WinVolumes.thread(.None, 0, WinVolumes.devices(), .Some(WinNull { raw: at }), 0, .None)
+    if thread == 0 { std.hot.box_into_inner<Seen>(at).release(); return }
+    let _ = WinVolumes.close(thread)
+}
+
+/// A hidden top-level window (message-only windows don't get the broadcast), and its messages for as
+/// long as the app runs.
+@target(os: "windows")
+@c_fn("satchel_devices")
+pub fn devices_main(arg: u64) -> u32 {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Windows) { return 0 }
+        let name = std.ffi.cstr_static("SatchelDeviceWatcher")
+        let instance = WinVolumes.module(.None)
+        if WinVolumes.register(WindowClass { proc: WinVolumes.device_proc().raw(), instance, name: name.as_ptr() }) == 0 { return 0 }
+        let window = WinVolumes.window(0, b"SatchelDeviceWatcher\0", b"SatchelDeviceWatcher\0", 0, 0, 0, 0, 0, 0, 0, instance, 0)
+        if window == 0 { return 0 }
+        let _ = WinVolumes.set_data(window, USER_DATA, arg.to_i64())
+        let m = WinMessage {}
+        while WinVolumes.next(mut m, 0, 0, 0) > 0 { let _ = WinVolumes.send(m) }
+    }
+    0
+}
+
+@target(os: "windows")
+@c_fn("satchel_device_proc")
+pub fn device_proc(window: u64, kind: u32, w: u64, l: i64) -> i64 {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Windows) { return 0 }
+        if kind == WM_DEVICECHANGE && (w == ARRIVED || w == REMOVED) {
+            let at = WinVolumes.data(window, USER_DATA)
+            if at != 0 { let _ = std.hot.try_with_box<Seen, ()>(at.to_u64(), { s => s.tell() }) }
+        }
+        WinVolumes.usual(window, kind, w, l)
+    }
+}
