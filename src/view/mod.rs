@@ -9,6 +9,7 @@ use rune::tok::{self, TextStyle, Theme};
 use rune::{Align, Color, Cursor, Cx, Drag, El, GrowthSpec, Phase, PointerButton, ScrollPos, ScrollSpec, col, el, row, text, text_input};
 
 use crate::app::{Pane, State};
+use crate::click::Click;
 use crate::commands::Cmd;
 use crate::folder::{Folder, tab_label};
 use crate::fs::{self, SortKey};
@@ -24,17 +25,21 @@ mod list;
 mod overlays;
 mod pane;
 mod panels;
+mod settings;
 mod sidebar;
 #[cfg(test)]
 mod tests;
 
 use batch::*;
+#[cfg(test)]
+pub(crate) use list::SYSTEM_DRAGS;
 use list::*;
 #[cfg(test)]
 pub(crate) use overlays::menu_origin;
 use overlays::*;
 use pane::*;
 use panels::*;
+use settings::*;
 use sidebar::*;
 
 pub(crate) const ROW_H: f32 = 24.0;
@@ -75,9 +80,11 @@ struct Look {
     sel_text: Color,
     sidebar: Color,
     stripe: Color,
+    /// Clicks act as the button goes down (`click.rs`), so controls hear it.
+    press: bool,
 }
 
-fn look(dark: bool) -> Look {
+fn look(dark: bool, press: bool) -> Look {
     let t = tok::theme(dark);
     Look {
         dark,
@@ -86,6 +93,7 @@ fn look(dark: bool) -> Look {
         sel_text: Color::WHITE,
         sidebar: if dark { t.card } else { t.control_track },
         stripe: t.text.alpha(if dark { 0.022 } else { 0.028 }),
+        press,
     }
 }
 
@@ -145,7 +153,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn root(s: &State, cx: &mut Cx<State>) -> El {
-    let l = look(cx.system_dark());
+    let l = look(cx.system_dark(), s.settings.click_on_press);
     let scale = cx.env().scale.max(1.0);
     // What the icon view's thumbnails decode to: the icon's side in device pixels.
     s.ui_scale.set(scale);
@@ -231,6 +239,8 @@ fn root(s: &State, cx: &mut Cx<State>) -> El {
         window.child(open_with_view(o, l))
     } else if let Some(u) = &s.updates {
         window.child(update_view(u, l))
+    } else if let Some(at) = s.prefs {
+        window.child(settings_view(s, at, l))
     } else {
         window
     }
@@ -275,14 +285,13 @@ fn status(s: &State, l: Look) -> El {
         bar = bar.child(text(n.clone()).key("note").role(role).font(SMALL).color(l.t.text_secondary).truncate().min_w(0.0).shrink());
         // What the last quit left partly done: a way to see it.
         if s.leftover.as_ref().is_some_and(|(_, said)| said == n) {
-            bar = bar.child(
-                text("Show").key("note-show").role("button").label("Show what was left").font(SMALL).color(l.accent).on_press_tx(
-                    |s: &mut State, tx| {
-                        tx.instant();
-                        s.show_leftover();
-                    },
-                ),
-            );
+            bar = bar.child(text("Show").key("note-show").role("button").label("Show what was left").font(SMALL).color(l.accent).on_click(
+                l.press,
+                |s: &mut State, tx| {
+                    tx.instant();
+                    s.show_leftover();
+                },
+            ));
         }
     }
     bar = bar.child(el().grow(1.0));

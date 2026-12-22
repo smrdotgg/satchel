@@ -853,7 +853,7 @@ mod tests {
     }
 
     /// Found by `pathological_globs_are_bounded`: an unclosed `{` or `[` made each one look for
-    /// its end to the end of the pattern, so 80,000 of them took 16 s, and `config.toml` (up to
+    /// its end to the end of the pattern, so 80,000 of them took 16 s, and `settings.json` (up to
     /// 1 MB) could hold such a `jump.exclude` for the startup read to compile. A pattern over
     /// `MAX_LEN` characters is refused now, at once: before any of the parsing work.
     #[test]
@@ -864,7 +864,7 @@ mod tests {
         });
         assert!(r.is_some_and(|e| e.contains("longer than 4096")));
         assert_eq!(steps, 0, "refused before parsing");
-        let c = crate::config::Config::parse(&format!("[jump]\nexclude = [\"{}\"]\n", "[".repeat(100_000)), rune::KeyPlatform::Linux);
+        let c = crate::config::Config::parse_toml(&format!("[jump]\nexclude = [\"{}\"]\n", "[".repeat(100_000)), rune::KeyPlatform::Linux);
         assert!(c.errors.iter().any(|e| e.contains("longer than 4096")), "{:?}", c.errors);
     }
 }

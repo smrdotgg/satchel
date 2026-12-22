@@ -1,6 +1,6 @@
 //! Every user action, in one table: a stable id (`file.trash`), a title ("Move to Trash") and its
 //! default keys. Key dispatch (`app/dispatch.rs`), the command palette (`palette.rs`), the context menu
-//! (`actions.rs`), the settings template (`config.rs`) and the README's key table all read it.
+//! (`actions.rs`), the settings file's keys (`config.rs`) and the README's key table all read it.
 //! What each command does, and when it's available, is in `State::run` and
 //! `State::unavailable` (`app/dispatch.rs`), which match on [`Cmd`] exhaustively, so a new command can't
 //! be left without either.
@@ -17,7 +17,7 @@ macro_rules! commands {
         pub enum Cmd { $($var),* }
 
         impl Cmd {
-            /// Every command, in the order the palette and the settings template list them.
+            /// Every command, in the order the palette lists them.
             pub const ALL: &'static [Cmd] = &[$(Cmd::$var),*];
 
             /// The stable id the settings file binds keys to.
@@ -113,7 +113,8 @@ commands! {
     OpenWith "file.open_with" "Open With…", [];
     Info "file.info" "Get Info", ["cmd+i"];
     Palette "app.palette" "Command Palette", ["cmd+k", "cmd+shift+p"];
-    OpenSettings "app.settings" "Open Settings File", ["cmd+comma"];
+    Settings "app.settings" "Settings…", ["cmd+comma"];
+    OpenSettings "app.settings_file" "Open Settings File", [];
     ReloadSettings "app.reload_settings" "Reload Settings", [];
     CheckUpdates "app.check_updates" "Check for Updates…", [];
     MakeDefault "app.make_default" "Make Satchel the Default for Folders…", [];
@@ -523,9 +524,9 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(rank("trash")[..3], ["Move to Trash", "Go to the Trash", "Empty the Trash…"]);
         }
-        let mut top = rank("settings")[..2].to_vec();
+        let mut top = rank("settings")[..3].to_vec();
         top.sort();
-        assert_eq!(top, ["Open Settings File", "Reload Settings"]);
+        assert_eq!(top, ["Open Settings File", "Reload Settings", "Settings…"]);
         assert!(rank("zzz").is_empty());
         assert!(!rank("ren").contains(&"Move Here (Paste and Move)"), "the first letter starts a word");
         assert_eq!(score("", "Anything"), Some(0));

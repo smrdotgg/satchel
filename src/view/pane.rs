@@ -85,7 +85,7 @@ pub(super) fn pathbar(f: &Folder, l: Look, width: f32) -> El {
             .radius(5.0)
             .hover(l.t.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 if in_pane(s, id, tx) && s.unavailable(cmd).is_none() {
                     s.run(cmd, tx);
                 }
@@ -107,7 +107,7 @@ pub(super) fn pathbar(f: &Folder, l: Look, width: f32) -> El {
             .hover(l.t.hover)
             .cursor(Cursor::Pointer)
             .truncate()
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 if in_pane(s, id, tx) {
                     s.go_to(target.clone());
                     // The column view: a crumb on screen as a column opens from it at once.
@@ -192,7 +192,7 @@ fn view_toggle(f: &Folder, l: Look) -> El {
             .radius(5.0)
             .cursor(Cursor::Pointer)
             .child(glyph.a11y_hidden())
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 if in_pane(s, id, tx) && s.unavailable(cmd).is_none() {
                     s.run(cmd, tx);
                 }
@@ -419,7 +419,7 @@ pub(super) fn tabbar(p: &Pane, l: Look, width: f32, split: Option<Panes>, drag: 
             .hover(l.t.hover)
             .cursor(Cursor::Pointer)
             .help(format!("{hidden} more tab{}", if hidden == 1 { "" } else { "s" }))
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 tx.instant();
                 let Some(ix) = s.pane_ix(id) else { return };
                 s.activate(ix, tx);
@@ -433,6 +433,16 @@ pub(super) fn tabbar(p: &Pane, l: Look, width: f32, split: Option<Panes>, drag: 
     for j in shown.clone() {
         let path = p.tab_path(j);
         let on = j == p.tab;
+        let click = move |s: &mut State, tx: &mut rune::Tx| {
+            tx.instant();
+            let Some(ix) = s.pane_ix(id) else { return };
+            if tx.button() == PointerButton::Middle {
+                s.close_tab(ix, j, tx);
+            } else {
+                s.activate(ix, tx);
+                s.show_tab(ix, j, tx);
+            }
+        };
         let t = row()
             .key(format!("tab-{j}"))
             .role("tab")
@@ -448,16 +458,12 @@ pub(super) fn tabbar(p: &Pane, l: Look, width: f32, split: Option<Panes>, drag: 
             .help(fs::pretty(path))
             .pointer_buttons([PointerButton::Middle])
             .on_press_tx(move |s: &mut State, tx| {
-                tx.instant();
-                let Some(ix) = s.pane_ix(id) else { return };
-                if tx.button() == PointerButton::Middle {
-                    s.close_tab(ix, j, tx);
-                } else {
-                    s.activate(ix, tx);
-                    s.show_tab(ix, j, tx);
+                if !s.click_over(tx) {
+                    click(s, tx);
                 }
             })
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                s.click_down(d, tx, click);
                 // A middle click closes; only the primary button drags.
                 if tx.button() == PointerButton::Middle {
                     return;
@@ -497,7 +503,7 @@ pub(super) fn tabbar(p: &Pane, l: Look, width: f32, split: Option<Panes>, drag: 
             .hover(l.t.hover)
             .cursor(Cursor::Pointer)
             .help("New Tab")
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 if in_pane(s, id, tx) {
                     s.new_tab(tx);
                 }

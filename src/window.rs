@@ -945,8 +945,8 @@ pub(crate) mod tests {
     fn settings_reloaded_in_one_window_apply_in_all() {
         let d = folder("settings", &[]);
         let (mut a, mut b) = two(&d);
-        let file = d.join("config.toml");
-        std::fs::write(&file, "[general]\nshow_hidden = true\n").unwrap();
+        let file = d.join("settings.json");
+        std::fs::write(&file, r#"{"general": {"show_hidden": true}}"#).unwrap();
         a.reload_settings_from(Some(file));
         until(&mut a, "reloaded", |a| a.show_hidden);
         assert!(a.note.is_some());

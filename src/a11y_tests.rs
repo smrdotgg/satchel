@@ -2436,9 +2436,9 @@ fn a_click_in_empty_space_deselects_the_drive() {
     rt.frame(0.0);
     let first = picked(&rt).expect("a drive selected to start with");
     let card = rect_of(&rt, "drive-0").expect("first card");
-    let on_card = ((card[0] + card[2]) * 0.5, (card[1] + card[3]) * 0.5);
+    let on_card = middle(card);
     let list = rect_of(&rt, "list-0").expect("drives list");
-    let below = ((list[0] + list[2]) * 0.5, list[3] - 6.0);
+    let below = (middle(list).0, list[1] + list[3] - 6.0);
     let beside = (card[0] - 6.0, on_card.1);
 
     mouse_button_at(&mut rt, below, PointerButton::Secondary);
@@ -2614,4 +2614,345 @@ fn updates_modal_shows_version_and_update_actions() {
     assert_idle(&mut rt, "updates modal");
     key(&mut rt, Key::Escape, false);
     assert!(rt.state.updates.is_none(), "Esc closes updates modal");
+}
+
+// ---- Clicks as the button goes down (`click.rs`) and the Settings page -------------------------
+
+fn down(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+}
+
+fn up(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.frame(0.0);
+}
+
+/// The middle of a rect (x, y, w, h).
+fn middle(r: [f32; 4]) -> (f32, f32) {
+    (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+}
+
+fn hold(rt: &mut Runtime<State>, shift: bool, cmd: bool) {
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods { shift, cmd, ctrl: cmd && !cfg!(target_os = "macos"), ..Mods::default() }));
+}
+
+/// On `name`'s text, and on the empty room at the end of its row.
+fn on_row(rt: &mut Runtime<State>, name: &str) -> [(f32, f32); 2] {
+    let r = row_box(rt, name);
+    [(r[0] + 30.0, r[1] + r[3] * 0.5), (r[0] + r[2] - 30.0, r[1] + r[3] * 0.5)]
+}
+
+/// A row is selected as the button goes down on it, on its name and beside it, and the release
+/// changes nothing. ⌘ adds on the way down, but on a selected row waits for the release.
+#[test]
+fn a_press_selects_before_the_release() {
+    let d = many("press-down", 12);
+    crate::view::SYSTEM_DRAGS.set(false);
+    let mut rt = runtime(&d);
+    for part in 0..2 {
+        for name in ["f03", "f07"] {
+            let at = on_row(&mut rt, name)[part];
+            rt.frame(1.0);
+            down(&mut rt, at);
+            assert_eq!(picked(&rt), [format!("{name}.txt")], "down, part {part}");
+            up(&mut rt, at);
+            assert_eq!(picked(&rt), [format!("{name}.txt")], "up, part {part}");
+        }
+        hold(&mut rt, false, true);
+        let at = on_row(&mut rt, "f05")[part];
+        down(&mut rt, at);
+        assert_eq!(picked(&rt), ["f05.txt", "f07.txt"], "⌘ adds on the way down, part {part}");
+        up(&mut rt, at);
+        assert_eq!(picked(&rt), ["f05.txt", "f07.txt"], "and once, part {part}");
+        rt.frame(1.0);
+        down(&mut rt, at);
+        assert_eq!(picked(&rt), ["f05.txt", "f07.txt"], "a selected one may be about to be dragged");
+        up(&mut rt, at);
+        assert_eq!(picked(&rt), ["f07.txt"]);
+        hold(&mut rt, false, false);
+        rt.frame(1.0);
+    }
+    assert_idle(&mut rt, "after clicks");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The second press of a double-click opens as it goes down: on the name of a row the first press
+/// selected, beside it, and on a grid cell. Two slow presses don't, nor do presses on two rows.
+#[test]
+fn a_double_click_opens_on_its_second_press() {
+    let d = folder("double-down");
+    crate::view::SYSTEM_DRAGS.set(false);
+    let mut rt = runtime(&d);
+    for grid in [false, true] {
+        for part in 0..2 {
+            let at = if grid { row_centre(&mut rt, "Photos") } else { on_row(&mut rt, "Photos")[part] };
+            rt.frame(1.0);
+            down(&mut rt, at);
+            up(&mut rt, at);
+            rt.frame(1.0);
+            down(&mut rt, at);
+            up(&mut rt, at);
+            assert_eq!(rt.state.cur().cwd, d, "too slow");
+            down(&mut rt, at);
+            until(&mut rt, |s| !s.is_loading() && s.cur().cwd == d.join("Photos"));
+            up(&mut rt, at);
+            run(&mut rt, Cmd::Back);
+            until(&mut rt, |s| !s.is_loading() && s.cur().cwd == d);
+            rt.frame(0.0);
+        }
+        icons(&mut rt);
+    }
+    run(&mut rt, Cmd::AsList);
+    rt.frame(1.0);
+    let (a, b) = (on_row(&mut rt, "notes")[0], on_row(&mut rt, "Photos")[0]);
+    down(&mut rt, a);
+    up(&mut rt, a);
+    down(&mut rt, b);
+    up(&mut rt, b);
+    assert_eq!(rt.state.cur().cwd, d, "one press on each of two rows");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A rectangle starts from the selection as it was before its own press: ⇧ adds to it, ⌘ flips
+/// against it, Esc puts it back. A press in empty space clears a selection on the way down.
+#[test]
+fn a_rectangle_starts_from_the_selection_before_its_press() {
+    let d = many("press-band", 12);
+    crate::view::SYSTEM_DRAGS.set(false);
+    let mut rt = runtime(&d);
+    let two = ["f01.txt", "f04.txt"];
+    let pick_two = |rt: &mut Runtime<State>| {
+        rt.update(|s, _| {
+            s.cur_mut().select(1);
+            s.cur_mut().toggle_mark(4);
+        });
+        rt.frame(1.0);
+        assert_eq!(picked(rt), two);
+    };
+    let from = on_row(&mut rt, "f07")[1];
+    let to = (from.0 - 20.0, from.1 + row_box(&mut rt, "f07")[3]);
+    let drag = |rt: &mut Runtime<State>| {
+        down(rt, from);
+        rt.pointer_move(from.0 - 10.0, from.1 + 10.0);
+        rt.frame(0.0);
+        rt.pointer_move(to.0, to.1);
+        rt.frame(0.0);
+    };
+    for (shift, cmd, want) in [
+        (false, false, vec!["f07.txt", "f08.txt"]),
+        (true, false, vec!["f01.txt", "f04.txt", "f07.txt", "f08.txt"]),
+        (false, true, vec!["f01.txt", "f04.txt", "f07.txt", "f08.txt"]),
+    ] {
+        pick_two(&mut rt);
+        hold(&mut rt, shift, cmd);
+        drag(&mut rt);
+        assert_eq!(picked(&rt), want, "shift {shift}, cmd {cmd}");
+        up(&mut rt, to);
+        assert_eq!(picked(&rt), want, "and after the release");
+        hold(&mut rt, false, false);
+    }
+    pick_two(&mut rt);
+    let before = rt.state.cur().sel;
+    drag(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!((picked(&rt), rt.state.cur().sel), (two.map(String::from).to_vec(), before), "Esc puts it back");
+    up(&mut rt, to);
+
+    pick_two(&mut rt);
+    let last = row_box(&mut rt, "f11");
+    let below = (last[0] + 200.0, last[1] + last[3] * 3.0);
+    down(&mut rt, below);
+    assert!(rt.state.cur().marked.is_empty(), "cleared on the way down");
+    up(&mut rt, below);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Controls act on the way down, once; a drag of a tab still moves it. The confirmation dialog's
+/// buttons wait for the release.
+#[test]
+fn controls_act_as_the_button_goes_down() {
+    let d = folder("press-controls");
+    let mut rt = runtime(&d);
+    let tap = |rt: &mut Runtime<State>, key: &str, acted: &dyn Fn(&State) -> bool| {
+        let at = middle(rect_of(rt, key).unwrap_or_else(|| panic!("no {key}")));
+        rt.frame(1.0);
+        assert!(!acted(&rt.state), "{key}: before");
+        down(rt, at);
+        assert!(acted(&rt.state), "{key}: on the way down");
+        up(rt, at);
+        assert!(acted(&rt.state), "{key}: the release changes nothing");
+    };
+    let desc = rt.state.cur().sort.desc;
+    tap(&mut rt, "sort-Name", &|s| s.cur().sort.desc != desc);
+    tap(&mut rt, "view-icons", &|s| s.cur().view == crate::grid::ViewMode::Icons);
+    run(&mut rt, Cmd::NewTab);
+    until(&mut rt, |s| !s.is_loading());
+    tap(&mut rt, "tab-0", &|s| s.panes[0].tab == 0);
+    tap(&mut rt, "tab-new", &|s| s.panes[0].tabs.len() == 3);
+    // The middle button closes, on the way down, one tab.
+    let at = middle(rect_of(&rt, "tab-1").unwrap());
+    rt.pointer_move(at.0, at.1);
+    rt.button_down(at.0, at.1, PointerButton::Middle);
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes[0].tabs.len(), 2);
+    rt.button_up(at.0, at.1, PointerButton::Middle);
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes[0].tabs.len(), 2);
+    tap(&mut rt, "place-drives", &|s| s.is_loading() || s.cur().is_drives());
+    tap(&mut rt, "version-button", &|s| s.updates.is_some());
+    key(&mut rt, Key::Escape, false);
+    // A palette row goes with its press, and the release lands on nothing.
+    run(&mut rt, Cmd::Palette);
+    let rows = rect_of(&rt, "palette-list").unwrap();
+    let first = (rows[0] + 60.0, rows[1] + 16.0);
+    down(&mut rt, first);
+    assert!(rt.state.palette.is_none());
+    up(&mut rt, first);
+
+    run(&mut rt, Cmd::ClearJump);
+    let cancel = middle(rect_of(&rt, "confirm-cancel").expect("it asks"));
+    down(&mut rt, cancel);
+    assert!(rt.state.asking.is_some(), "the dialog waits");
+    up(&mut rt, cancel);
+    assert!(rt.state.asking.is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With `mouse.click_on_press` off, everything waits for the release, as it did.
+#[test]
+fn clicks_on_the_release_when_the_setting_says_so() {
+    let d = many("release", 12);
+    let mut rt = runtime(&d);
+    rt.update(|s, _| s.settings.click_on_press = false);
+    rt.frame(0.0);
+    for part in 0..2 {
+        rt.frame(1.0);
+        let at = on_row(&mut rt, ["f03", "f07"][part])[part];
+        let before = picked(&rt);
+        down(&mut rt, at);
+        assert_eq!(picked(&rt), before);
+        up(&mut rt, at);
+        assert_eq!(picked(&rt), [["f03.txt", "f07.txt"][part]]);
+    }
+    let at = middle(rect_of(&rt, "view-icons").unwrap());
+    down(&mut rt, at);
+    assert_eq!(rt.state.cur().view, crate::grid::ViewMode::List);
+    up(&mut rt, at);
+    assert_eq!(rt.state.cur().view, crate::grid::ViewMode::Icons);
+    // Let go elsewhere: nothing.
+    let list = middle(rect_of(&rt, "view-list").unwrap());
+    down(&mut rt, list);
+    up(&mut rt, at);
+    assert_eq!(rt.state.cur().view, crate::grid::ViewMode::Icons);
+    // A double-click on a name opens on its second release.
+    run(&mut rt, Cmd::AsList);
+    std::fs::create_dir(d.join("a-dir")).unwrap();
+    run(&mut rt, Cmd::Reload);
+    until(&mut rt, |s| !s.is_loading() && s.cur().visible.len() == 13);
+    rt.frame(1.0);
+    let at = on_row(&mut rt, "a-dir")[0];
+    down(&mut rt, at);
+    up(&mut rt, at);
+    down(&mut rt, at);
+    assert!(!rt.state.is_loading() && rt.state.cur().cwd == d);
+    up(&mut rt, at);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == d.join("a-dir"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The Settings page: opened from the sidebar or with its key, its switches and choices by mouse
+/// and keys, each change applied at once and saved as that one setting. The switch for clicks
+/// flips once per click both ways.
+#[test]
+fn the_settings_page_changes_and_saves() {
+    let d = folder("settings-page");
+    let file = d.join("cfg").join(crate::config::FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{\n  // mine\n  \"keys\": {}\n}\n").unwrap();
+    let mut rt = runtime(&d);
+    *rt.state.shared.settings_file.borrow_mut() = Some(file.clone());
+    let saved = |rt: &Runtime<State>| {
+        let w = rt.state.shared.settings_writer.borrow();
+        assert!(w.as_ref().expect("something was saved").flush(std::time::Duration::from_secs(10)));
+        crate::config::Config::read(&file).settings
+    };
+    let click = |rt: &mut Runtime<State>, key: &str| {
+        rt.frame(1.0);
+        let at = middle(rect_of(rt, key).unwrap_or_else(|| panic!("no {key}")));
+        down(rt, at);
+        up(rt, at);
+    };
+    click(&mut rt, "settings-button");
+    assert_eq!(rt.state.prefs, Some(0));
+    let tree = rt.accessibility_json();
+    let page = find(&tree, "settings").expect("the page");
+    let switch = find(page, "pref-click_on_press").expect("its first switch");
+    assert_eq!((switch["role"].as_str(), switch["name"].as_str()), (Some("switch"), Some("Click on mouse down")), "{switch}");
+    assert_idle(&mut rt, "the settings page");
+
+    for on in [false, true, false] {
+        click(&mut rt, "pref-click_on_press");
+        assert_eq!(rt.state.settings.click_on_press, on, "one click, one flip");
+        assert_eq!(saved(&rt).click_on_press, on);
+    }
+    click(&mut rt, "pref-icon_size-2");
+    assert_eq!((rt.state.icon_size, saved(&rt).icon_size), (crate::grid::IconSize::Large, crate::grid::IconSize::Large));
+    click(&mut rt, "pref-show_hidden");
+    assert!(rt.state.show_hidden && saved(&rt).show_hidden);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("// mine"), "what was in the file stays");
+
+    // The keys: on Show hidden files now. Space flips, → is on, ↓ goes on, ← → choose.
+    let space = |rt: &mut Runtime<State>| key(rt, Key::Text(" ".into()), false);
+    space(&mut rt);
+    assert!(!rt.state.show_hidden);
+    key(&mut rt, Key::Right, false);
+    key(&mut rt, Key::Right, false);
+    assert!(rt.state.show_hidden);
+    key(&mut rt, Key::Down, false);
+    key(&mut rt, Key::Down, false);
+    key(&mut rt, Key::Right, false);
+    key(&mut rt, Key::Enter, false);
+    assert_eq!(rt.state.settings.view_default, crate::grid::ViewMode::Columns);
+    key(&mut rt, Key::Left, false);
+    assert_eq!(saved(&rt).view_default, crate::grid::ViewMode::Icons);
+    key(&mut rt, Key::Escape, false);
+    assert!(rt.state.prefs.is_none() && rt.state.cur().view == crate::grid::ViewMode::List, "this tab stays as it was");
+
+    // A file with a mistake in it isn't written: the change applies, and it says so.
+    std::fs::write(&file, "{ oops").unwrap();
+    run(&mut rt, Cmd::Settings);
+    click(&mut rt, "pref-folders_first");
+    assert!(!rt.state.folders_first);
+    let _ = saved(&rt);
+    until(&mut rt, |s| s.note.as_deref().is_some_and(|n| n.starts_with("Applied, but not saved: ") && n.contains("line 1")));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ oops");
+    click(&mut rt, "settings-done");
+    assert!(rt.state.prefs.is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// On macOS, in one pane, a file's name drags out to other apps and hears nothing until the
+/// release: a click there still selects, and a double-click opens, on the release; beside the
+/// name the press acts on its way down.
+#[test]
+fn a_name_that_drags_out_clicks_on_the_release() {
+    let d = folder("press-mac");
+    let mut rt = runtime(&d);
+    let [name, beside] = on_row(&mut rt, "notes");
+    down(&mut rt, beside);
+    assert_eq!(picked(&rt), ["notes.txt"]);
+    up(&mut rt, beside);
+    let at = on_row(&mut rt, "Photos")[0];
+    down(&mut rt, at);
+    assert_eq!(picked(&rt), ["notes.txt"]);
+    up(&mut rt, at);
+    assert_eq!(picked(&rt), ["Photos"]);
+    down(&mut rt, at);
+    up(&mut rt, at);
+    until(&mut rt, |s| !s.is_loading() && s.cur().cwd == d.join("Photos"));
+    let _ = (name, std::fs::remove_dir_all(&d));
 }

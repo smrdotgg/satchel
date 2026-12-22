@@ -232,6 +232,8 @@ pub struct State {
     pub open_with: Option<crate::openwith::OpenWithBox>,
     /// In-app updates modal, while it's open (`update.rs`). Dropping cancels any in-flight check/download.
     pub updates: Option<crate::update::UpdateBox>,
+    /// The Settings page, while it's open: which setting has the keys (`settings.rs`).
+    pub prefs: Option<usize>,
     pub(crate) apps_loader: crate::openwith::AppsLoader,
     pub(crate) next_open_with: u64,
     pub(crate) launch_job: Latest<Result<(), String>>,
@@ -255,6 +257,8 @@ pub struct State {
     pub band: Option<crate::band::Band>,
     /// The last rectangle moved: the press its row gets on release isn't a click.
     pub(crate) band_click: bool,
+    /// The last clicks (`click.rs`).
+    pub(crate) clicks: crate::click::Clicks,
     /// How big the icon view's icons are, for every pane (⌘+ and ⌘-; `view.icon_size`).
     pub icon_size: crate::grid::IconSize,
     /// The user chose a view or icon size since the window opened, so settings that land late
@@ -413,6 +417,7 @@ impl State {
             shared.cols.set(c);
         }
         *shared.cols_file.borrow_mut() = if cfg!(test) { None } else { crate::listcols::file_path() };
+        *shared.settings_file.borrow_mut() = if cfg!(test) { None } else { config::path() };
         let note = config.summary().or(note);
         let mut s = State::assemble(crate::window::FIRST, shared, config.settings, config.keymap, cwd, places, side);
         s.note = note;
@@ -539,6 +544,7 @@ impl State {
             ejecting: None,
             open_with: None,
             updates: None,
+            prefs: None,
             apps_loader: Latest::default(),
             next_open_with: 0,
             launch_job: Latest::default(),
@@ -553,6 +559,7 @@ impl State {
             tab_drag: None,
             band: None,
             band_click: false,
+            clicks: Default::default(),
             icon_size,
             view_chosen: false,
             tile_pool: None,
@@ -934,6 +941,8 @@ impl State {
     /// needs to change.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         tx.instant();
+        // A release and the press it makes come together, before this.
+        self.clicks_landed();
         crate::draglog::poll();
         // What other windows sent (a refresh after their operation, new settings or favorites)
         // first: a file operation handed over by a window that closed lands just below.
@@ -996,6 +1005,7 @@ impl State {
         changed |= self.poll_trash_count();
         changed |= self.poll_sidebar();
         changed |= self.poll_cols_writer();
+        changed |= self.poll_settings_writer();
         changed |= self.poll_volumes();
         changed |= self.poll_open_with();
         changed |= self.poll_updates();
@@ -1570,12 +1580,14 @@ impl State {
 
     // ---- settings ---------------------------------------------------------------------------
 
-    /// Creates the settings file from the template if there's none, then opens it in the
-    /// default app.
+    /// Makes the settings file if there's none, then opens it in the default app.
     pub fn open_settings(&mut self) {
         self.note = Some(match config::ensure_file() {
             Err(e) => format!("Settings: {e}"),
-            Ok(p) => match fs::open_text(&p) {
+            Ok((p, took_over)) => match fs::open_text(&p) {
+                Ok(()) if took_over => {
+                    format!("Opened {}, made from {}, which isn't read any more", fs::pretty(&p), config::OLD_FILE)
+                }
                 Ok(()) => format!("Opened {} · run Reload Settings after saving", fs::pretty(&p)),
                 Err(e) => format!("Settings are in {} (couldn't open it: {e})", fs::pretty(&p)),
             },
@@ -1606,7 +1618,7 @@ impl State {
     /// changed it, so reloading doesn't undo ⌘. or a header click made since. A new sort
     /// applies to every tab.
     /// `say`: this is the window that reloaded them, which says so in its status bar.
-    fn apply_settings(&mut self, c: Config, say: bool, tx: &mut Tx) {
+    pub(crate) fn apply_settings(&mut self, c: Config, say: bool, tx: &mut Tx) {
         let (old, new) = (self.settings.clone(), c.settings.clone());
         if new.sort.dirs_first != old.sort.dirs_first {
             self.set_folders_first(new.sort.dirs_first);
@@ -1677,6 +1689,7 @@ impl State {
         self.close_batch(tx);
         self.close_open_with();
         self.close_updates();
+        self.prefs = None;
     }
 }
 

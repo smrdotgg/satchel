@@ -58,7 +58,7 @@ pub(super) fn drives_view(s: &State, f: &Folder, c: Ctx) -> El {
         .min_h(0.0)
         .w_full()
         // A click beside the cards (they take their own) deselects.
-        .on_background_press_tx(move |s: &mut State, tx| {
+        .on_background_click(l.press, move |s: &mut State, tx| {
             if in_pane(s, id, tx)
                 && let Some(drives) = s.cur_mut().drives.as_mut()
             {
@@ -134,7 +134,7 @@ fn drive_card(d: &Drive, item_ix: usize, vis_ix: usize, total: usize, selected: 
                 .radius(4.0)
                 .hover(l.t.hover)
                 .help(format!("Eject “{name}”"))
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_click(l.press, move |s: &mut State, tx| {
                     if in_pane(s, id, tx) {
                         s.eject(vol.clone());
                     }
@@ -165,21 +165,24 @@ fn drive_card(d: &Drive, item_ix: usize, vis_ix: usize, total: usize, selected: 
         .cursor(Cursor::Pointer)
         .child(drive_icon(d, l).a11y_hidden())
         .child(info)
-        .on_press_tx(move |s: &mut State, tx| {
-            if in_pane(s, id, tx)
-                && let Some(drives) = s.cur_mut().drives.as_mut()
-            {
-                drives.select(vis_ix);
-            }
-        })
-        .on_double_press_tx(move |s: &mut State, tx| {
-            if in_pane(s, id, tx) {
-                if let Some(drives) = s.cur_mut().drives.as_mut() {
+        .on_double_click(
+            l.press,
+            move |s: &mut State, tx| {
+                if in_pane(s, id, tx)
+                    && let Some(drives) = s.cur_mut().drives.as_mut()
+                {
                     drives.select(vis_ix);
                 }
-                s.open_selected();
-            }
-        })
+            },
+            move |s: &mut State, tx| {
+                if in_pane(s, id, tx) {
+                    if let Some(drives) = s.cur_mut().drives.as_mut() {
+                        drives.select(vis_ix);
+                    }
+                    s.open_selected();
+                }
+            },
+        )
         .on_secondary_press(move |s: &mut State, press, tx| {
             if in_pane(s, id, tx) {
                 s.drive_menu(vis_ix, press, tx);

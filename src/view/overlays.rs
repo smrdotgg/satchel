@@ -79,7 +79,7 @@ pub(super) fn open_with_view(o: &crate::openwith::OpenWithBox, l: Look) -> El {
                     .center_y()
                     .radius(5.0)
                     .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_click(l.press, move |s: &mut State, tx| {
                         tx.instant();
                         s.open_with_pick(i);
                     })
@@ -115,7 +115,7 @@ pub(super) fn update_view(u: &crate::update::UpdateBox, l: Look) -> El {
             .py(6.0)
             .radius(6.0)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 tx.instant();
                 on_press(s, tx);
             });
@@ -134,7 +134,7 @@ pub(super) fn update_view(u: &crate::update::UpdateBox, l: Look) -> El {
             .fill(l.t.control_off)
             .hover(l.t.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |_: &mut State, tx| {
+            .on_click(l.press, move |_: &mut State, tx| {
                 tx.instant();
                 let _ = tx.open_url(&url);
             })
@@ -446,7 +446,7 @@ pub(super) fn jump_row(h: &crate::jump::Hit, words: &[Vec<char>], i: usize, on: 
         .center_y()
         .radius(5.0)
         .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut State, tx| s.jump_pick(i, tx));
+        .on_click(l.press, move |s: &mut State, tx| s.jump_pick(i, tx));
     if typed {
         r = r.child(text("Go to").font(SMALL).color(dim));
     }
@@ -525,8 +525,10 @@ pub(super) fn menu_view(m: &crate::menu::Menu, size: Option<[f32; 2]>, l: Look) 
                     .child(text(title.clone()).font(BODY).color(fg).truncate().grow(1.0).min_w(0.0))
                     .child(text(keys.clone()).font(BODY).color(dim));
                 match (hi, *on) {
-                    (true, _) => r.fill(l.accent).on_press_tx(move |s: &mut State, tx| s.menu_pick(i, tx)),
-                    (false, true) => r.hover(l.t.hover).cursor(Cursor::Pointer).on_press_tx(move |s: &mut State, tx| s.menu_pick(i, tx)),
+                    (true, _) => r.fill(l.accent).on_click(l.press, move |s: &mut State, tx| s.menu_pick(i, tx)),
+                    (false, true) => {
+                        r.hover(l.t.hover).cursor(Cursor::Pointer).on_click(l.press, move |s: &mut State, tx| s.menu_pick(i, tx))
+                    }
                     (false, false) => r,
                 }
             }
@@ -560,6 +562,8 @@ pub(super) fn confirm_view(a: &crate::confirm::Ask, l: Look) -> El {
             .center_y()
             .radius(6.0)
             .cursor(Cursor::Pointer)
+            // On the release, whatever `mouse.click_on_press` says: letting go elsewhere is the
+            // last way out of what can't be undone (`click.rs`).
             .on_press_tx(move |s: &mut State, tx| s.press(which, tx))
             .child(text(label).font(TextStyle::new(13.0, 500.0)).color(if yes { Color::WHITE } else { l.t.text }));
         // Red only for what can't be undone; a system change that can be (the folder default)
@@ -677,7 +681,7 @@ pub(super) fn palette_row(h: &palette::Hit, on: bool, l: Look) -> El {
         .center_y()
         .radius(5.0)
         .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut State, tx| s.palette_pick(cmd, tx))
+        .on_click(l.press, move |s: &mut State, tx| s.palette_pick(cmd, tx))
         .child(text(h.title.to_string()).font(BODY).color(fg).truncate().grow(1.0).min_w(0.0))
         .child(text(h.keys.clone()).font(NUM).color(dim).a11y_hidden())
         .shortcut_hint(h.keys.clone());
