@@ -1,0 +1,105 @@
+namespace satchel.volinfo
+
+priv fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+priv const SPACE: Option<satchel.fs.DiskSpace> = .Some(satchel.fs.DiskSpace { total: 100, free: 40 })
+
+priv fn started(mut q: Queue) -> Vec<Query> {
+    let out: Vec<Query> = []
+    while q.start() is .Some(n) { out.push(n) }
+    out
+}
+
+/// Hands each answer to every inbox, as the window does.
+priv fn tell(answers: Vec<Answer>, mut to: Vec<Inbox>) { for a in answers { for i in mut to { let _ = i.deliver(a) } } }
+
+// A stuck volume holds one slot: another query for it starts nothing (its answer comes with the
+// stuck one's), another volume's query answers meanwhile, and nothing is out once all have answered.
+test "a stuck volume never holds up another or gets a second read" {
+    let q = Queue {}
+    let boxes: Vec<Inbox> = [Inbox {}, Inbox {}, Inbox {}]
+    assert ask(mut q, mut boxes[0], .Some(1), os("/stuck")) is .Yes
+    assert started(mut q) == [Query { slot: 0, path: os("/stuck") }]
+    // Joins the query in flight.
+    assert ask(mut q, mut boxes[1], .Some(1), os("/stuck/sub")) is .Yes
+    assert ask(mut q, mut boxes[2], .Some(2), os("/other")) is .Yes
+    assert started(mut q) == [Query { slot: 1, path: os("/other") }]
+    tell(q.done(1, SPACE), mut boxes)
+    assert boxes[2].take() == .Some((os("/other"), .Some(40)))
+    assert boxes[0].take() is .None && boxes[1].take() is .None && started(mut q).is_empty()
+    // The stuck volume's answer goes to both, each under the folder it asked about.
+    tell(q.done(0, SPACE), mut boxes)
+    assert boxes[0].take() == .Some((os("/stuck"), .Some(40)))
+    assert boxes[1].take() == .Some((os("/stuck/sub"), .Some(40))) && boxes[1].take() is .None
+    assert q.threads() == 0
+}
+
+// However many volumes are stuck, at most four are read: further volumes' queries wait (the folder
+// shows no free space) and start only when a slot comes free; an answer nobody wants any more is
+// dropped, and a waiting query nobody wants is never started.
+test "at most four reads whatever is stuck" {
+    let q = Queue {}
+    let boxes: Vec<Inbox> = [Inbox {} for _ in 0..7]
+    let asked: Vec<Started> = []
+    for i in 0..7 { asked.push(ask(mut q, mut boxes[i], .Some(10 + i), os("/many-$i"))) }
+    assert asked == [.Yes, .Yes, .Yes, .Yes, .Waiting, .Waiting, .Waiting]
+    assert [n.path.to_str_lossy() for n in started(mut q)] == ["/many-0", "/many-1", "/many-2", "/many-3"]
+    assert q.threads() == THREADS && started(mut q).is_empty()
+    // The sixth folder gives up, the seventh is closed: neither is ever read.
+    boxes[5].forget(mut q)
+    boxes[6].forget(mut q)
+    // The third stuck one comes free: the fifth takes its slot.
+    tell(q.done(2, SPACE), mut boxes)
+    assert started(mut q) == [Query { slot: 2, path: os("/many-4") }]
+    assert boxes[2].take() is .Some(_) && q.threads() == THREADS
+    for slot in 0..THREADS { let _ = q.done(slot, .None) }
+    assert started(mut q).is_empty() && q.threads() == 0
+}
+
+// A folder whose volume isn't known isn't asked about.
+test "an unknown volume is not asked about" {
+    let q = Queue {}
+    let a = Inbox {}
+    assert ask(mut q, mut a, .None, os("/unknown")) is .Unknown
+    assert started(mut q).is_empty() && a.take() is .None
+}
+
+// A folder left while its volume is read, and asked about again: only the newest request counts,
+// and a query asked for and given up on at once is never handed out.
+test "newer supersedes older" {
+    let q = Queue {}
+    let boxes: Vec<Inbox> = [Inbox {}]
+    let _ = ask(mut q, mut boxes[0], .Some(1), os("/a"))
+    assert started(mut q).len() == 1
+    let _ = ask(mut q, mut boxes[0], .Some(2), os("/b"))
+    tell(q.done(0, SPACE), mut boxes)
+    assert boxes[0].take() is .None
+    let _ = ask(mut q, mut boxes[0], .Some(3), os("/c"))
+    assert started(mut q) == [Query { slot: 0, path: os("/c") }]
+    boxes[0].forget(mut q)
+    assert q.done(0, SPACE).is_empty()
+    // A volume that can't be read answers too, with nothing.
+    let _ = ask(mut q, mut boxes[0], .Some(1), os("/a"))
+    let _ = started(mut q)
+    tell(q.done(0, .None), mut boxes)
+    assert boxes[0].take() == .Some((os("/a"), .None))
+}
+
+test "a Drives view's batch shares the four, and a newer batch replaces it" {
+    let q = Queue {}
+    let d = DrivesInbox {}
+    assert ask_drives(mut q, mut d, []) == 0 && started(mut q).is_empty()
+    assert ask_drives(mut q, mut d, [os("/$i") for i in 0..6]) == 6
+    assert started(mut q).len() == 4
+    for a in q.done(1, SPACE) { assert d.deliver(a) }
+    assert d.take_all() == [(os("/1"), SPACE)] && d.take_all().is_empty()
+    assert started(mut q) == [Query { slot: 1, path: os("/4") }]
+    // Reloaded: the reads in flight answer the new batch too, and what waited waits once.
+    assert ask_drives(mut q, mut d, [os("/0"), os("/5")]) == 2
+    for a in q.done(0, .None) { assert d.deliver(a) }
+    assert d.take_all() == [(os("/0"), .None)]
+    assert started(mut q) == [Query { slot: 0, path: os("/5") }]
+    // The old batch's drives have nobody to tell.
+    assert q.done(2, SPACE).is_empty()
+    d.forget(mut q)
+    assert q.done(0, SPACE).is_empty() && d.take_all().is_empty()
+}
