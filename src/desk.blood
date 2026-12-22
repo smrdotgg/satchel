@@ -1,0 +1,117 @@
+/// Everything slow happens here, off the UI thread.
+///
+/// The window asks for work in a *lane*. A newer request in a lane makes the older one stale: its
+/// answer is dropped, and work that checks [`Stop`] gives up early. Threads start when there's
+/// work and none is free, so one stuck on a dead network disk holds up nothing but its own lane.
+/// Waiting threads sleep in the kernel. (Blood's own channels wake on a timer while they wait.)
+namespace satchel
+
+/// A window takes a few of these and gives them back when it closes.
+pub const LANES: u64 = 512
+priv const MOST_THREADS: u64 = 48
+
+pub struct Job { pub lane: u64, pub req: u64, pub work: Work }
+pub struct Done { pub lane: u64, pub req: u64, pub answer: Answer }
+
+/// A handle on the one desk; each thread holds its own.
+pub linear struct Desk {
+    priv jobs: Shared<std.sync.Channel<Job>>
+    priv done: Shared<std.sync.Channel<Done>>
+    priv tally: Shared<Mutex<Tally>>
+    /// Wakes one waiting thread per ring.
+    priv go: satchel.host.Gate
+    pub bell: satchel.host.Bell
+}
+
+priv struct Tally {
+    /// The request each lane still wants; 0 is none.
+    want: Vec<u64>
+    free: u64 = 0
+    threads: u64 = 0
+}
+
+/// Whether the work holding this should give up.
+@derive(Copy)
+pub struct Stop { priv lane: u64, priv req: u64 }
+
+pub fn Desk.new() -> Desk needs { Os } {
+    Desk {
+        jobs: Shared.new(std.sync.Channel.unbounded<Job>())
+        done: Shared.new(std.sync.Channel.unbounded<Done>())
+        tally: Shared.new_mutex(Tally { want: [0u64 for _ in 0..LANES] })
+        go: satchel.host.Gate.new()
+        bell: satchel.host.Bell.new()
+    }
+}
+
+pub fn Desk.share(d: Desk) -> Desk {
+    Desk { jobs: d.jobs.share(), done: d.done.share(), tally: d.tally.share(), go: d.go, bell: d.bell }
+}
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { jobs, done, tally, go: _, bell: _ } = move d
+    Shared.release_with(move jobs) { move c => std.sync.Channel.release(move c) }
+    Shared.release_with(move done) { move c => std.sync.Channel.release(move c) }
+    Shared.release_mutex(move tally)
+}
+
+priv fn Desk.wants(d: Desk, lane: u64) -> u64 { Shared.with_mutex(d.tally) { mut t => t.want[lane] } }
+
+pub fn Desk.stale(d: Desk, s: Stop) -> bool { d.wants(s.lane) != s.req }
+
+/// Asks for `work` in `lane` as request `req`, in place of whatever the lane was doing.
+pub fn Desk.ask(d: Desk, lane: u64, req: u64, move work: Work) needs { Os } {
+    Shared.with_mutex(d.tally) { mut t => t.want[lane] = req }
+    let job: Option<Job> = .Some(Job { lane, req, work: move work })
+    d.jobs.with { c => give(c, mut job) }
+    let waiting = d.jobs.with { c => c.len() }
+    let more = Shared.with_mutex(d.tally) { mut t =>
+        let more = waiting > t.free && t.threads < MOST_THREADS
+        if more { t.threads += 1; t.free += 1 }
+        more
+    }
+    if more && !satchel.host.start(d.share()) {
+        Shared.with_mutex(d.tally) { mut t => t.threads -= 1; t.free -= 1 }
+    }
+    d.go.open_one()
+}
+
+priv fn give<T: std.Portable + std.Storable>(c: std.sync.Channel<T>, mut item: Option<T>) {
+    if std.mem.take(mut item) is .Some(x) { let _ = c.send(move x) }
+}
+
+/// Drops whatever `lane` was doing.
+pub fn Desk.cancel(d: Desk, lane: u64) { Shared.with_mutex(d.tally) { mut t => t.want[lane] = 0 } }
+
+/// The next answer still wanted, without waiting.
+pub fn Desk.take(d: Desk) -> Option<Done> {
+    loop {
+        match move d.done.with({ c => c.try_recv() }) {
+            .Ok(got) => if d.wants(got.lane) == got.req { return .Some(move got) }
+            .Err(_) => return .None
+        }
+    }
+}
+
+/// What one worker thread does for as long as Satchel runs.
+pub fn Desk.serve(d: Desk) needs { Os } {
+    loop {
+        match move d.jobs.with({ c => c.try_recv() }) {
+            .Ok(job) => {
+                Shared.with_mutex(d.tally) { mut t => t.free -= 1 }
+                let Job { lane, req, work } = move job
+                let stop = Stop { lane, req }
+                if !d.stale(stop) {
+                    let got: Option<Done> = .Some(Done { lane, req, answer: run(move work, d, stop) })
+                    d.done.with { c => give(c, mut got) }
+                    d.bell.ring(0)
+                }
+                Shared.with_mutex(d.tally) { mut t => t.free += 1 }
+            }
+            .Err(e) => {
+                if e is .Closed { return }
+                d.go.wait()
+            }
+        }
+    }
+}

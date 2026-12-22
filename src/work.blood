@@ -1,0 +1,30 @@
+/// What can be asked of the [`Desk`], and what comes back.
+namespace satchel
+
+pub enum Work {
+    List { dir: str }
+}
+
+@derive(Eq, Show)
+pub struct Name { pub text: str, pub dir: bool }
+
+pub enum Answer {
+    Listed(Vec<Name>)
+    Failed(str)
+}
+
+fn run(move work: Work, d: Desk, stop: Stop) -> Answer needs { Os } {
+    let _ = d.stale(stop)
+    match move work {
+        .List { dir } => list(dir)
+    }
+}
+
+fn list(dir: str) -> Answer needs { Os } {
+    try {
+        let got = std.sys.Fs.list_lossless(dir)?
+        .Listed([Name { text: e.name.clone(), dir: e.kind is .Dir } for e in got.entries])
+    } catch {
+        std.sys.IoError { .. } => .Failed("can't open $dir")
+    }
+}

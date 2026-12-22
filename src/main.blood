@@ -1,0 +1,148 @@
+namespace satchel
+
+pub enum Msg {
+    Press { ix: u64, button: ui.Button, clicks: u32 }
+    Close
+}
+
+pub struct State {
+    dir: str = ""
+    rows: Vec<Name> = []
+    picked: Option<u64> = .None
+    menu: Option<u64> = .None
+    note: str = ""
+    req: u64 = 0
+    inbox: Vec<Msg> = []
+}
+
+const ROW: f32 = 24.0
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(140u8, 140u8, 140u8, 1.0)) })
+    v.col("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.text("path", s.dir, dim)
+        v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..s.rows.len() {
+                let on = s.picked is .Some(p) && p == i
+                let bg = v.style(ui.Style { bg: if on { .Some(ui.Color.srgb(40u8, 90u8, 200u8, 1.0)) } else { .None } })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), style: bg }) { mut v => v.label(s.rows[i].text) }
+                v.on_input({ move e => match e.kind {
+                    .Down { button, clicks } => ui.Reply.Send(Msg.Press { ix: i, button, clicks })
+                    _ => ui.Reply.Pass
+                } })
+            }
+        }
+        v.text("note", s.note, dim)
+    }
+}
+
+fn on(mut s: State, move msg: Msg) {
+    match move msg {
+        .Press { ix, button, clicks: _ } => {
+            s.picked = .Some(ix)
+            if button is .Right { s.menu = .Some(ix); s.note = "menu for ${s.rows[ix].text}" } else { s.note = "Picked ${s.rows[ix].text}" }
+        }
+        .Close => ()
+    }
+}
+
+fn land(mut s: State, move a: Answer) {
+    match move a {
+        .Listed(rows) => s.rows = move rows
+        .Failed(what) => s.note = move what
+    }
+}
+
+/// One open window: `ui`'s half of it, and Satchel's.
+struct Win {
+    sh: ui.Window
+    scene: ui.Scene<Msg>
+    state: State
+    /// The connection to wait on, and the X window behind it; -1 and 0 where there's none.
+    fd: i32 = -1
+    xid: u32 = 0
+}
+
+priv const BATCH: u64 = 32
+
+fn open(state: State, x: satchel.host.X11) -> Option<Win> needs { ui.WindowHost, Os } {
+    let before = satchel.host.sockets()
+    let sh = ui.Window.open(720.0, 480.0, "Satchel", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return .None }
+    let fd = satchel.host.connection(before)
+    .Some(Win { sh: move sh, scene: ui.Scene.new<Msg>(720.0, 480.0), state: state.clone(), fd })
+}
+
+/// Draws the window if anything changed.
+fn show(mut w: Win) needs { ui.WindowHost } {
+    let kind = w.scene.step_host_with(w.state, mut w.sh, draw)
+    let active = w.scene.wants_frame()
+    if !(kind is .Idle) || w.sh.has_pending_submit() { let _ = w.sh.present(mut w.scene, kind, active) }
+}
+
+/// Handles what the window has waiting; `false` once it should close.
+fn pump(mut w: Win, mut ev: [ui.engine.HostEvent], mut busy: bool) -> bool needs { ui.WindowHost, Os } {
+    let n = w.sh.poll_window(0, mut ev, mut w.scene, ui.OutlineText {})
+    if n > 0 { busy = true }
+    for i in 0..n {
+        if ev[i].kind.to_u64() == EV_WAKE { continue }
+        let alive = w.sh.route_event_with(ev[i], mut w.scene, mut w.state, draw, { mut a, move m, move c => a.inbox.push(move m); c })
+        if !alive { return false }
+    }
+    while (try w.state.inbox.pop()).ok() is .Some(m) { on(mut w.state, move m); w.scene.invalidate() }
+    true
+}
+
+/// Gives `ui` the right and middle clicks its own host dropped.
+fn extras(x: satchel.host.X11, wins: Vec<Win>, mut busy: bool) needs { ui.WindowHost, Os } {
+    while x.next() is .Some(e) {
+        busy = true
+        let which: u32 = if e.button == 3u8 { 1u32 } else if e.button == 2u8 { 2u32 } else { continue }
+        for w in wins {
+            if w.xid != e.win { continue }
+            let scale = w.sh.ui_scale()
+            let _ = w.sh.post_event(if e.down { ui.engine.EV_DOWN } else { ui.engine.EV_UP }, which << ui.engine.BUTTON_SHIFT, (e.x.to_f32() / scale * 16.0).to_i32(), (e.y.to_f32() / scale * 16.0).to_i32())
+        }
+    }
+}
+
+fn turn(desk: Desk, x: satchel.host.X11, mut wins: Vec<Win>, mut ev: [ui.engine.HostEvent], mut grabbed: bool) -> bool needs { ui.WindowHost, Os } {
+    while desk.take() is .Some(got) {
+        let Done { lane, req: _, answer } = move got
+        if lane < wins.len() { land(mut wins[lane].state, move answer); wins[lane].scene.invalidate() }
+    }
+    for w in mut wins { show(mut w) }
+    if !grabbed {
+        grabbed = true
+        let ids = x.windows(satchel.host.Posix.getpid().to_u32())
+        for i in 0..wins.len() { if i < ids.len() { wins[i].xid = ids[i]; x.grab(ids[i]) } }
+    }
+    let busy = false
+    extras(x, wins, mut busy)
+    for w in mut wins { if !pump(mut w, mut ev, mut busy) { return false } }
+    if !busy {
+        let fds: Vec<i32> = [w.fd for w in wins]
+        fds.push(x.fd())
+        satchel.host.wait(desk.bell, fds, -1)
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { Live, std.Unsafe, ui.WindowHost, std.sys.SystemEnv } {
+        let desk = Desk.new()
+        let x = satchel.host.X11.open()
+        let wins: Vec<Win> = []
+        while std.sys.Env.arg(wins.len()) is .Some(dir) {
+            desk.ask(wins.len(), 1, .List { dir: dir.clone() })
+            if open(State { dir: move dir }, x) is .Some(w) { wins.push(move w) } else { break }
+        }
+        let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
+        let grabbed = false
+        while turn(desk, x, mut wins, mut ev, mut grabbed) {}
+        for w in mut wins { w.sh.close() }
+        x.close()
+        Desk.release(move desk)
+        0
+    }
+}
