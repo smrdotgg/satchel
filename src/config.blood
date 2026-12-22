@@ -1,0 +1,209 @@
+/// The settings file: preferences and keybindings in one JSON file (NORTHSTAR: "Settings and
+/// keybindings in one config file"), written by the Settings page (`settings.blood`) and by hand,
+/// and meant to be kept with your dotfiles. It's user data, so storing it is allowed.
+///
+/// - macOS `~/Library/Application Support/Satchel/settings.json`, Windows
+///   `%APPDATA%\Satchel\settings.json`, elsewhere `$XDG_CONFIG_HOME/satchel/settings.json` (default
+///   `~/.config/satchel/settings.json`). `RUNE_DIRS_ROOT` moves it under `<root>/config/` for tests
+///   (`config/dirs.blood`).
+/// - Read once at startup, beside the first folder, so it overlaps the window's opening. Nothing
+///   watches it: "Reload Settings" reads it again, on a worker. Only a regular file up to
+///   [`MAX_BYTES`] is read, without ever blocking on the open ([`read_text`]).
+/// - Errors never stop Satchel: each is reported with its line, everything valid applies, and the
+///   rest keeps its default. Comments and trailing commas are fine (`json.blood`). `null` is "not
+///   set": the default.
+/// - Keybindings: `"keys"` maps a command id to its chords, which replace the defaults (`[]`
+///   unbinds; a list whose every chord is a typo keeps the defaults). A chord bound to two commands
+///   goes to the one bound later: a binding in the file takes the chord from another command's
+///   defaults, and a later line takes it from an earlier line, which is reported. Chords are compared
+///   as they'll be pressed here, so off macOS `cmd+g` and `ctrl+g` are one chord. Later wins
+///   everywhere (as in VS Code and Vim), so adding a line at the bottom always does what it says.
+/// - **Written** ([`write`], never on the window's thread) one setting at a time, in place: comments,
+///   order and anything Satchel doesn't know stay. A file with a mistake in it isn't written. A link
+///   to the file (as dotfile managers make) stays a link; what it points to is written.
+/// - **`config.toml`**, the settings file up to v0.1.0-alpha.11, is read while there's no
+///   `settings.json`. The first change makes `settings.json` with what it says, and from then on only
+///   that is read; `config.toml` is left as it was.
+namespace satchel.config
+
+/// What the settings file sets, beyond keys. Defaults are what Satchel does without one.
+@derive(Eq, Show)
+pub struct Settings {
+    /// Show hidden files when a window opens.
+    pub show_hidden: bool = false
+    pub sort: satchel.fs.Sort = satchel.fs.Sort { key: .Name, desc: false, dirs_first: true }
+    /// The folder to open when none is named on the command line.
+    pub start_folder: Option<std.path.OsPath> = .None
+    /// Sidebar places, replacing the automatic list.
+    pub places: Option<Vec<std.path.OsPath>> = .None
+    /// `jump.enabled`: record visited folders for Jump to Folder.
+    pub jump_enabled: bool = true
+    /// `jump.exclude`: globs of folders never recorded.
+    pub jump_exclude: Vec<str> = []
+    /// `select.case_sensitive`: how Select by Pattern compares; `None` is the platform's way.
+    pub case_sensitive: Option<bool> = .None
+    /// `search.cross_devices`: a search walks into other file systems mounted inside it.
+    pub search_cross_devices: bool = false
+    /// `view.default`: how new tabs show their folder.
+    pub view_default: satchel.grid.ViewMode = .List
+    /// `view.icon_size`: how big the icon view's icons start.
+    pub icon_size: satchel.grid.IconSize = .Medium
+    /// `updates.include_prereleases`: offer pre-releases (alpha/beta) when checking for updates.
+    pub updates_include_prereleases: bool = true
+    /// `mouse.click_on_press`: a click acts as the button goes down, not as it comes up.
+    pub click_on_press: bool = true
+}
+
+pub struct Config {
+    pub settings: Settings
+    pub keymap: satchel.commands.Keymap
+    /// Problems found, each "line 12: …".
+    pub errors: Vec<str>
+}
+
+/// The settings file's name, and the one it replaced.
+pub const FILE: str = "settings.json"
+pub const OLD_FILE: str = "config.toml"
+
+/// The largest settings file Satchel reads. The one Satchel makes is under 1 KB, and one binding every
+/// command many times over is still far under this; a bigger file is a mistake, and reading and
+/// parsing it would hold up startup or Reload.
+pub const MAX_BYTES: u64 = 1 << 20
+
+/// Where the settings file lives (it may not exist).
+pub fn path(dirs: Dirs) -> Option<std.path.OsPath> {
+    if dirs.config is .Some(d) { .Some(d.join_str(FILE)) } else { .None }
+}
+
+/// What applies when no settings file says otherwise.
+pub fn Config.defaults() -> Config { with_errors([]) }
+
+priv fn with_errors(move errors: Vec<str>) -> Config {
+    Config { settings: Settings {}, keymap: satchel.commands.Keymap.defaults(), errors }
+}
+
+/// The settings file, or the defaults when there's none.
+pub fn Config.load(dirs: Dirs) -> Config needs { satchel.Os } {
+    if path(dirs) is .Some(p) { Config.read(p, dirs.home) } else { Config.defaults() }
+}
+
+/// Reads and parses the file at `path`, or while there's none the `config.toml` beside it; anything
+/// wrong with it is an error in the result and the defaults apply. Never blocks on something that
+/// isn't a file (see [`read_text`]). `home` is what `~` stands for.
+pub fn Config.read(path: std.path.OsPath, home: std.path.OsPath) -> Config needs { satchel.Os } {
+    let platform = satchel.commands.KeyPlatform.current()
+    match (try read_text(path, home)) {
+        .Err(e) => return with_errors([e.say.clone()])
+        .Ok(.Some(text)) => return Config.parse(text, platform, home)
+        .Ok(.None) => {}
+    }
+    match (try read_text(beside(path, OLD_FILE), home)) {
+        .Err(e) => with_errors([e.say.clone()])
+        .Ok(.Some(text)) => Config.parse_toml(text, platform, home)
+        .Ok(.None) => Config.defaults()
+    }
+}
+
+/// `name` in the folder `path` is in.
+priv fn beside(path: std.path.OsPath, name: str) -> std.path.OsPath {
+    if satchel.fs.parent(path) is .Some(dir) { dir.join_str(name) } else { std.path.OsPath.from_str(name) }
+}
+
+/// One line for the status bar: "Settings: line 12: unknown command 'file.trahs' (+1 more)".
+pub fn Config.summary(c: Config) -> Option<str> {
+    let n = c.errors.len()
+    if n == 0 { return .None }
+    let more = if n > 1 { " (+${n - 1} more)" } else { "" }
+    .Some("Settings: ${c.errors[0]}$more")
+}
+
+/// Reads settings from `text` (JSON). Chord conflicts are checked as on `platform`.
+pub fn Config.parse(text: str, platform: satchel.commands.KeyPlatform, home: std.path.OsPath) -> Config {
+    if is_blank(text) { return Config.defaults() }
+    let (root, problems) = satchel.json.read(text)
+    let lines = lines_of(text)
+    let errors: Vec<str> = ["line ${line_at(lines, p.at)}: ${p.say}" for p in problems]
+    let .Some(node) = root else { return with_errors(move errors) }
+    from_node(node, lines, move errors, platform, home)
+}
+
+/// Reads settings from the text of a `config.toml`.
+pub fn Config.parse_toml(text: str, platform: satchel.commands.KeyPlatform, home: std.path.OsPath) -> Config {
+    let errors: Vec<str> = []
+    let .Some(old) = read_toml(text, mut errors) else { return with_errors(move errors) }
+    from_node(old.root, lines_of(old.src), move errors, platform, home)
+}
+
+/// Whether `text` sets nothing: white space at most, after a byte order mark or none.
+priv fn is_blank(text: str) -> bool {
+    let i: u64 = 0
+    let marks = true
+    while i < text.len() {
+        let c = std.text.decode_char(text, i)
+        if c.c == 0xfeff && marks { i += c.len; continue }
+        marks = false
+        if !std.text.is_whitespace(c.c) { return false }
+        i += c.len
+    }
+    true
+}
+
+/// The settings file's text, `None` when there's none. Only a regular file (or a link to one) up to
+/// [`MAX_BYTES`] is read: a FIFO or device there could block forever and a huge file would take long,
+/// so both are refused with a message. The open doesn't block either (in case the file is swapped for
+/// a FIFO after the check), and what it opened is checked again. `home` is the user's folder, for the
+/// message.
+pub fn read_text(path: std.path.OsPath, home: std.path.OsPath) -> Option<str> needs { satchel.Os } fails { satchel.Refused } {
+    let name = satchel.fs.pretty_in(path, home)
+    let m = match (try satchel.fs.metadata(path)) {
+        .Ok(m) => m
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail cant_read(name, e)
+        }
+    }
+    if !m.is_file() { fail not_a_file(name) }
+    if m.len > MAX_BYTES { fail too_big(name, m.len) }
+    let f = match (try satchel.fs.File.open_how(path, satchel.fs.How { read: true, no_wait: true })) {
+        .Ok(f) => f
+        .Err(e) => fail cant_read(name, e)
+    }
+    let same = (try f.metadata()) is .Ok(m) && m.is_file()
+    let read = try f.read_to_end(MAX_BYTES + 1)
+    satchel.fs.File.close(move f)
+    if !same { fail not_a_file(name) }
+    let bytes = match move read { .Ok(b) => b, .Err(e) => fail cant_read(name, e) }
+    if bytes.len() > MAX_BYTES { fail too_big(name, bytes.len()) }
+    match (try bytes.to_str()) {
+        .Ok(text) => .Some(text)
+        .Err(_) => fail satchel.Refused { say: "$name isn't text (UTF-8), so it was ignored" }
+    }
+}
+
+priv fn cant_read(name: str, e: satchel.fs.IoError) -> satchel.Refused { satchel.Refused { say: "can't read $name: ${e.say}" } }
+
+priv fn not_a_file(name: str) -> satchel.Refused { satchel.Refused { say: "$name isn't a regular file, so it was ignored" } }
+
+priv fn too_big(name: str, n: u64) -> satchel.Refused {
+    satchel.Refused { say: "$name is ${n / 1024} KB, more than the ${MAX_BYTES / 1024} KB a settings file can be, so it was ignored" }
+}
+
+/// Where each line ends, to number many places in one text: counting from its start for each would
+/// take seconds on a big file that's all mistakes.
+priv struct Lines { ends: Vec<u64> }
+
+priv fn lines_of(text: str) -> Lines {
+    let ends: Vec<u64> = []
+    for i in 0..text.len() { if text.byte(i) == '\n' { ends.push(i) } }
+    Lines { ends }
+}
+
+/// The line `byte` is on, from 1.
+priv fn line_at(l: Lines, byte: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, l.ends.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.ends[mid] < byte { lo = mid + 1 } else { hi = mid }
+    }
+    lo + 1
+}
