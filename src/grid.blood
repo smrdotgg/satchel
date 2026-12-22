@@ -1,0 +1,189 @@
+/// The grid views' geometry: a tab's view mode, the icon sizes, and where each item's cell is.
+/// The icon view and the tiles view are both grids (the tiles' cells are wider, with the
+/// icon beside the details instead of over the name).
+///
+/// The grid is fixed-size cells laid out left to right, top to bottom, as many to a row as the
+/// pane's width takes. Everything here is arithmetic on that layout, so keyboard movement,
+/// drag-select hits and the thumbnail scheduler all agree with what's drawn without asking which
+/// rows are built (rows are virtual: most aren't).
+namespace satchel.grid
+
+/// How a tab shows its folder. Remembered per tab; new tabs take `view.default` from the settings.
+@derive(Copy, Eq, Hash, Show)
+pub enum ViewMode {
+    /// Rows with columns (name, kind, size, date): the view a new tab has unless told otherwise.
+    List
+    /// A grid of icons (and thumbnails) with names under them.
+    Icons
+    /// Finder's column browser: a column per folder from a root down to this one, the
+    /// selected folder's contents (or the selected file's preview) to the right.
+    Columns
+    /// A grid of wide tiles: a larger icon (or thumbnail) beside the name, kind and size.
+    Tiles
+}
+
+impl std.Default for ViewMode { fn default() -> ViewMode { .List } }
+
+/// Reads `view.default` from the settings.
+pub fn ViewMode.named(s: str) -> Option<ViewMode> {
+    match s {
+        "list" => .Some(.List)
+        "icons" | "grid" => .Some(.Icons)
+        "columns" => .Some(.Columns)
+        "tiles" => .Some(.Tiles)
+        _ => .None
+    }
+}
+
+/// Its name in the settings.
+pub fn ViewMode.id(v: ViewMode) -> str {
+    match v {
+        .List => "list"
+        .Icons => "icons"
+        .Columns => "columns"
+        .Tiles => "tiles"
+    }
+}
+
+/// Laid out as a grid of cells (the icon view's machinery: 2-D arrows, cell hits,
+/// thumbnails for the rows on screen).
+pub fn ViewMode.is_grid(v: ViewMode) -> bool { v is .Icons | .Tiles }
+
+/// The grid this view lays out in a list `width` points wide (`None`: not a grid).
+pub fn ViewMode.geom(v: ViewMode, size: IconSize, width: f32) -> Option<Geom> {
+    match v {
+        .Icons => .Some(Geom.new(size, width))
+        .Tiles => .Some(Geom.tiles(width))
+        .List | .Columns => .None
+    }
+}
+
+/// The side of a cell's icon (and its thumbnail), in points.
+pub fn ViewMode.icon(v: ViewMode, size: IconSize) -> f32 { if v is .Tiles { TILE_ICON } else { size.icon() } }
+
+/// A tile's icon side, its cell's size and the narrowest it gets, in points. Tiles have one
+/// size (⌘+ and ⌘- are the icon view's): wide enough for a name, its kind and its size beside
+/// a 48 pt icon, and they widen to fill the row (as many columns as fit at the narrowest).
+pub const TILE_ICON: f32 = 48.0
+pub const TILE_W: f32 = 248.0
+pub const TILE_H: f32 = 72.0
+
+/// The icon view's size. One for the window (⌘+ and ⌘- change it); `view.icon_size` in the
+/// settings is where it starts.
+@derive(Copy, Eq, Hash, Show)
+pub enum IconSize { Small, Medium, Large }
+
+impl std.Default for IconSize { fn default() -> IconSize { .Medium } }
+
+pub fn IconSize.named(s: str) -> Option<IconSize> {
+    match s {
+        "small" => .Some(.Small)
+        "medium" => .Some(.Medium)
+        "large" => .Some(.Large)
+        _ => .None
+    }
+}
+
+/// Its name in the settings.
+pub fn IconSize.id(s: IconSize) -> str {
+    match s {
+        .Small => "small"
+        .Medium => "medium"
+        .Large => "large"
+    }
+}
+
+/// The next size up (`by` over 0) or down (under 0), if there is one.
+pub fn IconSize.step(s: IconSize, by: i32) -> Option<IconSize> {
+    if by == 0 { return .None }
+    match s {
+        .Small => if by > 0 { .Some(.Medium) } else { .None }
+        .Medium => .Some(if by > 0 { .Large } else { .Small })
+        .Large => if by > 0 { .None } else { .Some(.Medium) }
+    }
+}
+
+/// The icon's side, in points.
+pub fn IconSize.icon(s: IconSize) -> f32 {
+    match s {
+        .Small => 32.0
+        .Medium => 64.0
+        .Large => 128.0
+    }
+}
+
+/// A cell's width and height, in points: the icon, room for two lines of name under it,
+/// and the gutter around the item.
+pub fn IconSize.cell(s: IconSize) -> [f32; 2] {
+    match s {
+        .Small => [88.0, 88.0]
+        .Medium => [116.0, 120.0]
+        .Large => [172.0, 184.0]
+    }
+}
+
+/// Space between the list's left edge and the first column, in points. (Rows start at the top:
+/// each cell's inset is the room above the first.)
+pub const PAD: f32 = 8.0
+/// Space between a cell's edge and its item, on each side: the gutters between items are twice
+/// this, and a press there starts a drag-select rather than acting on an item.
+pub const INSET: f32 = 6.0
+
+/// One grid's layout: the cell size and how many columns fit.
+@derive(Copy, Eq, Show)
+pub struct Geom { pub cols: u64, pub cell: [f32; 2] }
+
+/// The grid for `size` in a list `width` points wide (at least one column).
+pub fn Geom.new(size: IconSize, width: f32) -> Geom {
+    let cell = size.cell()
+    Geom { cols: fits(width - 2.0 * PAD, cell[0]), cell }
+}
+
+/// The tiles view's grid in a list `width` points wide: as many [`TILE_W`] columns as fit,
+/// each widened to share what's left over (so the tiles line up with both edges).
+pub fn Geom.tiles(width: f32) -> Geom {
+    let room = width - 2.0 * PAD
+    let cols = fits(room, TILE_W)
+    // An absurd width (before the first layout, the largest there is) keeps the plain tile.
+    let w = if room > TILE_W && room < 100_000.0 { std.f32.floor(room / cols.to_f32()) } else { TILE_W }
+    Geom { cols, cell: [w, TILE_H] }
+}
+
+/// How many `each` wide fit in `room`: at least one.
+priv fn fits(room: f32, each: f32) -> u64 {
+    let n = std.f32.floor(room / each)
+    if std.f32.is_finite(n) && n >= 1.0 { n.to_u64() } else { 1 }
+}
+
+/// Rows for `n` items.
+pub fn Geom.rows(g: Geom, n: u64) -> u64 {
+    let cols = std.num.max(g.cols, 1)
+    n / cols + (if n % cols == 0 { 0 } else { 1 })
+}
+
+/// The content height of `n` items, in points.
+pub fn Geom.height(g: Geom, n: u64) -> f32 { g.rows(n).to_f32() * g.cell[1] }
+
+/// Where the cursor goes from `i` on an arrow in a grid of `cols` columns and `n` items: left
+/// and right by one (wrapping into the row before or after), up and down by a row. Down from
+/// the last full row into a shorter one lands on its last item, as Finder's does; up from the
+/// first row and down from the last stay put.
+pub fn step(i: u64, cols: u64, n: u64, dx: i64, dy: i64) -> u64 {
+    if n == 0 { return 0 }
+    // More columns than items is one row, as is a column for each.
+    let wide = std.num.clamp(cols, 1, n).to_i64()
+    let last = n.to_i64() - 1
+    let from = std.num.min(i, n - 1).to_i64()
+    if dx != 0 { return std.num.clamp(from + dx, 0, last).to_u64() }
+    let to = from + dy * wide
+    if to < 0 {
+        // Up from the first row: by whole rows only, as far as there are rows.
+        return (from - std.num.min(from / wide, 0 - dy) * wide).to_u64()
+    }
+    if to > last {
+        // Down past the end: into the last row if it's below this one, else stay.
+        let last_row = last / wide
+        return (if last_row > from / wide { std.num.min(last_row * wide + from % wide, last) } else { from }).to_u64()
+    }
+    to.to_u64()
+}
