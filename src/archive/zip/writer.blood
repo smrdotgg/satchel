@@ -1,0 +1,313 @@
+/// Writing ZIPs: one entry at a time into a new file, then the directory.
+namespace satchel.archive.zip
+
+/// Files from this size up get ZIP64 room in their header (their compressed size may grow past
+/// 4 GB, or the file may grow while it's read).
+priv const ZIP64_FROM: u64 = 0xF000_0000
+/// Files up to this size are read whole and compressed in memory, then stored if that's smaller.
+priv const SMALL: u64 = 1_048_576
+/// How much of a bigger file is deflated first to see whether it compresses at all.
+priv const SAMPLE: u64 = 262_144
+/// What's gathered before it's written.
+priv const GATHER: u64 = 262_144
+
+/// What a file entry's data is made of.
+priv struct Central {
+    name: Vec<u8>
+    utf8: bool
+    method: u16
+    dos: (u16, u16)
+    mtime: Option<i64>
+    crc: u32
+    csize: u64
+    size: u64
+    offset: u64
+    mode: u32
+    /// Its local header has the ZIP64 field.
+    zip64: bool
+}
+
+/// Writes a ZIP archive into a new file, one entry at a time. The file is handed to each call.
+pub struct Writer {
+    /// Where the next byte goes, and what's waiting to be written before it.
+    priv pos: u64
+    priv wait: std.bytes.Bytes
+    priv cd: Vec<Central>
+    priv pack: satchel.archive.Deflate
+    priv data: std.bytes.Bytes
+    priv packed: Vec<u8>
+}
+
+/// The extended timestamp field's 32-bit time, when the time fits.
+priv fn ut_time(t: Option<i64>) -> Option<i64> {
+    if t is .Some(s) && s >= -0x8000_0000 && s <= 0x7FFF_FFFF { .Some(s) } else { .None }
+}
+
+/// Writes into a new, empty file with deflate at `level` (1 to 9).
+pub fn Writer.new(level: u32) -> Writer {
+    Writer { pos: 0, wait: std.bytes.Bytes.new(), cd: [], pack: satchel.archive.Deflate.new(level), data: std.bytes.Bytes.new(), packed: [] }
+}
+
+priv fn Writer.put(mut w: Writer, fd: std.os.Fd, b: [u8]) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    if b.len() >= GATHER {
+        w.flush(fd)?
+        satchel.archive.write_at(fd, w.pos, b)?
+    } else {
+        w.wait.push_bytes(b)
+        if w.wait.len() >= GATHER { w.pos += b.len(); return w.flush(fd)? }
+    }
+    w.pos += b.len()
+}
+
+/// Writes what's waiting.
+priv fn Writer.flush(mut w: Writer, fd: std.os.Fd) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    satchel.archive.write_at(fd, w.pos - w.wait.len(), w.wait)?
+    w.wait.clear()
+}
+
+/// The fields a local header and a directory record share, from the version needed to the lengths.
+priv fn shared(mut h: std.bytes.Bytes, c: Central, wide: bool, extra: u64) {
+    h.push_u16_le(if wide { 45 } else { 20 })
+    h.push_u16_le(if c.utf8 { 0x800 } else { 0 })
+    h.push_u16_le(c.method)
+    h.push_u16_le(c.dos.1)
+    h.push_u16_le(c.dos.0)
+    h.push_u32_le(c.crc)
+    h.push_u32_le(if c.zip64 { FF32.to_u32() } else { c.csize.to_u32() })
+    h.push_u32_le(if c.zip64 { FF32.to_u32() } else { c.size.to_u32() })
+    h.push_u16_le(c.name.len().to_u16())
+    h.push_u16_le(extra.to_u16())
+}
+
+priv fn stamp(mut h: std.bytes.Bytes, t: Option<i64>) {
+    if t is .Some(s) {
+        h.push_u16_le(0x5455)
+        h.push_u16_le(5)
+        h.push_byte(1)
+        h.push_u32_le(s.to_u32())
+    }
+}
+
+priv fn Writer.local(mut w: Writer, fd: std.os.Fd, c: Central) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    let h = std.bytes.Bytes.with_capacity(c.name.len() + 64)
+    h.push_u32_le(LOCAL)
+    shared(mut h, c, c.zip64, (if c.mtime is .Some(_) { 9 } else { 0 }) + (if c.zip64 { 20 } else { 0 }))
+    h.push_bytes(c.name)
+    stamp(mut h, c.mtime)
+    if c.zip64 {
+        h.push_u16_le(1)
+        h.push_u16_le(16)
+        h.push_u64_le(c.size)
+        h.push_u64_le(c.csize)
+    }
+    w.put(fd, h)?
+}
+
+priv fn Writer.entry(w: Writer, name: [u8], utf8: bool, mtime: Option<i64>, mode: u32) -> Central needs { std.sys.Clock } fails { satchel.archive.Error } {
+    if name.len() > FF16 { fail refused("a path is too long for a ZIP archive") }
+    let dos: (u16, u16) = if mtime is .Some(t) { satchel.archive.to_dos(t) } else { (0x21, 0) }
+    let own: Vec<u8> = []
+    own.push_bytes(name)
+    Central { name: own, utf8, method: 0, dos, mtime: ut_time(mtime), crc: 0, csize: 0, size: 0, offset: w.pos, mode, zip64: false }
+}
+
+/// A folder (`name` ends with `/`).
+pub fn Writer.dir(mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, mtime: Option<i64>, perm: u32) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+    let c = w.entry(name, utf8, mtime, S_IFDIR | (perm & 0x1FF))?
+    w.local(fd, c)?
+    w.cd.push(c)
+}
+
+/// A symbolic link to `target` (Compress stores links on Unix; Windows leaves them out).
+pub fn Writer.link(mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, target: [u8], mtime: Option<i64>) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+    let c = w.entry(name, utf8, mtime, S_IFLNK | 0x1FF)?
+    c.crc = std.hash.crc32(target)
+    c.csize = target.len()
+    c.size = target.len()
+    w.local(fd, c)?
+    w.put(fd, target)?
+    w.cd.push(c)
+}
+
+/// A file, read from `src` from its start (`size` is what it was when listed), with `perm` bits.
+/// `deflate`: compress it (else store it as it is, for formats that are already compressed). `go`
+/// hears each run of bytes read; `false` stops (a cancel).
+pub fn Writer.file(
+    mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, src: std.os.Fd, size: u64, mtime: Option<i64>, perm: u32, deflate: bool,
+    go: (u64) -> bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+    let c = w.entry(name, utf8, mtime, S_IFREG | (perm & 0x1FF))?
+    if size <= SMALL {
+        w.data.clear()
+        // One byte more than was listed shows a file that grew without another read.
+        let got = satchel.archive.read_at(src, 0, size + 1, mut w.data)?
+        if got > size { let _ = satchel.archive.read_at(src, got, SMALL + 1 - got, mut w.data)? }
+        if w.data.len() <= SMALL { return w.small(fd, move c, deflate, go)? }
+        // It grew past the small size since it was listed: stream it.
+    }
+    c.zip64 = size >= ZIP64_FROM
+    // A sample first: a big file that doesn't compress (encrypted, already compressed under
+    // a name Satchel doesn't know) is stored without deflating it all to find out.
+    let packs = false
+    if deflate {
+        w.data.clear()
+        let n = satchel.archive.read_at(src, 0, SAMPLE, mut w.data)?
+        packs = w.pack.guess(w.data, mut w.packed) * 100 < n * 97
+    }
+    if packs { c.method = 8 }
+    w.local(fd, c)?
+    // Written now, so that giving up on the data below can't take anything before it along.
+    w.flush(fd)?
+    let start = w.pos
+    let got = w.stream(fd, src, packs, go)?
+    if packs && got.packed >= got.size && got.size > 0 {
+        // Deflate made it bigger: store it instead.
+        w.wait.clear()
+        w.pos = start
+        try { std.sys.Fs.truncate(fd, start)? } catch { e => fail satchel.archive.Error.Io(e) }
+        got = w.stream(fd, src, false, go)?
+        c.method = 0
+    }
+    if !c.zip64 && (got.size >= FF32 || got.packed >= FF32) { fail satchel.archive.Error.Refused("it grew past 4 GB while it was being compressed") }
+    c.crc = got.crc
+    c.size = got.size
+    c.csize = got.packed
+    w.amend(fd, c)?
+    w.cd.push(c)
+}
+
+/// A file that was read whole into `data`.
+priv fn Writer.small(mut w: Writer, fd: std.os.Fd, move c: Central, deflate: bool, go: (u64) -> bool) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    let data = std.mem.take(mut w.data)
+    let packed = std.mem.take(mut w.packed)
+    c.crc = std.hash.crc32(data)
+    c.size = data.len()
+    if deflate && c.size > 0 { w.pack.whole(data, mut packed) }
+    if deflate && c.size > 0 && packed.len() < c.size { c.method = 8 }
+    c.csize = if c.method == 8 { packed.len() } else { c.size }
+    w.local(fd, c)?
+    if c.method == 8 { w.put(fd, packed)? } else { w.put(fd, data)? }
+    let size = c.size
+    w.cd.push(c)
+    w.data = data
+    w.packed = packed
+    if !go(size) { fail satchel.archive.Error.Cancelled }
+}
+
+/// Back to `c`'s header for the method, sizes and CRC.
+priv fn Writer.amend(mut w: Writer, fd: std.os.Fd, c: Central) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    w.flush(fd)?
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u16_le(c.method)
+    satchel.archive.write_at(fd, c.offset + 8, b)?
+    b.clear()
+    b.push_u32_le(c.crc)
+    if !c.zip64 {
+        b.push_u32_le(c.csize.to_u32())
+        b.push_u32_le(c.size.to_u32())
+    }
+    satchel.archive.write_at(fd, c.offset + 14, b)?
+    if c.zip64 {
+        b.clear()
+        b.push_u64_le(c.size)
+        b.push_u64_le(c.csize)
+        satchel.archive.write_at(fd, c.offset + 34 + c.name.len() + (if c.mtime is .Some(_) { 9 } else { 0 }), b)?
+    }
+}
+
+@derive(Copy)
+priv struct Streamed { crc: u32, size: u64, packed: u64 }
+
+/// Copies `src` to the archive, deflated or not: its CRC, its size and what it took.
+priv fn Writer.stream(mut w: Writer, fd: std.os.Fd, src: std.os.Fd, deflate: bool, go: (u64) -> bool) -> Streamed needs { std.sys.Fs } fails { satchel.archive.Error } {
+    let s = Streamed { crc: 0, size: 0, packed: 0 }
+    let start = w.pos
+    let data = std.mem.take(mut w.data)
+    let packed = std.mem.take(mut w.packed)
+    data.clear()
+    loop {
+        let from = data.len()
+        let n = satchel.archive.read_at(src, s.size, CHUNK, mut data)?
+        s.crc = std.hash.crc32_from(s.crc, data.view_of()[from..])
+        s.size += n
+        let last = n < CHUNK
+        if !deflate || data.len() >= satchel.archive.PART || (last && data.len() > 0) {
+            if deflate {
+                w.pack.part(data, mut packed)?
+                w.put(fd, packed)?
+            } else { w.put(fd, data)? }
+            data.clear()
+        }
+        if n > 0 && !go(n) { fail satchel.archive.Error.Cancelled }
+        if last { break }
+    }
+    if deflate { w.put(fd, satchel.archive.END_STREAM)? }
+    w.data = data
+    w.packed = packed
+    s.packed = w.pos - start
+    s
+}
+
+/// Writes the central directory and the end records: the archive is whole then.
+pub fn Writer.finish(mut w: Writer, fd: std.os.Fd) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    let start = w.pos
+    let cd = std.mem.take(mut w.cd)
+    let h = std.bytes.Bytes.new()
+    for c in cd {
+        let far = c.offset >= FF32
+        let sizes: u64 = (if c.zip64 { 16 } else { 0 }) + (if far { 8 } else { 0 })
+        h.clear()
+        h.push_u32_le(CENTRAL)
+        h.push_u16_le(3 << 8 | 63)
+        shared(mut h, c, sizes > 0, (if c.mtime is .Some(_) { 9 } else { 0 }) + (if sizes > 0 { sizes + 4 } else { 0 }))
+        // No comment, the first disk, no internal attributes.
+        h.push_u16_le(0)
+        h.push_u16_le(0)
+        h.push_u16_le(0)
+        h.push_u32_le(c.mode << 16 | (if c.mode & S_IFMT == S_IFDIR { 0x10 } else { 0 }))
+        h.push_u32_le(if far { FF32.to_u32() } else { c.offset.to_u32() })
+        h.push_bytes(c.name)
+        stamp(mut h, c.mtime)
+        if sizes > 0 {
+            h.push_u16_le(1)
+            h.push_u16_le(sizes.to_u16())
+            if c.zip64 {
+                h.push_u64_le(c.size)
+                h.push_u64_le(c.csize)
+            }
+            if far { h.push_u64_le(c.offset) }
+        }
+        w.put(fd, h)?
+    }
+    let at = w.pos
+    let size = at - start
+    let n = cd.len()
+    let wide = n >= FF16 || start >= FF32 || size >= FF32
+    h.clear()
+    if wide {
+        h.push_u32_le(END64)
+        h.push_u64_le(44)
+        h.push_u16_le(3 << 8 | 63)
+        h.push_u16_le(45)
+        h.push_u32_le(0)
+        h.push_u32_le(0)
+        h.push_u64_le(n)
+        h.push_u64_le(n)
+        h.push_u64_le(size)
+        h.push_u64_le(start)
+        h.push_u32_le(LOCATOR64)
+        h.push_u32_le(0)
+        h.push_u64_le(at)
+        h.push_u32_le(1)
+    }
+    h.push_u32_le(END)
+    h.push_u16_le(0)
+    h.push_u16_le(0)
+    h.push_u16_le(if wide { FF16.to_u16() } else { n.to_u16() })
+    h.push_u16_le(if wide { FF16.to_u16() } else { n.to_u16() })
+    h.push_u32_le(if wide { FF32.to_u32() } else { size.to_u32() })
+    h.push_u32_le(if wide { FF32.to_u32() } else { start.to_u32() })
+    h.push_u16_le(0)
+    w.put(fd, h)?
+    w.flush(fd)?
+}

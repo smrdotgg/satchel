@@ -1,0 +1,55 @@
+/// Raw deflate written a piece at a time. Each piece is packed alone, as a whole stream, and the
+/// streams are joined into one: the mark that says "last block" comes off, and an empty block that
+/// ends on a whole byte goes between. A file of any size packs in a few megabytes of memory, and a
+/// piece can't refer to the one before, which costs about one part in a hundred.
+namespace satchel.archive
+
+/// What's packed at a time.
+pub const PART: u64 = 1_048_576
+
+pub struct Deflate {
+    priv level: u8
+    priv scratch: std.compress.deflate.CompressScratch
+    priv check: Inflate
+}
+
+/// Packs at `level` (1 to 9).
+pub fn Deflate.new(level: u32) -> Deflate {
+    let level = std.num.max<u32>(1, std.num.min<u32>(9, level))
+    Deflate { level: level.to_u8(), scratch: std.compress.deflate.CompressScratch.new(), check: Inflate.new() }
+}
+
+/// `data` as a whole stream, in place of what's in `out`.
+pub fn Deflate.whole(mut d: Deflate, data: [u8], mut out: Vec<u8>) { d.pack(data, d.level, mut out) }
+
+/// How big `data` gets at the fastest level.
+pub fn Deflate.guess(mut d: Deflate, data: [u8], mut out: Vec<u8>) -> u64 {
+    d.pack(data, 1, mut out)
+    out.len()
+}
+
+priv fn Deflate.pack(mut d: Deflate, data: [u8], level: u8, mut out: Vec<u8>) {
+    out.clear()
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(data, level, mut d.scratch, mut out)
+}
+
+/// `data` as part of a stream that goes on, in place of what's in `out`; [`END_STREAM`] ends it.
+/// Finding the last block means reading the piece back, so what it holds is checked as well.
+pub fn Deflate.part(mut d: Deflate, data: [u8], mut out: Vec<u8>) fails { Error } {
+    d.pack(data, d.level, mut out)
+    let size = out.len()
+    for _ in 0..PAD { out.push(0) }
+    let ends = d.check.ends(out, data)?
+    out.truncate(size)
+    let .Some((last, end)) = ends else { fail Error.Refused("it was packed wrongly") }
+    out[last / 8] &= (0xff ^ (1u64 << (last % 8))).to_u8()
+    // After the block: three zero bits (another block, a stored one), zeros up to a whole byte, and
+    // its length, none.
+    out.truncate((end + 7) / 8)
+    if end % 8 != 0 { out[end / 8] &= ((1u64 << (end % 8)) - 1).to_u8() }
+    if end % 8 == 0 || end % 8 > 5 { out.push(0) }
+    out.push_bytes(b"\0\0\xff\xff")
+}
+
+/// An empty last block.
+pub const END_STREAM: [u8; 2] = b"\x03\0"
