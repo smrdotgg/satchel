@@ -1,0 +1,213 @@
+/// Unix: walking a tree through open folders, so nothing it reaches can be swapped for a link and
+/// followed. A folder is opened relative to its open parent (or by path) without following a link,
+/// checked against the identity it had when it was listed ([`same`]), and its entries are read and
+/// asked about relative to it. Permanent delete (`delete`) and Get Info's total (`info`) walk this
+/// way.
+///
+/// `at` is an open folder's `File.fd()`, or [`CWD`] to give a path. A folder opened here is a
+/// `satchel.fs.File`: close it.
+namespace satchel.dirfd
+
+/// In place of an open folder: names are paths from the root (or from where Satchel started).
+pub const CWD: i32 = std.os.AT_FDCWD
+
+/// Opens folder `name` relative to `at`. `follow`: a link as the last component is followed;
+/// otherwise it's refused (`FilesystemLoop`, `NotADirectory`).
+pub fn open_dir(at: i32, name: std.path.OsPath, follow: bool) -> satchel.fs.File needs { satchel.Os } fails { satchel.fs.IoError } {
+    let flags = std.os.O_RDONLY | std.os.o_directory() | (if follow { 0 } else { std.os.o_nofollow() })
+    let c = satchel.ffi.cstr(name)?
+    satchel.fs.File.open_at(at, c.view_of(), flags, 0)?
+}
+
+/// What's called `name` in the open folder `dir` (a link is described, not followed).
+pub fn stat_at(dir: satchel.fs.File, name: std.path.OsPath) -> satchel.fs.Meta needs { satchel.Os } fails { satchel.fs.IoError } { stat_at_raw(dir.fd(), name)? }
+
+pub fn stat_at_raw(dir: i32, name: std.path.OsPath) -> satchel.fs.Meta needs { satchel.Os } fails { satchel.fs.IoError } {
+    let c = satchel.ffi.cstr(name)?
+    if name.is_empty() { fail satchel.fs.IoError.of(.NotFound, "no name") }
+    satchel.fs.unix_meta(dir, c.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+}
+
+pub fn fstat(f: satchel.fs.File) -> satchel.fs.Meta needs { satchel.Os } fails { satchel.fs.IoError } { f.metadata()? }
+
+/// A folder itself, not a link to one.
+pub fn is_dir(m: satchel.fs.Meta) -> bool { m.is_dir() }
+
+/// The same item: device and inode.
+pub fn same(a: satchel.fs.Meta, b: satchel.fs.Meta) -> bool { a.dev == b.dev && a.ino == b.ino }
+
+/// Device and inode.
+pub fn node(m: satchel.fs.Meta) -> (u64, u64) { (m.dev, m.ino) }
+
+/// The identity of `name` in the open folder `dir` (a link is described, not followed): the same
+/// as `fs.ident_of` gives for it.
+pub fn ident_at(dir: satchel.fs.File, name: std.path.OsPath) -> satchel.fs.Ident needs { satchel.Os } fails { satchel.fs.IoError } {
+    let m = stat_at(dir, name)?
+    let c = satchel.ffi.cstr(name)?
+    known(satchel.fs.ident(m), dir.fd(), c.view_of(), 0)?
+}
+
+/// The identity of the open file or folder `f` itself.
+pub fn ident_of_fd(f: satchel.fs.File) -> satchel.fs.Ident needs { satchel.Os } fails { satchel.fs.IoError } {
+    known(satchel.fs.ident(f.metadata()?), f.fd(), b"\0", std.os.AT_EMPTY_PATH)?
+}
+
+priv fn known(id: Option<satchel.fs.Ident>, dir: i32, name: [u8], flags: i32) -> satchel.fs.Ident needs { satchel.Os } fails { satchel.fs.IoError } {
+    let .Some(i) = id else { fail satchel.fs.IoError.of(.Unsupported, "nothing tells it from another item") }
+    if i.wants_handle() { i.with_handle(handle_key(dir, name, flags)) } else { i }
+}
+
+/// Linux: the file system's handle for `name` in the open folder `dir` (a link's own, not
+/// followed): its inode and the inode's generation, so an item that got a freed inode back is told
+/// from the one that had it. `None` where the file system gives none, and elsewhere.
+pub fn handle_at(dir: satchel.fs.File, name: std.path.OsPath) -> Option<Vec<u8>> needs { satchel.Os } {
+    let .Ok(c) = (try satchel.ffi.cstr(name)) else { return .None }
+    let .Some(h) = handle_raw(dir.fd(), c.view_of(), 0) else { return .None }
+    let out: Vec<u8> = []
+    out.push_u32_le((h.kind.to_i64() & 0xffff_ffff).to_u32())
+    for b in h.data[0..used(h)] { out.push(b) }
+    .Some(move out)
+}
+
+priv fn used(h: satchel.ffi.Handle) -> u64 { if h.bytes > 128 { 128 } else { h.bytes.to_u64() } }
+
+/// `AT_SYMLINK_FOLLOW`, for [`handle_key`].
+pub const FOLLOW: i32 = 0x400
+
+/// [`handle_at`] as an identity's part: the handle's type and a hash of its bytes, the same every
+/// time. `name` ends in a NUL; `flags`: `AT_EMPTY_PATH` for `dir` itself, [`FOLLOW`] to follow a
+/// link. `None` where there's none.
+pub fn handle_key(dir: i32, name: [u8], flags: i32) -> Option<(u64, u64)> needs { satchel.Os } {
+    if satchel.fs.Quirks.no_handle() { return .None }
+    let .Some(h) = handle_raw(dir, name, flags) else { return .None }
+    .Some((h.kind.to_i64().to_u64(), fnv(h.data[0..used(h)])))
+}
+
+/// FNV-1a: enough to tell two handles apart, and never different from one run to the next.
+@overflow(wrap)
+priv fn fnv(b: [u8]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for x in b { h = (h ^ x.to_u64()) * 0x0000_0100_0000_01b3 }
+    h
+}
+
+priv fn handle_raw(dir: i32, name: [u8], flags: i32) -> Option<satchel.ffi.Handle> needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let h = satchel.ffi.Handle { bytes: 128, kind: 0, data: [0; 128] }
+        let mount = 0i32
+        if (try satchel.ffi.Unix.name_to_handle_at(satchel.ffi.nr_name_to_handle_at(), dir.to_i64(), name, mut h, mut mount, flags.to_i64())) is .Ok(_) { return .Some(move h) }
+    }
+    .None
+}
+
+/// Where the link `name` in the open folder `dir` points (no path resolved again).
+pub fn read_link_at(dir: satchel.fs.File, name: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    let c = satchel.ffi.cstr(name)?
+    satchel.fs.read_link_raw(dir.fd(), c.view_of())?
+}
+
+/// Removes `name` from the open folder `dir`: a file or a link, never a folder.
+pub fn unlink_at(dir: satchel.fs.File, name: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } { unlink_how(dir, name, 0)? }
+
+/// Removes the empty folder `name` from the open folder `dir`.
+pub fn rmdir_at(dir: satchel.fs.File, name: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } { unlink_how(dir, name, std.os.AT_REMOVEDIR)? }
+
+priv fn unlink_how(dir: satchel.fs.File, name: std.path.OsPath, flags: i32) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let c = satchel.ffi.cstr(name)?
+    if std.os.target() is .Linux | .MacOs { while (try satchel.ffi.Unix.unlinkat(dir.fd(), c.view_of(), flags)) is .Err(e) { satchel.fs.retry(e)? } }
+}
+
+/// The names in the open folder `dir`, without `.` and `..`, all at once (a delete, which removes
+/// entries as it goes, reads the folder first). A read error is an error, never the end.
+pub fn names(dir: satchel.fs.File) -> Vec<std.path.OsPath> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let out: Vec<std.path.OsPath> = []
+    let n = Names.open(dir)?
+    while n.next(dir)? is .Some(name) { out.push(name) }
+    out
+}
+
+/// The names in an open folder, a buffer of them at a time, without `.` and `..`: whoever stops
+/// asking stops the reading (a cancel reads nothing more). An error part way is told as one, never
+/// taken for the end of the folder.
+pub struct Names {
+    priv buf: Vec<u8>
+    /// How much of `buf` the system filled, and where the next record is in it.
+    priv got: u64
+    priv at: u64
+    /// The record just read: where its name is, and its kind.
+    priv from: u64
+    priv end: u64
+    priv kind: u8
+    /// macOS keeps its place in the folder here.
+    priv base: i64
+}
+
+/// How much is read at once.
+priv const ROOM: u64 = 64 * 1024
+
+/// From the first name, wherever an earlier reading of `dir` got to.
+pub fn Names.open(dir: satchel.fs.File) -> Names needs { satchel.Os } fails { satchel.fs.IoError } {
+    let _ = dir.seek(0, .Start)?
+    Names.new()
+}
+
+/// For a folder just opened, which is at its start.
+pub fn Names.new() -> Names { Names { buf: Vec.filled(ROOM, 0), got: 0, at: 0, from: 0, end: 0, kind: 0, base: 0 } }
+
+/// The next name, `None` at the end.
+pub fn Names.next(mut n: Names, dir: satchel.fs.File) -> Option<std.path.OsPath> needs { satchel.Os } fails { satchel.fs.IoError } {
+    if !n.step(dir.fd())? { return .None }
+    let name = n.raw()
+    let len = 0u64
+    while len < name.len && name[len] != 0 { len += 1 }
+    .Some(std.path.OsPath.from_bytes(name[0..len]))
+}
+
+/// Goes to the next name ([`Names.raw`]); false at the end.
+pub fn Names.step(mut n: Names, dir: i32) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    let mac = std.os.target() is .MacOs
+    // A record's inode, place, length and kind come before its name; macOS has the name's length
+    // there too.
+    let head = if mac { 21u64 } else { 19 }
+    loop {
+        if n.at >= n.got {
+            n.got = fill(dir, mut n.buf, mut n.base)?
+            n.at = 0
+            if n.got == 0 { return false }
+        }
+        let b = n.buf.view_of()
+        let at = n.at
+        let len = if at + head < n.got { std.bytes.load_u16_le(b, at + 16).to_u64() } else { 0 }
+        if len <= head || at + len > n.got { fail satchel.fs.IoError.of(.InvalidData, "the folder's records make no sense") }
+        // macOS leaves the records of removed items in place, with no inode.
+        let gone = mac && std.bytes.load_u64_le(b, at) == 0
+        let from = at + head
+        n.at = at + len
+        let dots = b[from] == '.' && (len - head < 2 || b[from + 1] == 0 || (b[from + 1] == '.' && (len - head < 3 || b[from + 2] == 0)))
+        if gone || dots { continue }
+        n.from = from
+        n.end = at + len
+        n.kind = b[from - 1]
+        return true
+    }
+}
+
+/// The name stepped to, with the NUL that ends it and what pads it: ready for a call that takes
+/// one.
+pub fn Names.raw(n: Names) -> [u8] from { n } { n.buf.view_of()[n.from..n.end] }
+
+/// The kind its record gives (`DT_DIR` 4, `DT_LNK` 10, `DT_REG` 8), 0 where the file system
+/// doesn't say.
+pub fn Names.kind(n: Names) -> u8 { n.kind }
+
+/// The next records of the open folder `dir`: how many bytes, 0 at the end.
+priv fn fill(dir: i32, mut buf: Vec<u8>, mut base: i64) -> u64 needs { satchel.Os } fails { satchel.fs.IoError } {
+    loop {
+        let e: std.os.Errno = try {
+            if std.os.target() is .Linux { return satchel.ffi.Unix.getdents(satchel.ffi.nr_getdents64(), dir.to_i64(), mut buf, ROOM)?.to_u64() }
+            if std.os.target() is .MacOs { return satchel.ffi.Unix.getdirentries(dir, mut buf, mut base)?.to_u64() }
+            fail satchel.fs.IoError.of(.Unsupported, "not Unix")
+        } catch { std.os.Errno { code } => std.os.Errno { code }, e => fail e }
+        satchel.fs.retry(e)?
+    }
+}
