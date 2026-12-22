@@ -1,13 +1,15 @@
 name: CI
 
-# Runs on every push to a branch, on pull requests from forks, and by hand; release.yml calls it
-# for a tagged commit that has no packages yet.
+# Runs on every push to a branch, on pull requests from forks, and by hand. On main, a run that
+# passes also publishes its packages: every push to main, a merged pull request included, is a
+# release, with a version and tag nobody makes by hand (scripts/version.sh).
 #
 # The jobs run side by side, so a run takes as long as its slowest job, not their sum:
 #   test         fmt (Linux), the tests and clippy, per platform
 #   package      the `dist` build and the installable package, Linux and Windows
 #   mac-slice    the Mac package's two `dist` builds, one per architecture
 #   package-mac  joins the two slices into Satchel.app and checks it
+#   release      main only, once all of the above pass: the tag and the GitHub Release
 # The `dist` build (one codegen unit, LTO) compiles everything a second time, which is why it
 # has jobs of its own: behind the tests it was half of every run.
 
@@ -16,15 +18,13 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
 
 # A new push to a branch stops that branch's run in progress: only the newest commit's result
 # is wanted, and macOS runners are few (five at once on GitHub's free plan; a run uses three).
-# Runs on main are never stopped or queued behind each other: each commit's packages are what
-# a release of it publishes (release.yml).
+# Runs on main are never stopped or queued behind each other: each one is a release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
@@ -88,8 +88,8 @@ jobs:
         run: cargo clippy --release --locked --all-targets -- -D warnings
 
   # The installable package for the platform (scripts/package.sh), from the stripped `dist`
-  # build: the tarball on Linux, the zip on Windows. Every run uploads it; a release publishes
-  # it (release.yml).
+  # build: the tarball on Linux, the zip on Windows. Every run uploads it; the release job
+  # publishes main's.
   package:
     name: package (${{ matrix.os }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
@@ -102,9 +102,16 @@ jobs:
       - name: Check out without converting line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
         with:
           cache: dist
+
+      # On main, the version this commit is released as.
+      - name: Version
+        if: github.ref == 'refs/heads/main'
+        run: scripts/version.sh --stamp
 
       - name: Package
         run: scripts/package.sh
@@ -161,10 +168,17 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
         with:
           cache: ${{ matrix.cache }}
           target: ${{ matrix.target }}
+
+      # On main, the version this commit is released as.
+      - name: Version
+        if: github.ref == 'refs/heads/main'
+        run: scripts/version.sh --stamp
 
       - name: Build the slice
         run: SLICE=${{ matrix.slice }} scripts/package.sh
@@ -184,6 +198,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/version.sh counts commits
       - uses: actions/download-artifact@v4
         with:
           name: mac-slice-native
@@ -192,6 +208,11 @@ jobs:
         with:
           name: mac-slice-other
           path: target/x86_64-apple-darwin/dist
+
+      # On main, the version this commit is released as.
+      - name: Version
+        if: github.ref == 'refs/heads/main'
+        run: scripts/version.sh --stamp
 
       # Artifacts don't keep the executable bit.
       - name: Package
@@ -226,3 +247,47 @@ jobs:
           name: satchel-macOS
           path: dist/*.zip
           if-no-files-found: error
+
+  # Publishes the packages above as a GitHub Release, tagged v<version> on this commit. A failed
+  # test or build means no release: "Re-run failed jobs" on the run publishes it once they pass.
+  release:
+    name: release
+    if: github.ref == 'refs/heads/main'
+    needs: [test, package, package-mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/version.sh counts commits
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: satchel-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(scripts/version.sh)
+          tag=v$version
+          ls -l dist
+          # The three packages, all built as this version.
+          test "$(find dist -type f | wc -l)" -eq 3
+          test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 3
+          # A run repeated after it published has nothing left to do.
+          if at=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+            if [ "$at" != "$GITHUB_SHA" ]; then
+              echo "::error::$tag is already another commit ($at): set a version not released yet in Cargo.toml"
+              exit 1
+            fi
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "$tag is already out"
+              exit 0
+            fi
+          fi
+          # A version with a suffix (0.1.0-alpha.11) is published as a pre-release.
+          pre=(); [[ "$version" == *-* ]] && pre=(--prerelease)
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Satchel $version" --generate-notes "${pre[@]}"
+          echo "Released [$tag]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"

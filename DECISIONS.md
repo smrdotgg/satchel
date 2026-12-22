@@ -11,6 +11,26 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-22 · Every push to `main` is a release (Review).** The owner asked for a release on
+  every push or merge to `main` and left the how to the agent. CI's `release` job
+  (`.github/workflows/ci.yml`) tags the commit and publishes the packages that run built, after
+  every test and package job passes. The judgment calls:
+  - **The version comes from git's history** (`scripts/version.sh`): `Cargo.toml`'s, plus the
+    commits on `main` since it was set. No bump commits on `main`, every commit's number is its
+    own even with several runs going at once, and a repeated run gets the same one. A push of
+    several commits skips numbers.
+  - **`release.yml` is gone, so pushing a `v*` tag does nothing.** A hand-made tag would publish
+    packages that carry another version, and the in-app updater compares the two. A new series is
+    a change of `version` in `Cargo.toml`.
+  - **Documentation-only pushes are releases too**, as asked; `[skip ci]` in the message opts out.
+  - Undo: revert the commit, and set `Cargo.toml`'s version to the last one released.
+
+- **2026-12-22 · Drives: a click in empty space deselects (Review).** The owner asked for it. The
+  selection stays empty through a refresh, a tab switch and a split; an arrow key carries on from
+  the drive that was selected. Drives still opens with its first drive selected, so Enter works at
+  once, as in a folder. Undo: drop `Drives::none` and the background press in
+  `src/view/drives.rs`.
+
 - **2026-12-21 · Mouse Back/Forward side buttons (Review).** The mouse's Back and Forward
   buttons (the Logitech side buttons browsers use) now run Go Back / Go Forward on the active
   pane, from anywhere over the window, including over a row. The window root listens for
@@ -961,7 +981,8 @@ _The project was called Arbor until 14 November 2026._
 - **2026-11-09 · Releases wait for your first tag (Review).** CI uploads the three packages on
   every push (artifacts `satchel-macOS`, `satchel-Linux`, `satchel-Windows`); a pushed `v*` tag also
   publishes them as a GitHub Release (the `release` job, with `gh release create`). No tag or
-  release was made. To release: `git tag v0.1.0 && git push origin v0.1.0`.
+  release was made. To release: `git tag v0.1.0 && git push origin v0.1.0`. _Replaced on
+  2026-12-22: every push to `main` is a release._
 - **2026-11-09 · Windows: the default-folder registry plan is untested on a real machine
   (Review).** CI writes and restores it under a test-only key (`windows_round_trip_in_the_real_registry_under_a_test_key`), and
   the README has a hand check. Folders (`Directory`), drives (`Drive`) and Win+E (This PC's

@@ -809,7 +809,7 @@ impl Folder {
                 path: self.cwd.clone(),
                 back: self.back.clone(),
                 fwd: self.fwd.clone(),
-                none: select.is_empty(),
+                none: self.drives.as_ref().is_some_and(|d| d.none),
                 select,
                 cursor: None,
                 scroll: self.scroll.get(),
@@ -908,6 +908,7 @@ impl Folder {
             } else if let Some(d) = &other.drives {
                 let mut nd = crate::drives::Drives::new(d.items.clone(), waker);
                 nd.sel = d.sel.min(nd.visible.len().saturating_sub(1));
+                nd.none = d.none;
                 nd.ask_spaces();
                 f.drives = Some(nd);
             }

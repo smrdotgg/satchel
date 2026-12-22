@@ -1126,6 +1126,9 @@ impl State {
         if let Some(drives) = a.drives.take() {
             self.lands += 1;
             let keep = p.select.first().map(PathBuf::from).or_else(|| f.selected_drive().map(|d| d.path.clone()));
+            // Nothing selected stays so through a refresh, or while the tab was hidden. (A
+            // refresh's own `none` is about files, which this view has none of.)
+            let none = keep.is_none() && f.drives.as_ref().map_or(p.nav == Nav::Show && p.none, |d| d.none);
             let old = std::mem::replace(&mut f.cwd, p.path.clone());
             let moved = old != f.cwd;
             f.dir_id = None;
@@ -1170,6 +1173,7 @@ impl State {
             let mut d = crate::drives::Drives::new(drives, self.waker.clone());
             let q = if f.path_mode() { "" } else { &f.filter };
             d.refilter(q, keep.as_deref());
+            d.none = none;
             d.ask_spaces();
             f.drives = Some(d);
             f.bump();

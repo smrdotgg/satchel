@@ -134,8 +134,10 @@ pub struct Drives {
     pub items: Vec<Drive>,
     /// Indices into `items` passing the current filter.
     pub visible: Vec<usize>,
-    /// Selected index into `visible`.
+    /// The cursor, an index into `visible`: the selected drive, unless `none`.
     pub sel: usize,
+    /// Nothing is selected (a click in empty space). The cursor stays, for the arrow keys.
+    pub none: bool,
     /// Where asynchronous per-drive space queries land.
     pub inbox: Arc<DrivesInbox>,
 }
@@ -153,7 +155,7 @@ impl Drives {
             inbox.set_waker(w);
         }
         let visible = (0..items.len()).collect();
-        Drives { items, visible, sel: 0, inbox }
+        Drives { items, visible, sel: 0, none: false, inbox }
     }
 
     /// Starts non-blocking space queries for every non-network drive in `items`.
@@ -202,11 +204,12 @@ impl Drives {
 
     /// The selected drive, if any.
     pub fn selected(&self) -> Option<&Drive> {
-        self.visible.get(self.sel).and_then(|&i| self.items.get(i))
+        self.visible.get(self.sel).filter(|_| !self.none).and_then(|&i| self.items.get(i))
     }
 
     /// Filters visible drives by `query` (case-insensitive substring match on name or path),
-    /// keeping selection on `keep` (a drive's path) when it still matches.
+    /// keeping selection on `keep` (a drive's path) when it still matches. With nothing selected,
+    /// only a query selects a drive: clearing one, or a refresh, doesn't.
     pub fn refilter(&mut self, query: &str, keep: Option<&Path>) {
         let q = query.trim().to_lowercase();
         self.visible = self
@@ -218,20 +221,27 @@ impl Drives {
             .collect();
         let by_path = keep.and_then(|k| self.visible.iter().position(|&i| self.items[i].path == k));
         let by_prefix = || (!q.is_empty()).then(|| self.visible.iter().position(|&i| self.items[i].lower.starts_with(&q))).flatten();
+        self.none &= q.is_empty() && by_path.is_none();
         self.sel = by_path.or_else(by_prefix).unwrap_or(0);
     }
 
     pub fn select(&mut self, i: usize) {
         if !self.visible.is_empty() {
             self.sel = i.min(self.visible.len() - 1);
+            self.none = false;
         }
+    }
+
+    /// Selects nothing.
+    pub fn deselect(&mut self) {
+        self.none = true;
     }
 
     pub fn step(&mut self, cols: usize, dx: isize, dy: isize) {
         if self.visible.is_empty() {
             return;
         }
-        self.sel = crate::grid::step(self.sel, cols.max(1), self.visible.len(), dx, dy);
+        self.select(crate::grid::step(self.sel, cols.max(1), self.visible.len(), dx, dy));
     }
 }
 
@@ -717,6 +727,31 @@ nas:/export /mnt/nas nfs4 rw 0 0
         d.refilter("", Some(Path::new(r"E:\")));
         assert_eq!(d.visible.len(), 3);
         assert_eq!(d.selected().unwrap().name, "Backup (E:)");
+    }
+
+    #[test]
+    fn drives_deselect_until_something_selects_again() {
+        let mut d = Drives::new(from_windows_drives((1 << 2) | (1 << 3) | (1 << 4), |_| DRIVE_FIXED, |_, _| (None, None)), None);
+        let name = |d: &Drives| d.selected().map(|x| x.name.clone());
+        d.select(1);
+        d.deselect();
+        assert_eq!(name(&d), None);
+        // The arrows carry on from the cursor.
+        d.step(3, 1, 0);
+        assert_eq!(name(&d).as_deref(), Some("Local Disk (E:)"));
+        // At the edge, where the cursor can't move, an arrow still selects.
+        d.deselect();
+        d.step(3, 1, 0);
+        assert_eq!(name(&d).as_deref(), Some("Local Disk (E:)"));
+        // Nothing stays nothing without a query; a query selects its match, and clearing it
+        // keeps that.
+        d.deselect();
+        d.refilter("", None);
+        assert_eq!(name(&d), None);
+        d.refilter("d:", None);
+        assert_eq!(name(&d).as_deref(), Some("Local Disk (D:)"));
+        d.refilter("", Some(Path::new(r"D:\")));
+        assert_eq!(name(&d).as_deref(), Some("Local Disk (D:)"));
     }
 
     #[test]

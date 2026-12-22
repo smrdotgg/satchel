@@ -2414,6 +2414,73 @@ fn drives_view_shows_disks_usage_bars_and_idles_cleanly() {
     assert!(rt.state.cur().is_drives());
 }
 
+/// Drives: a click in empty space (below the cards, or between them) deselects, and it stays
+/// so through a refresh, a tab switch and a split; Enter then opens nothing, a click on a card
+/// or an arrow selects again, and a right-click in empty space leaves the selection.
+#[test]
+fn a_click_in_empty_space_deselects_the_drive() {
+    let d = folder("drives-deselect");
+    let mut rt = runtime(&d);
+    let ready = |s: &State| {
+        s.cur().is_drives() && !s.is_loading() && s.cur().drives.as_ref().is_some_and(|dr| !dr.items.is_empty() && !dr.spaces_pending())
+    };
+    let picked = |rt: &Runtime<State>| rt.state.cur().selected_drive().map(|x| x.path.clone());
+    let selected_cards = |rt: &mut Runtime<State>| {
+        let tree = rt.accessibility_json();
+        let mut cards = Vec::new();
+        all(find(&tree, "list-0").expect("drives list"), "list-box-option", &mut cards);
+        cards.iter().filter(|c| states(c).contains(&"selected")).count()
+    };
+    run(&mut rt, Cmd::GoDrives);
+    until(&mut rt, ready);
+    rt.frame(0.0);
+    let first = picked(&rt).expect("a drive selected to start with");
+    let card = rect_of(&rt, "drive-0").expect("first card");
+    let on_card = ((card[0] + card[2]) * 0.5, (card[1] + card[3]) * 0.5);
+    let list = rect_of(&rt, "list-0").expect("drives list");
+    let below = ((list[0] + list[2]) * 0.5, list[3] - 6.0);
+    let beside = (card[0] - 6.0, on_card.1);
+
+    mouse_button_at(&mut rt, below, PointerButton::Secondary);
+    key(&mut rt, Key::Escape, false);
+    assert_eq!(picked(&rt), Some(first.clone()), "a right-click in empty space keeps the selection");
+
+    for at in [below, beside] {
+        mouse_button_at(&mut rt, on_card, PointerButton::Primary);
+        assert_eq!(picked(&rt), Some(first.clone()), "a click on a card selects it");
+        assert_eq!(selected_cards(&mut rt), 1);
+        mouse_button_at(&mut rt, at, PointerButton::Primary);
+        assert_eq!(picked(&rt), None, "a click at {at:?} deselects");
+        assert_eq!(selected_cards(&mut rt), 0, "no card reads as selected");
+    }
+    assert_idle(&mut rt, "drives, nothing selected");
+
+    // Nothing to act on, but the arrows still work.
+    assert!(rt.state.unavailable(Cmd::Open).is_some() && rt.state.unavailable(Cmd::CopyPath).is_some());
+    assert!(rt.state.unavailable(Cmd::Down).is_none());
+    key(&mut rt, Key::Enter, false);
+    assert!(rt.state.cur().is_drives() && !rt.state.is_loading(), "Enter opens nothing");
+
+    run(&mut rt, Cmd::Reload);
+    until(&mut rt, ready);
+    assert_eq!(picked(&rt), None, "a refresh selects nothing");
+    run(&mut rt, Cmd::NewTab);
+    until(&mut rt, |s| !s.is_loading());
+    run(&mut rt, Cmd::PrevTab);
+    until(&mut rt, ready);
+    assert_eq!(picked(&rt), None, "nor does coming back to the tab");
+    run(&mut rt, Cmd::Split);
+    until(&mut rt, ready);
+    assert_eq!(picked(&rt), None, "nor the second pane");
+
+    run(&mut rt, Cmd::First);
+    assert_eq!(picked(&rt), Some(first), "the keys select again");
+    run(&mut rt, Cmd::Reload);
+    until(&mut rt, ready);
+    assert!(picked(&rt).is_some(), "and a refresh keeps that");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A click of a mouse button at `(x, y)`.
 fn mouse_button_at(rt: &mut Runtime<State>, (x, y): (f32, f32), button: PointerButton) {
     rt.pointer_move(x, y);

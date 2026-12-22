@@ -65,8 +65,8 @@ maps the modules, the threads, the patterns they share and where platform code l
 
 `scripts/package.sh` builds the package for the platform it runs on into `dist/`, and CI builds
 all three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
-`satchel-Windows`). A tag starting with `v` publishes the ones CI built for the tagged commit as a
-GitHub Release (`.github/workflows/release.yml`), building them first only when CI has none.
+`satchel-Windows`). Every push to `main`, merged pull requests included, is released once CI
+passes ([Releasing](#releasing)).
 
 - **macOS** (Apple silicon and Intel, macOS 11 or later): unzip
   `Satchel-<version>-macos-universal.zip` and move `Satchel.app` to Applications. One binary holds
@@ -200,6 +200,23 @@ progress (never on `main`). It clones Rune at `RUNE_REV` and gets crates from cr
 `vendor/`; only `main` saves the build caches, and a branch that moves Rune. On top of a full
 dependency cache, Rune's crates come from sccache, so Satchel's own build starts within seconds.
 The OS thumbnail timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.
+
+## Releasing
+
+Push to `main`, or merge a pull request into it. When that commit's CI run passes, its `release`
+job tags the commit and publishes the three packages as a GitHub Release (a pre-release while the
+version has a suffix like `-alpha.11`). Nobody makes a tag or bumps a version for it.
+
+- **The version** is the one in `Cargo.toml` plus the number of commits on `main` since it was set
+  there (a merge is one): `0.1.0-alpha.10`, `0.1.0-alpha.11`, and so on. `scripts/version.sh`
+  prints it, and CI writes it into the packages it builds. A push of several commits is one
+  release, so numbers can skip.
+- **To start another series** (`0.1.0-beta.1`, `0.1.0`, `0.2.0`), set `version` in `Cargo.toml` and
+  `Cargo.lock` in the change you push: that commit is released as exactly that version.
+- **If CI fails**, nothing is released. Re-run the failed jobs, or push a fix.
+- `[skip ci]` in the commit message pushes without a release.
+
+A build made anywhere else has `Cargo.toml`'s version as it is.
 
 ## Measuring speed
 
@@ -484,8 +501,9 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   folder (set `start_folder = "drives"` in `config.toml` to open Drives on any platform, or
   `start_folder = "~"` on Windows to start at Home). Pressing Backspace / ↑ from a drive root
   (`C:\`) on Windows goes up to This PC; double-clicking or pressing Enter on a drive opens it,
-  typing filters drives by name, and ⌘R (or plugging/unplugging a drive) refreshes the list and
-  each drive's space on background threads without blocking the UI. Below it are the mounted
+  a click in empty space deselects, typing filters drives by name, and ⌘R (or
+  plugging/unplugging a drive) refreshes the list and each drive's space on background threads
+  without blocking the UI. Below it are the mounted
   volumes: on macOS what's mounted in `/Volumes` (not the boot volume's alias, or a
   folder left there with nothing mounted); on Linux the mounts under `/media/$USER`,
   `/run/media/$USER`, `/media` and `/mnt` from `/proc/self/mounts` (not the kernel's own file

@@ -32,7 +32,8 @@ fn layout_cols(width: f32) -> (usize, f32) {
     (cols, card_w)
 }
 
-/// The active pane's selected drive card key, for assistive technology (`active_descendant`).
+/// The active pane's cursor drive card key (selected or not, as `active_row`'s), for assistive
+/// technology (`active_descendant`).
 pub(super) fn active_drive(s: &State) -> Option<String> {
     let f = s.cur();
     let d = f.drives.as_ref()?;
@@ -56,6 +57,14 @@ pub(super) fn drives_view(s: &State, f: &Folder, c: Ctx) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
+        // A click beside the cards (they take their own) deselects.
+        .on_background_press_tx(move |s: &mut State, tx| {
+            if in_pane(s, id, tx)
+                && let Some(drives) = s.cur_mut().drives.as_mut()
+            {
+                drives.deselect();
+            }
+        })
         .on_secondary_press(move |s: &mut State, press, tx| {
             if in_pane(s, id, tx) {
                 s.drives_empty_menu(press, tx);
@@ -85,7 +94,7 @@ pub(super) fn drives_view(s: &State, f: &Folder, c: Ctx) -> El {
         let mut r = row().role("none").w_full().gap(GAP);
         for (col_ix, &item_ix) in indices.iter().enumerate() {
             let vis_ix = row_ix * cols + col_ix;
-            let selected = vis_ix == drives.sel;
+            let selected = !drives.none && vis_ix == drives.sel;
             r = r.child(drive_card(&drives.items[item_ix], item_ix, vis_ix, total, selected, card_w, c));
         }
         body = body.child(r);
