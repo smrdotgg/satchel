@@ -1,0 +1,299 @@
+/// Images: sniffing the format, the size limits, and shrinking to the panel's size as rows come.
+/// Each format's own decoder is next to this file.
+///
+/// Every file is untrusted, and a program that indexes out of range here ends, taking the window
+/// with it. So the decoders are written to have no such place: what a file says about sizes is
+/// checked before it is used, lookups are masked to their table's size, and arithmetic on what a
+/// file says is either bounded first or allowed to wrap. The tests feed each of them broken files.
+namespace satchel.preview
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Png
+    Jpeg
+    Gif
+    Webp
+    Bmp
+    /// The OS's thumbnail of a file Satchel doesn't decode itself (its size is the thumbnail's).
+    Thumbnail
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Gif => "GIF"
+        .Webp => "WebP"
+        .Bmp => "BMP"
+        .Thumbnail => "preview"
+    }
+}
+
+/// An image format Satchel decodes, by its first bytes (not its name).
+pub fn sniff_image(b: [u8]) -> Option<Format> {
+    if starts(b, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if starts(b, b"\xFF\xD8\xFF") { return .Some(.Jpeg) }
+    if starts(b, b"GIF87a") || starts(b, b"GIF89a") { return .Some(.Gif) }
+    if b.len() >= 12 && starts(b, b"RIFF") && starts(b[8..12], b"WEBP") { return .Some(.Webp) }
+    if b.len() >= 26 && starts(b, b"BM") { return .Some(.Bmp) }
+    .None
+}
+
+/// Why an image that says it's `w` × `h` can't be decoded when a side is zero (a corrupt header):
+/// nothing to show, and a zero-wide row would break the shrinking.
+pub fn no_pixels(w: u64, h: u64) -> Option<str> {
+    if w == 0 || h == 0 { .Some("it says it's $w × $h, so it has no pixels") } else { .None }
+}
+
+/// Why an image of `w` × `h` isn't decoded, when it's too big (checked from its header, before
+/// anything is allocated for its pixels). `whole`: the decoder holds the whole image at once.
+pub fn too_big(w: u64, h: u64, whole: bool) -> Option<str> {
+    too_big_for(w, h, if whole { MAX_PIXELS_WHOLE } else { MAX_PIXELS }, "this format")
+}
+
+/// [`too_big`] with its own pixel limit, for `what` ("lossy WebP").
+pub fn too_big_for(w: u64, h: u64, limit: u64, what: str) -> Option<str> {
+    if w > MAX_SIDE || h > MAX_SIDE { return .Some("$TOO_LARGE: $w × $h is wider or taller than $MAX_SIDE pixels") }
+    if w * h <= limit { return .None }
+    .Some("$TOO_LARGE: $w × $h is ${megapixels(w * h)} megapixels (the limit is ${megapixels(limit)} for $what)")
+}
+
+/// Two decimals at most under 10, none above.
+priv fn megapixels(n: u64) -> str {
+    let v = n.to_f64() / 1e6
+    if v >= 10.0 { return std.text.fmt_f64_fixed_ties_even(v, 0) }
+    let hundredths = (n + 5_000) / 10_000
+    let (whole, part) = (hundredths / 100, hundredths % 100)
+    if part == 0 { "$whole" } else if part % 10 == 0 { "$whole.${part / 10}" } else if part < 10 { "$whole.0$part" } else { "$whole.$part" }
+}
+
+/// Ends the decode with why a `w` × `h` image can't be shown, if it can't.
+fn refuse(w: u64, h: u64, whole: bool) fails { Halt } {
+    if no_pixels(w, h) is .Some(why) { fail Halt.Bad(why) }
+    if too_big(w, h, whole) is .Some(why) { fail Halt.Bad(why) }
+}
+
+/// The largest size at most `w` × `h` that fits in `fit` keeping the aspect ratio. Never larger
+/// than the image itself.
+pub fn fit_size(w: u32, h: u32, fit: [u32; 2]) -> (u32, u32) {
+    let (bw, bh) = (std.num.max<u32>(fit[0], 1), std.num.max<u32>(fit[1], 1))
+    if w <= bw && h <= bh { return (std.num.max<u32>(w, 1), std.num.max<u32>(h, 1)) }
+    // One side fills the box; the other is rounded to the nearest pixel, in whole numbers:
+    // comparing w/bw with h/bh is comparing w*bh with h*bw.
+    let (w64, h64) = (w.to_u64(), h.to_u64())
+    let (bw64, bh64) = (bw.to_u64(), bh.to_u64())
+    if w64 * bh64 >= h64 * bw64 { (bw, scaled(h64, bw64, w64, bh64)) } else { (scaled(w64, bh64, h64, bw64), bh) }
+}
+
+/// `side * num / den`, rounded, from 1 to `most`. `den` is over a box side, so never 0.
+priv fn scaled(side: u64, num: u64, den: u64, most: u64) -> u32 {
+    let v = (side * num + den / 2) / std.num.max<u64>(den, 1)
+    std.num.max<u64>(std.num.min<u64>(v, most), 1).to_u32()
+}
+
+/// A decoded image.
+@derive(Eq, Show)
+pub struct Picture {
+    /// The image's own size, as it shows (after EXIF rotation).
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    /// The decoded pixels' size (shrunk to the panel).
+    pub shown: [u32; 2]
+}
+
+/// An image and its shrunk pixels.
+pub struct Decoded { pub picture: Picture, pub rgba: satchel.thumb.Rgba }
+
+/// Decodes an image shrunk to fit `fit`. None when stopped; the failure says why it can't show.
+fn image(format: Format, mut s: Source, fit: [u32; 2]) -> Option<Decoded> needs { std.sys.Fs } fails { satchel.Refused } {
+    try {
+        let got = match format {
+            .Png => png(mut s, fit)?
+            .Jpeg => jpeg(mut s, fit)?
+            .Gif => gif(mut s, fit)?
+            .Webp => webp(mut s, fit)?
+            .Bmp => bmp(mut s, fit)?
+            // Never sniffed: only the OS makes these.
+            .Thumbnail => fail Halt.Bad("not an image format")
+        }
+        .Some(got)
+    } catch {
+        Halt.Stopped => .None
+        // JPEG's markers are walked before anything is decoded, so that is a read that failed.
+        Halt.Read(why) => fail satchel.Refused { say: if format is .Jpeg { "Couldn't read it: $why" } else { "Couldn't decode this ${format.name()}: $why" } }
+        Halt.Bad(why) => fail satchel.Refused { say: if why.starts_with(TOO_LARGE) { why } else { "Couldn't decode this ${format.name()}: $why" } }
+    }
+}
+
+fn picture(format: Format, w: u32, h: u32, move rgba: satchel.thumb.Rgba) -> Decoded {
+    let shown = [rgba.w, rgba.h]
+    Decoded { picture: Picture { width: w, height: h, format, shown }, rgba: move rgba }
+}
+
+/// A source image's rows, shrunk to `dw` × `dh` as they arrive by averaging each output pixel's box
+/// of source pixels (weighted by alpha, so transparent pixels don't darken edges). A big image never
+/// needs to be in memory whole when its decoder gives rows.
+pub struct Shrink {
+    priv sw: u64
+    priv sh: u64
+    priv dw: u64
+    priv dh: u64
+    /// The source column each output column starts at, and the source's width after them.
+    priv from: Vec<u64>
+    /// Each output pixel's sums: red, green and blue times alpha, and alpha.
+    priv acc: Vec<u64>
+    /// The source rows gathered since the last output row.
+    priv rows: u64
+    /// The output row being gathered.
+    priv oy: u64
+    priv out: Vec<u8>
+}
+
+/// Sides are at least 1, and `dw` × `dh` at most `sw` × `sh`, as [`fit_size`] gives.
+pub fn Shrink.new(sw: u32, sh: u32, dw: u32, dh: u32) -> Shrink {
+    let (sw, sh) = (std.num.max<u32>(sw, 1).to_u64(), std.num.max<u32>(sh, 1).to_u64())
+    let dw = std.num.min<u64>(std.num.max<u32>(dw, 1).to_u64(), sw)
+    let dh = std.num.min<u64>(std.num.max<u32>(dh, 1).to_u64(), sh)
+    // Source column x goes to output column x * dw / sw, so column o starts at o * sw / dw, up.
+    let from = Vec.from_fn(dw + 1) { o => (o * sw + dw - 1) / dw }
+    Shrink { sw, sh, dw, dh, from, acc: Vec.filled(dw * 4, 0u64), rows: 0, oy: 0, out: Vec.zeroed_u8(dw * dh * 4) }
+}
+
+/// Source row `y` (rows in order), `channels` bytes a pixel: gray, gray and alpha, RGB or RGBA.
+/// A row that is too short is taken as far as it goes.
+pub fn Shrink.row(mut s: Shrink, y: u32, px: [u8], channels: u64) {
+    let oy = y.to_u64() * s.dh / s.sh
+    if oy != s.oy {
+        s.flush()
+        s.oy = oy
+    }
+    if px.len() < s.sw * channels { return }
+    s.rows += 1
+    match channels {
+        1 => add_gray(px, s.from, mut s.acc)
+        2 => add_gray_alpha(px, s.from, mut s.acc)
+        3 => add_rgb(px, s.from, mut s.acc)
+        _ => add_rgba(px, s.from, mut s.acc)
+    }
+}
+
+/// The sums fit: a row is at most 65,535 pixels of 255 × 255, and there are at most as many rows.
+@overflow(wrap)
+priv fn add_gray(px: [u8], from: [u64], mut acc: [u64]) {
+    let x = 0u64
+    for o in 0..from.len() - 1 {
+        let (sum, end) = (0u64, from[o + 1])
+        let n = end - x
+        while x < end {
+            sum += px[x].to_u64()
+            x += 1
+        }
+        let v = sum * 255
+        acc[o * 4] += v
+        acc[o * 4 + 1] += v
+        acc[o * 4 + 2] += v
+        acc[o * 4 + 3] += n * 255
+    }
+}
+
+@overflow(wrap)
+priv fn add_gray_alpha(px: [u8], from: [u64], mut acc: [u64]) {
+    let x = 0u64
+    for o in 0..from.len() - 1 {
+        let (sum, alpha, end) = (0u64, 0u64, from[o + 1])
+        while x < end {
+            let a = px[x * 2 + 1].to_u64()
+            sum += px[x * 2].to_u64() * a
+            alpha += a
+            x += 1
+        }
+        acc[o * 4] += sum
+        acc[o * 4 + 1] += sum
+        acc[o * 4 + 2] += sum
+        acc[o * 4 + 3] += alpha
+    }
+}
+
+@overflow(wrap)
+priv fn add_rgb(px: [u8], from: [u64], mut acc: [u64]) {
+    let (x, i) = (0u64, 0u64)
+    for o in 0..from.len() - 1 {
+        let (r, g, b, end) = (0u64, 0u64, 0u64, from[o + 1])
+        let n = end - x
+        while x < end {
+            r += px[i].to_u64()
+            g += px[i + 1].to_u64()
+            b += px[i + 2].to_u64()
+            i += 3
+            x += 1
+        }
+        acc[o * 4] += r * 255
+        acc[o * 4 + 1] += g * 255
+        acc[o * 4 + 2] += b * 255
+        acc[o * 4 + 3] += n * 255
+    }
+}
+
+@overflow(wrap)
+priv fn add_rgba(px: [u8], from: [u64], mut acc: [u64]) {
+    let (x, i) = (0u64, 0u64)
+    for o in 0..from.len() - 1 {
+        let (r, g, b, alpha, end) = (0u64, 0u64, 0u64, 0u64, from[o + 1])
+        while x < end {
+            let a = px[i + 3].to_u64()
+            r += px[i].to_u64() * a
+            g += px[i + 1].to_u64() * a
+            b += px[i + 2].to_u64() * a
+            alpha += a
+            i += 4
+            x += 1
+        }
+        acc[o * 4] += r
+        acc[o * 4 + 1] += g
+        acc[o * 4 + 2] += b
+        acc[o * 4 + 3] += alpha
+    }
+}
+
+/// Writes the gathered output row.
+priv fn Shrink.flush(mut s: Shrink) {
+    if s.oy >= s.dh || s.rows == 0 { return }
+    let row = s.oy * s.dw * 4
+    for o in 0..s.dw {
+        let i = o * 4
+        let (alpha, n) = (s.acc[i + 3], s.rows * (s.from[o + 1] - s.from[o]))
+        if alpha > 0 {
+            for c in 0..3 { s.out[row + i + c] = std.num.min<u64>(s.acc[i + c] / alpha, 255).to_u8() }
+        }
+        s.out[row + i + 3] = std.num.min<u64>(alpha / std.num.max<u64>(n, 1), 255).to_u8()
+        for c in 0..4 { s.acc[i + c] = 0 }
+    }
+    s.rows = 0
+}
+
+pub fn Shrink.finish(move s: Shrink) -> Vec<u8> {
+    s.flush()
+    let Shrink { out, .. } = move s
+    out
+}
+
+/// The shrunk pixels with their size.
+fn Shrink.done(move s: Shrink) -> satchel.thumb.Rgba {
+    let (w, h) = (s.dw.to_u32(), s.dh.to_u32())
+    satchel.thumb.Rgba { w, h, px: s.finish() }
+}
+
+/// Shrinks a whole decoded image (`channels` bytes a pixel) to fit.
+fn shrink_whole(w: u32, h: u32, px: [u8], channels: u64, fit: [u32; 2], stop: satchel.Stop) -> satchel.thumb.Rgba fails { Halt } {
+    let (dw, dh) = fit_size(w, h, fit)
+    let stride = w.to_u64() * channels
+    let s = Shrink.new(w, h, dw, dh)
+    for y in 0..h {
+        if y % 64 == 0 && stop.now() { fail Halt.Stopped }
+        let from = y.to_u64() * stride
+        if from + stride > px.len() { break }
+        s.row(y, px[from..from + stride], channels)
+    }
+    s.done()
+}
