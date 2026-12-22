@@ -1,0 +1,222 @@
+/// Thumbnails in the icon view, for the cells on screen and nothing else: what to ask for, what to
+/// stop and what to drop as the grid scrolls, changes or goes.
+///
+/// View-triggered background work, so it follows each of NORTHSTAR's rules for that:
+///
+/// - **First paint never waits.** A cell shows its type icon at once; a thumbnail replaces it when
+///   one lands, in whatever frame that is.
+/// - **Scoped to what's on screen.** The grid says which of its rows are visible, whenever that
+///   changes; only their cells are asked for, top left first ([`tiles_visible`]). A cell that
+///   scrolls off has its request taken out of the queue ([`Queue.stop`]), or its decode stopped.
+///   Whatever takes the grid off screen (the list view, another tab, a filter that leaves nothing,
+///   the preview covering its pane, another folder, closing the window) drops it all the same way
+///   ([`tiles_gone`]), checked after every input and landing, never left to the vanishing grid.
+/// - **Finishes and stops.** One decode per cell, then nothing: no watching.
+/// - **Nothing is stored.** The decoded thumbnails of the cells on screen are part of the view,
+///   dropped as their cells leave the screen; scrolling back decodes again. Nothing goes to disk.
+/// - **A slow disk slows thumbnails, never scrolling.** Decoding runs on [`WORKERS`] threads below
+///   the window's priority (CPU and disk), one decode each, started the first time a grid has
+///   something to thumbnail and asleep after.
+///
+/// Images use the preview's own decoders, with its caps: shrunk to the icon's size in device pixels
+/// while decoding, so memory is bounded by the cells on screen times one icon's pixels (256 × 256 at
+/// the large size on a 2× display: 256 KB each). On macOS (Quick Look) and Windows (the shell's cache
+/// only, as the preview) documents and video get the system's thumbnail too; Linux's thumbnailers
+/// keep a cache, so there they keep their type icon.
+namespace satchel.tiles
+
+/// Threads decoding thumbnails, at most.
+pub const WORKERS: u64 = 2
+
+/// One grid's thumbnails: those decoded for the cells on screen, and those asked for. `P` is a
+/// decoded picture. An item is a row number in the folder's visible ones, which stays the same item
+/// while the folder's version does.
+pub struct Tiles<P> {
+    /// Decoded, by item: cells on screen only.
+    pub shown: std.Map<u64, P>
+    priv asked: std.Map<u64, Asked>
+    /// The items on screen when last scheduled.
+    pub items: satchel.band.Range
+    /// The folder's version and the icon's size in device pixels they're for: either changing starts
+    /// over.
+    priv version: u64
+    priv fit: u32
+    /// Tells this grid's answers from any other's.
+    pub id: u64
+}
+
+@derive(Copy, Eq)
+priv enum Asked {
+    Waiting
+    /// Decoded to nothing (not an image Satchel reads, too large, no thumbnail from the system): its
+    /// type icon stays, and it isn't asked again while it's on screen.
+    Nothing
+}
+
+/// The icon's side in device pixels these are decoded for.
+pub fn Tiles.fit<P>(t: Tiles<P>) -> u32 { t.fit }
+
+/// How many requests are waiting or being decoded.
+pub fn Tiles.waiting<P>(t: Tiles<P>) -> u64 {
+    let n: u64 = 0
+    for a in t.asked.values_view() { if a is .Waiting { n += 1 } }
+    n
+}
+
+/// What a worker decodes.
+pub struct Job {
+    pub grid: u64
+    pub item: u64
+    pub path: std.path.OsPath
+    /// Through the system's thumbnailer rather than Satchel's decoders.
+    pub os: bool
+    pub fit: u32
+}
+
+/// A request no longer wanted: grid `grid`'s for item `item`.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub grid: u64, pub item: u64 }
+
+/// What a change on screen asks of the workers. The stops come first: an item can be in both, off
+/// one grid and onto the next.
+pub struct Work {
+    /// The view changed (a thumbnail went).
+    pub changed: bool
+    /// Requests to take out of the queue, or to stop if a worker is on them. A decode that was
+    /// stopped gives no answer, even when it had just finished: its item may be asked for again.
+    pub stop: Vec<Stop>
+    /// Requests to add to the queue, top left first.
+    pub jobs: Vec<Job>
+}
+
+/// Image formats Satchel's own decoders read (found by their bytes when decoded).
+priv const OWN: [str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "jfif"]
+
+/// Whether an item gets a thumbnail here, and then whether it's the system's: an image Satchel
+/// decodes, or on macOS and Windows anything the system's thumbnailer knows (`known`: documents,
+/// video, other image formats). By its extension `ext`, in lower case; nothing read.
+pub fn wants(is_dir: bool, size: u64, ext: str, known: bool) -> Option<bool> {
+    if is_dir || size == 0 { return .None }
+    for own in OWN { if own == ext { return .Some(false) } }
+    if known && std.os.target() is .MacOs | .Windows { .Some(true) } else { .None }
+}
+
+/// The items in rows `rows` of a grid of `cols` columns showing `n` items.
+pub fn items_in(rows: satchel.band.Range, cols: u64, n: u64) -> satchel.band.Range {
+    let wide = std.num.max(cols, 1)
+    satchel.band.Range { start: std.num.min(std.u64.saturating_mul(rows.start, wide), n), end: std.num.min(std.u64.saturating_mul(rows.end, wide), n) }
+}
+
+/// An icon's side in device pixels, at least one: what its thumbnails decode to.
+pub fn tile_fit(icon: f32, scale: f32) -> u32 {
+    std.num.max(std.f32.round(icon * std.f32.max(scale, 1.0)).to_u32(), 1)
+}
+
+/// Whether a pane shows a grid with cells in it: `grid` (the icon or tile view, not the drives),
+/// something to show (`n` items), and not `covered` by the preview or Get Info, which take the other
+/// pane's place when split.
+pub fn grid_on_screen(grid: bool, n: u64, covered: bool) -> bool { grid && n > 0 && !covered }
+
+/// A grid's thumbnails are asked for again, for the rows last seen, when its listing or icon size
+/// isn't what they were asked `asked_for` (version and fit): a reload or a new size can leave every
+/// row as it was, and then the grid says nothing.
+pub fn stale(asked_for: Option<(u64, u32)>, version: u64, fit: u32) -> bool { asked_for != .Some((version, fit)) }
+
+/// The grid isn't on screen: every thumbnail is dropped, and what's queued or decoding for it stops.
+pub fn tiles_gone<P>(mut tiles: Option<Tiles<P>>) -> Work {
+    let w = Work { changed: tiles is .Some(_), stop: [], jobs: [] }
+    drop_all(mut tiles, mut w)
+    w
+}
+
+priv fn drop_all<P>(mut tiles: Option<Tiles<P>>, mut w: Work) {
+    if tiles is .Some(t) {
+        for i in t.asked.keys_view() { if t.asked.lookup(i) is .Some(.Waiting) { w.stop.push(Stop { grid: t.id, item: i }) } }
+    }
+    tiles = .None
+}
+
+/// A file to thumbnail, and whether through the system's thumbnailer ([`wants`]).
+pub struct Want { pub path: std.path.OsPath, pub os: bool }
+
+/// Items `items` ([`items_in`]) of a grid are on screen: thumbnails for their cells are asked for
+/// (those not already shown or asked; `want` says what each item needs), and everything for cells
+/// that left is dropped or stopped. `version` is the folder's, `fit` the icon's side ([`tile_fit`]).
+/// `grids` numbers the window's grids. With nothing to thumbnail here (no images) `tiles` stays
+/// `None`: no workers, no work.
+pub fn tiles_visible<P: std.Storable>(
+    mut tiles: Option<Tiles<P>>,
+    items: satchel.band.Range,
+    version: u64,
+    fit: u32,
+    mut grids: u64,
+    want: (u64) -> Option<Want>,
+) -> Work {
+    let w = Work { changed: false, stop: [], jobs: [] }
+    if tiles is .Some(t) && (t.version != version || t.fit != fit) {
+        drop_all(mut tiles, mut w)
+        w.changed = true
+    }
+    let grid = if tiles is .Some(t) { t.id } else { grids + 1 }
+    for i in items.start..items.end {
+        if tiles is .Some(t) && (t.shown.contains(i) || t.asked.contains(i)) { continue }
+        if want(i) is .Some(f) { w.jobs.push(Job { grid: grid, item: i, path: f.path, os: f.os, fit: fit }) }
+    }
+    let t: Tiles<P> = match std.mem.take(mut tiles) {
+        .Some(t) => t
+        .None => {
+            if w.jobs.is_empty() { return w }
+            grids += 1
+            Tiles<P> { shown: std.Map.new(), asked: std.Map.new(), items: items, version: version, fit: fit, id: grid }
+        }
+    }
+    t.items = items
+    for i in t.shown.keys() {
+        if items.contains(i) { continue }
+        let _ = t.shown.remove(i)
+        w.changed = true
+    }
+    for i in t.asked.keys() {
+        if items.contains(i) { continue }
+        if t.asked.remove(i) is .Some(.Waiting) { w.stop.push(Stop { grid: grid, item: i }) }
+    }
+    for j in w.jobs { t.asked.insert(j.item, .Waiting) }
+    tiles = .Some(t)
+    w
+}
+
+/// A worker's answer for item `item`: its thumbnail lands, if the grid still waits for it. `None`:
+/// there's none to show. True when the view changed.
+pub fn Tiles.land<P>(mut t: Tiles<P>, item: u64, move picture: Option<P>) -> bool {
+    if t.asked.lookup(item) != .Some(.Waiting) { return false }
+    if picture is .Some(p) {
+        let _ = t.asked.remove(item)
+        t.shown.insert(item, p)
+        true
+    } else {
+        t.asked.insert(item, .Nothing)
+        false
+    }
+}
+
+/// Requests no worker has started, first asked first served.
+pub struct Queue { priv jobs: Vec<Job> }
+
+pub fn Queue.new() -> Queue { Queue { jobs: [] } }
+
+pub fn Queue.len(q: Queue) -> u64 { q.jobs.len() }
+
+pub fn Queue.submit(mut q: Queue, move jobs: Vec<Job>) { q.jobs.append_move(jobs) }
+
+/// The next request for a worker with nothing to do.
+pub fn Queue.next(mut q: Queue) -> Option<Job> { try { .Some(q.jobs.remove(0)?) } catch { std.NotFound => .None } }
+
+/// Takes out the requests no longer wanted. The ones a worker is on already aren't here.
+pub fn Queue.stop(mut q: Queue, stop: [Stop]) {
+    if stop.is_empty() { return }
+    q.jobs.retain { j =>
+        let stays = true
+        for s in stop { if s.grid == j.grid && s.item == j.item { stays = false } }
+        stays
+    }
+}
