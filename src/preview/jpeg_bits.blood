@@ -191,23 +191,52 @@ fn Bits.block(mut b: Bits, mut s: Source, mut out: Vec<i16>, base: u64, band: Ba
         b.empty -= 1
         return
     }
+    // The bits are kept at hand here: this loop is most of the work of a picture.
+    let (acc, have) = (b.acc, b.have)
     while k < band.to {
-        let sym = b.code(mut s, ac)?
-        let (run, n) = (sym >> 4, sym & 15)
+        if have < 32 {
+            b.acc = acc
+            b.have = have
+            b.fill(mut s)?
+            acc = b.acc
+            have = b.have
+        }
+        let sym = ac.look[(acc >> (64 - LOOK)) & ((1u64 << LOOK) - 1)].to_u32()
+        if sym != 0 {
+            acc <<= sym >> 8
+            have -= sym >> 8
+        } else {
+            b.acc = acc
+            b.have = have
+            sym = b.long_code(ac)?
+            acc = b.acc
+            have = b.have
+        }
+        let (run, n) = ((sym >> 4) & 15, sym & 15)
         if n == 0 {
             if run == 15 {
                 k += 16
                 continue
             }
             b.empty = (1u32 << run) - 1
-            if run > 0 { b.empty += b.drop(run).to_u32() }
-            return
+            if run > 0 {
+                b.empty += (acc >> (64 - run)).to_u32()
+                acc <<= run
+                have -= run
+            }
+            break
         }
         k += run.to_u64()
-        if k >= band.to { return }
-        out[base + image.jpeg.ZIGZAG[k & 63].to_u64()] = (b.signed(n) << band.low.to_i32()).to_i16()
+        if k >= band.to { break }
+        let v = (acc >> (64 - n)).to_i32()
+        acc <<= n
+        have -= n
+        if v < 1i32 << (n - 1).to_i32() { v += 1 - (1i32 << n.to_i32()) }
+        out[base + image.jpeg.ZIGZAG[k & 63].to_u64()] = (v << band.low.to_i32()).to_i16()
         k += 1
     }
+    b.acc = acc
+    b.have = have
 }
 
 /// One more bit for the coefficients of a block a scan before this one gave.
