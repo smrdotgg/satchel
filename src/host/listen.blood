@@ -8,6 +8,8 @@ pub linear enum Listen {
     /// The process `pid`, started by Satchel, to end: until someone asks how it ended it stays in
     /// the system's table.
     Reap { pid: i32 }
+    /// Windows' Open With dialog for `file` to be answered.
+    OpenWith { file: std.path.OsPath }
 }
 
 @target(os: "linux", os: "macos", os: "windows")
@@ -25,6 +27,9 @@ pub shareable extern service Listener {
 
 /// Waits for the process `pid` to end, on a thread of its own.
 pub fn reap(pid: i32) needs { satchel.Os } { let _ = listen(.Reap { pid }) }
+
+/// Shows Windows' Open With dialog for `file`, on a thread of its own.
+pub fn ask_open_with(file: std.path.OsPath) needs { satchel.Os } { let _ = listen(.OpenWith { file: file.clone() }) }
 
 /// Starts a thread for `what`; `false` when the system has none to give.
 priv fn listen(move what: Listen) -> bool needs { satchel.Os } {
@@ -55,6 +60,7 @@ pub fn listener_main(arg: u64) -> u64 {
 priv fn Listen.run(move what: Listen) needs { satchel.Os } {
     match move what {
         .Reap { pid } => { let _ = satchel.openwith.wait_for(pid) }
+        .OpenWith { file } => { let shown = move file; satchel.openwith.show_dialog(shown) }
     }
 }
 
@@ -62,5 +68,6 @@ priv fn Listen.run(move what: Listen) needs { satchel.Os } {
 priv fn Listen.release(move what: Listen) {
     match move what {
         .Reap { pid } => { let _ = pid }
+        .OpenWith { file } => { let _ = file }
     }
 }
