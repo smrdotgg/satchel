@@ -1,0 +1,84 @@
+/// The Unix calls made here rather than through `std`: ones that take a path as the raw bytes it
+/// is, that stay inside an open folder, or that `std` doesn't have.
+namespace satchel.ffi
+
+/// What `name_to_handle_at` fills in: `bytes` says how much room `data` has, then how much is used.
+@repr(C)
+pub struct Handle { pub bytes: u32, pub kind: i32, pub data: [u8; 128] }
+
+/// Linux's `struct statvfs`, up to the parts used, with room for the rest.
+@repr(C)
+pub struct StatVfs { pub bsize: u64, pub frsize: u64, pub blocks: u64, pub bfree: u64, pub bavail: u64, pub files: u64, pub ffree: u64, pub favail: u64, pub fsid: u64, pub flag: u64, pub namemax: u64, pub spare: [u64; 8] }
+
+/// A pointer that may be nothing, for arguments that may be left out.
+@derive(Copy)
+@repr(transparent)
+pub struct Null { priv addr: u64 }
+pub fn Null.new() -> Option<Null> { .None }
+
+/// A pointer handed to C by address.
+pub fn Null.at(addr: u64) -> Option<Null> { if addr == 0 { .None } else { .Some(Null { addr }) } }
+
+/// Each `[u8]` path ends with a NUL (`cstr`).
+pub shareable extern service Unix {
+    @target(os: "linux", os: "macos") fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    @target(os: "linux", os: "macos") fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    @target(os: "linux", os: "macos") fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    @target(os: "linux", os: "macos") fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    @target(os: "linux", os: "macos") fn lseek(fd: i32, at: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    @target(os: "linux", os: "macos") fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
+    @target(os: "linux", os: "macos") fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    @target(os: "linux", os: "macos") fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock";
+    @target(os: "linux", os: "macos") fn fcntl(fd: i32, what: i32, ...arg: i64) -> i32 fails { std.os.Errno } = "fcntl";
+    @target(os: "linux", os: "macos") fn fstat(fd: i32, mut into: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    @target(os: "linux", os: "macos") fn fstatat(dir: i32, @ptr path: [u8], mut into: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    @target(os: "linux", os: "macos") fn readlinkat(dir: i32, @ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    @target(os: "linux", os: "macos") fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    @target(os: "linux", os: "macos") fn linkat(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    @target(os: "linux", os: "macos") fn symlinkat(@ptr target: [u8], dir: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat";
+    @target(os: "linux", os: "macos") fn renameat(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8]) -> i32 fails { std.os.Errno } = "renameat";
+    @target(os: "linux", os: "macos") fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    @target(os: "linux", os: "macos") fn mkfifo(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    @target(os: "linux", os: "macos") fn faccessat(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    @target(os: "linux", os: "macos") fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    @target(os: "linux", os: "macos") fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    @target(os: "linux", os: "macos") fn futimens(fd: i32, times: std.os.FileTimes) -> i32 fails { std.os.Errno } = "futimens";
+    @target(os: "linux", os: "macos") fn utimensat(dir: i32, @ptr path: [u8], times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    @target(os: "linux", os: "macos") fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> Option<Null> = "realpath";
+    @target(os: "linux", os: "macos") fn geteuid() -> u32 = "geteuid";
+    @target(os: "linux", os: "macos") fn posix_spawn(mut pid: i32, @ptr path: [u8], actions: Option<Null>, attrs: Option<Null>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn";
+    @target(os: "linux", os: "macos") fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
+
+    @target(os: "linux") fn strerror_linux(code: i32, mut into: [u8]) -> i32 = "__xpg_strerror_r";
+    @target(os: "linux") fn statvfs(@ptr path: [u8], mut into: StatVfs) -> i32 fails { std.os.Errno } = "statvfs";
+    @target(os: "linux") fn ioctl(fd: i32, what: u64, ...arg: i64) -> i32 fails { std.os.Errno } = "ioctl";
+    @target(os: "linux") fn flistxattr(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "flistxattr";
+    @target(os: "linux") fn fgetxattr(fd: i32, @ptr name: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "fgetxattr";
+    @target(os: "linux") fn fsetxattr(fd: i32, @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr";
+    // Through `syscall`: older C libraries have no function for these.
+    @target(os: "linux") fn getdents(nr: i64, ...fd: i64, @ptr mut buf: [u8], len: u64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn statx(nr: i64, ...dir: i64, @ptr path: [u8], flags: i64, mask: i64, mut into: std.os.StatxBuf) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn renameat2(nr: i64, ...from_dir: i64, @ptr from: [u8], to_dir: i64, @ptr to: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn name_to_handle_at(nr: i64, ...dir: i64, @ptr path: [u8], mut handle: Handle, mut mount: i32, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux") fn copy_file_range(nr: i64, ...from: i64, from_at: i64, to: i64, to_at: i64, len: u64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+
+    @target(os: "macos") fn strerror_macos(code: i32, mut into: [u8]) -> i32 = "strerror_r";
+    @target(os: "macos") fn errno_macos() -> Option<std.ffi.Ptr<i32>> = "__error";
+    @target(os: "macos") fn getdirentries(fd: i32, mut buf: [u8], mut base: i64) -> i64 fails { std.os.Errno } = "__getdirentries64";
+    @target(os: "macos") fn statfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "statfs";
+    @target(os: "macos") fn fstatfs(fd: i32, @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "fstatfs";
+    @target(os: "macos") fn getfsstat(@ptr mut into: Option<[u8]>, len: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
+    @target(os: "macos") fn renamex_np(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    @target(os: "macos") fn clonefile(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    @target(os: "macos") fn fcopyfile(from: i32, to: i32, state: Option<Null>, flags: u32) -> i32 fails { std.os.Errno } = "fcopyfile";
+
+    @target(os: "linux") fn errno_linux() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
+}
+
+/// Linux's number for a call: x86_64's, or the one arm64 and every newer machine use.
+priv fn nr(x86_64: i64, arm64: i64) -> i64 { if std.os.host_cpu() is .X86_64 { x86_64 } else { arm64 } }
+pub fn nr_getdents64() -> i64 { nr(217, 61) }
+pub fn nr_statx() -> i64 { nr(332, 291) }
+pub fn nr_renameat2() -> i64 { nr(316, 276) }
+pub fn nr_name_to_handle_at() -> i64 { nr(303, 264) }
+pub fn nr_copy_file_range() -> i64 { nr(326, 285) }

@@ -1,0 +1,142 @@
+/// Why the system refused something: what sort of refusal it was, for the code, and its own words,
+/// for the person at the window.
+namespace satchel.fs
+
+@derive(Eq, Copy, Show)
+pub enum ErrorKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    WouldBlock,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    ReadOnlyFilesystem,
+    FilesystemLoop,
+    StaleNetworkFileHandle,
+    StorageFull,
+    QuotaExceeded,
+    FileTooLarge,
+    ResourceBusy,
+    ExecutableFileBusy,
+    CrossesDevices,
+    TooManyLinks,
+    InvalidFilename,
+    InvalidInput,
+    InvalidData,
+    TimedOut,
+    WriteZero,
+    Interrupted,
+    Unsupported,
+    UnexpectedEof,
+    OutOfMemory,
+    BrokenPipe,
+    /// Stopped because it was asked to (`satchel.Stop`): not a failure.
+    Cancelled,
+    Other,
+}
+
+/// A refusal. `code` is the system's own number for it (`errno`, `GetLastError`), 0 when the
+/// refusal is ours. `say` is what to show.
+@derive(Eq)
+pub struct IoError { pub kind: ErrorKind, pub code: i32, pub say: str }
+
+impl Show for IoError { fn show(e: Self, mut s: str) { s.push(e.say) } }
+
+/// A refusal of our own, in our words.
+pub fn IoError.of(kind: ErrorKind, say: str) -> IoError { IoError { kind, code: 0, say: say.clone() } }
+
+/// What stopping early answers.
+pub fn IoError.cancelled() -> IoError { IoError.of(.Cancelled, "cancelled") }
+
+/// The same refusal with `lead` before its words: which file it was about.
+pub fn IoError.about(e: IoError, lead: str) -> IoError { IoError { kind: e.kind, code: e.code, say: "$lead: ${e.say}" } }
+
+/// The system's refusal `code` (`errno` on Unix, `GetLastError` on Windows), in its words.
+pub fn IoError.from_raw(code: i32) -> IoError needs { satchel.Os } {
+    IoError { kind: kind_of_code(code), code, say: "${detail(code)} (os error $code)" }
+}
+
+pub fn IoError.from_errno(e: std.os.Errno) -> IoError needs { satchel.Os } { IoError.from_raw(e.code) }
+
+/// The refusal a Windows call that answered "no" left behind.
+pub fn IoError.last_win() -> IoError needs { satchel.Os } {
+    if std.os.target() is .Windows { IoError.from_raw(satchel.ffi.Win.last_error().to_i32()) } else { IoError.of(.Other, "not Windows") }
+}
+
+/// `errno` or Win32 code `code` in the system's words.
+priv fn detail(code: i32) -> str needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let buf: Vec<u16> = Vec.filled(1024, 0)
+        // From the system, without inserting anything into the text.
+        let n = satchel.ffi.Win.format_message(0x1000 | 0x200, satchel.ffi.Null.new(), code.to_u32(), 0, mut buf, 1024, satchel.ffi.Null.new())
+        return if n == 0 { "Unknown error" } else { std.text.trim_end(satchel.ffi.from_wide(buf.view_of()).to_str_lossy()) }
+    }
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    if std.os.target() is .Linux { let _ = satchel.ffi.Unix.strerror_linux(code, mut buf) }
+    if std.os.target() is .MacOs { let _ = satchel.ffi.Unix.strerror_macos(code, mut buf) }
+    let n = 0u64
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+priv fn kind_of_code(code: i32) -> ErrorKind { if std.os.target() is .Windows { win_kind(code) } else { unix_kind(code) } }
+
+/// Codes that differ between Linux and macOS and that `std.os` doesn't name.
+priv fn code_of(linux: i32, macos: i32) -> i32 { if std.os.target() is .Linux { linux } else { macos } }
+
+priv fn unix_kind(code: i32) -> ErrorKind {
+    if code == std.os.ENOENT { return .NotFound }
+    if code == std.os.EACCES || code == std.os.EPERM { return .PermissionDenied }
+    if code == std.os.EEXIST { return .AlreadyExists }
+    if code == std.os.EAGAIN { return .WouldBlock }
+    if code == std.os.ENOTDIR { return .NotADirectory }
+    if code == std.os.EISDIR { return .IsADirectory }
+    if code == std.os.ENOTEMPTY { return .DirectoryNotEmpty }
+    if code == std.os.EROFS { return .ReadOnlyFilesystem }
+    if code == std.os.ELOOP { return .FilesystemLoop }
+    if code == code_of(116, 70) { return .StaleNetworkFileHandle }
+    if code == std.os.ENOSPC { return .StorageFull }
+    if code == code_of(122, 69) { return .QuotaExceeded }
+    if code == std.os.EFBIG { return .FileTooLarge }
+    if code == std.os.EBUSY { return .ResourceBusy }
+    if code == 26 { return .ExecutableFileBusy }
+    if code == std.os.EXDEV { return .CrossesDevices }
+    if code == 31 { return .TooManyLinks }
+    if code == std.os.ENAMETOOLONG { return .InvalidFilename }
+    if code == std.os.EINVAL { return .InvalidInput }
+    if code == std.os.ETIMEDOUT { return .TimedOut }
+    if code == std.os.EINTR { return .Interrupted }
+    if code == std.os.ENOSYS || code == std.os.ENOTSUP || code == code_of(95, 102) { return .Unsupported }
+    if code == std.os.ENOMEM { return .OutOfMemory }
+    if code == std.os.EPIPE { return .BrokenPipe }
+    .Other
+}
+
+priv fn win_kind(code: i32) -> ErrorKind {
+    match code {
+        2 | 3 | 15 | 53 | 67 => .NotFound,
+        5 => .PermissionDenied,
+        80 | 183 => .AlreadyExists,
+        267 => .NotADirectory,
+        336 => .IsADirectory,
+        145 => .DirectoryNotEmpty,
+        19 => .ReadOnlyFilesystem,
+        1921 => .FilesystemLoop,
+        39 | 112 => .StorageFull,
+        1295 | 1816 => .QuotaExceeded,
+        223 => .FileTooLarge,
+        170 => .ResourceBusy,
+        17 => .CrossesDevices,
+        1142 => .TooManyLinks,
+        123 | 206 => .InvalidFilename,
+        87 => .InvalidInput,
+        121 | 258 | 1460 => .TimedOut,
+        1 | 50 | 120 => .Unsupported,
+        8 | 14 => .OutOfMemory,
+        109 | 232 => .BrokenPipe,
+        38 => .UnexpectedEof,
+        1235 => .Cancelled,
+        _ => .Other,
+    }
+}

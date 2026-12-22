@@ -1,0 +1,48 @@
+namespace satchel.ffi
+
+test "a NUL inside is refused" {
+    let ok = cstr(std.path.OsPath.from_str("/a/b"))?
+    assert ok.view_of() == b"/a/b\0"
+    for f in [true, false] {
+        let p = std.path.OsPath.from_bytes(b"a\0b")
+        let got = if f { (try cstr(p)) is .Err(e) && e.kind == .InvalidInput } else { (try wide(p)) is .Err(e) && e.kind == .InvalidInput }
+        assert got
+    }
+}
+
+test "UTF-16 names go there and back, a lone surrogate too" {
+    for name in ["plain.txt", "żółw", "a😀b", ""] {
+        let w = wide(std.path.OsPath.from_str(name))?
+        assert w[w.len() - 1] == 0
+        assert from_wide(w.view_of()).eq_bytes(name)
+    }
+    let odd: Vec<u16> = [0x61, 0xd800, 0x62, 0]
+    let p = from_wide(odd.view_of())
+    assert !p.is_valid_utf8()
+    let back = wide(p)?
+    assert back == odd
+}
+
+test "a long Windows path is written so Windows takes it" {
+    let short = std.path.OsPath.from_str(r"C:\a\b")
+    assert from_wide(wide_path(short)?.view_of()).eq_bytes(r"C:\a\b")
+    let deep = std.text.repeat(r"\folder", 40)
+    let p = std.path.OsPath.from_str("C:$deep/x")
+    assert from_wide(wide_path(p)?.view_of()).eq_bytes(r"\\?\C:".concat(deep).concat(r"\x"))
+    let share = std.path.OsPath.from_str(r"\\server\share".concat(deep))
+    assert from_wide(wide_path(share)?.view_of()).eq_bytes(r"\\?\UNC\server\share".concat(deep))
+    // Already in that form: left alone.
+    let set = std.path.OsPath.from_str(r"\\?\C:".concat(deep))
+    assert from_wide(wide_path(set)?.view_of()) == set
+}
+
+test "a refusal reads as the system words it" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        let e = satchel.fs.IoError.from_raw(std.os.ENOENT)
+        assert e.kind == .NotFound
+        assert "$e" == "No such file or directory (os error 2)"
+        assert satchel.fs.IoError.from_raw(std.os.EXDEV).kind == .CrossesDevices
+        assert satchel.fs.IoError.from_raw(std.os.EACCES).kind == .PermissionDenied
+    }
+}
