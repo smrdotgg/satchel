@@ -1,0 +1,280 @@
+/// What the system says about an item: its sort, size, times, permissions and what tells it from
+/// another. One call reads all of it, the birth time too.
+namespace satchel.fs
+
+/// A moment: whole seconds since the Unix epoch (negative before it) and the rest of a second.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Time { pub secs: i64, pub nanos: u32 }
+
+/// Seconds from Windows' epoch (1601) to Unix's.
+priv const WIN_EPOCH: i64 = 11_644_473_600
+
+/// From a `FILETIME`: 100 ns steps since 1601.
+pub fn Time.from_filetime(steps: u64) -> Time {
+    Time { secs: (steps / 10_000_000).to_i64() - WIN_EPOCH, nanos: (steps % 10_000_000).to_u32() * 100 }
+}
+
+/// As a `FILETIME`; 0 for one before 1601.
+pub fn Time.to_filetime(t: Time) -> u64 {
+    if t.secs < -WIN_EPOCH || t.secs > 900_000_000_000 { return 0 }
+    (t.secs + WIN_EPOCH).to_u64() * 10_000_000 + (t.nanos / 100).to_u64()
+}
+
+/// From milliseconds since the Unix epoch.
+pub fn Time.from_ms(ms: i64) -> Time {
+    let left = ms % 1000
+    let rest = if left < 0 { left + 1000 } else { left }
+    Time { secs: (ms - rest) / 1000, nanos: rest.to_u32() * 1_000_000 }
+}
+
+/// Milliseconds since the Unix epoch, 0 for anything before it (and for what doesn't fit).
+pub fn Time.ms(t: Time) -> i64 {
+    if t.secs < 0 || t.secs > 9_000_000_000_000_000 { return 0 }
+    t.secs * 1000 + (t.nanos / 1_000_000).to_i64()
+}
+
+/// Nanoseconds since the Unix epoch, in digits: more of them than a number here holds.
+pub fn Time.ns_text(t: Time) -> str {
+    let back = t.secs < 0
+    // Before the epoch the nanoseconds count forward from the second before.
+    let secs = if !back { t.secs } else if t.nanos == 0 { t.secs } else { t.secs + 1 }
+    let nanos = if back && t.nanos != 0 { 1_000_000_000 - t.nanos } else { t.nanos }
+    // Without its sign, so the lowest number there is has one too.
+    let whole = if secs < 0 { (-(secs + 1)).to_u64() + 1 } else { secs.to_u64() }
+    let s: str = if back { "-" } else { "" }
+    if whole == 0 { s.push_u64(nanos.to_u64()) } else {
+        s.push_u64(whole)
+        s.push_u64_pad_start(nanos.to_u64(), 9, std.text.Char('0'))
+    }
+    s
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileType { File, Folder, Link, Other }
+
+/// Unlike a path, it doesn't say whether a link was followed: whoever read it knows.
+pub struct Meta {
+    pub file_type: FileType
+    pub len: u64
+    /// Unix: `st_mode` (type and permission bits). Windows: the file attributes.
+    pub mode: u32
+    /// Unix: device and inode. Windows: the volume's serial number and the file's index on it,
+    /// 0 where they couldn't be had.
+    pub dev: u64
+    pub ino: u64
+    pub nlink: u64
+    pub uid: u32
+    pub gid: u32
+    /// The device a device file stands for.
+    pub rdev: u64
+    /// Unix: 512-byte blocks it takes on the disk.
+    pub blocks: u64
+    pub modified: Option<Time>
+    pub accessed: Option<Time>
+    /// Unix: when its inode last changed.
+    pub changed: Option<Time>
+    /// When it was made, where the file system keeps that.
+    pub created: Option<Time>
+    /// macOS: `st_flags`.
+    pub flags: u32
+    /// Windows: what sort of reparse point it is, 0 for none.
+    pub tag: u32
+}
+
+pub fn Meta.is_file(m: Meta) -> bool { m.file_type == .File }
+pub fn Meta.is_dir(m: Meta) -> bool { m.file_type == .Folder }
+pub fn Meta.is_symlink(m: Meta) -> bool { m.file_type == .Link }
+
+/// Nobody may write to it (Windows: its read-only mark).
+pub fn Meta.readonly(m: Meta) -> bool { if std.os.target() is .Windows { m.mode & WIN_READONLY != 0 } else { m.mode & 0o222 == 0 } }
+
+/// Windows: a link (a symlink, a junction) made to stand for a folder.
+pub fn Meta.is_symlink_dir(m: Meta) -> bool { m.is_symlink() && std.os.target() is .Windows && m.mode & WIN_FOLDER != 0 }
+
+/// The item at `p`, following a link to what it points at.
+pub fn metadata(p: std.path.OsPath) -> Meta needs { satchel.Os } fails { IoError } { meta_of(p, true)? }
+
+/// The item at `p` itself: a link is described, not followed.
+pub fn symlink_metadata(p: std.path.OsPath) -> Meta needs { satchel.Os } fails { IoError } { meta_of(p, false)? }
+
+/// Something is at `p` (a link that leads nowhere isn't).
+pub fn exists(p: std.path.OsPath) -> bool needs { satchel.Os } { (try metadata(p)) is .Ok(_) }
+
+/// A folder is at `p`, or a link to one.
+pub fn is_dir(p: std.path.OsPath) -> bool needs { satchel.Os } { (try metadata(p)) is .Ok(m) && m.is_dir() }
+
+/// A file is at `p`, or a link to one.
+pub fn is_file(p: std.path.OsPath) -> bool needs { satchel.Os } { (try metadata(p)) is .Ok(m) && m.is_file() }
+
+priv fn meta_of(p: std.path.OsPath, follow: bool) -> Meta needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows { return win_meta(satchel.ffi.wide_path(p)?, follow)? }
+    let c = satchel.ffi.cstr(p)?
+    unix_meta(std.os.AT_FDCWD, c.view_of(), if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
+}
+
+/// Unix: `name` (ending in a NUL) in the open folder `dir`, or `dir` itself when it's empty.
+/// `flags`: `AT_SYMLINK_NOFOLLOW` to describe a link rather than follow it.
+pub fn unix_meta(dir: i32, name: [u8], flags: i32) -> Meta needs { satchel.Os } fails { IoError } {
+    let own = name[0] == 0
+    if std.os.target() is .Linux {
+        let x = std.os.zero_statx()
+        let how = flags | (if own { std.os.AT_EMPTY_PATH } else { 0 })
+        let refused = try { satchel.ffi.Unix.statx(satchel.ffi.nr_statx(), dir.to_i64(), name, how.to_i64(), STATX_ALL, mut x)?; 0 } catch { std.os.Errno { code } => code }
+        if refused == 0 { return of_statx(x) }
+        // No statx (an old kernel, a sandbox): the older call, which has no birth time.
+        if refused != std.os.ENOSYS && refused != std.os.EPERM { fail IoError.from_raw(refused) }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let st: std.sys.CStat = std.sys.stat_of(0, 0)
+        try {
+            if own { let _ = satchel.ffi.Unix.fstat(dir, mut st)? } else { let _ = satchel.ffi.Unix.fstatat(dir, name, mut st, flags)? }
+        } catch { e => fail IoError.from_errno(e) }
+        return of_stat(st)
+    }
+    fail IoError.of(.Unsupported, "not Unix")
+}
+
+/// The basic set and the birth time.
+priv const STATX_ALL: i64 = 0xfff
+priv const STATX_BTIME: u32 = 0x800
+
+priv fn file_type_of(mode: u32) -> FileType {
+    match mode & 0o170000 { 0o100000 => .File, 0o040000 => .Folder, 0o120000 => .Link, _ => .Other }
+}
+
+priv fn of_statx(x: std.os.StatxBuf) -> Meta needs { satchel.Os } {
+    let mode = x.mode.to_u32()
+    let born = x.mask & STATX_BTIME != 0 && !Quirks.no_birth_time()
+    Meta {
+        file_type: file_type_of(mode), len: x.size, mode, dev: x.dev(), ino: x.ino, nlink: x.nlink.to_u64(), uid: x.uid, gid: x.gid,
+        rdev: std.os.linux_makedev(x.rdev_major, x.rdev_minor), blocks: x.blocks,
+        modified: .Some(Time { secs: x.mtime_sec, nanos: x.mtime_nsec }), accessed: .Some(Time { secs: x.atime_sec, nanos: x.atime_nsec }),
+        changed: .Some(Time { secs: x.ctime_sec, nanos: x.ctime_nsec }), created: if born { .Some(Time { secs: x.btime_sec, nanos: x.btime_nsec }) } else { .None },
+        flags: 0, tag: 0,
+    }
+}
+
+priv fn of_timespec(t: std.os.Timespec) -> Time { Time { secs: t.sec, nanos: t.nsec.to_u32() } }
+
+priv fn or_zero(n: i64) -> u64 { if n < 0 { 0 } else { n.to_u64() } }
+
+priv fn of_stat(st: std.sys.CStat) -> Meta needs { satchel.Os } {
+    let mode = std.sys.stat_mode(st).to_u32()
+    let born: Option<Time> = if std.sys.stat_birth(st) is .Some(t) && !Quirks.no_birth_time() { .Some(of_timespec(t)) } else { .None }
+    Meta {
+        file_type: file_type_of(mode), len: or_zero(std.sys.stat_size(st)), mode, dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st),
+        nlink: std.sys.stat_nlink(st), uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), rdev: std.sys.stat_rdev(st),
+        blocks: or_zero(std.sys.stat_blocks(st)),
+        modified: .Some(of_timespec(std.sys.stat_mtime(st))), accessed: .Some(of_timespec(std.sys.stat_atime(st))),
+        changed: .Some(of_timespec(std.sys.stat_ctime(st))), created: born,
+        flags: if std.os.target() is .MacOs { std.sys.stat_flags(st) } else { 0 }, tag: 0,
+    }
+}
+
+priv const WIN_READONLY: u32 = 0x1
+priv const WIN_HIDDEN: u32 = 0x2
+priv const WIN_FOLDER: u32 = 0x10
+priv const WIN_REPARSE: u32 = 0x400
+/// A reparse tag with this bit names another item (a symlink, a junction): a link. Others (a
+/// OneDrive placeholder, a deduplicated file) are the item itself.
+priv const NAME_SURROGATE: u32 = 0x2000_0000
+
+/// Everybody else may go on reading, writing, renaming and removing it.
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+/// Lets a folder be opened at all.
+priv const BACKUP_SEMANTICS: u32 = 0x0200_0000
+/// Opens a link itself.
+priv const OPEN_REPARSE_POINT: u32 = 0x0020_0000
+
+priv fn win_meta(p: Vec<u16>, follow: bool) -> Meta needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        // No access asked for: that much is given for a file someone holds open for themselves.
+        let h = satchel.ffi.Win.create_file(p.view_of(), 0, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS | (if follow { 0 } else { OPEN_REPARSE_POINT }), 0)
+        if h != satchel.ffi.NO_HANDLE {
+            defer { let _ = satchel.ffi.Win.close(h) }
+            return win_handle_meta(h)?
+        }
+        let e = IoError.last_win()
+        // Kept from us, or locked so hard that even that is refused (`hiberfil.sys`): the folder's
+        // own record of it does, unless it's a link we were to follow.
+        if e.code == 5 || e.code == 32 {
+            let wild = p.view_of()[(if p.len() > 4 { 4u64 } else { 0 })..].any({ u => u == '*' || u == '?' })
+            if !wild {
+                let d = empty_find()
+                let f = satchel.ffi.Win.find_first(p.view_of(), 1, mut d, 0, .None, 0)
+                if f != satchel.ffi.NO_HANDLE {
+                    let _ = satchel.ffi.Win.find_close(f)
+                    let m = of_find(d)
+                    if !(follow && m.is_symlink()) { return m }
+                }
+            }
+        }
+        fail e
+    }
+    fail IoError.of(.Unsupported, "not Windows")
+}
+
+priv fn empty_find() -> satchel.ffi.FindData {
+    let t = satchel.ffi.FileTime { lo: 0, hi: 0 }
+    satchel.ffi.FindData { attrs: 0, created: t, accessed: t, modified: t, size_hi: 0, size_lo: 0, tag: 0, reserved: 0, name: [0; 260], short: [0; 14] }
+}
+
+priv fn wide64(hi: u32, lo: u32) -> u64 { (hi.to_u64() << 32) | lo.to_u64() }
+
+priv fn of_filetime(t: satchel.ffi.FileTime) -> Time { Time.from_filetime(wide64(t.hi, t.lo)) }
+
+priv fn win_type(attrs: u32, tag: u32) -> FileType {
+    if attrs & WIN_REPARSE != 0 && tag & NAME_SURROGATE != 0 { .Link } else if attrs & WIN_FOLDER != 0 { .Folder } else { .File }
+}
+
+priv fn of_find(d: satchel.ffi.FindData) -> Meta {
+    let tag = if d.attrs & WIN_REPARSE != 0 { d.tag } else { 0 }
+    Meta {
+        file_type: win_type(d.attrs, tag), len: wide64(d.size_hi, d.size_lo), mode: d.attrs, dev: 0, ino: 0, nlink: 1, uid: 0, gid: 0, rdev: 0, blocks: 0,
+        modified: .Some(of_filetime(d.modified)), accessed: .Some(of_filetime(d.accessed)), changed: .None, created: .Some(of_filetime(d.created)), flags: 0, tag,
+    }
+}
+
+/// Windows: the item open as `h`.
+priv fn win_handle_meta(h: u64) -> Meta needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let z = satchel.ffi.FileTime { lo: 0, hi: 0 }
+        let i = satchel.ffi.ByHandle { attrs: 0, created: z, accessed: z, modified: z, volume: 0, size_hi: 0, size_lo: 0, links: 0, index_hi: 0, index_lo: 0 }
+        if satchel.ffi.Win.by_handle(h, mut i) == 0 { fail IoError.last_win() }
+        let tag = 0u32
+        if i.attrs & WIN_REPARSE != 0 {
+            // FileAttributeTagInfo: the attributes, then the tag.
+            let b: [u8; 8] = [0; 8]
+            if satchel.ffi.Win.by_handle_ex(h, 9, mut b, 8) == 0 { fail IoError.last_win() }
+            tag = std.bytes.load_u32_le(b, 4)
+        }
+        return Meta {
+            file_type: win_type(i.attrs, tag), len: wide64(i.size_hi, i.size_lo), mode: i.attrs, dev: i.volume.to_u64(), ino: wide64(i.index_hi, i.index_lo),
+            nlink: i.links.to_u64(), uid: 0, gid: 0, rdev: 0, blocks: 0,
+            modified: .Some(of_filetime(i.modified)), accessed: .Some(of_filetime(i.accessed)), changed: .None, created: .Some(of_filetime(i.created)), flags: 0, tag,
+        }
+    }
+    fail IoError.of(.Unsupported, "not Windows")
+}
+
+/// What a file system may lack. Tests stand in for one without birth times, or without file
+/// handles, so the ways round that are tested on any machine.
+pub shareable service Quirks default Quirks.Real {
+    fn no_birth_time() -> bool;
+    fn no_handle() -> bool;
+}
+pub layer Quirks.Real: Quirks {
+    fn no_birth_time() -> bool { false }
+    fn no_handle() -> bool { false }
+}
+/// Tests: no birth times, but file handles.
+pub layer Quirks.NoBirth: Quirks {
+    fn no_birth_time() -> bool { true }
+    fn no_handle() -> bool { false }
+}
+/// Tests: neither.
+pub layer Quirks.Neither: Quirks {
+    fn no_birth_time() -> bool { true }
+    fn no_handle() -> bool { true }
+}

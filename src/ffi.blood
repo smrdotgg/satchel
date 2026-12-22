@@ -1,0 +1,59 @@
+/// Paths and names for the OS's C APIs: NUL-terminated bytes on Unix, NUL-terminated UTF-16 on
+/// Windows. Every module calling the system with a path takes them from here, and the calls
+/// themselves are in `Unix` (`ffi/unix.blood`) and `Win` (`ffi/win.blood`).
+namespace satchel.ffi
+
+/// `p` as a C string. A NUL inside it (which no path from the OS has) is `InvalidInput`.
+pub fn cstr(p: std.path.OsPath) -> std.bytes.Bytes fails { satchel.fs.IoError } { cstr_of(p.view_of())? }
+
+/// [`cstr`] of raw bytes: a parent, a name.
+pub fn cstr_of(p: [u8]) -> std.bytes.Bytes fails { satchel.fs.IoError } {
+    if has_nul(p) { fail satchel.fs.IoError.of(.InvalidInput, "name contains a NUL byte") }
+    let out = std.bytes.Bytes.with_capacity(p.len + 1)
+    out.push_bytes(p)
+    out.push_byte(0)
+    out
+}
+
+priv fn has_nul(p: [u8]) -> bool { p.any({ b => b == 0 }) }
+
+/// `p` as NUL-terminated UTF-16, for the `W` functions of the Windows API. A lone surrogate, which
+/// Windows allows in a name, stays one.
+pub fn wide(p: std.path.OsPath) -> Vec<u16> fails { satchel.fs.IoError } { wide_of(p.view_of())? }
+
+pub fn wide_of(p: [u8]) -> Vec<u16> fails { satchel.fs.IoError } {
+    if has_nul(p) { fail satchel.fs.IoError.of(.InvalidInput, "name contains a NUL byte") }
+    let out: Vec<u16> = Vec.with_capacity(p.len + 1)
+    try { std.utf16.wtf8_to_utf16_into(p, mut out)? } catch {
+        std.Malformed { .. } => fail satchel.fs.IoError.of(.InvalidInput, "name isn't valid text"),
+    }
+    out.push(0)
+    out
+}
+
+/// Windows cuts a path off at 260 units (a folder's 12 earlier) unless it's written with `\\?\`.
+priv const LONG: u64 = 248
+
+/// [`wide`] for the file calls: a full path too long for the old limit gets the `\\?\` that lifts
+/// it. That form takes no `/`, `.` or `..`, so those are resolved first.
+pub fn wide_path(p: std.path.OsPath) -> Vec<u16> fails { satchel.fs.IoError } {
+    let b = p.view_of()
+    let set = std.bytes.starts_with(b, r"\\?\") || std.bytes.starts_with(b, r"\\.\") || std.bytes.starts_with(b, r"\??\")
+    if b.len < LONG || set || !p.is_absolute_in(.Windows) { return wide_of(b)? }
+    let clean = p.normalize_in(.Windows)
+    let c = clean.view_of()
+    let long: Vec<u8> = Vec.with_capacity(c.len + 8)
+    let share = c.len > 2 && c[0] == '\\' && c[1] == '\\'
+    long.push_str(if share { r"\\?\UNC\" } else { r"\\?\" })
+    for i in (if share { 2u64 } else { 0 })..c.len { long.push(if c[i] == '/' { '\\' } else { c[i] }) }
+    wide_of(long.view_of())?
+}
+
+/// The path or name in `units`, up to a NUL if there is one.
+pub fn from_wide(units: [u16]) -> std.path.OsPath {
+    let n = 0u64
+    while n < units.len && units[n] != 0 { n += 1 }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    std.utf16.utf16_to_wtf8_into(units[0..n], mut out)
+    std.path.OsPath.from_bytes(out.view_of())
+}
