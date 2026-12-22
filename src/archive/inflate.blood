@@ -40,7 +40,7 @@ priv enum Phase { Header, Stored { left: u64 }, Codes, Done }
 
 /// Why [`Inflate.step`] came back.
 @derive(Copy, Eq)
-priv enum Step {
+pub enum Step {
     /// It needs more input.
     Hungry
     /// The window is full: take what's in it first.
@@ -126,10 +126,11 @@ pub fn Inflate.ends(mut z: Inflate, packed: [u8], want: [u8]) -> Option<(u64, u6
     let (at, seen): (u64, u64) = (0, 0)
     loop {
         let why = z.step(packed, mut at, packed.len() - PAD, true)?
-        let got = z.view_of(SPAN + WINDOW)
-        if got.len() > want.len() - seen || !std.bytes.eq(got, want[seen..seen + got.len()]) { return .None }
-        seen += got.len()
-        z.taken = z.at
+        let got = z.view_of(std.u64.MAX)
+        let n = got.len()
+        if n > want.len() - seen || !std.bytes.eq(got, want[seen..seen + n]) { return .None }
+        seen += n
+        z.take(n)
         if why == .Done { break }
     }
     if seen < want.len() { return .None }
@@ -380,7 +381,7 @@ priv fn Inflate.fixed(mut z: Inflate) fails { Error } {
 /// Decodes from `input[at..end]` until something stops it, moving `at` past what it used. Unless
 /// `eof` says the input ends at `end`, it may stop with [`HEADER`] bytes unused. `input` goes on for
 /// [`PAD`] zero bytes after `end`.
-priv fn Inflate.step(mut z: Inflate, input: [u8], mut at: u64, end: u64, eof: bool) -> Step fails { Error } {
+pub fn Inflate.step(mut z: Inflate, input: [u8], mut at: u64, end: u64, eof: bool) -> Step fails { Error } {
     if input.len() < PAD || end > input.len() - PAD || at > end { fail short() }
     if z.at >= WINDOW + SPAN {
         if z.taken < z.at { return .Full }
