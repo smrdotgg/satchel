@@ -1,0 +1,229 @@
+/// The file manager's name on a bus of the test's own, never the user's: `dbus-daemon` with a
+/// socket and a configuration in a temporary folder, which starts no services. Where there's no
+/// `dbus-daemon` these pass without doing anything.
+namespace satchel.incoming
+
+/// What a program wrote; `None` if it isn't installed or failed.
+priv fn said(argv: [str]) -> Option<str> needs { satchel.Os } {
+    let args: Vec<std.path.OsPath> = [p(a) for a in argv]
+    let out = satchel.openwith.output(args, [])?
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Starts a bus in `dir`: its process, once it can be spoken to. One a failed test leaves behind
+/// ends by itself within a minute.
+priv fn start_bus(dir: str) -> Option<u64> needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return .None }
+    let config = "<busconfig><type>session</type><listen>unix:path=$dir/bus</listen><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
+    put("$dir/bus.conf", config)
+    let run = "cd \"$$1\" && mkfifo up && { timeout 60 dbus-daemon --config-file=bus.conf --nofork --nopidfile --nosyslog --print-pid=1 >up 2>/dev/null & head -n1 up; }"
+    let pid = said(["sh", "-c", run, "sh", dir.clone()])?
+    let n = (try pid.trim().parse_i64()).ok()?
+    if n > 1 { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn stop_bus(pid: u64) needs { satchel.Os } { let _ = said(["sh", "-c", "kill $pid"]) }
+
+/// Sends `m` from `client` and has `server` deal with it, until the answer is here.
+priv fn ask(mut server: FileManager, mut client: Link, move m: Message) -> Option<Message> needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return .None }
+    let serial = client.post(move m)
+    for _ in 0..200 {
+        let here: [satchel.host.PollFd; 1] = [satchel.host.PollFd { fd: client.fd }]
+        if (satchel.host.Posix.poll(mut here, 10) ?? 0) > 0 && !client.more() { return .None }
+        loop {
+            match move client.next() {
+                .Got(got, _) => if got.answers(serial) { return .Some(move got) }
+                _ => break
+            }
+        }
+        let _ = server.turn(10)
+    }
+    .None
+}
+
+/// Whether anyone has the file manager's name, once that's `want` or it's been long enough.
+priv fn owned(mut server: FileManager, mut client: Link, want: bool) -> bool needs { satchel.Os } {
+    for _ in 0..100 {
+        let m = to_bus("NameHasOwner")
+        name_and(mut m, "s")
+        let has = if ask(mut server, mut client, move m) is .Some(got) { got.signature == "b" && got.body[if got.big { 3 } else { 0 }] == 1u8 } else { false }
+        if has == want { return want }
+        let _ = server.turn(10)
+    }
+    !want
+}
+
+priv fn show(member: str, uris: [str], token: str) -> Message {
+    let m = call_with(member, uris, token)
+    m.destination = satchel.handler.BUS_NAME
+    m
+}
+
+priv fn put(path: str, text: [u8]) needs { satchel.Os } {
+    try { std.sys.Fs.make_dir_all(std.path.parent(path)?)?; std.sys.Fs.write(path, text.to_vec())? } catch { _ => assert false }
+}
+
+/// Make, in the running Satchel, starts serving the name at once (waiting for the next launch would
+/// have the next request start a second Satchel), and Restore lets it go.
+test "the name follows make and restore in the running Satchel" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-bus")?
+        defer dir.close_quiet()
+        let d = dir.path()
+        let .Some(pid) = start_bus(d) else { return }
+        defer stop_bus(pid)
+        let bus = Bus { address: "unix:path=$d/bus" }
+        let inbox = Inbox.new(satchel.host.Bell.new())
+        let server = FileManager.new(inbox.share(), bus, .Some(p("$d/data")))
+        let again = server.again
+        let client = Link.open(bus)
+        assert client.is_open()
+        let file = satchel.handler.service_file(p("$d/data")).to_str_lossy()
+        server.look()
+        assert !owned(mut server, mut client, false)
+        // Someone else's file isn't a reason to serve it.
+        put(file, "[D-BUS Service]\nName=org.freedesktop.FileManager1\n")
+        recheck(again)
+        assert !owned(mut server, mut client, false)
+        // Make wrote it.
+        put(file, satchel.handler.service_text(p("/opt/satchel")))
+        recheck(again)
+        assert owned(mut server, mut client, true)
+        let got = ask(mut server, mut client, show("ShowFolders", ["file:///tmp"], ""))
+        assert got is .Some(_)
+        if got is .Some(m) { assert m.kind == RETURN; assert m.signature == "" }
+        assert inbox.take() == .Some(Ask { shows: [.Folder(p("/tmp"))], token: .Some("") })
+        // Told twice, it stays as it is.
+        recheck(again)
+        assert owned(mut server, mut client, true)
+        // Restore removed it.
+        assert (try std.sys.Fs.remove(file)).ok() is .Some(_)
+        recheck(again)
+        assert !owned(mut server, mut client, false)
+        for _ in 0..200 { if server.link.is_open() { let _ = server.turn(10) } }
+        assert !server.link.is_open()
+        // Made again, and then restored and made before the bus has answered.
+        put(file, satchel.handler.service_text(p("/opt/satchel")))
+        recheck(again)
+        assert owned(mut server, mut client, true)
+        assert (try std.sys.Fs.remove(file)).ok() is .Some(_)
+        server.look()
+        assert server.letting_go != 0u32
+        put(file, satchel.handler.service_text(p("/opt/satchel")))
+        server.look()
+        for _ in 0..200 { if server.letting_go != 0u32 { let _ = server.turn(10) } }
+        assert server.letting_go == 0u32
+        assert owned(mut server, mut client, true)
+        client.close()
+        server.link.close()
+        server.release()
+        inbox.release()
+    }
+}
+
+/// ShowFolders and ShowItems reach the inbox as tabs to open, and nothing else does.
+test "FileManager1 on a private bus" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-bus")?
+        defer dir.close_quiet()
+        let d = dir.path()
+        let .Some(pid) = start_bus(d) else { return }
+        defer stop_bus(pid)
+        put("$d/sub/b c.txt", "b")
+        put("$d/a.txt", "a")
+        put(satchel.handler.service_file(p("$d/data")).to_str_lossy(), satchel.handler.service_text(p("/opt/satchel")))
+        let bus = Bus { address: "unix:path=$d/none;unix:path=$d/bus" }
+        let inbox = Inbox.new(satchel.host.Bell.new())
+        let server = FileManager.new(inbox.share(), bus, .Some(p("$d/data")))
+        let client = Link.open(bus)
+        server.look()
+        assert owned(mut server, mut client, true)
+        assert ask(mut server, mut client, show("ShowFolders", ["file://$d/sub"], "token-1")) is .Some(_)
+        assert ask(mut server, mut client, show("ShowItems", ["file://$d/a.txt", "file://$d/sub/b%20c.txt", "https://example.com"], "token-1")) is .Some(_)
+        assert ask(mut server, mut client, show("ShowItemProperties", ["file://$d/sub"], "token-1")) is .Some(_)
+        assert inbox.take() == .Some(Ask { shows: [.Folder(p("$d/sub"))], token: .Some("token-1") })
+        assert inbox.take() == .Some(Ask { shows: [.Items(p(d), [p("a.txt")]), .Items(p("$d/sub"), [p("b c.txt")])], token: .Some("token-1") })
+        assert inbox.take() == .Some(Ask { shows: [.Items(p(d), [p("sub")])], token: .Some("token-1") })
+        // Nothing to show isn't a request, and it's answered all the same.
+        assert ask(mut server, mut client, show("ShowFolders", ["https://example.com"], "")) is .Some(_)
+        let wrong = show("ShowFolders", [], "")
+        wrong.signature = "s"
+        wrong.body = [1u8, 0u8, 0u8, 0u8, 'x', 0u8]
+        let got = ask(mut server, mut client, move wrong)
+        assert got is .Some(_)
+        if got is .Some(m) { assert m.kind == ERROR; assert m.error == "org.freedesktop.DBus.Error.InvalidArgs" }
+        let look = show("Introspect", [], "")
+        look.interface = INTROSPECT
+        look.signature = ""
+        look.body = []
+        let got = ask(mut server, mut client, move look)
+        assert got is .Some(_)
+        if got is .Some(m) { assert m.signature == "s"; assert std.text.from_utf8_lossy(m.body).contains("ShowItemProperties") }
+        assert inbox.take() is .None
+        // The bus reads its service files again when it's asked to.
+        reload_config(bus)
+        client.close()
+        server.link.close()
+        server.release()
+        inbox.release()
+    }
+}
+
+/// The thread itself, spoken to by the bus's own command-line client.
+test "a program that isn't Satchel gets its answers from the thread" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-bus")?
+        defer dir.close_quiet()
+        let d = dir.path()
+        let .Some(pid) = start_bus(d) else { return }
+        defer stop_bus(pid)
+        let at = "unix:path=$d/bus"
+        let bell = satchel.host.Bell.new()
+        let inbox = Inbox.new(bell)
+        let file = satchel.handler.service_file(p("$d/data")).to_str_lossy()
+        let again = listen(inbox, Env { bus: Bus { address: at.clone() }, data_home: .Some(p("$d/data")), pipe: "" })
+        put(file, satchel.handler.service_text(p("/opt/satchel")))
+        recheck(again)
+        // The thread takes the name in its own time; the bus's client waits for nothing.
+        let client = Link.open(Bus { address: at.clone() })
+        let has = false
+        for _ in 0..500 {
+            let m = to_bus("NameHasOwner")
+            name_and(mut m, "s")
+            if client.call(move m) is .Some(got) { has = got.body[0] == 1u8 }
+            if has { break }
+            satchel.host.wait(bell, [], 10)
+        }
+        client.close()
+        assert has
+        let to = ["dbus-send", "--bus=$at", "--print-reply", "--reply-timeout=5000", "--dest=org.freedesktop.FileManager1", OBJECT_PATH]
+        let show = to.to_vec()
+        show.append_cloned(["org.freedesktop.FileManager1.ShowFolders", "array:string:file://$d", "string:t"])
+        if said(show) is .Some(text) {
+            assert text.contains("method return")
+            assert inbox.take() == .Some(Ask { shows: [.Folder(p(d))], token: .Some("t") })
+            let look = to.to_vec()
+            look.push("org.freedesktop.DBus.Introspectable.Introspect")
+            assert (said(look) ?? "").contains("ShowItems")
+            // An error: the client says so by failing.
+            let wrong = to.to_vec()
+            wrong.push("org.freedesktop.FileManager1.Format")
+            assert said(wrong) is .None
+        }
+        inbox.release()
+    }
+}
+
+test "a bus that isn't there, or isn't a bus, is given up on" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-bus")?
+        defer dir.close_quiet()
+        let none = Link.open(Bus { address: "unix:path=${dir.path()}/none" })
+        assert !none.is_open()
+        std.sys.Fs.write("${dir.path()}/file", b"x".to_vec())?
+        let file = Link.open(Bus { address: "unix:path=${dir.path()}/file" })
+        assert !file.is_open()
+        reload_config(Bus { address: "" })
+    }
+}
