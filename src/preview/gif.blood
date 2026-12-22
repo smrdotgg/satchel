@@ -1,0 +1,241 @@
+/// GIF: the first frame, on its canvas, a few rows at a time with a look at the stop flag between
+/// them.
+namespace satchel.preview
+
+/// Frame rows a GIF decodes between looks at the stop flag: a few hundred microseconds of LZW for a
+/// 6000-pixel row.
+priv const GIF_ROWS: u64 = 16
+
+/// The most codes, and so the longest string of pixels one can stand for.
+priv const CODES: u64 = 4096
+
+/// What the file says about its first frame.
+priv struct Frame {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    interlaced: bool
+    /// 256 colours, RGBA: clear where the file gives none, and for its transparent one.
+    palette: Vec<u8>
+}
+
+/// A GIF's first frame, decoded [`GIF_ROWS`] rows at a time, so moving on stops it within a chunk.
+/// Rows in order (most GIFs) stream into the shrinker, so neither the frame nor the canvas is ever
+/// held whole; an interlaced frame's rows come in four passes, so what shows of it is gathered first
+/// (still a chunk at a time, one byte a pixel), then shrunk.
+fn gif(mut s: Source, fit: [u32; 2]) -> Decoded needs { std.sys.Fs } fails { Halt } {
+    s.skip(6)
+    let (w, h) = (s.u16_le()?.to_u64(), s.u16_le()?.to_u64())
+    refuse(w, h, false)?
+    let f = first_frame(mut s)?
+    if no_pixels(f.w, f.h) is .Some(why) { fail Halt.Bad("its first frame $why") }
+    if f.interlaced { refuse(w, h, true)? }
+    let z = Lzw.new(s.byte()?, f.w * GIF_ROWS)?
+    let (dw, dh) = fit_size(w.to_u32(), h.to_u32(), fit)
+    let out = Shrink.new(w.to_u32(), h.to_u32(), dw, dh)
+    // How much of a frame's row shows, and the canvas row being shrunk: clear, with the frame's row in
+    // its place.
+    let shows = if f.x < w { std.num.min<u64>(f.w, w - f.x) } else { 0 }
+    let (line, clear) = (Vec.zeroed_u8(w * 4), Vec.zeroed_u8(w * 4))
+    let whole = if f.interlaced { gather(f, shows, h, mut z, mut s)? } else { Vec.new<u8>() }
+    for y in 0..h {
+        if y % GIF_ROWS == 0 { s.check()? }
+        if y < f.y || y - f.y >= f.h {
+            out.row(y.to_u32(), clear, 4)
+            continue
+        }
+        let row = y - f.y
+        if f.interlaced { f.paint(whole.view_of()[row * shows..(row + 1) * shows], mut line) } else {
+            let i = row % GIF_ROWS
+            if i == 0 { z.rows(mut s, std.num.min<u64>(GIF_ROWS, f.h - row) * f.w)? }
+            f.paint(z.out.view_of()[i * f.w..i * f.w + shows], mut line)
+        }
+        out.row(y.to_u32(), line, 4)
+    }
+    picture(.Gif, w.to_u32(), h.to_u32(), out.done())
+}
+
+/// Puts a row of the frame's pixels where it goes in a row of the canvas.
+priv fn Frame.paint(f: Frame, row: [u8], mut line: [u8]) {
+    for i in 0..row.len() {
+        let (from, to) = (row[i].to_u64() * 4, (f.x + i) * 4)
+        for c in 0..4u64 { line[to + c] = f.palette[from + c] }
+    }
+}
+
+/// An interlaced frame's rows in order, as far as they show on a canvas of `h` rows.
+priv fn gather(f: Frame, shows: u64, h: u64, mut z: Lzw, mut s: Source) -> Vec<u8> needs { std.sys.Fs } fails { Halt } {
+    let rows = if f.y < h { std.num.min<u64>(f.h, h - f.y) } else { 0 }
+    let whole = Vec.zeroed_u8(rows * shows)
+    // Rows decoded so far, and which one of its chunk comes next.
+    let done = 0u64
+    for pass in 0..4u64 {
+        let (from, step): (u64, u64) = if pass == 0 { (0, 8) } else if pass == 1 { (4, 8) } else if pass == 2 { (2, 4) } else { (1, 2) }
+        let y = from
+        while y < f.h {
+            let i = done % GIF_ROWS
+            if i == 0 { z.rows(mut s, std.num.min<u64>(GIF_ROWS, f.h - done) * f.w)? }
+            if y < rows { whole.copy_from_slice(y * shows, z.out, i * f.w, shows) }
+            done += 1
+            y += step
+        }
+    }
+    whole
+}
+
+/// Everything before the first frame's pixels.
+priv fn first_frame(mut s: Source) -> Frame needs { std.sys.Fs } fails { Halt } {
+    let flags = s.byte()?
+    s.skip(2)
+    let shared: Option<Vec<u8>> = if flags & 0x80 != 0 { .Some(colors(mut s, flags)?) } else { .None }
+    let clear: Option<u8> = .None
+    loop {
+        match s.next()? {
+            .None | .Some(0x3B) => fail Halt.Bad("it has no frames")
+            .Some(0x21) => {
+                let label = s.byte()?
+                let n = s.byte()?
+                if label == 0xF9 && n == 4 {
+                    let c = s.exact(4)?
+                    clear = if c[0] & 1 != 0 { .Some(c[3]) } else { .None }
+                } else { s.skip(n.to_u64()) }
+                if n > 0 { skip_blocks(mut s)? }
+            }
+            .Some(0x2C) => {
+                let (x, y) = (s.u16_le()?.to_u64(), s.u16_le()?.to_u64())
+                let (w, h) = (s.u16_le()?.to_u64(), s.u16_le()?.to_u64())
+                let own = s.byte()?
+                let given: Option<Vec<u8>> = if own & 0x80 != 0 { .Some(colors(mut s, own)?) } else { move shared }
+                let .Some(palette) = given else { fail Halt.Bad("it has no colors") }
+                if clear is .Some(i) { palette[i.to_u64() * 4 + 3] = 0 }
+                return Frame { x, y, w, h, interlaced: own & 0x40 != 0, palette }
+            }
+            .Some(b) => fail Halt.Bad("unknown block $b")
+        }
+    }
+}
+
+/// A colour table, its size in the lowest bits of `flags`.
+priv fn colors(mut s: Source, flags: u8) -> Vec<u8> needs { std.sys.Fs } fails { Halt } {
+    let n = 2u64 << (flags & 7)
+    let c = s.exact(n * 3)?
+    let out = Vec.zeroed_u8(1024)
+    for i in 0..n {
+        for k in 0..3u64 { out[i * 4 + k] = c[i * 3 + k] }
+        out[i * 4 + 3] = 255
+    }
+    out
+}
+
+/// Skips data blocks up to the empty one that ends them.
+priv fn skip_blocks(mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    loop {
+        // Reads look at the stop flag, but a file of a million little blocks is read in a few.
+        let n = s.byte()?
+        if n == 0 { return }
+        s.skip(n.to_u64())
+    }
+}
+
+/// LZW, a chunk of pixels at a time.
+priv struct Lzw {
+    /// Each code's string: the code for all but its last pixel, that pixel, its first, and its length.
+    prefix: Vec<u16>
+    last: Vec<u8>
+    first: Vec<u8>
+    length: Vec<u16>
+    /// The pixels decoded: a chunk, and room for one string more. The first `given` were handed over.
+    out: Vec<u8>
+    len: u64
+    given: u64
+    acc: u64
+    have: u32
+    /// Bytes left in this data block.
+    left: u64
+    over: bool
+    min: u32
+    width: u32
+    next: u32
+    /// The code before this one; none after a clear.
+    before: Option<u32>
+}
+
+priv fn Lzw.new(min: u8, most: u64) -> Lzw fails { Halt } {
+    if min == 0 || min > 11 { fail Halt.Bad("corrupt LZW data") }
+    let min = min.to_u32()
+    let z = Lzw {
+        prefix: Vec.filled(CODES, 0u16), last: Vec.zeroed_u8(CODES), first: Vec.zeroed_u8(CODES), length: Vec.filled(CODES, 1u16),
+        out: Vec.zeroed_u8(most + CODES), len: 0, given: 0, acc: 0, have: 0, left: 0, over: false, min, width: min + 1, next: (1 << min) + 2,
+        before: .None,
+    }
+    for i in 0..1u64 << min {
+        z.last[i] = (i & 255).to_u8()
+        z.first[i] = (i & 255).to_u8()
+    }
+    z
+}
+
+/// The next `n` pixels, at the start of `out`. `n` is at most what [`Lzw.new`] was told.
+priv fn Lzw.rows(mut z: Lzw, mut s: Source, n: u64) needs { std.sys.Fs } fails { Halt } {
+    s.check()?
+    z.out.copy_within(0, z.given, z.len - z.given)
+    z.len -= z.given
+    z.given = n
+    while z.len < n {
+        while z.have < z.width {
+            if z.left == 0 {
+                if !z.over { z.left = (s.next()? ?? 0).to_u64() }
+                if z.left == 0 { fail Halt.Bad("its pixel data ends early") }
+            }
+            let .Some(b) = s.next()? else { fail Halt.Bad("its pixel data ends early") }
+            z.left -= 1
+            z.acc |= b.to_u64() << z.have
+            z.have += 8
+        }
+        let code = (z.acc & ((1u64 << z.width) - 1)).to_u32()
+        z.acc >>= z.width
+        z.have -= z.width
+        z.take(code)?
+    }
+}
+
+/// Adds the pixels `code` stands for. There is room: `out` holds a whole string past any chunk.
+priv fn Lzw.take(mut z: Lzw, code: u32) fails { Halt } {
+    let clear = 1u32 << z.min
+    if code == clear {
+        z.next = clear + 2
+        z.width = z.min + 1
+        z.before = .None
+        return
+    }
+    if code == clear + 1 { fail Halt.Bad("its pixel data ends early") }
+    let .Some(before) = z.before else {
+        if code > clear { fail Halt.Bad("corrupt LZW data") }
+        z.out[z.len] = z.last[code]
+        z.len += 1
+        z.before = .Some(code)
+        return
+    }
+    if code > z.next || code.to_u64() >= CODES { fail Halt.Bad("corrupt LZW data") }
+    // A code that is only now being made: the last string again, and its first pixel once more.
+    let new = code == z.next
+    let lead = z.first[if new { before } else { code }]
+    if z.next.to_u64() < CODES {
+        z.prefix[z.next] = before.to_u16()
+        z.last[z.next] = lead
+        z.first[z.next] = z.first[before]
+        z.length[z.next] = z.length[before] + 1
+        z.next += 1
+        if z.next == 1 << z.width && z.width < 12 { z.width += 1 }
+    }
+    let n = z.length[code].to_u64()
+    let (at, c) = (z.len + n, code)
+    while at > z.len {
+        at -= 1
+        z.out[at] = z.last[c]
+        c = z.prefix[c].to_u32()
+    }
+    z.len += n
+    z.before = .Some(code)
+}
