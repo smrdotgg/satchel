@@ -1,0 +1,192 @@
+namespace satchel.drives
+
+priv fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// The letters' bits.
+priv fn mask(letters: str) -> u32 {
+    let m: u32 = 0
+    for i in 0..letters.len() { m |= 1u32 << (letters.byte(i) - 'A').to_u32() }
+    m
+}
+
+priv fn some(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+test "Windows drives are named as Explorer names them" {
+    // C (fixed unlabeled), D (fixed labeled), E (removable unlabeled), F (optical), Z (network)
+    let drives = from_windows_drives(mask("CDEFZ"), { l =>
+        if l == 'C' || l == 'D' { DRIVE_FIXED } else if l == 'E' { DRIVE_REMOVABLE } else if l == 'F' { DRIVE_CDROM } else { DRIVE_REMOTE }
+    }) { l, k =>
+        // Asking a network drive could hang: it would show as a label here.
+        if k is .Network { (.Some("ASKED"), .None) }
+        else if l == 'C' { (.None, .Some("NTFS")) }
+        else if l == 'D' { (.Some("Games"), .Some("NTFS")) }
+        else if l == 'E' { (.Some("  "), .Some("exFAT")) }
+        else { (.None, .None) }
+    }
+    assert [(d.name.clone(), d.path.to_str_lossy(), d.kind, d.eject) for d in drives] == [
+        ("Local Disk (C:)", "C:\\", DriveKind.Fixed, false),
+        ("Games (D:)", "D:\\", DriveKind.Fixed, false),
+        ("Removable Disk (E:)", "E:\\", DriveKind.Removable, true),
+        ("CD/DVD Drive (F:)", "F:\\", DriveKind.Optical, true),
+        ("Network Drive (Z:)", "Z:\\", DriveKind.Network, false),
+    ]
+    assert [d.space_known for d in drives] == [false, false, false, false, true]
+    assert drives[0].fs_type == .Some("NTFS") && drives[3].fs_type is .None
+    assert drives[4].space_text() == "Network drive"
+}
+
+priv fn disk(total: u64, free: u64) -> Drive {
+    Drive {
+        name: "Local Disk (C:)", lower: "local disk (c:)", path: os("C:\\"), kind: .Fixed, fs_type: .Some("NTFS")
+        space: .Some(satchel.fs.DiskSpace { total, free }), space_known: true
+    }
+}
+
+test "the low-space threshold switches at ninety percent" {
+    // 89.9% used: blue.
+    let ok = disk(1000, 101)
+    assert !ok.is_low_space() && (ok.used_fraction() ?? 1.0) < LOW_SPACE_THRESHOLD
+    // 90.0% used: red.
+    let edge = disk(1000, 100)
+    assert edge.is_low_space() && (edge.used_fraction() ?? 0.0) >= LOW_SPACE_THRESHOLD
+    // 96% used: red.
+    let full = disk(500_000_000_000, 20_000_000_000)
+    assert full.is_low_space() && full.space_text() == "20 GB free of 500 GB"
+    let empty = disk(0, 0)
+    assert !empty.is_low_space() && empty.used_fraction() is .None && empty.space_text() == "Space unavailable"
+}
+
+test "what a drive says under its name" {
+    let d = disk(1, 1)
+    d.space = .None
+    d.space_known = false
+    assert d.space_text() == ""
+    d.space_known = true
+    d.kind = .Optical
+    assert d.space_text() == "No disc inserted"
+    if !std.os.windows() {
+        assert (Drive { name: "Root (/)", lower: "", path: os("/"), kind: .Fixed, fs_type: .Some("ext4") }).subtitle() == .Some("ext4")
+        assert (Drive { name: "local", lower: "", path: os("/mnt/local"), kind: .Fixed, fs_type: .Some("ext4") }).subtitle() == .Some("/mnt/local")
+    }
+    let v = (Drive { name: "USB", lower: "usb", path: os("/media/u/USB"), kind: .Removable, eject: true, device: .Some("/dev/sdb1"), id: .Some("7") }).to_volume()
+    assert v == satchel.volumes.Volume { name: "USB", path: os("/media/u/USB"), eject: true, device: .Some("/dev/sdb1"), id: .Some("7") }
+}
+
+priv const MOUNTS: str = """
+    sysfs /sys sysfs rw 0 0
+    proc /proc proc rw 0 0
+    /dev/nvme1n1p2 / ext4 rw 0 0
+    /dev/nvme1n1p16 /boot ext4 rw 0 0
+    /dev/nvme1n1p15 /boot/efi vfat rw 0 0
+    /dev/nvme0n1 /mnt/local ext4 rw 0 0
+    /dev/sdb1 /media/smr/USB\\040Stick vfat rw 0 0
+    nas:/export /mnt/nas nfs4 rw 0 0
+    /dev/nvme2n1p1 /data xfs rw 0 0
+    /dev/nvme1n1p2 /var/bind ext4 rw 0 0
+    /dev/loop0 /snap/core/1 squashfs ro 0 0
+
+    """
+
+test "Linux mounts include root, user mounts and extra partitions" {
+    let drives = from_linux_mounts(MOUNTS, "smr")
+    assert [(d.name.clone(), d.path.to_str_lossy(), d.kind, d.eject) for d in drives] == [
+        ("Root (/)", "/", DriveKind.Fixed, false),
+        ("local", "/mnt/local", DriveKind.Fixed, false),
+        ("USB Stick", "/media/smr/USB Stick", DriveKind.Removable, true),
+        ("nas", "/mnt/nas", DriveKind.Network, false),
+        ("data", "/data", DriveKind.Fixed, false),
+    ]
+    assert [d.fs_type.clone() ?? "" for d in drives] == ["ext4", "ext4", "vfat", "nfs4", "xfs"]
+    assert drives[0].device == .Some("/dev/nvme1n1p2") && drives[3].space_known && !drives[2].space_known
+    // With no mount table to read there's still the root.
+    assert [d.path.to_str_lossy() for d in from_linux_mounts("", "smr")] == ["/"]
+}
+
+test "macOS puts the startup disk first" {
+    let drives = from_mac_volumes(.Some("Macintosh HD"), [satchel.volumes.Volume { name: "Backup", path: os("/Volumes/Backup"), eject: true }])
+    assert [(d.name.clone(), d.path.to_str_lossy(), d.eject) for d in drives] == [("Macintosh HD", "/", false), ("Backup", "/Volumes/Backup", true)]
+    assert from_mac_volumes(.Some(" "), [])[0].name == "Macintosh HD"
+}
+
+priv fn three(d: str, e: str) -> Drives {
+    Drives.new(from_windows_drives(mask("CDE"), { _ => DRIVE_FIXED }) { l, _ => (if l == 'D' { some(d) } else if l == 'E' { some(e) } else { .None }, .None) })
+}
+
+priv fn name(d: Drives) -> str { if d.selected() is .Some(i) { d.items[i].name.clone() } else { "" } }
+
+test "drives filter and navigation" {
+    let d = three("Data", "Backup")
+    assert d.visible.len() == 3 && name(d) == "Local Disk (C:)"
+    d.step(2, 1, 0)
+    assert name(d) == "Data (D:)"
+    d.refilter("back", .None)
+    assert d.visible.len() == 1 && name(d) == "Backup (E:)"
+    d.refilter("", .Some(os("E:\\")))
+    assert d.visible.len() == 3 && name(d) == "Backup (E:)"
+    d.refilter("nothing like it", .None)
+    assert d.visible.is_empty() && name(d) == ""
+    d.step(2, 1, 0)
+    d.select(4)
+    assert name(d) == ""
+}
+
+test "drives deselect until something selects again" {
+    let d = three("", "")
+    d.select(1)
+    d.deselect()
+    assert name(d) == ""
+    // The arrows carry on from the cursor.
+    d.step(3, 1, 0)
+    assert name(d) == "Local Disk (E:)"
+    // At the edge, where the cursor can't move, an arrow still selects.
+    d.deselect()
+    d.step(3, 1, 0)
+    assert name(d) == "Local Disk (E:)"
+    // Nothing stays nothing without a query; a query selects its match, and clearing it keeps that.
+    d.deselect()
+    d.refilter("", .None)
+    assert name(d) == ""
+    d.refilter("d:", .None)
+    assert name(d) == "Local Disk (D:)"
+    d.refilter("", .Some(os("D:\\")))
+    assert name(d) == "Local Disk (D:)"
+}
+
+// The space of all but network drives is asked, and lands on the drive it's for; a view that was
+// left hears nothing.
+test "spaces are asked and land" {
+    let q = satchel.volinfo.Queue.new()
+    let d = Drives.new(from_linux_mounts(MOUNTS, "smr"))
+    d.ask_spaces(mut q)
+    assert d.spaces_pending() && !d.poll_spaces()
+    let paths: Vec<str> = []
+    while q.start() is .Some(n) {
+        paths.push(n.path.to_str_lossy())
+        for a in q.done(n.slot, .Some(satchel.fs.DiskSpace { total: 10, free: n.slot })) { assert d.inbox.deliver(a) }
+    }
+    assert paths == ["/", "/mnt/local", "/media/smr/USB Stick", "/data"]
+    assert d.poll_spaces() && !d.poll_spaces() && !d.spaces_pending()
+    assert d.items[3].space is .None && d.items[4].space is .Some(_)
+    d.ask_spaces(mut q)
+    let first = q.start()
+    d.leave(mut q)
+    assert first is .Some(_) && q.done(0, .None).is_empty() && q.start() is .None
+}
+
+test "the sentinel is never a real path, and settings match" {
+    let p = path()
+    assert is_drives(p) && !p.is_absolute() && p.has_nul()
+    assert !is_drives(os("/")) && !is_drives(os("satchel:drives"))
+    provide { std.sys.SystemFs } { assert (try std.sys.Fs.stat_follow_os(p)).ok() is .None }
+    assert is_setting("drives") && is_setting("This PC") && is_setting("this_pc") && is_setting(" computer ")
+    assert !is_setting("~") && !is_setting("/")
+}
+
+// This machine's own list, only read: never empty, the root first.
+test "the drives of this machine" {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Linux) { return }
+        let v = list("nobody")
+        assert v.len() >= 1 && v[0].path.eq_bytes("/") && v[0].name == "Root (/)" && v[0].device is .Some(_)
+    }
+}

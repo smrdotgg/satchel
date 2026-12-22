@@ -27,7 +27,7 @@ pub shareable extern service WinVolumes {
     fn error_mode(mode: u32, old: Option<WinNull>) -> i32 = "SetThreadErrorMode";
     fn drives() -> u32 = "GetLogicalDrives";
     fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
-    fn volume_info(@ptr root: [u16], @ptr mut name: [u16], len: u32, serial: Option<WinNull>, longest: Option<WinNull>, flags: Option<WinNull>, system: Option<WinNull>, system_len: u32) -> i32 = "GetVolumeInformationW";
+    fn volume_info(@ptr root: [u16], @ptr mut name: [u16], len: u32, serial: Option<WinNull>, longest: Option<WinNull>, flags: Option<WinNull>, @ptr mut system: [u16], system_len: u32) -> i32 = "GetVolumeInformationW";
     fn volume_path(@ptr path: [u16], @ptr mut into: [u16], len: u32) -> i32 = "GetVolumePathNameW";
     fn volume_name(@ptr mount: [u16], @ptr mut into: [u16], len: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
     fn open(@ptr path: [u16], access: u32, share: u32, security: Option<WinNull>, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
@@ -78,37 +78,40 @@ priv fn win_volume_guid(path: std.path.OsPath) -> Option<str> needs { satchel.Os
 /// `SEM_FAILCRITICALERRORS`.
 priv const QUIET: u32 = 1
 
-priv fn win_list() -> Vec<Volume> needs { satchel.Os } {
-    if !(std.os.target() is .Windows) { return [] }
+/// A drive letter in use.
+pub struct WinDrive {
+    /// `GetDriveTypeW`'s answer; 0 when there's no such drive.
+    pub kind: u32 = 0
+    pub label: Option<str> = .None
+    /// The file system: `NTFS`.
+    pub system: Option<str> = .None
+}
+
+/// The drives there are, `A` first: their bitmask, and all 26 letters.
+pub fn win_drives() -> (u32, Vec<WinDrive>) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return (0, []) }
     // A card reader or disc drive with nothing in it answers "not ready" rather than asking the
     // user to insert a disk (this thread only).
     let _ = WinVolumes.error_mode(QUIET, .None)
     let mask = WinVolumes.drives()
-    let kinds: Vec<u32> = []
-    let labels: Vec<Option<str>> = []
-    for i: u32 in 0..26 {
-        let on = (mask >> i) & 1 != 0
-        let kind = if on { win_kind(i) } else { 0 }
-        // A disconnected network drive can take seconds to say what it's called.
-        labels.push(if on && kind != DRIVE_REMOTE { win_label(i) } else { .None })
-        kinds.push(kind)
-    }
-    from_drives(mask, { l => kinds[(l - 'A').to_u64()] }) { l, _ => labels[(l - 'A').to_u64()].clone() }
+    (mask, [if (mask >> i) & 1 == 0 { WinDrive {} } else { win_drive(i) } for i: u32 in 0..26])
 }
 
-/// The root folder of drive number `i`, as NUL-terminated UTF-16.
-priv fn win_root(i: u32) -> Vec<u16> { [65 + i.to_u16(), ':', '\\', 0] }
-
-priv fn win_kind(i: u32) -> u32 needs { satchel.Os } {
-    if !(std.os.target() is .Windows) { return 0 }
-    WinVolumes.drive_type(win_root(i))
+priv fn win_drive(i: u32) -> WinDrive needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return WinDrive {} }
+    let root: [u16; 4] = [65 + i.to_u16(), ':', '\\', 0]
+    let kind = WinVolumes.drive_type(root)
+    // A disconnected network drive can take seconds to say what it's called.
+    if kind == DRIVE_REMOTE { return WinDrive { kind } }
+    let label: [u16; 261] = [0u16; 261]
+    let system: [u16; 64] = [0u16; 64]
+    if WinVolumes.volume_info(root, mut label, 261, .None, .None, .None, mut system, 64) == 0 { return WinDrive { kind } }
+    WinDrive { kind, label: .Some(from_wide(label)), system: .Some(from_wide(system)) }
 }
 
-priv fn win_label(i: u32) -> Option<str> needs { satchel.Os } {
-    if !(std.os.target() is .Windows) { return .None }
-    let name: [u16; 261] = [0u16; 261]
-    if WinVolumes.volume_info(win_root(i), mut name, 261, .None, .None, .None, .None, 0) == 0 { return .None }
-    .Some(from_wide(name))
+priv fn win_list() -> Vec<Volume> needs { satchel.Os } {
+    let (mask, all) = win_drives()
+    from_drives(mask, { l => all[(l - 'A').to_u64()].kind }) { l, _ => all[(l - 'A').to_u64()].label.clone() }
 }
 
 /// Windows' own words for error `code`, with its number.
