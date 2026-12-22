@@ -1,0 +1,204 @@
+/// Where one disk ends and another begins, for every walk that must not cross into another
+/// file system: permanent delete (`delete`), the cleanup of a cancelled copy and of a
+/// cross-disk move's originals (`ops`), and Get Info's total (`info`).
+///
+/// - A folder on another device than the walk's root is another disk.
+/// - Linux: a mount point on the same device (a bind mount) is one too, from
+///   `/proc/self/mountinfo`, read once per operation ([`Mounts`]).
+/// - macOS: the APFS volumes of one group share a device number, and firmlinks (`/Users`,
+///   `/Applications`) lead from one to the other, so each folder's volume is compared as well
+///   (`mounts.volume`).
+///
+/// Search goes by device numbers alone (`search.devices_for`), so a bind mount on the same disk
+/// is walked there (and its folders' identities keep it from being walked twice).
+namespace satchel.mounts
+
+/// Where other file systems are mounted: read once per operation, on its worker. Only Linux
+/// lists them (for bind mounts, which share their device); elsewhere every mount has a device
+/// of its own, which the walk compares.
+@derive(Eq, Show)
+pub struct Mounts {
+    priv points: Vec<std.path.OsPath>
+}
+
+pub fn Mounts.read() -> Mounts needs { satchel.Os } { if table() is .Some(b) { Mounts.parse(b.view_of()) } else { Mounts.of([]) } }
+
+/// `/proc/self/mountinfo`'s mount points (the fifth field, with its octal escapes).
+pub fn Mounts.parse(s: [u8]) -> Mounts {
+    let points: Vec<std.path.OsPath> = []
+    each_line(s) { l => if field(l, 4) is .Some(f) { points.push(unescape(f)) } }
+    Mounts { points }
+}
+
+/// Exactly these mount points (tests).
+pub fn Mounts.of(points: [std.path.OsPath]) -> Mounts { Mounts { points: [p.clone() for p in points] } }
+
+/// The mount points at or below `root` (a canonical path).
+pub fn Mounts.under(m: Mounts, root: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    for p in m.points { if satchel.fs.is_under(p, root) { out.push(p.clone()) } }
+    out
+}
+
+/// Linux's mount table, `None` where it can't be read and elsewhere. Its bytes: a mount point's
+/// name needn't be text.
+priv fn table() -> Option<std.bytes.Bytes> needs { satchel.Os } {
+    if std.os.target() is .Linux { return (try satchel.fs.read(std.path.OsPath.from_str("/proc/self/mountinfo"))).ok() }
+    .None
+}
+
+priv fn each_line(s: [u8], f: ([u8]) -> ()) {
+    let from = 0u64
+    while from < s.len {
+        let end = from
+        while end < s.len && s[end] != '\n' { end += 1 }
+        f(s[from..end])
+        from = end + 1
+    }
+}
+
+/// The `n`th field of `l`, counted from 0, between single spaces.
+priv fn field(l: [u8], n: u64) -> Option<[u8]> {
+    let (at, from) = (0u64, 0u64)
+    loop {
+        let end = from
+        while end < l.len && l[end] != ' ' { end += 1 }
+        if at == n { return .Some(l[from..end]) }
+        if end == l.len { return .None }
+        at += 1
+        from = end + 1
+    }
+}
+
+/// `\040` and the like back to their bytes: `/proc/self/mounts` and `mountinfo` write a space
+/// as `\040`, a tab `\011`, a newline `\012` and a backslash `\134`.
+pub fn unescape_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len {
+        // At most `\377`: a first digit past 3 is no byte, and stays as it is.
+        if b[i] == '\\' && i + 3 < b.len && octal(b[i + 1], '3') && octal(b[i + 2], '7') && octal(b[i + 3], '7') {
+            out.push((b[i + 1] - '0') * 64 + (b[i + 2] - '0') * 8 + (b[i + 3] - '0'))
+            i += 4
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn octal(c: u8, most: u8) -> bool { c >= '0' && c <= most }
+
+/// A mount point from the mount table, as a path.
+priv fn unescape(s: [u8]) -> std.path.OsPath { std.path.OsPath.from_bytes(unescape_bytes(s).view_of()) }
+
+/// The mount points of local disks, for the trashes on them (Empty Trash): never a network
+/// share or anything the kernel makes up (`proc`, `sysfs`, `cgroup`…), and never a FUSE file
+/// system other than `fuseblk` (a USB disk through ntfs-3g): most of those are remote (sshfs,
+/// rclone, gvfs), and looking into a dead one can hang. Linux reads `/proc/self/mountinfo`;
+/// macOS asks `getfsstat` without waiting on any file system (`MNT_NOWAIT`) and keeps the
+/// `MNT_LOCAL` ones. Read on a worker. Elsewhere empty.
+pub fn local_points() -> Vec<std.path.OsPath> needs { satchel.Os } {
+    if table() is .Some(b) { return local_points_in(b.view_of()) }
+    let out: Vec<std.path.OsPath> = []
+    if std.os.target() is .MacOs {
+        // MNT_NOWAIT. How many there are, then all of them; room for a few mounted meanwhile.
+        let nowait = 2i32
+        let .Ok(n) = (try satchel.ffi.Unix.getfsstat_count(.None, 0, nowait)) else { return out }
+        let size = satchel.fs.STATFS
+        let b: Vec<u8> = Vec.filled((n.to_u64() + 8) * size, 0)
+        let room = b.len().to_i32()
+        let .Ok(got) = (try satchel.ffi.Unix.getfsstat(mut b, room, nowait)) else { return out }
+        for i in 0..got.to_u64() {
+            // f_flags & MNT_LOCAL
+            if (i + 1) * size <= b.len() && std.bytes.load_u32_le(b.view_of(), i * size + 64) & 0x1000 != 0 { out.push(satchel.mounts.volume.name(b.view_of(), i * size)) }
+        }
+    }
+    out
+}
+
+/// [`local_points`] from `/proc/self/mountinfo`'s text: each line's mount point (fifth field)
+/// unless its type (the first field after " - ") is a network, kernel or FUSE one.
+pub fn local_points_in(s: [u8]) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    each_line(s) { l =>
+        let at = std.bytes.find(l, 0, l.len, " - ")
+        if at < l.len && field(l[at + 3..], 0) is .Some(kind) && is_local(kind) && field(l[0..at], 4) is .Some(p) { out.push(unescape(p)) }
+    }
+    out
+}
+
+/// Network shares, then what the kernel makes up, and read-only images.
+priv const NOT_LOCAL: [str; 40] = [
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "ncpfs", "afs", "9p", "ceph", "glusterfs", "davfs", "sshfs", "lustre", "gpfs",
+    "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "pstore", "bpf", "configfs", "fusectl",
+    "hugetlbfs", "mqueue", "autofs", "binfmt_misc", "efivarfs", "nsfs", "rpc_pipefs", "squashfs", "overlay", "iso9660", "udf", "ramfs", "selinuxfs",
+]
+
+priv fn is_local(kind: [u8]) -> bool {
+    if std.bytes.eq(kind, "fuseblk") { return true }
+    if std.bytes.starts_with(kind, "fuse") { return false }
+    for k in NOT_LOCAL { if std.bytes.eq(kind, k) { return false } }
+    true
+}
+
+/// The mount boundaries of one tree: its device (and on macOS its volume), and the mount points
+/// inside it (by canonical path). For the other recursive removals (a cancelled copy's leftovers,
+/// a cross-disk move's originals) and the count of what's left, which go by path.
+pub struct Fence {
+    priv root: std.path.OsPath
+    priv canon: std.path.OsPath
+    /// Unix only: a drive letter's folders can't be mounted over the way a disk can.
+    priv dev: Option<u64>
+    priv vol: Option<std.path.OsPath>
+    priv inside: Vec<std.path.OsPath>
+}
+
+pub fn Fence.new(root: std.path.OsPath, mounts: Mounts) -> Fence needs { satchel.Os } {
+    let canon = canonical(root)
+    let meta = (try satchel.fs.symlink_metadata(root)).ok()
+    let inside = mounts.under(canon)
+    Fence {
+        root: root.clone(),
+        canon,
+        dev: match meta { .Some(m) => device(m), .None => .None },
+        vol: if meta is .Some(m) && m.is_dir() { satchel.mounts.volume.of_path(root) } else { .None },
+        inside,
+    }
+}
+
+/// The device `m` is on, where it says which disk (Unix).
+priv fn device(m: satchel.fs.Meta) -> Option<u64> { if std.os.target() is .Windows { .None } else { .Some(m.dev) } }
+
+/// [`Fence.new`] for a walk that only reads (Get Info's total): the root may itself be a
+/// mount point (`/`, a volume's top folder), and what's on it is what was asked for, so only
+/// the mount points below it are boundaries.
+pub fn Fence.below(root: std.path.OsPath, mounts: Mounts) -> Fence needs { satchel.Os } {
+    let f = Fence.new(root, mounts)
+    let kept: Vec<std.path.OsPath> = []
+    for m in f.inside { if satchel.fs.strip_prefix(m, f.canon) is .Some(rest) && !rest.is_empty() { kept.push(m.clone()) } }
+    f.inside = kept
+    f
+}
+
+/// Whether `p` (in the tree, with its own `lstat`) is a mount point or on another disk.
+pub fn Fence.crosses(f: Fence, p: std.path.OsPath, m: satchel.fs.Meta) -> bool needs { satchel.Os } { f.crosses_dev(p, device(m), m.is_dir()) }
+
+/// [`Fence.crosses`] with what an `lstat` said: `p`'s device (Unix) and whether it's a
+/// folder.
+pub fn Fence.crosses_dev(f: Fence, p: std.path.OsPath, dev: Option<u64>, is_dir: bool) -> bool needs { satchel.Os } {
+    if f.dev is .Some(a) && dev is .Some(b) && a != b { return true }
+    if is_dir && f.vol is .Some(_) && satchel.mounts.volume.of_path(p) != f.vol { return true }
+    if f.inside.is_empty() { return false }
+    let full = match satchel.fs.strip_prefix(p, f.root) { .Some(rest) => if rest.is_empty() { f.canon.clone() } else { f.canon.join_path(rest) }, .None => p.clone() }
+    for i in f.inside { if satchel.fs.is_under(full, i) { return true } }
+    false
+}
+
+/// `p` with its parent's links resolved (its own name kept as it is, since it may be a link).
+pub fn canonical(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } {
+    let .Some(name) = satchel.fs.file_name(p) else { return p.clone() }
+    let up = match satchel.fs.parent(p) { .Some(d) => if d.is_empty() { std.path.OsPath.from_str(".") } else { d }, .None => std.path.OsPath.from_str(".") }
+    match (try satchel.fs.canonicalize(up)) { .Ok(d) => d.join_path(name), .Err(_) => p.clone() }
+}
