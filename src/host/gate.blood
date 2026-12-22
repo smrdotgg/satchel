@@ -5,10 +5,11 @@ namespace satchel.host
 priv const SEMAPHORE: i32 = 0x80001
 
 @derive(Copy)
-pub struct Gate { priv fd: i32 = -1 }
+pub struct Gate { priv fd: i32 = -1, priv at: u64 = 0 }
 
 pub fn Gate.new() -> Gate needs { satchel.Os } {
     if std.os.target() is .Linux { return Gate { fd: Posix.eventfd(0, SEMAPHORE) ?? -1 } }
+    if std.os.target() is .MacOs { return Gate { at: Dispatch.semaphore(0) } }
     Gate {}
 }
 
@@ -17,6 +18,7 @@ pub fn Gate.open_one(g: Gate) needs { satchel.Os } {
         let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
         let _ = Posix.write(g.fd, one) ?? 0
     }
+    if std.os.target() is .MacOs { let _ = Dispatch.signal(g.at) }
 }
 
 pub fn Gate.wait(g: Gate) needs { satchel.Os } {
@@ -24,4 +26,5 @@ pub fn Gate.wait(g: Gate) needs { satchel.Os } {
         let into: [u8; 8] = [0u8; 8]
         let _ = Posix.read(g.fd, mut into) ?? 0
     }
+    if std.os.target() is .MacOs { let _ = Dispatch.wait(g.at, EVER) }
 }
