@@ -1,0 +1,438 @@
+namespace satchel.band
+
+priv const LIST: Layout = Layout.List { row_h: 24.0 }
+
+/// Medium icons: 116 × 120 cells, 4 columns.
+priv fn medium() -> satchel.grid.Geom { satchel.grid.Geom { cols: 4, cell: satchel.grid.IconSize.Medium.cell() } }
+
+/// The items `h` touches, of `n`, in display order.
+priv fn each(l: Layout, h: Hits, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    block(l.cols(), h.rows, h.cols, n) { i => out.push(i) }
+    out
+}
+
+priv fn rows_hit(r: [f32; 4], n: u64) -> (u64, u64) {
+    let h = LIST.hits(r, n)
+    (h.rows.start, h.rows.end)
+}
+
+test "list hits are the rows touched" {
+    assert rows_hit([10.0, 30.0, 500.0, 50.0], 100) == (1, 3)
+    // Any corner order.
+    assert rows_hit([500.0, 50.0, 10.0, 30.0], 100) == (1, 3)
+    // Touching a row is enough.
+    assert rows_hit([0.0, 47.9, 0.0, 48.0], 100) == (1, 3)
+    // Above the top: from the first row. Below the rows: down to the last.
+    assert rows_hit([0.0, -40.0, 0.0, 5.0], 100) == (0, 1)
+    assert rows_hit([0.0, 2390.0, 0.0, 9999.0], 100) == (99, 100)
+    // Only empty space.
+    assert LIST.hits([0.0, 2500.0, 0.0, 9999.0], 100).is_empty()
+    assert LIST.hits([0.0, -50.0, 0.0, -1.0], 100).is_empty()
+    assert LIST.hits([0.0, 0.0, 0.0, 100.0], 0).is_empty()
+    assert each(LIST, LIST.hits([0.0, 30.0, 0.0, 80.0], 100), 100) == [1, 2, 3]
+    // As far out as a number goes: to the last row.
+    assert rows_hit([0.0, 30.0, 0.0, std.f32.MAX], 100) == (1, 100)
+    assert rows_hit([0.0, 30.0, 0.0, std.f32.INFINITY], 100) == (1, 100)
+}
+
+test "grid hits are the cells touched, not the gutters" {
+    // 10 items: rows of 4, 4, 2.
+    let grid = Layout.Grid(medium())
+    let pad = satchel.grid.PAD
+    // Inside the gutter between columns 0 and 1 and rows 0 and 1: nothing.
+    let (gx, gy): (f32, f32) = (pad + 116.0, 120.0)
+    assert grid.hits([gx - 2.0, gy - 2.0, gx + 2.0, gy + 2.0], 10).is_empty()
+    // From the middle of item 1 to the middle of item 6: columns 1–2, rows 0–1.
+    let (ax, ay): (f32, f32) = (pad + 1.5 * 116.0, 60.0)
+    let h = grid.hits([ax, ay, pad + 2.5 * 116.0, 180.0], 10)
+    assert h == Hits { rows: Range { start: 0, end: 2 }, cols: Range { start: 1, end: 3 } }
+    assert each(grid, h, 10) == [1, 2, 5, 6]
+    // Reaching just inside an item's edge counts; stopping in the gutter before it doesn't.
+    let edge = pad + 2.0 * 116.0 + satchel.grid.INSET
+    assert grid.hits([ax, ay, edge + 0.5, ay], 10).cols == Range { start: 1, end: 3 }
+    assert grid.hits([ax, ay, edge - 0.5, ay], 10).cols == Range { start: 1, end: 2 }
+    // The short last row: cells past its end are no items.
+    assert each(grid, grid.hits([0.0, 0.0, 9999.0, 9999.0], 10), 10).len() == 10
+    // Right of the last column only: nothing.
+    assert grid.hits([pad + 4.0 * 116.0 + 1.0, 0.0, 9999.0, 9999.0], 10).is_empty()
+}
+
+/// A band that has just become a rectangle, over a list 600 × 400 at (100, 50).
+priv fn band(layout: Layout, mode: Mode) -> Band {
+    let b = Band.press(0, 0, [100.0, 50.0], mode, layout, [100.0, 50.0, 600.0, 400.0], 0.0, false, false, satchel.select.Selection.new())
+    b.moved = true
+    b
+}
+
+/// The band from `y0` to `y1`, in content points.
+priv fn over(mode: Mode, y0: f32, y1: f32) -> Band {
+    let b = band(LIST, mode)
+    b.start = [5.0, y0]
+    b.end = [5.0, y1]
+    b
+}
+
+/// Scrolled: the same geometry in content points, so the window point plus the offset.
+test "hits follow the scroll offset" {
+    let b = band(LIST, .Replace)
+    assert b.content([110.0, 70.0], 0.0) == [10.0, 20.0]
+    let r = b.content([110.0, 70.0], 480.0)
+    assert r == [10.0, 500.0]
+    assert rows_hit([0.0, r[1], 0.0, r[1]], 100) == (20, 21)
+    // Past the edges it scrolls, more the further out; inside, not at all.
+    assert b.edge_step([0.0, 300.0]) == 0.0
+    assert b.edge_step([0.0, 49.0]) == -2.0
+    assert b.edge_step([0.0, 50.0 + 400.0 + 40.0]) == 20.0
+    assert b.edge_step([0.0, 5000.0]) == 48.0
+}
+
+/// `n` files, file `i` `(i + 1) × 100` bytes, folders every tenth.
+priv fn sized(n: u64) -> satchel.marked.Rows {
+    satchel.marked.Rows.of(0, n) { i => .Some(satchel.marked.Weight { size: (i + 1) * 100, is_dir: i % 10 == 9 }) }
+}
+
+/// A selection of exactly these rows, the cursor on row 0.
+priv fn marking(at: [u64], rows: satchel.marked.Rows) -> satchel.select.Selection {
+    let s = satchel.select.Selection.new()
+    for i in at { let _ = s.marked.set(i, true, rows) }
+    s
+}
+
+priv fn chosen(s: satchel.select.Selection, rows: satchel.marked.Rows) -> Vec<u64> {
+    let out: Vec<u64> = []
+    s.each(rows) { r => out.push(r) }
+    out
+}
+
+test "modifiers replace, add or toggle" {
+    let rows = sized(10)
+    // Rows 2..=4.
+    let s = marking([0, 7], rows)
+    let b = over(.Replace, 2.0 * 24.0 + 3.0, 4.0 * 24.0 + 3.0)
+    assert b.apply(mut s, rows)
+    // Nothing new.
+    assert !b.apply(mut s, rows)
+    assert chosen(s, rows) == [2, 3, 4]
+    // The cursor at the pointer's end.
+    assert s.anchor == 2 && s.sel == 4
+    s = marking([0, 7], rows)
+    b = over(.Add, 2.0 * 24.0 + 3.0, 4.0 * 24.0 + 3.0)
+    assert b.apply(mut s, rows) && !b.apply(mut s, rows)
+    assert chosen(s, rows) == [0, 2, 3, 4, 7]
+    // Row 3 was selected: toggled off.
+    s = marking([0, 3], rows)
+    b = over(.Toggle, 2.0 * 24.0 + 3.0, 4.0 * 24.0 + 3.0)
+    assert b.apply(mut s, rows) && !b.apply(mut s, rows)
+    assert chosen(s, rows) == [0, 2, 4]
+    // Dragged back up past where it started: the rows between, the cursor at the top.
+    b = over(.Replace, 5.0 * 24.0 + 1.0, 3.0 * 24.0 + 1.0)
+    let _ = b.apply(mut s, rows)
+    assert chosen(s, rows) == [3, 4, 5]
+    assert s.anchor == 5 && s.sel == 3
+    // Shrunk back to touching nothing but empty space below: nothing selected.
+    b.start = [5.0, 900.0]
+    b.end = [5.0, 950.0]
+    assert b.apply(mut s, rows)
+    assert s.marked.is_empty() && s.none && chosen(s, rows) == []
+}
+
+/// Rows a rectangle leaves go back to what they were: with ⇧ to the selection it started with, with
+/// ⌘ unflipped; and Esc puts everything back, the cursor's item too when it was all that was
+/// selected.
+test "rows it leaves go back, and Esc puts it all back" {
+    let rows = sized(10)
+    let s = marking([1, 3], rows)
+    let b = over(.Toggle, 1.0, 4.0 * 24.0 + 1.0)
+    let _ = b.apply(mut s, rows)
+    // Rows 0–4 flipped.
+    assert chosen(s, rows) == [0, 2, 4]
+    b.end = [5.0, 2.0 * 24.0 + 1.0]
+    let _ = b.apply(mut s, rows)
+    // Rows 3 and 4 back as they were.
+    assert chosen(s, rows) == [0, 2, 3]
+    b.cancel(mut s, rows)
+    assert chosen(s, rows) == [1, 3]
+    // ⇧ with only the cursor selected: it counts, and Esc leaves just the cursor.
+    s.marked.clear()
+    s.select(6, rows)
+    b = over(.Add, 1.0, 24.0 + 1.0)
+    b.before = (6, 6)
+    let _ = b.apply(mut s, rows)
+    assert chosen(s, rows) == [0, 1, 6]
+    b.cancel(mut s, rows)
+    assert s.marked.is_empty() && s.sel == 6 && chosen(s, rows) == [6]
+    // Alone: the old selection is set aside and comes back whole on Esc.
+    s = marking([8, 9], rows)
+    b = over(.Replace, 1.0, 1.0)
+    let _ = b.apply(mut s, rows)
+    assert chosen(s, rows) == [0]
+    b.cancel(mut s, rows)
+    assert chosen(s, rows) == [8, 9]
+}
+
+/// The selection's total moves by what a change changes: a ⌘-click, a rectangle growing and
+/// shrinking.
+test "a selection change moves the total by what it changes" {
+    let rows = sized(1000)
+    let s = satchel.select.Selection.new()
+    s.select(0, rows)
+    s.toggle_mark(1, rows)
+    assert s.picked_size() == .Some(satchel.marked.Picked { count: 2, bytes: 300, folders: 0 })
+    s.toggle_mark(5, rows)
+    assert s.picked_size() == .Some(satchel.marked.Picked { count: 3, bytes: 900, folders: 0 })
+    // A rectangle over rows 10..=19 (row 19 a folder), then back to 10..=14.
+    let b = over(.Add, 10.0 * 24.0 + 1.0, 19.0 * 24.0 + 1.0)
+    let _ = b.apply(mut s, rows)
+    assert s.picked_size() == .Some(satchel.marked.Picked { count: 13, bytes: 900 + 13_500, folders: 1 })
+    b.end = [5.0, 14.0 * 24.0 + 1.0]
+    let _ = b.apply(mut s, rows)
+    assert s.picked_size() == .Some(satchel.marked.Picked { count: 8, bytes: 900 + 6500, folders: 0 })
+}
+
+/// Esc on a rectangle puts the selection's total back with the selection, whichever way it started
+/// (alone, setting the old selection aside; ⇧ or ⌘, changing items one by one), though as many items
+/// are selected before and during it.
+test "a cancelled rectangle puts the total back" {
+    let rows = sized(100)
+    for mode in [Mode.Replace, Mode.Add, Mode.Toggle] {
+        let s = satchel.select.Selection.new()
+        s.select(0, rows)
+        s.toggle_mark(1, rows)
+        let before = s.picked_size()
+        assert before == .Some(satchel.marked.Picked { count: 2, bytes: 300, folders: 0 })
+        // Over rows 4 and 5 (alone: they replace rows 0 and 1, two for two).
+        let b = over(mode, 4.0 * 24.0 + 1.0, 5.0 * 24.0 + 1.0)
+        let _ = b.apply(mut s, rows)
+        assert s.picked_size() != before
+        b.cancel(mut s, rows)
+        assert s.picked_size() == before
+    }
+}
+
+priv fn h(r0: u64, r1: u64, c0: u64, c1: u64) -> Hits { Hits { rows: Range { start: r0, end: r1 }, cols: Range { start: c0, end: c1 } } }
+
+/// The items between two rectangles, in a grid and a list, are exactly those that differ.
+test "the difference is what entered or left" {
+    let out: Vec<u64> = []
+    minus(4, h(0, 3, 1, 3), h(1, 3, 2, 4), 10) { i => out.push(i) }
+    // Row 0 whole, then column 1 of rows 1 and 2 (10 isn't there).
+    assert out == [1, 2, 5, 9]
+    out.clear()
+    minus(1, h(0, 1_000_000, 0, 1), h(1, 1_000_000, 0, 1), 2_000_000) { i => out.push(i) }
+    // A list: one row, not a million looked at.
+    assert out == [0]
+    // The short last row's last item; past the short row, the row above.
+    assert ends(4, h(1, 3, 1, 4), 10) == .Some((5, 9))
+    assert ends(4, h(1, 3, 2, 4), 9) == .Some((6, 7))
+}
+
+test "grid selection from geometry" {
+    let rows = sized(10)
+    let s = satchel.select.Selection.new()
+    let b = band(.Grid(medium()), .Replace)
+    b.start = [satchel.grid.PAD + 1.5 * 116.0, 0.5 * 120.0]
+    b.end = [satchel.grid.PAD + 2.5 * 116.0, 2.5 * 120.0]
+    let _ = b.apply(mut s, rows)
+    // Item 10 isn't there.
+    assert chosen(s, rows) == [1, 2, 5, 6, 9]
+}
+
+test "mode from modifiers" {
+    assert Mode.of(false, false) == .Replace && Mode.of(false, true) == .Add && Mode.of(true, false) == .Toggle
+    // ⌘ wins, as with clicks.
+    assert Mode.of(true, true) == .Toggle
+}
+
+/// Any drag, however it wanders, over any selection, gives what working it out afresh would: what
+/// the rectangle touches now, against the selection it started with. Esc gives that back.
+test "a wandering rectangle matches one drawn at once" {
+    let bad = satchel.prop.check("band_wanders", 300) { mut g =>
+        let n = 1 + g.below(60)
+        let rows = sized(n)
+        let layout = if g.one_in(2) { LIST } else { Layout.Grid(medium()) }
+        let mode = [Mode.Replace, Mode.Add, Mode.Toggle][g.below(3)]
+        let s = satchel.select.Selection.new()
+        s.select(g.below(n), rows)
+        for _ in 0..g.below(6) { s.toggle_mark(g.below(n), rows) }
+        let was = chosen(s, rows)
+        let (sel, anchor) = (s.sel, s.anchor)
+        let b = band(layout, mode)
+        b.before = (sel, anchor)
+        b.none_before = s.none
+        b.start = [g.below(600).to_f32(), g.below(1500).to_f32()]
+        let same = true
+        for _ in 0..1 + g.below(12) {
+            b.end = [g.below(600).to_f32() - 20.0, g.below(1600).to_f32() - 50.0]
+            let _ = b.apply(mut s, rows)
+            let touched = each(layout, layout.hits([b.start[0], b.start[1], b.end[0], b.end[1]], n), n)
+            for i in 0..n {
+                let (t, w) = (touched.contains(i), was.contains(i))
+                let want = match mode {
+                    .Replace => t
+                    .Add => t || w
+                    .Toggle => t != w
+                }
+                if s.is_selected(i) != want { same = false }
+            }
+        }
+        b.cancel(mut s, rows)
+        same && chosen(s, rows) == was && s.sel == sel && s.anchor == anchor
+    }
+    assert bad is .None
+}
+
+/// A press at window point (110, 74): row 1, over `s`.
+priv fn pressed(mode: Mode, on_empty: bool, on_press: bool, s: satchel.select.Selection) -> Band {
+    Band.press(3, 1, [110.0, 75.0], mode, LIST, [100.0, 50.0, 600.0, 400.0], 0.0, on_empty, on_press, s)
+}
+
+test "a press becomes a rectangle once it has moved far enough" {
+    let rows = sized(100)
+    let s = marking([5, 6], rows)
+    let b = pressed(.Replace, false, false, s)
+    assert b.start == [10.0, 25.0] && !b.moved
+    assert b.drag([113.0, 78.0], 3.0, 3.0, 1, 0.0, mut s, rows) == .Waiting
+    assert chosen(s, rows) == [5, 6]
+    assert b.drag([110.0, 100.0], 0.0, 25.0, 1, 0.0, mut s, rows) == .To { scroll: .None }
+    assert chosen(s, rows) == [1, 2] && b.rect() == [10.0, 25.0, 0.0, 25.0]
+    // Back within 6 points: still a rectangle.
+    assert b.drag([110.0, 76.0], 0.0, 1.0, 1, 0.0, mut s, rows) == .To { scroll: .None }
+    assert chosen(s, rows) == [1]
+    assert b.release(false, 1, mut s, rows)
+    assert chosen(s, rows) == [1]
+}
+
+/// The press selected the row under it as the button went down: the rectangle starts from the
+/// selection as it was before.
+test "a rectangle starts from the selection before the press" {
+    let rows = sized(100)
+    let s = marking([5, 6], rows)
+    s.sel = 6
+    s.anchor = 5
+    let b = pressed(.Add, false, true, s)
+    s.select(1, rows)
+    let _ = b.drag([110.0, 100.0], 0.0, 25.0, 1, 0.0, mut s, rows)
+    assert chosen(s, rows) == [1, 2, 5, 6]
+    assert !b.release(true, 1, mut s, rows)
+    assert chosen(s, rows) == [5, 6] && s.sel == 6 && s.anchor == 5
+}
+
+test "past an edge it scrolls, as far as the rows go" {
+    let rows = sized(100)
+    let s = satchel.select.Selection.new()
+    let b = pressed(.Replace, false, false, s)
+    // 40 points below the list: 20 a move.
+    assert b.drag([110.0, 490.0], 0.0, 415.0, 1, 0.0, mut s, rows) == .To { scroll: .Some(20.0) }
+    // Content point 460, in row 19.
+    assert b.scroll == 20.0 && chosen(s, rows).len() == 19 && s.sel == 19
+    // The rows are 2400 points tall, the list 400: 2000 is as far as it goes.
+    assert b.drag([110.0, 490.0], 0.0, 415.0, 1, 1995.0, mut s, rows) == .To { scroll: .Some(2000.0) }
+    assert b.drag([110.0, 490.0], 0.0, 415.0, 1, 2000.0, mut s, rows) == .To { scroll: .None }
+    assert s.sel == 99
+    // The wheel under a still pointer: its corner stays under the pointer.
+    assert b.scrolled(50.0 - 1000.0, 1, mut s, rows)
+    assert b.scroll == 1000.0 && b.end == [10.0, 1440.0] && s.sel == 60
+    assert !b.scrolled(50.0 - 1000.2, 1, mut s, rows)
+    // Fewer rows than fill the list: nowhere to scroll.
+    let few = sized(3)
+    let t = satchel.select.Selection.new()
+    let c = pressed(.Replace, false, false, t)
+    assert c.drag([110.0, 490.0], 0.0, 415.0, 1, 0.0, mut t, few) == .To { scroll: .None }
+    assert chosen(t, few) == [1, 2]
+}
+
+test "a listing that lands ends it where it is" {
+    let rows = sized(100)
+    let s = marking([5, 6], rows)
+    let b = pressed(.Replace, true, false, s)
+    let _ = b.drag([110.0, 100.0], 0.0, 25.0, 1, 0.0, mut s, rows)
+    assert b.drag([110.0, 200.0], 0.0, 125.0, 2, 0.0, mut s, rows) == .Over
+    assert !b.scrolled(0.0, 2, mut s, rows)
+    assert !b.release(true, 2, mut s, rows)
+    assert chosen(s, rows) == [1, 2]
+}
+
+test "a click in empty space clears a multiple selection" {
+    let rows = sized(100)
+    let s = marking([5, 6], rows)
+    // On a row, or with ⇧ or ⌘: it doesn't.
+    let on_row = pressed(.Replace, false, false, s)
+    assert !on_row.release(false, 1, mut s, rows)
+    let shifted = pressed(.Add, true, false, s)
+    assert !shifted.release(false, 1, mut s, rows)
+    shifted.click_empty(mut s)
+    assert chosen(s, rows) == [5, 6]
+    // The pointer was lost: it doesn't.
+    let lost = pressed(.Replace, true, false, s)
+    assert !lost.release(true, 1, mut s, rows)
+    assert chosen(s, rows) == [5, 6]
+    let b = pressed(.Replace, true, false, s)
+    assert !b.release(false, 1, mut s, rows)
+    assert chosen(s, rows) == [0]
+}
+
+/// A rectangle over 400,000 of 500,000 rows grows and shrinks a row at a time: no memory taken, and
+/// the one that covered them all at first took a handful of blocks, not one per row.
+test "a move takes no memory" {
+    let rows = sized(500_000)
+    let s = satchel.select.Selection.new()
+    let b = over(.Replace, 1.0, 400_000.0 * 24.0 - 10.0)
+    let start = std.perf.heap_allocs()
+    let _ = b.apply(mut s, rows)
+    let first = std.perf.heap_allocs() - start
+    assert first < 64
+    assert s.marked.len() == 400_000
+    start = std.perf.heap_allocs()
+    for to in [399_000u64, 399_001, 399_002, 398_000, 400_000] {
+        b.end = [5.0, to.to_f32() * 24.0 - 10.0]
+        let _ = b.apply(mut s, rows)
+    }
+    let moves = std.perf.heap_allocs() - start
+    assert moves == 0
+}
+
+/// A move costs what it changes, not what's selected: with everything selected, ⇧ and ⌘ rectangles
+/// growing a row at a time, and a plain one over 400,000 rows growing and shrinking by one.
+@tag("speed")
+test "a move is quick at 500,000 rows" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        for n in [100_000u64, 500_000] {
+            let rows = sized(n)
+            for mode in [Mode.Add, Mode.Toggle] {
+                let s = satchel.select.Selection.new()
+                s.select_all(rows)
+                let b = over(mode, 5.0, 5.0)
+                let times: Vec<u64> = []
+                for i in 0..20 {
+                    b.end = [10.0, 100.0 + i.to_f32() * 24.0]
+                    let at = std.sys.Clock.now()
+                    let _ = b.apply(mut s, rows)
+                    times.push(std.sys.Clock.now() - at)
+                }
+                times.sort()
+                // The median: a busy machine can hold up any one.
+                std.sys.Stdio.write_out("$n selected, $mode: median ${times[10]} ns, worst ${times[19]} ns\n")?
+                assert times[10] < 1_000_000
+                b.cancel(mut s, rows)
+                assert s.marked.len() == n
+            }
+        }
+        let rows = sized(500_000)
+        let s = satchel.select.Selection.new()
+        let b = over(.Replace, 1.0, 400_000.0 * 24.0 - 10.0)
+        let from = std.sys.Clock.now()
+        let _ = b.apply(mut s, rows)
+        std.sys.Stdio.write_out("over 400,000 rows at once: ${(std.sys.Clock.now() - from) / 1000} µs\n")?
+        for (what, to) in [("grows a row", 400_001.0f32), ("shrinks two", 399_999.0)] {
+            b.end = [5.0, to * 24.0 - 10.0]
+            let at = std.sys.Clock.now()
+            let _ = b.apply(mut s, rows)
+            let ns = std.sys.Clock.now() - at
+            std.sys.Stdio.write_out("it $what: $ns ns\n")?
+            assert ns < 1_000_000
+        }
+        b.cancel(mut s, rows)
+        assert s.marked.is_empty()
+    }
+}
