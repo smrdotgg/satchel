@@ -1,0 +1,93 @@
+/// Reading the clipboard on X11.
+namespace satchel.host
+
+/// A reading of the clipboard on its way: first what it can say, then the best of that.
+struct Paste {
+    /// Who asked; more than one if they asked again before the first answer.
+    ids: Vec<u64>
+    fetch: Fetch
+    step: PasteStep = .Kinds
+    kinds: Vec<u32> = []
+    cut: bool = false
+}
+
+@derive(Copy, Eq)
+enum PasteStep { Kinds, Copied, KdeCut, Uris, Text }
+
+/// Puts files or text on the clipboard.
+pub fn X11.put(mut x: X11, move clip: Clip) needs { satchel.Os } {
+    if x.c == 0 { return }
+    x.mine = clip.clone()
+    x.board.put(x.at, x.root, Held.of_clip(move clip))
+}
+
+/// Asks what's on the clipboard. The answer comes out of [`X11.next`] as [`Happening.Clip`] with
+/// this `id`, once its owner has given it.
+pub fn X11.ask(mut x: X11, id: u64) needs { satchel.Os } {
+    if x.c == 0 { return }
+    if x.board.is_mine(x.at) { x.inbox.push_back(.Clip { id, clip: x.mine.clone() }); return }
+    x.mine = Clip {}
+    let ids: Vec<u64> = [id]
+    if std.mem.take(mut x.paste) is .Some(p) {
+        // Whoever has it may have hung since: this asks afresh, for everyone.
+        p.fetch.end(x.c)
+        ids.append_copy(p.ids)
+    }
+    x.paste = .Some(Paste { ids: move ids, fetch: Fetch.start(x.c, x.root, x.at, x.at.clipboard, x.at.targets, x.now) })
+}
+
+fn X11.hear_fetches(mut x: X11, e: XEvent) needs { satchel.Os } {
+    x.visit_heard(e)
+    if std.mem.take(mut x.paste) is .Some(p) {
+        match move p.fetch.hear(x.c, x.at, e) {
+            .None => x.paste = .Some(move p)
+            .Some(got) => {
+                let clip: Option<Clip> = .None
+                let name = host_name()
+                if got is .Whole(it) { clip = p.take(x.at, it, name) }
+                if clip is .None && p.turn(x.at) is .Some(target) {
+                    p.fetch.turn_to(x.c, x.at, target)
+                    x.paste = .Some(move p)
+                    return
+                }
+                p.fetch.end(x.c)
+                let clip = move clip ?? Clip {}
+                for id in p.ids { x.inbox.push_back(.Clip { id, clip: clip.clone() }) }
+            }
+        }
+    }
+}
+
+/// What this step brought; `None` when there's more to ask.
+fn Paste.take(mut p: Paste, at: Atoms, it: Property, host: str) -> Option<Clip> {
+    match p.step {
+        .Kinds => p.kinds = if it.bits == 32u8 { words_of(it.bytes) } else { [] }
+        .KdeCut => p.cut = it.bytes.len() > 0 && it.bytes.byte(0) == '1'
+        .Copied => {
+            let (files, cut) = from_copied_files(it.bytes, host)
+            if files.len() > 0 { return .Some(Clip { files: move files, cut }) }
+        }
+        .Uris => {
+            let files = from_uri_list(it.bytes, host)
+            if files.len() > 0 { return .Some(Clip { files: move files, cut: p.cut }) }
+        }
+        .Text => return .Some(Clip { text: std.text.from_utf8_lossy(it.bytes) })
+    }
+    .None
+}
+
+/// Moves to the next step worth taking, and answers what to ask for.
+fn Paste.turn(mut p: Paste, at: Atoms) -> Option<u32> {
+    loop {
+        let (step, target): (PasteStep, u32) = match p.step {
+            .Kinds => (.Copied, at.copied)
+            .Copied => (.KdeCut, at.kde_cut)
+            .KdeCut => (.Uris, at.uris)
+            .Uris => (.Text, if p.kinds.contains(at.utf8) || p.kinds.len() == 0 { at.utf8 } else { XA_STRING })
+            .Text => return .None
+        }
+        p.step = step
+        // One that couldn't say what it has is asked for text all the same.
+        if p.kinds.contains(target) || step is .Text { return .Some(target) }
+    }
+}

@@ -1,0 +1,163 @@
+/// Files dragged over Satchel's windows on X11 (the XDND protocol, version 5).
+///
+/// The program a drag comes from sends its messages to the window under the pointer, and the server
+/// gives those to whoever made the window: `ui`, which drops them. The protocol has a way out: a
+/// window may name another to send to in its place (`XdndProxy`), and Satchel names one of its own.
+namespace satchel.host
+
+/// A drag that's over one of the windows, or was just dropped there.
+struct Visit {
+    from: u32
+    win: u32
+    /// It has files; anything else is turned away.
+    files: bool
+    x: i32 = 0
+    y: i32 = 0
+    act: Act = .Copy
+    mods: u32 = 0
+    /// What dropping here would do, as the window last said.
+    would: Option<Act> = .Some(.Copy)
+    /// The other program waits to hear that.
+    owed: bool = false
+    /// Its files, once they've been dropped.
+    fetch: Option<Fetch> = .None
+}
+
+const XDND_VERSION: u32 = 5
+
+/// Makes `win` one files can be dragged to.
+fn X11.welcome(mut x: X11, win: u32) needs { satchel.Os } {
+    if x.own == 0 {
+        x.own = hidden_window(x.c, x.root, WATCH_PROPERTIES)
+        set_words(x.c, x.own, x.at.proxy, XA_WINDOW, [x.own])
+        set_words(x.c, x.own, x.at.aware, XA_ATOM, [XDND_VERSION])
+    }
+    set_words(x.c, win, x.at.proxy, XA_WINDOW, [x.own])
+    set_words(x.c, win, x.at.aware, XA_ATOM, [XDND_VERSION])
+}
+
+fn act_of(at: Atoms, atom: u32) -> Act { if atom == at.mv { .Move } else if atom == at.link { .Link } else { .Copy } }
+fn act_atom(at: Atoms, act: Act) -> u32 { match act { .Copy => at.copy, .Move => at.mv, .Link => at.link } }
+
+/// Takes `e` if it's about a drag from elsewhere.
+fn X11.hear_visit(mut x: X11, e: XEvent) -> bool needs { satchel.Os } {
+    let kind = e.w[2]
+    let from = e.w[3]
+    if kind == x.at.enter { x.enter(e); return true }
+    if kind != x.at.position && kind != x.at.leave && kind != x.at.drop { return false }
+    if !(x.visit is .Some(v) && v.from == from && v.fetch is .None) {
+        // Someone who never said hello, or left: they still wait for an answer.
+        if kind == x.at.position { send_message(x.c, from, from, x.at.status, [e.w[1], 0, 0, 0, 0]) }
+        if kind == x.at.drop { send_message(x.c, from, from, x.at.finished, [e.w[1], 0, 0, 0, 0]) }
+        return true
+    }
+    if kind == x.at.position { x.position(e) } else if kind == x.at.leave { x.end_visit() } else { x.dropped(e) }
+    true
+}
+
+priv fn X11.enter(mut x: X11, e: XEvent) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    x.end_visit()
+    let from = e.w[3]
+    let kinds: Vec<u32> = [e.w[5], e.w[6], e.w[7]]
+    if e.w[4] & 1 != 0 { kinds.append_copy(read_words(x.c, from, x.at.types, false)) }
+    // To hear if the other program goes away in the middle.
+    if from != x.own { let _ = Xcb.change_window(x.c, from, 0x800, [WATCH_WINDOW]) }
+    x.visit = .Some(Visit { from, win: e.w[1], files: kinds.contains(x.at.uris) })
+}
+
+/// Ends the drag over a window, however it ended.
+fn X11.end_visit(mut x: X11) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if std.mem.take(mut x.visit) is .Some(v) {
+            if v.fetch is .Some(f) { f.end(x.c) }
+            if v.from != x.own { let _ = Xcb.change_window(x.c, v.from, 0x800, [0u32]) }
+            if v.files { x.inbox.push_back(.Left(v.win.to_u64())) }
+        }
+    }
+}
+
+priv fn X11.position(mut x: X11, e: XEvent) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let p = x.pointer()
+    let r = Xcb.translate_reply(x.c, Xcb.translate(x.c, x.root, e.w[1], (e.w[5] >> 16).to_u16().to_i16(), e.w[5].to_u16().to_i16()), 0)
+    let spot = if r == 0 { 0u32 } else { word(r, 12) }
+    if r != 0 { Xcb.free(r) }
+    let act = act_of(x.at, e.w[7])
+    let own = x.own
+    if std.mem.take(mut x.visit) is .Some(v) {
+        v.win = e.w[1]
+        v.x = low(spot)
+        v.y = high(spot)
+        v.act = act
+        v.mods = mods_of(p.state)
+        v.would = if v.files { .Some(act) } else { .None }
+        v.owed = true
+        if v.files {
+            x.inbox.push_back(.Hover(Hover { win: v.win.to_u64(), x: v.x.to_f32(), y: v.y.to_f32(), act, mods: v.mods, own: v.from == own }))
+        }
+        x.visit = .Some(move v)
+    }
+    if !(x.visit is .Some(v) && v.files) { x.answer_owed() }
+}
+
+/// What dropping the files here would do; `None` turns them away.
+pub fn X11.hover(mut x: X11, would: Option<Act>) needs { satchel.Os } {
+    if std.mem.take(mut x.visit) is .Some(v) {
+        if v.files { v.would = would }
+        x.visit = .Some(move v)
+    }
+    x.answer_owed()
+}
+
+/// Tells the other program what dropping here would do, if it waits to hear.
+fn X11.answer_owed(mut x: X11) needs { satchel.Os } {
+    if !(x.visit is .Some(v) && v.owed) { return }
+    if std.mem.take(mut x.visit) is .Some(v) {
+        v.owed = false
+        let act = if v.would is .Some(a) { act_atom(x.at, a) } else { 0u32 }
+        // Bit 1 asks for every move, not only those that leave a rectangle.
+        send_message(x.c, v.from, v.from, x.at.status, [v.win, if act != 0 { 3u32 } else { 2u32 }, 0, 0, act])
+        x.visit = .Some(move v)
+    }
+}
+
+priv fn X11.dropped(mut x: X11, e: XEvent) needs { satchel.Os } {
+    if std.mem.take(mut x.visit) is .Some(v) {
+        let taken = v.files && v.would is .Some(_)
+        if taken { v.fetch = .Some(Fetch.start(x.c, x.root, x.at, x.at.xdnd, x.at.uris, e.w[5])) }
+        x.visit = .Some(move v)
+        if !taken { x.finish(false); x.end_visit() }
+    }
+}
+
+/// Tells the other program it's over. It isn't told of a move, which it might take as a wish to
+/// have its files deleted: Satchel moves them itself.
+priv fn X11.finish(x: X11, taken: bool) needs { satchel.Os } {
+    if x.visit is .Some(v) {
+        let act = if !taken { 0u32 } else if v.would is .Some(.Move) { x.at.private } else if v.would is .Some(a) { act_atom(x.at, a) } else { 0u32 }
+        send_message(x.c, v.from, v.from, x.at.finished, [v.win, if taken { 1u32 } else { 0u32 }, act, 0, 0])
+    }
+}
+
+/// The dropped files have come, or never will.
+fn X11.visit_heard(mut x: X11, e: XEvent) needs { satchel.Os } {
+    if !(x.visit is .Some(v) && v.fetch is .Some(_)) { return }
+    let files: Vec<std.path.OsPath> = []
+    if std.mem.take(mut x.visit) is .Some(v) {
+        let over = false
+        if std.mem.take(mut v.fetch) is .Some(f) {
+            if f.hear(x.c, x.at, e) is .Some(got) {
+                over = true
+                if got is .Whole(p) { files = from_uri_list(p.bytes, host_name()) }
+            }
+            v.fetch = .Some(move f)
+        }
+        let drop = Drop { win: v.win.to_u64(), files: move files, x: v.x.to_f32(), y: v.y.to_f32(), act: v.act, mods: v.mods, own: v.from == x.own }
+        x.visit = .Some(move v)
+        if !over { return }
+        x.finish(drop.files.len() > 0)
+        x.end_visit()
+        if drop.files.len() > 0 { x.inbox.push_back(.Drop(move drop)) }
+    }
+}

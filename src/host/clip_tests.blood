@@ -1,0 +1,74 @@
+namespace satchel.host
+
+priv fn atoms() -> Atoms { Atoms { targets: 100, multiple: 101, uris: 102, copied: 103, kde_cut: 104, utf8: 105, plain: 106 } }
+priv fn said(b: Option<std.bytes.Bytes>) -> str { if b is .Some(x) { x.to_str() ?? "not text" } else { "refused" } }
+
+test "files are offered as files, as a cut or a copy, and as text" {
+    let at = atoms()
+    let cut = Held.of_clip(Clip { files: [os("/a b"), os("/c")], cut: true })
+    let kinds = cut.kinds(at)
+    for k in [at.uris, at.copied, at.kde_cut, at.utf8, at.plain, XA_STRING] { assert kinds.contains(k) }
+    assert said(cut.form(at, at.uris)) == "file:///a%20b\r\nfile:///c\r\n"
+    assert said(cut.form(at, at.copied)) == "cut\nfile:///a%20b\nfile:///c"
+    assert said(cut.form(at, at.kde_cut)) == "1"
+    assert said(cut.form(at, at.utf8)) == "/a b\n/c"
+    let copy = Held.of_clip(Clip { files: [os("/c")] })
+    assert said(copy.form(at, at.copied)) == "copy\nfile:///c"
+    assert said(copy.form(at, at.kde_cut)) == "0"
+}
+
+test "a drag says nothing of cutting, and text nothing of files" {
+    let at = atoms()
+    let drag = Held.of_files([os("/c")])
+    assert !drag.kinds(at).contains(at.copied) && said(drag.form(at, at.copied)) == "refused"
+    assert said(drag.form(at, at.uris)) == "file:///c\r\n"
+    let text = Held.of_clip(Clip { text: "hello" })
+    assert !text.kinds(at).contains(at.uris) && said(text.form(at, at.uris)) == "refused"
+    assert said(text.form(at, at.utf8)) == "hello"
+    assert said(text.form(at, 999)) == "refused"
+}
+
+test "an emptied clipboard offers nothing" {
+    let at = atoms()
+    let none = Held.of_clip(Clip {})
+    assert none.kinds(at).len() == 0 && said(none.form(at, at.utf8)) == "refused"
+}
+
+/// What a paste asks an owner of `kinds` for, in order, given what each asked for brings.
+priv fn pasted(kinds: Vec<u32>, copied: str, kde: str, uris: str, text: str) -> (Vec<u32>, Clip) {
+    let at = atoms()
+    let p = Paste { ids: [1u64], fetch: Fetch { win: 0, selection: 0, target: 0, time: 0 }, kinds: kinds.clone() }
+    let asked: Vec<u32> = []
+    while p.turn(at) is .Some(target) {
+        asked.push(target)
+        let said = if target == at.copied { copied } else if target == at.kde_cut { kde } else if target == at.uris { uris } else { text }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(said)
+        if p.take(at, Property { ty: target, bits: 8u8, bytes: move bytes }, "") is .Some(clip) { return (move asked, move clip) }
+    }
+    (move asked, Clip {})
+}
+
+test "a paste takes the best form there is" {
+    let at = atoms()
+    let (asked, clip) = pasted([at.uris, at.copied, at.utf8], "cut\nfile:///a", "", "file:///a\r\n", "/a")
+    assert asked == [at.copied] && clip.cut && clip.files == [os("/a")]
+    let (asked, clip) = pasted([at.uris, at.kde_cut, at.utf8], "", "1", "file:///a\r\n", "/a")
+    assert asked == [at.kde_cut, at.uris] && clip.cut && clip.files == [os("/a")]
+    let (asked, clip) = pasted([at.uris, at.utf8], "", "", "file:///a\r\n", "/a")
+    assert asked == [at.uris] && !clip.cut && clip.files == [os("/a")]
+}
+
+test "text is what's left when there are no files to be had" {
+    let at = atoms()
+    let (_, clip) = pasted([at.utf8], "", "", "", "/a\n/b")
+    assert clip.files.len() == 0 && clip.text == "/a\n/b"
+    // A link from a browser is no file, but it's still text.
+    let (asked, clip) = pasted([at.uris, at.utf8], "", "", "https://a.example/\r\n", "https://a.example/")
+    assert asked == [at.uris, at.utf8] && clip.files.len() == 0 && clip.text == "https://a.example/"
+    let (asked, _) = pasted([XA_STRING], "", "", "", "x")
+    assert asked == [XA_STRING]
+    // One that couldn't say what it has.
+    let (asked, _) = pasted([], "", "", "", "x")
+    assert asked == [at.utf8]
+}
