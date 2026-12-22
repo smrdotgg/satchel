@@ -331,7 +331,6 @@ priv fn Jpeg.blocks(mut j: Jpeg, mut s: Source, parts: Vec<Part>, band: Band) ->
     let (across, down) = if one { (j.planes[first].own_across, j.planes[first].own_down) } else { (j.across, j.down) }
     let (bits, block, before) = (Bits.new(), Vec.filled(64, 0i16), [0i32; 4])
     let (left, rst) = (j.restart, 0u8)
-    let scale = j.scale.to_u32()
     for my in 0..down {
         s.check()?
         for mx in 0..across {
@@ -357,7 +356,7 @@ priv fn Jpeg.blocks(mut j: Jpeg, mut s: Source, parts: Vec<Part>, band: Band) ->
                             for k in 0..64u64 { block[k] = 0 }
                             bits.block(mut s, mut block, 0, band, j.dc[part.dc], j.ac[part.ac], mut before[i])?
                             if ends[i] {
-                                image.jpeg.idct_block_q32(block, 0, j.quant[j.planes[k].table], scale, .Pillow, mut j.planes[k].px, wide * j.scale, x.to_u32() * scale, y.to_u32() * scale)
+                                put_block(block, 0, j.quant[j.planes[k].table], j.scale, mut j.planes[k].px, wide * j.scale, x * j.scale, y * j.scale)
                             }
                         }
                     }
@@ -382,21 +381,21 @@ priv fn Plane.begin(mut p: Plane, band: Band, progressive: bool, scale: u64) -> 
 }
 
 /// A progressive plane's samples from its coefficients.
-priv fn Plane.transform(mut p: Plane, quant: [i32], scale: u32, s: Source) fails { Halt } {
+priv fn Plane.transform(mut p: Plane, quant: [i32], scale: u64, s: Source) fails { Halt } {
     if quant.len() < 64 || p.coefs.is_empty() { return }
-    let stride = p.across * scale.to_u64()
-    p.px = Vec.zeroed_u8(stride * p.down * scale.to_u64())
+    let stride = p.across * scale
+    p.px = Vec.zeroed_u8(stride * p.down * scale)
     for y in 0..p.down {
         s.check()?
         for x in 0..p.across {
-            image.jpeg.idct_block_q32(p.coefs, (y * p.across + x) * 64, quant, scale, .Pillow, mut p.px, stride, x.to_u32() * scale, y.to_u32() * scale)
+            put_block(p.coefs, (y * p.across + x) * 64, quant, scale, mut p.px, stride, x * scale, y * scale)
         }
     }
 }
 
 fn Jpeg.transform(mut j: Jpeg, i: u64, s: Source) fails { Halt } {
     let table = j.planes[i].table
-    j.planes[i].transform(j.quant[table], j.scale.to_u32(), s)?
+    j.planes[i].transform(j.quant[table], j.scale, s)?
 }
 
 /// The data of a lossless scan: each sample is the difference from a guess made of its neighbours,

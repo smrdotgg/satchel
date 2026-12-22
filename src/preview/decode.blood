@@ -163,18 +163,39 @@ pub fn Shrink.new(sw: u32, sh: u32, dw: u32, dh: u32) -> Shrink {
 /// Source row `y` (rows in order), `channels` bytes a pixel: gray, gray and alpha, RGB or RGBA.
 /// A row that is too short is taken as far as it goes.
 pub fn Shrink.row(mut s: Shrink, y: u32, px: [u8], channels: u64) {
+    if px.len() < s.sw * channels { return }
+    if s.dw == s.sw && s.dh == s.sh {
+        // Nothing to average.
+        if y.to_u64() < s.dh { put_row(px, channels, s.dw, mut s.out, y.to_u64() * s.dw * 4) }
+        return
+    }
     let oy = y.to_u64() * s.dh / s.sh
     if oy != s.oy {
         s.flush()
         s.oy = oy
     }
-    if px.len() < s.sw * channels { return }
     s.rows += 1
     match channels {
         1 => add_gray(px, s.from, mut s.acc)
         2 => add_gray_alpha(px, s.from, mut s.acc)
         3 => add_rgb(px, s.from, mut s.acc)
         _ => add_rgba(px, s.from, mut s.acc)
+    }
+}
+
+/// A row as RGBA, as it is; what is fully transparent has no colour.
+@overflow(wrap)
+priv fn put_row(px: [u8], channels: u64, w: u64, mut out: [u8], at: u64) {
+    for x in 0..w {
+        let (i, o) = (x * channels, at + x * 4)
+        let g = px[i]
+        let a = if channels == 2 { px[i + 1] } else if channels == 4 { px[i + 3] } else { 255 }
+        if a != 0 {
+            out[o] = g
+            out[o + 1] = if channels > 2 { px[i + 1] } else { g }
+            out[o + 2] = if channels > 2 { px[i + 2] } else { g }
+            out[o + 3] = a
+        }
     }
 }
 
