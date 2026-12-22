@@ -1,0 +1,49 @@
+/// Which item on its disk something is.
+namespace satchel.noclobber
+
+/// The identity of the item `m` describes, on its disk: device and inode on Unix; volume serial
+/// number and file index on Windows, which stays with the file through renames and changes when
+/// it's replaced. `None` where the file system gives none.
+pub fn file_id(m: satchel.fs.Meta) -> Option<(u64, u64)> {
+    if std.os.target() is .Windows { satchel.fs.file_key(m.dev, m.ino) } else { .Some((m.dev, m.ino)) }
+}
+
+/// Whether `a` and `b` are the same item on disk (both exist and share an identity).
+pub fn same_item(a: std.path.OsPath, b: std.path.OsPath) -> bool needs { satchel.Os } {
+    let .Ok(x) = (try satchel.fs.symlink_metadata(a)) else { return false }
+    let .Ok(y) = (try satchel.fs.symlink_metadata(b)) else { return false }
+    file_id(x) is .Some(id) && file_id(y) is .Some(other) && id == other
+}
+
+/// A folder's identity, links followed (see [`dir_id`]): its device and inode (Windows: volume and
+/// file id), and what tells a folder made since at a freed inode from the one that had it, as
+/// `fs.Ident` does for items: its birth time where the file system keeps one, else (Linux) the
+/// file system's handle. Never its ctime, which changes with every entry added or removed. Where
+/// there's neither (ext2/3 without handles), a folder removed and made again at a reused inode
+/// reads as the same one.
+@derive(Copy, Eq, Hash, Show)
+pub struct DirId {
+    priv node: (u64, u64)
+    priv born: Option<satchel.fs.Time>
+    priv handle: Option<(u64, u64)>
+}
+
+/// The volume it's on: the device (Unix) or the volume's serial number (Windows).
+pub fn DirId.volume(d: DirId) -> u64 { d.node.0 }
+
+/// Device and inode alone (the search walk's loop check, Get Info's walk).
+pub fn DirId.file_id(d: DirId) -> (u64, u64) { d.node }
+
+/// The identity of the folder `path` leads to, following links (a symlink or junction to a folder
+/// is that folder), so two paths to one folder compare equal, and a folder put at its path since
+/// (even at the inode the old one freed) doesn't. One call, without reading or locking anything
+/// (on Linux without birth times, one more for the handle). Not on the UI thread.
+pub fn dir_id(path: std.path.OsPath) -> Option<DirId> needs { satchel.Os } {
+    let .Ok(m) = (try satchel.fs.metadata(path)) else { return .None }
+    let .Some(node) = file_id(m) else { return .None }
+    let handle: Option<(u64, u64)> = .None
+    if std.os.target() is .Linux && m.created is .None && (try satchel.ffi.cstr(path)) is .Ok(c) {
+        handle = satchel.dirfd.handle_key(std.os.AT_FDCWD, c.view_of(), satchel.dirfd.FOLLOW)
+    }
+    .Some(DirId { node, born: m.created, handle })
+}

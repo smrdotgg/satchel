@@ -65,20 +65,17 @@ priv const FILE_APPEND: u32 = 0x0012_0114
 /// Unix: `openat`. `name` ends in a NUL.
 pub fn File.open_at(dir: i32, name: [u8], flags: i32, mode: u32) -> File needs { satchel.Os } fails { IoError } {
     if std.os.target() is .Linux | .MacOs {
-        return File { raw: again({ => try satchel.ffi.Unix.openat(dir, name, flags | std.os.O_CLOEXEC, mode) })?.to_u64() }
+        loop {
+            match (try satchel.ffi.Unix.openat(dir, name, flags | std.os.O_CLOEXEC, mode)) { .Ok(fd) => return File { raw: fd.to_u64() }, .Err(e) => retry(e)? }
+        }
     }
     fail IoError.of(.Unsupported, "not Unix")
 }
 
-/// `f`, once more each time a signal cut it short.
-pub fn again<T>(f: () -> Result<T, std.os.Errno>) -> T needs { satchel.Os } fails { IoError } {
-    loop {
-        match move f() {
-            .Ok(n) => return n,
-            .Err(e) => if e.code != std.os.EINTR { fail IoError.from_errno(e) },
-        }
-    }
-}
+/// After a call that failed with `e`: returns when a signal cut it short, so the caller makes the
+/// call once more, and fails otherwise. (Each loop is written out where the call is: one handed
+/// over in a closure would be compiled for systems that don't have it.)
+pub fn retry(e: std.os.Errno) needs { satchel.Os } fails { IoError } { if e.code != std.os.EINTR { fail IoError.from_errno(e) } }
 
 pub fn File.close(move f: File) needs { satchel.Os } {
     let File { raw } = move f
@@ -114,7 +111,9 @@ pub fn File.read(f: File, mut buf: [u8]) -> u64 needs { satchel.Os } fails { IoE
         }
         return got.to_u64()
     }
-    if std.os.target() is .Linux | .MacOs { return again({ => try satchel.ffi.Unix.read(f.fd(), mut buf[0..n]) })?.to_u64() }
+    if std.os.target() is .Linux | .MacOs {
+        loop { match (try satchel.ffi.Unix.read(f.fd(), mut buf[0..n])) { .Ok(n) => return n.to_u64(), .Err(e) => retry(e)? } }
+    }
     fail IoError.of(.Unsupported, "not here")
 }
 
@@ -126,7 +125,9 @@ pub fn File.write(f: File, buf: [u8]) -> u64 needs { satchel.Os } fails { IoErro
         if satchel.ffi.Win.write(satchel.ffi.Null.at(f.raw), buf[0..n], n.to_u32(), mut got, .None) == 0 { fail IoError.last_win() }
         return got.to_u64()
     }
-    if std.os.target() is .Linux | .MacOs { return again({ => try satchel.ffi.Unix.write(f.fd(), buf[0..n]) })?.to_u64() }
+    if std.os.target() is .Linux | .MacOs {
+        loop { match (try satchel.ffi.Unix.write(f.fd(), buf[0..n])) { .Ok(n) => return n.to_u64(), .Err(e) => retry(e)? } }
+    }
     fail IoError.of(.Unsupported, "not here")
 }
 
@@ -185,7 +186,9 @@ pub fn File.seek(f: File, by: i64, from: From) -> u64 needs { satchel.Os } fails
         if satchel.ffi.Win.seek(f.raw, by, mut at, whence.to_u32()) == 0 { fail IoError.last_win() }
         return at.to_u64()
     }
-    if std.os.target() is .Linux | .MacOs { return again({ => try satchel.ffi.Unix.lseek(f.fd(), by, whence) })?.to_u64() }
+    if std.os.target() is .Linux | .MacOs {
+        loop { match (try satchel.ffi.Unix.lseek(f.fd(), by, whence)) { .Ok(n) => return n.to_u64(), .Err(e) => retry(e)? } }
+    }
     fail IoError.of(.Unsupported, "not here")
 }
 
@@ -193,21 +196,21 @@ pub fn File.seek(f: File, by: i64, from: From) -> u64 needs { satchel.Os } fails
 /// leaves it in the drive's own memory; this has the drive write it out.
 pub fn File.sync_all(f: File) needs { satchel.Os } fails { IoError } {
     if std.os.target() is .Windows { if satchel.ffi.Win.flush(f.raw) == 0 { fail IoError.last_win() } }
-    if std.os.target() is .Linux { let _ = again({ => try satchel.ffi.Unix.fsync(f.fd()) })? }
+    if std.os.target() is .Linux { while (try satchel.ffi.Unix.fsync(f.fd())) is .Err(e) { retry(e)? } }
     // F_FULLFSYNC
-    if std.os.target() is .MacOs { let _ = again({ => try satchel.ffi.Unix.fcntl(f.fd(), 51, 0) })? }
+    if std.os.target() is .MacOs { while (try satchel.ffi.Unix.fcntl(f.fd(), 51, 0)) is .Err(e) { retry(e)? } }
 }
 
 /// Unix: its permission bits, exactly (the umask has no say).
 pub fn File.set_mode(f: File, mode: u32) needs { satchel.Os } fails { IoError } {
-    if std.os.target() is .Linux | .MacOs { let _ = again({ => try satchel.ffi.Unix.fchmod(f.fd(), mode & 0o7777) })? }
+    if std.os.target() is .Linux | .MacOs { while (try satchel.ffi.Unix.fchmod(f.fd(), mode & 0o7777)) is .Err(e) { retry(e)? } }
 }
 
 /// Stamps when it was last changed and read; `None` leaves that one alone.
 pub fn File.set_times(f: File, modified: Option<Time>, accessed: Option<Time>) needs { satchel.Os } fails { IoError } {
     if std.os.target() is .Linux | .MacOs {
         let t = std.os.FileTimes { access: to_timespec(accessed), modified: to_timespec(modified) }
-        let _ = again({ => try satchel.ffi.Unix.futimens(f.fd(), t) })?
+        while (try satchel.ffi.Unix.futimens(f.fd(), t)) is .Err(e) { retry(e)? }
     }
     if std.os.target() is .Windows {
         if satchel.ffi.Win.set_file_time(f.raw, .None, to_win_time(accessed), to_win_time(modified)) == 0 { fail IoError.last_win() }
@@ -215,11 +218,11 @@ pub fn File.set_times(f: File, modified: Option<Time>, accessed: Option<Time>) n
 }
 
 priv fn to_timespec(t: Option<Time>) -> std.os.Timespec {
-    match t { .Some(t) => std.os.Timespec { sec: t.secs, nsec: t.nanos.to_i64() }, .None => std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }
+    match t { .Some(at) => std.os.Timespec { sec: at.secs, nsec: at.nanos.to_i64() }, .None => std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }
 }
 
 priv fn to_win_time(t: Option<Time>) -> Option<satchel.ffi.FileTime> {
-    match t { .Some(t) => { let n = t.to_filetime(); .Some(satchel.ffi.FileTime { lo: (n & 0xffff_ffff).to_u32(), hi: (n >> 32).to_u32() }) }, .None => .None }
+    match t { .Some(at) => { let n = at.to_filetime(); .Some(satchel.ffi.FileTime { lo: (n & 0xffff_ffff).to_u32(), hi: (n >> 32).to_u32() }) }, .None => .None }
 }
 
 /// The whole of the file at `p`.
@@ -244,6 +247,7 @@ pub fn write(p: std.path.OsPath, bytes: [u8]) needs { satchel.Os } fails { IoErr
 }
 
 /// A call on one path that answers yes or no.
+@derive(Copy)
 priv enum One { Unlink, Rmdir, Mkdir }
 
 priv fn one(p: std.path.OsPath, what: One) needs { satchel.Os } fails { IoError } {
@@ -259,11 +263,14 @@ priv fn one(p: std.path.OsPath, what: One) needs { satchel.Os } fails { IoError 
     if std.os.target() is .Linux | .MacOs {
         let c = satchel.ffi.cstr(p)?
         let at = std.os.AT_FDCWD
-        let _ = again({ => match what {
-            .Unlink => try satchel.ffi.Unix.unlinkat(at, c.view_of(), 0),
-            .Rmdir => try satchel.ffi.Unix.unlinkat(at, c.view_of(), std.os.AT_REMOVEDIR),
-            .Mkdir => try satchel.ffi.Unix.mkdirat(at, c.view_of(), 0o777),
-        } })?
+        loop {
+            let r = match what {
+                .Unlink => try satchel.ffi.Unix.unlinkat(at, c.view_of(), 0),
+                .Rmdir => try satchel.ffi.Unix.unlinkat(at, c.view_of(), std.os.AT_REMOVEDIR),
+                .Mkdir => try satchel.ffi.Unix.mkdirat(at, c.view_of(), 0o777),
+            }
+            match r { .Ok(_) => return, .Err(e) => retry(e)? }
+        }
     }
 }
 
@@ -310,7 +317,7 @@ pub fn rename(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } f
     if std.os.target() is .Linux | .MacOs {
         let (a, b) = (satchel.ffi.cstr(from)?, satchel.ffi.cstr(to)?)
         let at = std.os.AT_FDCWD
-        let _ = again({ => try satchel.ffi.Unix.renameat(at, a.view_of(), at, b.view_of()) })?
+        while (try satchel.ffi.Unix.renameat(at, a.view_of(), at, b.view_of())) is .Err(e) { retry(e)? }
     }
 }
 
@@ -323,7 +330,7 @@ pub fn hard_link(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os 
     if std.os.target() is .Linux | .MacOs {
         let (a, b) = (satchel.ffi.cstr(from)?, satchel.ffi.cstr(to)?)
         let at = std.os.AT_FDCWD
-        let _ = again({ => try satchel.ffi.Unix.linkat(at, a.view_of(), at, b.view_of(), 0) })?
+        while (try satchel.ffi.Unix.linkat(at, a.view_of(), at, b.view_of(), 0)) is .Err(e) { retry(e)? }
     }
 }
 
@@ -338,7 +345,7 @@ pub fn symlink(target: std.path.OsPath, at: std.path.OsPath, to_folder: bool) ne
     }
     if std.os.target() is .Linux | .MacOs {
         let (t, a) = (satchel.ffi.cstr(target)?, satchel.ffi.cstr(at)?)
-        let _ = again({ => try satchel.ffi.Unix.symlinkat(t.view_of(), std.os.AT_FDCWD, a.view_of()) })?
+        while (try satchel.ffi.Unix.symlinkat(t.view_of(), std.os.AT_FDCWD, a.view_of())) is .Err(e) { retry(e)? }
     }
 }
 
@@ -355,10 +362,11 @@ pub fn read_link_raw(dir: i32, name: [u8]) -> std.path.OsPath needs { satchel.Os
     if std.os.target() is .Linux | .MacOs {
         loop {
             let buf: Vec<u8> = Vec.filled(cap, 0)
-            let n = again({ => try satchel.ffi.Unix.readlinkat(dir, name, mut buf) })?.to_u64()
-            // Filled to the brim: it may have been cut short.
-            if n < cap { return std.path.OsPath.from_bytes(buf.view_of()[0..n]) }
-            cap *= 4
+            match (try satchel.ffi.Unix.readlinkat(dir, name, mut buf)) {
+                // Filled to the brim: it may have been cut short.
+                .Ok(n) => if n.to_u64() < cap { return std.path.OsPath.from_bytes(buf.view_of()[0..n.to_u64()]) } else { cap *= 4 },
+                .Err(e) => retry(e)?,
+            }
         }
     }
     fail IoError.of(.Unsupported, "not Unix")
@@ -456,7 +464,7 @@ priv fn errno() -> i32 needs { satchel.Os } {
 pub fn set_mode(p: std.path.OsPath, mode: u32) needs { satchel.Os } fails { IoError } {
     if std.os.target() is .Linux | .MacOs {
         let c = satchel.ffi.cstr(p)?
-        let _ = again({ => try satchel.ffi.Unix.chmod(c.view_of(), mode & 0o7777) })?
+        while (try satchel.ffi.Unix.chmod(c.view_of(), mode & 0o7777)) is .Err(e) { retry(e)? }
     }
 }
 
@@ -474,7 +482,7 @@ pub fn set_times(p: std.path.OsPath, modified: Option<Time>, accessed: Option<Ti
     if std.os.target() is .Linux | .MacOs {
         let c = satchel.ffi.cstr(p)?
         let t = std.os.FileTimes { access: to_timespec(accessed), modified: to_timespec(modified) }
-        let _ = again({ => try satchel.ffi.Unix.utimensat(std.os.AT_FDCWD, c.view_of(), t, 0) })?
+        while (try satchel.ffi.Unix.utimensat(std.os.AT_FDCWD, c.view_of(), t, 0)) is .Err(e) { retry(e)? }
     }
     if std.os.target() is .Windows {
         let w = satchel.ffi.wide_path(p)?

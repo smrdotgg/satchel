@@ -1,0 +1,99 @@
+/// The orders a folder is shown in.
+namespace satchel.fs
+
+@derive(Copy, Eq, Show)
+pub enum SortKey {
+    Name,
+    Size,
+    Modified,
+    Kind,
+    /// When it was made (the birth time); items without one sort as the oldest.
+    Created,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sort {
+    pub key: SortKey
+    pub desc: bool
+    /// Folders above files whatever the key and direction ("Folders First", `folders_first`).
+    pub dirs_first: bool
+}
+
+/// By `key`, folders first (the default).
+pub fn Sort.new(key: SortKey, desc: bool) -> Sort { Sort { key, desc, dirs_first: true } }
+
+pub fn sort_entries(mut v: Vec<Entry>, sort: Sort) { std.slice.sort_indexed_by(mut v, { a, b => compare(a, b, sort) }) }
+
+/// Where `sort` puts `entries`: each place's index into them ([`sort_entries`]'s order), for
+/// moving something kept beside the entries (a selection) with them.
+pub fn sort_perm(entries: [Entry], sort: Sort) -> Vec<u32> {
+    let idx: Vec<u32> = [i.to_u32() for i in 0..entries.len]
+    idx.sort_unstable_by { a, b => compare(entries[a.to_u64()], entries[b.to_u64()], sort) }
+    idx
+}
+
+/// How `sort` orders two entries.
+pub fn compare(a: Entry, b: Entry, sort: Sort) -> Ordering {
+    // Folders first (whichever way the rest goes), unless that's turned off.
+    if sort.dirs_first && a.is_dir != b.is_dir { return if a.is_dir { .Less } else { .Greater } }
+    let first: Ordering = match sort.key {
+        .Name => .Equal,
+        .Size => a.size.cmp(b.size),
+        .Modified => a.mtime_ms.cmp(b.mtime_ms),
+        // Mixed with files, a folder's kind is "folder" (as the Kind column says).
+        .Kind => if sort.dirs_first { ext(a.lower).cmp(ext(b.lower)) } else { sort_kind(a).cmp(sort_kind(b)) },
+        .Created => a.born_ms().cmp(b.born_ms()),
+    }
+    let ord = if first != .Equal { first } else {
+        let n = natural(a.lower, b.lower)
+        if n != .Equal { n } else { a.name.cmp(b.name) }
+    }
+    if !sort.desc { return ord }
+    match ord { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+/// What a Kind sort compares when folders mix with files: a folder's kind is "folder", among the
+/// files' extensions (as Finder sorts kinds without folders on top).
+priv fn sort_kind(e: Entry) -> view str { if e.is_dir { "folder" } else { ext(e.lower) } }
+
+/// What follows the last dot of a name; none for a leading dot (`.bashrc`).
+pub fn ext(lower: str) -> view str {
+    let b: [u8] = lower
+    match std.bytes.rfind_byte(b, '.') { .None | .Some(0) => "", .Some(i) => lower[i + 1..] }
+}
+
+/// Natural order: "file2" before "file10".
+pub fn natural(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let (i, j) = (0u64, 0u64)
+    loop {
+        if i >= x.len { return if j >= y.len { .Equal } else { .Less } }
+        if j >= y.len { return .Greater }
+        let (c, d) = (x[i], y[j])
+        if is_digit(c) && is_digit(d) {
+            let (m, n) = (digits_end(x, i), digits_end(y, j))
+            // Without leading zeros, the longer number is the bigger one.
+            while i < m && x[i] == '0' { i += 1 }
+            while j < n && y[j] == '0' { j += 1 }
+            if m - i != n - j { return (m - i).cmp(n - j) }
+            while i < m {
+                if x[i] != y[j] { return x[i].cmp(y[j]) }
+                i += 1
+                j += 1
+            }
+        } else {
+            if c != d { return c.cmp(d) }
+            i += 1
+            j += 1
+        }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len && is_digit(b[i]) { i += 1 }
+    i
+}
