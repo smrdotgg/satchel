@@ -1,0 +1,129 @@
+/// Filesystem primitives that never replace an existing item (NORTHSTAR Safety #4). Every move,
+/// rename and copy in Satchel goes through these, so a name taken between a check and the act
+/// fails with `AlreadyExists` instead of destroying what took it.
+///
+/// - Moves and renames are atomic "rename unless the target exists": `renameat2` with
+///   `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS, `MoveFileExW`
+///   without `MOVEFILE_REPLACE_EXISTING` on Windows. A disk that doesn't support the no-replace
+///   flag gets a fallback that still can't replace anything, or refuses (see
+///   [`rename_fallback`]). A case-only rename takes two of these steps through a temporary name
+///   (see [`rename`]). No plain, replacing rename is ever called.
+/// - File copies create the destination exclusively: `clonefile` on macOS (fails if it exists),
+///   `CopyFileExW` with "fail if exists" on Windows, `O_CREAT | O_EXCL` elsewhere (see
+///   `noclobber/copy.blood`). Folders are made with `create_dir` and links with `symlink`, which
+///   fail if the name is taken.
+namespace satchel.noclobber
+
+/// Moves `from` to `to` on the same disk, failing with `AlreadyExists` if anything is at `to`
+/// (and with the platform's cross-device error across disks). Nothing here ever calls a rename
+/// that can replace.
+///
+/// When `to` names `from` itself (a case-only rename like `a.txt` → `A.txt` on a
+/// case-insensitive disk such as APFS or NTFS, where the no-replace rename may see `to` as
+/// taken), it goes in two no-replace steps through a temporary sibling (`via_temp`).
+pub fn rename(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } { rename_with(from, to, { => })? }
+
+/// [`rename`], with `between` run between the two steps when it takes two (tests: another app
+/// getting in there).
+pub fn rename_with(from: std.path.OsPath, to: std.path.OsPath, between: () -> ()) needs { satchel.Os } fails { satchel.fs.IoError } {
+    try { rename_noreplace(from, to)? } catch { e => {
+        if e.kind != .AlreadyExists || !same_item(from, to) { fail e }
+        via_temp(from, to, between)?
+    } }
+}
+
+/// The no-replace rename, or on a disk without one the fallback that still can't replace.
+priv fn rename_noreplace(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    try { rename_excl(from, to)? } catch { e => if unsupported(e) { rename_fallback(from, to)? } else { fail e } }
+}
+
+/// A rename where `to` already finds `from` (another spelling of its name, or another hard
+/// link to it), in two no-replace steps: `from` → `.satchel-<random>-<name>` beside it → `to`.
+/// Neither step can replace anything. Once `from` has its temporary name, a case-insensitive
+/// disk sees `to` as free; a hard link at `to` (or anything that took `to` in between) still
+/// makes the second step fail. Then the item goes back to `from`, again without replacing; if
+/// even that name was taken meanwhile, it stays under the temporary name and the error says so.
+///
+/// Not crash-atomic: a crash between the two steps leaves the item under the temporary name in
+/// the same folder (hidden on Unix). It's out of sight, but nothing is lost or replaced.
+priv fn via_temp(from: std.path.OsPath, to: std.path.OsPath, between: () -> ()) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let tmp = temp_sibling(from)?
+    rename_noreplace(from, tmp)?
+    between()
+    try { rename_noreplace(tmp, to)? } catch { e => {
+        try { rename_noreplace(tmp, from)? } catch { back => {
+            let name = match satchel.fs.file_name(tmp) { .Some(n) => satchel.fs.lossy(n), .None => "" }
+            fail satchel.fs.IoError.of(.Other, "couldn't rename it (${e.say}), nor give back its old name (${back.say}), so it's now named “$name” in the same folder")
+        } }
+        fail e
+    } }
+}
+
+/// An unused-looking name beside `p` for a rename in two steps: `.satchel-<64 random bits>-<start
+/// of its name>`, kept short so a long name can't push it past the disk's name limit.
+pub fn temp_sibling(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    let .Some(name) = satchel.fs.file_name(p) else { fail satchel.fs.IoError.of(.InvalidInput, "no file name") }
+    let start = ""
+    let n = 0u64
+    for c in satchel.fs.lossy(name).chars() {
+        if n == 40 { break }
+        start.push_char(c)
+        n += 1
+    }
+    let new = ".satchel-${satchel.fs.random_hex()?}-$start"
+    match satchel.fs.parent(p) { .Some(d) => if d.is_empty() { std.path.OsPath.from_str(new) } else { d.join_str(new) }, .None => std.path.OsPath.from_str(new) }
+}
+
+priv fn rename_excl(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .Windows {
+        let (f, t) = (satchel.ffi.wide_path(from)?, satchel.ffi.wide_path(to)?)
+        // No MOVEFILE_REPLACE_EXISTING: fails with ERROR_ALREADY_EXISTS if `to` exists. No
+        // MOVEFILE_COPY_ALLOWED: across volumes it fails with ERROR_NOT_SAME_DEVICE, and the caller
+        // copies with its own no-overwrite rules.
+        if satchel.ffi.Win.move_file(f.view_of(), t.view_of(), 0) == 0 { fail satchel.fs.IoError.last_win() }
+        return
+    }
+    let (f, t) = (satchel.ffi.cstr(from)?, satchel.ffi.cstr(to)?)
+    let at = std.os.AT_FDCWD
+    if std.os.target() is .Linux {
+        // The raw call rather than the C library's, which came with glibc 2.28. RENAME_NOREPLACE.
+        while (try satchel.ffi.Unix.renameat2(satchel.ffi.nr_renameat2(), at.to_i64(), f.view_of(), at.to_i64(), t.view_of(), 1)) is .Err(e) { satchel.fs.retry(e)? }
+    }
+    if std.os.target() is .MacOs {
+        // RENAME_EXCL
+        while (try satchel.ffi.Unix.renamex_np(f.view_of(), t.view_of(), 4)) is .Err(e) { satchel.fs.retry(e)? }
+    }
+}
+
+/// The disk (or kernel) doesn't support the no-replace flag: some network and FUSE filesystems
+/// answer `EINVAL`, kernels before 3.15 `ENOSYS`.
+priv fn unsupported(e: satchel.fs.IoError) -> bool { !(std.os.target() is .Windows) && (e.kind == .Unsupported || e.code == std.os.EINVAL) }
+
+/// A move that still can't replace anything, for disks without a no-replace rename (Unix):
+///
+/// - Files and links: `link` (fails if `to` exists, and never follows a link), then remove the
+///   old name. A disk without hard links can't move this way safely, so the move fails.
+///   Not crash-atomic: a crash between the two leaves both names on the one file, a duplicate
+///   name rather than lost data.
+/// - Folders: refused. A folder can't be hard-linked, and every other way through ends in a
+///   plain `rename`, which replaces an empty folder at `to` (reserving `to` first doesn't help:
+///   another app can swap the reservation for its own empty folder in between).
+pub fn rename_fallback(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let m = satchel.fs.symlink_metadata(from)?
+    if m.is_dir() {
+        fail satchel.fs.IoError.of(.Unsupported, "this disk can't move or rename a folder without risking replacing another one, so Satchel won't")
+    }
+    try { satchel.fs.hard_link(from, to)? } catch { e => {
+        if e.kind == .AlreadyExists || is_cross_device(e) { fail e }
+        fail satchel.fs.IoError.of(e.kind, "this disk can't move it without risking an overwrite (${e.say})")
+    } }
+    // Both names are the same file now; taking `to` away again (while it's still that file)
+    // restores where it started.
+    try { satchel.fs.remove_file(from)? } catch { e => {
+        if same_item(from, to) { let _ = try satchel.fs.remove_file(to) }
+        fail e
+    } }
+}
+
+/// Whether `e` means "that's on another disk".
+pub fn is_cross_device(e: satchel.fs.IoError) -> bool { e.kind == .CrossesDevices }
