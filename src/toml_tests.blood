@@ -1,0 +1,82 @@
+namespace satchel.toml
+
+/// What `text` says, on one line: how a test tells values apart.
+priv fn told(text: str) -> str {
+    let top = parse(text) catch { Problem { at, say } => return "$at: $say" }
+    let out = ""
+    fields(mut out, top)
+    out
+}
+
+priv fn fields(mut out: str, all: Vec<Field>) {
+    out.push("{")
+    for f in all {
+        out.push("${f.name}@${f.at}=")
+        one(mut out, f.value)
+        out.push(" ")
+    }
+    out.push("}")
+}
+
+priv fn one(mut out: str, v: Value) {
+    match v {
+        .Str(s) => out.push_quoted(s)
+        .Int(n) => out.push("$n")
+        .Float(n) => out.push("f$n")
+        .Bool(b) => out.push_bool(b)
+        .Date(d) => out.push(d)
+        .List(all) => {
+            out.push("[")
+            for x in all {
+                one(mut out, x)
+                out.push(" ")
+            }
+            out.push("]")
+        }
+        .Inline(t) | .Table(t) => fields(mut out, t)
+        .Tables(all) => for t in all { fields(mut out, t) }
+    }
+}
+
+test "values" {
+    let cases = [
+        ("a = 1_000", "{a@0=1000 }"), ("a = 0xF_f", "{a@0=255 }"), ("a = 0b101", "{a@0=5 }"), ("a = -0o17", "4: integers with a radix cannot be signed, expected nothing")
+        ("a = -9223372036854775808", "{a@0=-9223372036854775808 }"), ("a = 9223372036854775808", "4: integer number overflowed")
+        ("a = 1.5e3", "{a@0=f1500.0 }"), ("a = -inf", "{a@0=f-inf }"), ("a = 1e999", "4: floating-point number overflowed")
+        ("a = 'c:\\d'", "{a@0=\"c:\\\\d\" }"), ("a = \"\\x41\\u00e9\\U0001F600\\e\"", "{a@0=\"Aé😀\\x1b\" }")
+        ("a = \"\"\"\nx \\\n\n   y\"\"\"\"", "{a@0=\"x y\\\"\" }"), ("a = '''\r\nx'''''", "{a@0=\"x''\" }")
+        ("a = 1979-05-27 07:32:00.500Z", "{a@0=1979-05-27T07:32:00.5Z }"), ("a = 07:32", "{a@0=07:32 }"), ("a = 1900-02-29", "4: invalid date, expected day between 01 and 28")
+        ("a = [1, # one\n 'b',]", "{a@0=[1 \"b\" ] }"), ("a = {b = 1, c.d = 2,}", "{a@0={b@5=1 c@12={d@14=2 } } }")
+        ("\u{feff}\"q k\" = true", "{q k@3=true }")
+    ]
+    for (text, want) in cases { assert told(text) == want }
+}
+
+test "tables, wherever their parts are" {
+    let text = "a.b = 1\na.c = 2\n[x.y]\nk = 1\n[x]\nk = 2\n[[l]]\nn = 1\n[l.sub]\nz = 1\n[[l]]\nn = 2\n"
+    assert told(text) == "{a@0={b@2=1 c@10=2 } x@29={y@19={k@22=1 } k@32=2 } l@40={n@44=1 sub@53={z@58=1 } }{n@70=2 } }"
+}
+
+test "the first thing wrong, and where" {
+    let cases = [
+        ("a = yes please", "4: string values must be quoted, expected literal string"), ("[keys\n", "5: unclosed table, expected `]`"), ("[[a]\n", "4: unclosed array table, expected `]`")
+        ("a", "1: key with no value, expected `=`"), ("a = 1 b = 2", "8: unexpected key or value, expected newline, `#`"), ("a = [1 2]", "5: string values must be quoted, expected literal string")
+        ("a = [1, 2", "9: unclosed array, expected `]`"), ("a = {b = 1", "10: unclosed inline table, expected `}`"), ("a = {b = 1 'c' = 2}", "11: missing comma between key-value pairs, expected `,`")
+        ("a =\n", "3: string values must be quoted, expected literal string"), ("a = 007", "4: unexpected leading zero, expected nothing"), ("a = \"x", "6: invalid basic string, expected `\"`")
+        ("a = \"\\q\"", "6: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"), ("é = 1", "0: invalid unquoted key, expected letters, numbers, `-`, `_`")
+        ("a = 1\n[a]\n", "7: duplicate key"), ("a = 1\na = 2", "6: duplicate key"), ("a = 1\na.b = 2", "6: cannot extend value of type integer with a dotted key"), ("[a.b]\n[a]\nb.c = 1", "10: duplicate key")
+        // How it's put together comes before what it says.
+        ("a = nope\nb = [\n", "14: unclosed array, expected `]`"), ("# \u{1}", "2: invalid comment character, expected printable characters")
+        ("a = \"\"\"never closed", "19: invalid multi-line basic string, expected `\"`"), ("a = 1\rb = 2", "6: carriage return must be followed by newline, expected newline")
+    ]
+    for (text, want) in cases { assert told(text) == want }
+}
+
+test "deep nesting is refused, not a stack overflow" {
+    let deep = "cannot recurse further; max recursion depth met"
+    assert told("a = ${"[".repeat(100_000)}") == "84: $deep"
+    assert told("a = ${"{b=".repeat(100_000)}") == "244: $deep"
+    assert told("a = ${"[".repeat(80)}${"]".repeat(80)}").starts_with("{")
+    assert told("${"a.".repeat(80)}a = 1") == "0: recursion limit"
+    assert told("${"a.".repeat(79)}a = 1").starts_with("{")
+}

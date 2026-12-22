@@ -1,0 +1,473 @@
+namespace satchel.sidebar
+
+priv fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+priv fn all_of(paths: [str]) -> Vec<std.path.OsPath> { [os(p) for p in paths] }
+priv fn texts(paths: Vec<std.path.OsPath>) -> str { std.text.join([p.to_str_lossy() for p in paths], " ") }
+
+/// What `text` holds, or what's wrong with it.
+priv fn told(text: str, home: str) -> str {
+    match (try parse(text, os(home))) { .Ok(l) => texts(l), .Err(e) => "! ${e.say}" }
+}
+
+/// A window: its sidebar and its favorites.
+priv struct Window { side: Side, places: Vec<(str, std.path.OsPath)> }
+
+priv fn window(favorites: [str]) -> Window { Window { side: Side.new(), places: named(all_of(favorites), os("/home/u")) } }
+priv fn another(w: Window) -> Window { Window { side: w.side.for_new_window(), places: [(p.0.clone(), p.1.clone()) for p in w.places] } }
+priv fn Window.shows(w: Window) -> str { texts([p.1.clone() for p in w.places]) }
+
+/// `w`'s change `did`, seen by `other`, as the app passes it on.
+priv fn tell(w: Window, did: Did, mut other: Window) {
+    if did.tell is .Some(rev) {
+        let _ = other.side.take_favorites(mut other.places, Favorites { rev, list: [(p.0.clone(), p.1.clone()) for p in w.places] })
+    }
+}
+
+/// Writes everything `s` has to write, and shows each result in `w`.
+priv fn settle(mut s: Saver, mut w: Window) needs { satchel.Os } {
+    while s.start() is .Some(b) {
+        if s.done(b.write()).list is .Some(f) { let _ = w.side.take_favorites(mut w.places, f) }
+    }
+}
+
+priv fn in_file(path: str) -> str needs { satchel.Os } {
+    match (try std.sys.Fs.read(path)) { .Ok(b) => told(std.text.from_utf8_lossy(b), "/home/u"), .Err(_) => "no file" }
+}
+
+priv fn put_text(path: str, text: str) needs { satchel.Os } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, text)? }
+
+test "the file round-trips, with home as a tilde" {
+    let home = os("/home/u")
+    let list = all_of(["/home/u", "/home/u/Projects", "/srv/a \"b\""])
+    let text = serialize(list, home) ?? ""
+    assert text == """
+        # Satchel's sidebar favorites, in order. Satchel rewrites this file when you add, remove or move
+        # a favorite. Delete it to go back to the default list.
+        favorites = [
+            "~",
+            "~/Projects",
+            "/srv/a \\"b\\"",
+        ]
+
+        """
+    assert parse(text, home)? == list
+    // Without a home folder of its own, `~` is only the root.
+    let bare = serialize(all_of(["/", "/a"]), os("/")) ?? ""
+    assert bare.contains("\"~\",\n    \"/a\"") && told(bare, "/") == "/ /a"
+    // A name the file can't hold.
+    assert serialize([std.path.OsPath.from_bytes(b"/a/\xff")], home) is .None
+}
+
+/// A folder name with anything in it: quotes, backslashes, controls, non-ASCII.
+priv fn any_name(mut r: satchel.prop.Rng) -> str {
+    loop {
+        let n = r.string(10).replace("/", "").replace("\0", "")
+        if !n.is_empty() && n != "." && n != ".." { return n }
+    }
+}
+
+priv fn round_trips(mut r: satchel.prop.Rng) -> bool {
+    let home = os("/home/u")
+    let list: Vec<std.path.OsPath> = []
+    for _ in 0..r.len(6) {
+        let p = if r.one_in(2) { home.clone() } else { os("/") }
+        for _ in 0..1 + r.below(3) { p.push_str(any_name(mut r)) }
+        if !has(list, p) { list.push(p) }
+    }
+    let .Some(text) = serialize(list, home) else { return false }
+    let back = (try parse(text, home)).ok() ?? []
+    back == list
+}
+
+test "any favorites round-trip through the file, in or out of the home folder" {
+    assert satchel.prop.check("sidebar_round_trip", 300, { mut r => round_trips(mut r) }) is .None
+}
+
+priv fn full_or_error(mut r: satchel.prop.Rng) -> bool {
+    let bits = ["favorites", " = ", "[", "]", "\"", "'", ",", "\n", "~", "~/", "/", "\\", "a", "é", "#", "\\u0000", "{", "}", "1"]
+    let text = if r.one_in(3) { r.string(60) } else { r.joined(bits, 40) }
+    let .Ok(list) = (try parse(text, os("/home/u"))) else { return true }
+    for i in 0..list.len() {
+        if !list[i].is_absolute() || place_of(list, list[i]) != .Some(i) { return false }
+    }
+    true
+}
+
+test "any text is a list of full paths, each once, or an error" {
+    assert satchel.prop.check("sidebar_any_text", 600, { mut r => full_or_error(mut r) }) is .None
+}
+
+test "a backslash in a name in the home folder stays a backslash" {
+    // On Linux and macOS it's part of a name: `~/a\b` once came back as the folder `~/a/b`.
+    assert told(serialize([os("/home/u/a\\b")], os("/home/u")) ?? "", "/home/u") == "/home/u/a\\b"
+}
+
+test "a bad file is an error, not a guess" {
+    let cases = [
+        ("favorites = [\"/a\", 3]", "! favorites has something that isn't a path")
+        ("favorites = \"/a\"", "! favorites isn't a list")
+        ("[[favorites]]\na = 1", "! favorites isn't a list")
+        ("nothing = 1", "! it has no favorites list")
+        ("[other]\nfavorites = [\"/a\"]", "! it has no favorites list")
+        ("favorites = [\"relative/path\"]", "! “relative/path” isn't a full path")
+        ("favorites = []", "")
+        ("favorites = [\"/a\", \"/a\", \"/a/\", \"/./a\"]", "/a")
+        ("favorites = ['~', '~/x', \"\\u007e/y\"] # mine\nother = 1", "/home/u /home/u/x /home/u/y")
+        ("favorites = [\n\"/a\"\n\"/b\"]", "! line 3: missing comma between array elements, expected `,`")
+        ("favorites = [\n\"/a\",\n", "! line 2: unclosed array, expected `]`")
+    ]
+    for (text, want) in cases {
+        let got = told(text, "/home/u")
+        assert got == want
+    }
+}
+
+test "names" {
+    let home = os("/home/u")
+    let cases = [("/home/u", "Home"), ("/home/u/", "Home"), ("/", "Root"), ("/a/b c", "b c"), ("/a/b/", "b"), ("/a/..", "/a/..")]
+    for (p, want) in cases { assert name_for(os(p), home) == want }
+    assert file_path(os("/c/satchel/settings.json")).eq_bytes("/c/satchel/sidebar.toml")
+}
+
+test "a corrupt file means the defaults and a message" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-load")?
+        defer d.close_quiet()
+        let home = os("/home/u")
+        let at = "${d.path()}/$FILE"
+        assert load(.None, home) == Loaded {} && load(.Some(os(at)), home) == Loaded {}
+        put_text(at, "favorites = [\"/a\",")?
+        let bad = load(.Some(os(at)), home)
+        assert bad.list is .None
+        assert (bad.error ?? "").starts_with("Sidebar: couldn't use $at (line 1: ")
+        assert (bad.error ?? "").ends_with("); showing the default favorites. Your next change to the sidebar replaces it")
+        std.sys.Fs.write(at, [0xff])?
+        assert (load(.Some(os(at)), home).error ?? "").contains("isn't text (UTF-8), so it was ignored")
+        assert (load(.Some(os(d.path())), home).error ?? "").contains("isn't a regular file, so it was ignored")
+        put_text(at, serialize([os(d.path())], home) ?? "")?
+        assert load(.Some(os(at)), home) == Loaded { list: .Some([os(d.path())]) }
+    }
+}
+
+test "edits apply to whatever list is there" {
+    let l = all_of(["/a", "/b", "/c"])
+    Edit.Add { dirs: all_of(["/x", "/b"]), before: .Some(os("/b")) }.apply(mut l)
+    // `/b` was there already.
+    assert texts(l) == "/a /x /b /c"
+    // Before a missing one: at the end.
+    Edit.Add { dirs: all_of(["/y"]), before: .Some(os("/gone")) }.apply(mut l)
+    assert texts(l) == "/a /x /b /c /y"
+    Edit.Move { path: os("/c"), before: .Some(os("/a")) }.apply(mut l)
+    assert texts(l) == "/c /a /x /b /y"
+    Edit.Move { path: os("/a"), before: .None }.apply(mut l)
+    Edit.Remove { path: os("/x") }.apply(mut l)
+    Edit.Remove { path: os("/never") }.apply(mut l)
+    Edit.Move { path: os("/never"), before: .Some(os("/c")) }.apply(mut l)
+    assert texts(l) == "/c /b /y /a"
+}
+
+test "two Satchels never lose each other's favorites" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-two")?
+        defer d.close_quiet()
+        let at = "${d.path()}/$FILE"
+        // Both read the sidebar before either changed it, and each has its own saver.
+        let (first, second) = (window(["/c"]), window(["/c"]))
+        let mine = Saver.new(.Some(os(at)), os("/home/u"))
+        let theirs = Saver.new(.Some(os(at)), os("/home/u"))
+        let _ = first.side.add_favorites(mut first.places, mut mine, all_of(["/a"]), .None)
+        settle(mut mine, mut first)
+        assert in_file(at) == "/c /a"
+        let _ = second.side.add_favorites(mut second.places, mut theirs, all_of(["/b"]), .Some(0))
+        assert second.shows() == "/b /c"
+        settle(mut theirs, mut second)
+        // The first one's add is kept, and shows in the second.
+        assert in_file(at) == "/b /c /a" && second.shows() == "/b /c /a"
+        // A remove from the first applies to the file as it is now.
+        let _ = first.side.remove_favorite(mut first.places, mut mine, 0)
+        settle(mut mine, mut first)
+        assert in_file(at) == "/b /a" && first.shows() == "/b /a"
+    }
+}
+
+test "an older answer never overwrites another window's newer favorites" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-stale")?
+        defer d.close_quiet()
+        let at = "${d.path()}/$FILE"
+        let s = Saver.new(.Some(os(at)), os("/home/u"))
+        let a = window([])
+        let b = another(a)
+        let did = a.side.add_favorites(mut a.places, mut s, all_of(["/x"]), .None)
+        tell(a, did, mut b)
+        let .Some(older) = s.start() else { fail satchel.Refused { say: "nothing to write" } }
+        // The other window's edit, while the first is being written.
+        let did = b.side.add_favorites(mut b.places, mut s, all_of(["/y"]), .None)
+        tell(b, did, mut a)
+        assert s.start() is .None && !s.idle()
+        // The answer to the older edit isn't shown: a newer list is on its way.
+        let got = s.done(older.write())
+        assert got.list is .None && got.say is .None
+        assert a.shows() == "/x /y" && b.shows() == "/x /y"
+        settle(mut s, mut a)
+        assert s.idle() && in_file(at) == "/x /y" && a.shows() == "/x /y"
+        // Nor is an older revision taken, whoever sends it.
+        assert !b.side.take_favorites(mut b.places, Favorites { rev: 1, list: named(all_of(["/x"]), os("/home/u")) })
+        assert b.shows() == "/x /y"
+    }
+}
+
+test "a drag in one window keeps a favorite another window added" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-held")?
+        defer d.close_quiet()
+        let at = "${d.path()}/$FILE"
+        let s = Saver.new(.Some(os(at)), os("/home/u"))
+        let a = window(["/x", "/w"])
+        let b = another(a)
+        let _ = a.side.drag_favorite_by(mut a.places, mut s, 0, .Moving, ROW_STEP)
+        assert a.side.drag == .Some((0, 1))
+        let did = b.side.add_favorites(mut b.places, mut s, all_of(["/y"]), .None)
+        tell(b, did, mut a)
+        settle(mut s, mut b)
+        assert b.shows() == "/x /w /y"
+        // Held while the drag goes on.
+        assert a.shows() == "/x /w"
+        // Letting go: x goes to the end (where the drag put it), in the list with y.
+        let did = a.side.drag_favorite_by(mut a.places, mut s, 0, .Dropped, ROW_STEP)
+        assert did.changed && a.shows() == "/w /y /x" && a.side.drag is .None
+        tell(a, did, mut b)
+        settle(mut s, mut b)
+        assert b.shows() == "/w /y /x" && in_file(at) == "/w /y /x"
+        // A cancelled one shows the list that came meanwhile, and moves nothing.
+        let _ = b.side.drag_favorite_by(mut b.places, mut s, 0, .Moving, ROW_STEP)
+        let did = a.side.remove_favorite(mut a.places, mut s, 1)
+        tell(a, did, mut b)
+        assert b.shows() == "/w /y /x"
+        let did = b.side.drag_favorite_by(mut b.places, mut s, 0, .Cancelled, ROW_STEP)
+        assert did.changed && did.tell is .None && b.shows() == "/w /x"
+    }
+}
+
+test "add, remove and reorder are saved" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-edit")?
+        defer d.close_quiet()
+        // Its folder isn't there yet.
+        let at = "${d.path()}/cfg/satchel/$FILE"
+        let s = Saver.new(.Some(os(at)), os("/home/u"))
+        let w = window(["/a"])
+        // Nothing is written until a change.
+        assert s.start() is .None && s.idle()
+        let did = w.side.add_favorites(mut w.places, mut s, all_of(["/d"]), .None)
+        assert did == Did { note: .Some("Added “d” to the sidebar"), tell: .Some(1), changed: true }
+        // Several changes in a row are written once.
+        let did = w.side.add_favorites(mut w.places, mut s, all_of(["/d", "/b", "/c", "/b/"]), .Some(0))
+        assert did.note == .Some("Added 2 folders to the sidebar") && w.shows() == "/b /c /a /d"
+        settle(mut s, mut w)
+        assert in_file(at) == "/b /c /a /d"
+        let did = w.side.add_favorites(mut w.places, mut s, all_of(["/b"]), .None)
+        assert did.note == .Some("Already in the sidebar") && did.tell is .None && s.idle()
+        let _ = w.side.move_favorite(mut w.places, mut s, 0, 3)
+        assert w.shows() == "/c /a /d /b"
+        let _ = w.side.move_favorite(mut w.places, mut s, 2, 1)
+        assert w.shows() == "/c /d /a /b"
+        assert w.side.move_favorite(mut w.places, mut s, 1, 1) == Did {} && w.side.move_favorite(mut w.places, mut s, 0, 4) == Did {}
+        settle(mut s, mut w)
+        assert in_file(at) == "/c /d /a /b"
+        let did = w.side.remove_favorite(mut w.places, mut s, 1)
+        assert did.note == .Some("Removed “d” from the sidebar (the folder itself is untouched)")
+        assert w.side.remove_favorite(mut w.places, mut s, 9) == Did {}
+        settle(mut s, mut w)
+        assert in_file(at) == "/c /a /b" && w.shows() == "/c /a /b"
+        // The list is the user's now.
+        assert w.side.custom && s.idle()
+        // Only the file and its lock are left.
+        assert [e.name.clone() for e in std.sys.Fs.list("${d.path()}/cfg/satchel")?] == ["sidebar.lock", FILE]
+        assert favorite_here(w.places, os("/a/")) == .Some(1) && place_count(w.places, []) == 3
+        // Saved nowhere: shown, and the other windows are told.
+        let none = Saver.new(.None, os("/home/u"))
+        assert w.side.remove_favorite(mut w.places, mut none, 0).tell == .Some(1) && none.start() is .None && none.idle()
+    }
+}
+
+test "a corrupt file is replaced by the whole list, and an emptied one stays empty" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-corrupt")?
+        defer d.close_quiet()
+        let at = "${d.path()}/$FILE"
+        put_text(at, "favorites = oops")?
+        let s = Saver.new(.Some(os(at)), os("/home/u"))
+        let w = window(["/a", "/home/u/b"])
+        let _ = w.side.remove_favorite(mut w.places, mut s, 0)
+        settle(mut s, mut w)
+        assert in_file(at) == "/home/u/b" && std.text.from_utf8_lossy(std.sys.Fs.read(at)?).contains("\"~/b\",")
+        let _ = w.side.remove_favorite(mut w.places, mut s, 0)
+        settle(mut s, mut w)
+        assert load(.Some(os(at)), os("/home/u")) == Loaded { list: .Some([]) }
+    }
+}
+
+test "dragging a favorite reorders" {
+    let s = Saver.new(.None, os("/home/u"))
+    let w = window(["/a", "/b", "/c", "/d"])
+    let _ = w.side.drag_favorite_by(mut w.places, mut s, 0, .Moving, 0.0)
+    assert w.side.drag == .Some((0, 0))
+    assert w.side.drag_favorite_by(mut w.places, mut s, 0, .Moving, ROW_STEP * 2.2).changed
+    assert w.side.drag == .Some((0, 2))
+    // A little further, over the same row: nothing to draw.
+    assert w.side.drag_favorite_by(mut w.places, mut s, 0, .Moving, ROW_STEP * 2.3) == Did {}
+    // Cancelled: nothing moves.
+    assert w.side.drag_favorite_by(mut w.places, mut s, 0, .Cancelled, ROW_STEP * 2.2) == Did { changed: true }
+    assert w.side.drag is .None && w.shows() == "/a /b /c /d" && s.rev() == 0
+    let _ = w.side.drag_favorite_by(mut w.places, mut s, 0, .Dropped, ROW_STEP * 2.2)
+    assert w.shows() == "/b /c /a /d"
+    // Past the end is the last place, and past the start the first.
+    let _ = w.side.drag_favorite_by(mut w.places, mut s, 1, .Dropped, ROW_STEP * 40.0)
+    assert w.shows() == "/b /a /d /c"
+    let _ = w.side.drag_favorite_by(mut w.places, mut s, 2, .Dropped, 0.0 - ROW_STEP * 40.0)
+    assert w.shows() == "/d /b /a /c" && s.rev() == 3
+    assert w.side.drag_favorite_by(mut w.places, mut s, 4, .Dropped, ROW_STEP) == Did {}
+}
+
+test "a missing favorite is found once" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-missing")?
+        defer d.close_quiet()
+        let (here, away) = ("${d.path()}/here", "${d.path()}/away")
+        std.sys.Fs.make_dir_all(here)?
+        let w = window([here.clone(), away.clone()])
+        // Nothing is looked at until asked.
+        assert w.side.next_look() is .None && !w.side.is_missing(os(away))
+        w.side.look_at_favorites(w.places)
+        w.side.look_at_favorites(w.places)
+        let looks: u64 = 0
+        while w.side.next_look() is .Some(l) { looks += 1; assert w.side.looked(l.slot, is_gone(l.path)) }
+        assert looks == 2 && w.side.looking() == 0
+        assert !w.side.is_missing(os(here)) && w.side.is_missing(os(away))
+        // A click on it says so; on the other, it goes there, unless it's on screen.
+        let home = os("/home/u")
+        let went = w.side.go_place(w.places, [], 1, os("/"), home)
+        assert went == Go.Say { note: "“away” isn't there any more ($away). Right-click it to remove it from the sidebar" }
+        assert w.side.go_place(w.places, [], 0, os("/"), home) == Go.To { path: os(here), favorite: true }
+        assert w.side.go_place(w.places, [], 0, os(here), home) == Go.Stay && w.side.go_place(w.places, [], 2, os("/"), home) == Go.Stay
+        let disk = satchel.volumes.Volume { name: "USB", path: os("/media/u/USB"), eject: false }
+        assert w.side.go_place(w.places, [disk], 2, os("/"), home) == Go.To { path: os("/media/u/USB"), favorite: false }
+        // Made again: a later look would find it, but there's none this launch, in any window.
+        std.sys.Fs.make_dir_all(away)?
+        w.side.look_at_favorites(w.places)
+        let other = another(w)
+        other.side.look_at_favorites(other.places)
+        assert w.side.next_look() is .None && other.side.next_look() is .None && other.side.is_missing(os(away))
+    }
+}
+
+test "nothing is looked at before the first frame, then at most two at once" {
+    let w = window(["/f0", "/f1", "/f2", "/f3", "/f4", "/f5", "/f6", "/f7", "/f8", "/f9", "/f10", "/f11"])
+    w.side.look_due = true
+    w.side.look_if_due(w.places, true)
+    assert w.side.next_look() is .None
+    w.side.shown = true
+    // The startup read hasn't landed.
+    w.side.look_if_due(w.places, false)
+    assert w.side.next_look() is .None && w.side.look_due
+    w.side.look_if_due(w.places, true)
+    let (first, second) = (w.side.next_look(), w.side.next_look())
+    assert first == .Some(Look { slot: 0, path: os("/f0") }) && second == .Some(Look { slot: 1, path: os("/f1") })
+    assert w.side.next_look() is .None && w.side.looking() == 12
+    // The first never answers: the others all go through the second slot.
+    let n: u64 = 1
+    let more = w.side.looked(1, true)
+    while w.side.next_look() is .Some(l) { assert l.slot == 1; n += 1; more = w.side.looked(l.slot, true) && more }
+    assert more && n == 11 && w.side.looking() == 1
+    w.side.look_if_due(w.places, true)
+    assert w.side.next_look() is .None
+    assert !w.side.is_missing(os("/f0")) && w.side.is_missing(os("/f11"))
+}
+
+test "a click on a vanished favorite marks it" {
+    let w = window(["/gone"])
+    assert w.side.go_place(w.places, [], 0, os("/"), os("/home/u")) == Go.To { path: os("/gone"), favorite: true }
+    assert w.side.place_missed(w.places, os("/gone"), os("/home/u")).starts_with("“gone” isn't there any more (/gone)")
+    assert w.side.is_missing(os("/gone"))
+    w.side.look_at_favorites(w.places)
+    assert w.side.next_look() is .None
+}
+
+test "dropped folders are added" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-drop")?
+        defer d.close_quiet()
+        let (sub, file, row) = (os("${d.path()}/sub"), os("${d.path()}/f.txt"), os("${d.path()}/row"))
+        std.sys.Fs.make_dir_all(sub.to_str_lossy())?
+        std.sys.Fs.make_dir_all(row.to_str_lossy())?
+        put_text(file.to_str_lossy(), "x")?
+        let s = Saver.new(.None, os("/home/u"))
+        let w = window([])
+        let did = w.side.land_dropped(mut w.places, mut s, check_dropped([(file.clone(), .None)]))
+        assert did.note == .Some("Only folders can go in the sidebar") && w.places.is_empty()
+        let id = satchel.fs.ident_at(row)
+        let did = w.side.land_dropped(mut w.places, mut s, check_dropped([(sub.clone(), .None), (file.clone(), .None), (row.clone(), id)]))
+        assert did.note == .Some("Added 2 folders to the sidebar") && w.shows() == "${d.path()}/sub ${d.path()}/row"
+        // They're known to be there.
+        w.side.look_at_favorites(w.places)
+        assert w.side.next_look() is .None
+        // Another item is at that path by now.
+        std.sys.Fs.rename(row.to_str_lossy(), "${d.path()}/old")?
+        std.sys.Fs.make_dir_all(row.to_str_lossy())?
+        let e = window([])
+        let did = e.side.land_dropped(mut e.places, mut s, check_dropped([(row.clone(), id), (sub.clone(), .None)]))
+        assert did.note == .Some("“row” changed since it was dragged, so it wasn't added: drag it again")
+        assert e.shows() == "${d.path()}/sub"
+        let none = window([])
+        let did = none.side.land_dropped(mut none.places, mut s, check_dropped([(row.clone(), id)]))
+        assert (did.note ?? "").starts_with("“row” changed") && none.places.is_empty()
+    }
+}
+
+test "a failed save is said once, and made again with the next change" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-fail")?
+        defer d.close_quiet()
+        // Where its folder would be is a file.
+        let blocker = "${d.path()}/blocker"
+        put_text(blocker, "x")?
+        let at = "$blocker/$FILE"
+        let s = Saver.new(.Some(os(at)), os("/home/u"))
+        let w = window(["/a"])
+        let said: Vec<str> = []
+        for p in ["/b", "/c"] {
+            let _ = w.side.add_favorites(mut w.places, mut s, [os(p)], .None)
+            while s.start() is .Some(b) { if s.done(b.write()).say is .Some(why) { said.push(why) } }
+            // It isn't tried again until there's a change.
+            assert s.idle()
+        }
+        assert said.len() == 1 && said[0].starts_with("Couldn't save the sidebar ($at): ") && w.shows() == "/a /b /c"
+        std.sys.Fs.remove(blocker)?
+        // Another Satchel saved its own meanwhile.
+        std.sys.Fs.make_dir_all(blocker)?
+        put_text(at, "favorites = ['/theirs', '/a']")?
+        let _ = w.side.move_favorite(mut w.places, mut s, 0, 2)
+        settle(mut s, mut w)
+        assert in_file(at) == "/theirs /b /c /a" && w.shows() == "/theirs /b /c /a"
+    }
+}
+
+test "a name that isn't Unicode is said, and loses nothing else" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-sidebar-unicode")?
+        defer d.close_quiet()
+        let at = "${d.path()}/$FILE"
+        let s = Saver.new(.Some(os(at)), os("/home/u"))
+        let w = window(["/a"])
+        let odd = std.path.OsPath.from_bytes(b"/odd\xff")
+        for p in [odd.clone(), os("/good")] {
+            let did = w.side.add_favorites(mut w.places, mut s, [p.clone()], .None)
+            assert did.note == .Some("Couldn't save the sidebar: a folder's name isn't valid Unicode") && did.tell is .None
+        }
+        assert s.start() is .None && w.places.len() == 3
+        let _ = w.side.remove_favorite(mut w.places, mut s, 1)
+        settle(mut s, mut w)
+        assert in_file(at) == "/a /good" && w.shows() == "/a /good"
+    }
+}
