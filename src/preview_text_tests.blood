@@ -1,0 +1,137 @@
+namespace satchel.preview
+
+priv fn enc(b: [u8], cut: bool) -> Option<Encoding> { sniff_text(b, cut) }
+
+priv fn over(b: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push_bytes(b) }
+    out
+}
+
+test "text is told from binary by its bytes" {
+    assert enc(b"fn main() {}\n\tok\r\n", false) == .Some(.Utf8)
+    assert enc("naïve café ✓", false) == .Some(.Utf8)
+    assert enc(b"\xEF\xBB\xBFhello", false) == .Some(.Utf8Bom)
+    assert enc(b"\xFF\xFEh\0i\0", false) == .Some(.Utf16Le)
+    assert enc(b"\xFE\xFF\0h\0i", false) == .Some(.Utf16Be)
+    // Latin-1 (or Windows-1252): 8-bit text that isn't UTF-8, however many accents.
+    assert enc(b"Caf\xe9 cr\xe8me br\xfbl\xe9e and a lot more plain text here", false) == .Some(.Windows1252)
+    assert enc(b"Caf\xe9 cr\xe8me br\xfbl\xe9e", false) == .Some(.Windows1252)
+    // UTF-8 with a stray invalid byte: still UTF-8, the byte shown as U+FFFD.
+    assert enc(b"caf\xc3\xa9 cr\xc3\xa8me and some plain text, then a stray \xff byte", false) == .Some(.Lossy)
+    // A character cut by the bounded read is still UTF-8.
+    let cut = "a long line ending in é"
+    assert enc(short(cut), true) == .Some(.Utf8)
+    // NULs, control characters, or bytes Windows-1252 leaves undefined: binary.
+    assert enc(b"ELF\0\0\0\x01\x02 rest", false) == .None
+    let every: Vec<u8> = []
+    for i in 0..4096 { every.push((i % 256).to_u8()) }
+    assert enc(every, false) == .None
+    assert enc(over(b"\x8D\x41\x81\x9D\x42\x90\x8F\x43", 100), false) == .None
+    // Invalid UTF-8 with no control bytes reads as 8-bit text ("Ã(\u{A0}¡â(¡A").
+    assert enc(over(b"\xC3\x28\xA0\xA1\xE2\x28\xA1\x41", 100), false) == .Some(.Windows1252)
+    assert enc(b"", false) == .Some(.Utf8)
+}
+
+/// All but the last byte.
+priv fn short(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b[0..b.len() - 1])
+    out
+}
+
+priv fn shown(b: [u8], cut: bool, total: u64) -> Text {
+    let .Some(t) = text(b, cut, total) else {
+        assert false
+        return Text { text: "", lines: [], cols: 0, note: .None }
+    }
+    t
+}
+
+priv fn chars(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+test "text lays out lines and says what it left out" {
+    let t = shown(b"one\r\n\ttwo\nthree\n", false, 17)
+    assert t.lines.len() == 3
+    assert t.line(0) == "one"
+    assert t.line(1) == "    two"
+    assert t.line(2) == "three"
+    assert t.line(3) == ""
+    assert t.cols == 7
+    assert t.note == .None
+    // A control character shows as U+FFFD; a long line is cut.
+    let long = "a\x07b\n"
+    for _ in 0..MAX_COLS + 50 { long.push("x") }
+    let t = shown(long, false, long.len())
+    assert t.line(0) == "a\u{FFFD}b"
+    assert chars(t.line(1)) == MAX_COLS + 1
+    assert t.line(1).ends_with("…")
+    assert t.cols == MAX_COLS + 1
+    assert t.note == .Some("Lines over 1000 characters are cut")
+    // Truncated, cut mid-character: the note, and no stray U+FFFD at the end.
+    let t = shown(short("éééééééééé"), true, 3_400_000)
+    assert t.line(0) == "ééééééééé"
+    assert t.note == .Some("Showing the first 256 KB of 3.4 MB")
+    let t = shown(b"Caf\xe9 and a lot more plain text to make it count", false, 40)
+    assert t.line(0).starts_with("Café and")
+    assert t.note == .Some("Shown as Windows-1252")
+    let t = shown(b"caf\xc3\xa9 and plain text with one stray \xff byte in it", false, 40)
+    assert t.line(0) == "café and plain text with one stray \u{FFFD} byte in it"
+    assert t.note == .Some("Not valid UTF-8: invalid bytes show as �")
+    let t = shown(b"\xFF\xFEh\0i\0\n\0", false, 8)
+    assert t.line(0) == "hi"
+    assert t.lines.len() == 1
+    assert t.note == .Some("UTF-16")
+    assert shown(b"", false, 0).lines.is_empty()
+    assert shown(b"\n", false, 1).lines.is_empty()
+    assert shown(b"\n\n", false, 2).lines.len() == 2
+    assert text(b"\0\0\0\0binary", false, 10) is .None
+}
+
+test "UTF-16 pairs, lone surrogates and an odd last byte" {
+    // U+1F600, a lone high surrogate, a lone low one, "z", and half a unit.
+    assert shown(b"\xFF\xFE\x3D\xD8\x00\xDE\x3D\xD8z\0\x00\xDEz\0q", false, 0).line(0) == "😀\u{FFFD}z\u{FFFD}z"
+    assert shown(b"\xFE\xFF\xD8\x3D\xDE\x00\0z\xD8\x3D", false, 0).line(0) == "😀z\u{FFFD}"
+}
+
+/// Only a read cut at its limit excuses a partial character at the end.
+test "Latin-1 at the end of the file is still Latin-1" {
+    assert enc(b"Caf\xe9", false) == .Some(.Windows1252)
+    // A lone lead byte at the real end too.
+    assert enc(b"Caf\xc3", false) == .Some(.Windows1252)
+    assert enc("café", false) == .Some(.Utf8)
+    assert enc(short("café"), true) == .Some(.Utf8)
+}
+
+/// Any bytes, cut or whole: telling text from binary and laying it out never stops the program,
+/// every line is a range of the text on character boundaries, and no line is wider than the cap.
+test "any bytes preview" {
+    let failed = satchel.prop.check("preview_any_bytes", 3000) { mut r =>
+        let b: Vec<u8> = []
+        match r.below(5) {
+            0 => b.push_bytes(b"\xEF\xBB\xBF")
+            1 => b.push_bytes(b"\xFF\xFE")
+            2 => b.push_bytes(b"\xFE\xFF")
+            _ => {}
+        }
+        b.push_bytes(r.bytes(300))
+        if r.one_in(4) { for _ in 0..300 { b.push('\t') } }
+        let cut = r.one_in(2)
+        match text(b, cut, b.len() + 10) {
+            .None => sniff_text(b, cut) is .None
+            .Some(t) => {
+                let good = t.cols <= MAX_COLS + TAB
+                for l in t.lines {
+                    let (a, z) = (l.start.to_u64(), l.end.to_u64())
+                    good = good && a <= z && z <= t.text.len() && t.text.is_char_boundary(a) && t.text.is_char_boundary(z)
+                }
+                good
+            }
+        }
+    }
+    assert failed == .None
+}
