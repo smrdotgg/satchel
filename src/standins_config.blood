@@ -1,0 +1,61 @@
+/// What the settings call from `satchel.drives` and `satchel.persist`, just enough of it to build
+/// and test them alone. Delete this file once the real ones are in.
+namespace satchel.drives
+
+pub const SENTINEL: str = "\0satchel:drives"
+
+pub const TITLE: str = if std.os.windows() { "This PC" } else { "Drives" }
+
+/// The sentinel path of the Drives view.
+pub fn path() -> std.path.OsPath { std.path.OsPath.from_str(SENTINEL) }
+
+pub fn is_drives(p: std.path.OsPath) -> bool { p.eq_bytes(SENTINEL) }
+
+/// True when a `start_folder` value in `settings.json` names the Drives view.
+pub fn is_setting(s: str) -> bool {
+    match satchel.casing.lower(satchel.words.trim(s)) {
+        "drives" | "this_pc" | "this-pc" | "this pc" | "computer" => true
+        _ => false
+    }
+}
+
+namespace satchel.persist
+
+@derive(Copy, Eq)
+pub enum Durability {
+    /// Renamed into place as soon as it's written (the system flushes it later).
+    Plain,
+    /// Flushed to the disk before it's renamed into place, and the folder after.
+    Durable,
+}
+
+/// Replaces `p` with `data` through a temporary file beside it renamed over it, so `p` is always
+/// either the old file or the new one. Makes the folder if needed.
+pub fn replace(p: std.path.OsPath, data: [u8], how: Durability) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if satchel.fs.parent(p) is .Some(dir) { satchel.fs.create_dir_all(dir)? }
+    try {
+        if how is .Durable { std.sys.Fs.write_durable_os(p, data, .Stable)? } else { std.sys.Fs.write_atomic_os(p, data)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail refusal(kind)
+    }
+}
+
+/// Runs `f` holding `p`'s lock file (`p` with the extension `.lock`, made if needed, as is its
+/// folder), so two Satchels never interleave a read-then-write of `p`: one waits for the other. The
+/// lock is the system's, released when the file closes, even if the process dies. Not on the UI
+/// thread.
+pub fn locked<T, E>(p: std.path.OsPath, f: || -> T fails E) -> T needs { satchel.Os } fails { satchel.fs.IoError, E } {
+    if satchel.fs.parent(p) is .Some(dir) { satchel.fs.create_dir_all(dir)? }
+    let .Some(at) = p.with_extension_str("lock") else { fail satchel.fs.IoError.of(.InvalidInput, "it has no name") }
+    let fd = try { std.sys.Fs.open_mode_os(at, .ReadWriteCreate, 0o666)? } catch { std.sys.IoError { kind, .. } => fail refusal(kind) }
+    let got = try std.sys.Fs.lock(fd, .Exclusive)
+    if got is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail refusal(e.kind)
+    }
+    // Closing it lets go of the lock.
+    defer std.sys.Fs.close_quiet(move fd)
+    f()?
+}
+
+priv fn refusal(kind: std.sys.IoKind) -> satchel.fs.IoError { satchel.fs.IoError.of(.Other, "$kind") }

@@ -1,0 +1,272 @@
+/// The file's sections, one by one: what each setting may be, and what's said when it's something
+/// else. Whatever is right applies whatever is wrong around it.
+namespace satchel.config
+
+/// The file's sections, in the order Satchel writes them.
+priv const SECTIONS: [str; 8] = ["general", "mouse", "view", "jump", "search", "select", "updates", "keys"]
+
+priv const GENERAL: [str; 6] = ["show_hidden", "sort", "sort_descending", "folders_first", "start_folder", "places"]
+
+/// The settings as they're read, and what was wrong.
+priv struct Reading { set: Settings, errors: Vec<str>, lines: Lines, home: std.path.OsPath }
+
+/// One command's keys in the file, and the line they're on.
+priv struct Bound { cmd: satchel.commands.Cmd, chords: Vec<satchel.commands.Chord>, line: u64 }
+
+priv fn Reading.wrong(mut r: Reading, f: satchel.json.Field, what: str) { r.errors.push("line ${line_at(r.lines, f.at)}: $what") }
+
+/// "`name` should be `want`".
+priv fn Reading.bad(mut r: Reading, f: satchel.json.Field, want: str) { r.wrong(f, "${f.name} should be $want") }
+
+priv fn from_node(root: satchel.json.Node, move lines: Lines, move errors: Vec<str>, platform: satchel.commands.KeyPlatform, home: std.path.OsPath) -> Config {
+    let r = Reading { set: Settings {}, errors, lines, home: home.clone() }
+    let keys: Vec<Bound> = []
+    let .Some(sections) = root.as_table() else {
+        r.errors.push("line ${line_at(r.lines, root.at)}: the settings should be inside { … }")
+        return with_errors(move r.errors)
+    }
+    for i in 0..sections.len() {
+        let f = sections[i]
+        if f.value.is_null() { continue }
+        let known = has(SECTIONS, f.name)
+        if known && f.value.as_table() is .Some(t) {
+            match f.name {
+                "general" => r.general(t)
+                "mouse" => if r.switch(t, "mouse", "click_on_press") is .Some(b) { r.set.click_on_press = b }
+                "jump" => r.jump(t)
+                "select" => if r.switch(t, "select", "case_sensitive") is .Some(b) { r.set.case_sensitive = .Some(b) }
+                "search" => if r.switch(t, "search", "cross_devices") is .Some(b) { r.set.search_cross_devices = b }
+                "view" => r.view(t)
+                "updates" => if r.switch(t, "updates", "include_prereleases") is .Some(b) { r.set.updates_include_prereleases = b }
+                _ => keys = r.keys(t)
+            }
+        } else if known {
+            r.wrong(f, "'${f.name}' should be a section of settings")
+        } else if has(GENERAL, f.name) {
+            r.wrong(f, "'${f.name}' belongs under 'general'")
+        } else {
+            r.wrong(f, "unknown section '${f.name}' (sections are ${listed(SECTIONS)})")
+        }
+    }
+    let keymap = build_keymap(keys, platform, mut r.errors)
+    // Syntax errors are found first; list everything in file order.
+    r.errors.sort_by { a, b => line_said(a).cmp(line_said(b)) }
+    Config { settings: move r.set, keymap, errors: move r.errors }
+}
+
+priv fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The names with commas between them.
+priv fn listed(names: [str]) -> str {
+    let s = ""
+    for i in 0..names.len {
+        if i > 0 { s.push(", ") }
+        s.push(names[i])
+    }
+    s
+}
+
+/// The line "line 12: …" is about, 0 when it doesn't say.
+priv fn line_said(e: str) -> u64 {
+    if !e.starts_with("line ") { return 0 }
+    let n: u64 = 0
+    for i in 5..e.len() {
+        let c = e.byte(i)
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn Reading.general(mut r: Reading, t: Vec<satchel.json.Field>) {
+    let desc: Option<bool> = .None
+    for i in 0..t.len() {
+        let f = t[i]
+        if f.value.is_null() { continue }
+        match f.name {
+            "show_hidden" => if f.value.as_bool() is .Some(b) { r.set.show_hidden = b } else { r.bad(f, "true or false") }
+            "sort_descending" => if f.value.as_bool() is .Some(b) { desc = .Some(b) } else { r.bad(f, "true or false") }
+            "folders_first" => if f.value.as_bool() is .Some(b) { r.set.sort.dirs_first = b } else { r.bad(f, "true or false") }
+            "sort" => {
+                if f.value.as_str() is .Some(s) && sort_key(s) is .Some(k) {
+                    r.set.sort.key = k
+                } else {
+                    r.bad(f, "\"name\", \"kind\", \"size\", \"modified\" or \"created\"")
+                }
+            }
+            "start_folder" => {
+                if f.value.as_str() is .Some(s) {
+                    r.set.start_folder =
+                        if s.is_empty() { .None } else if satchel.drives.is_setting(s) { .Some(satchel.drives.path()) } else { .Some(satchel.fs.expand_in(s, r.home)) }
+                } else {
+                    r.bad(f, "a folder path in quotes, like \"~/Projects\", or \"drives\"")
+                }
+            }
+            "places" => {
+                if f.value.as_strs() is .Some(v) {
+                    r.set.places = if v.is_empty() { .None } else { .Some([satchel.fs.expand_in(p, r.home) for p in v]) }
+                } else {
+                    r.bad(f, "a list of folder paths, like [\"~\", \"~/Projects\"]")
+                }
+            }
+            _ => r.wrong(f, "unknown setting '${f.name}' (settings are ${listed(GENERAL)})")
+        }
+    }
+    // Newest and largest first feel right; names and kinds read A→Z (as clicking a header).
+    r.set.sort.desc = desc ?? (r.set.sort.key is .Size | .Modified | .Created)
+}
+
+priv fn sort_key(s: str) -> Option<satchel.fs.SortKey> {
+    match s {
+        "name" => .Some(.Name)
+        "kind" => .Some(.Kind)
+        "size" => .Some(.Size)
+        "modified" | "date" => .Some(.Modified)
+        "created" => .Some(.Created)
+        _ => .None
+    }
+}
+
+priv fn Reading.jump(mut r: Reading, t: Vec<satchel.json.Field>) {
+    for i in 0..t.len() {
+        let f = t[i]
+        if f.value.is_null() { continue }
+        match f.name {
+            "enabled" => if f.value.as_bool() is .Some(b) { r.set.jump_enabled = b } else { r.bad(f, "true or false") }
+            "exclude" => {
+                if f.value.as_strs() is .Some(v) {
+                    r.set.jump_exclude.clear()
+                    for p in v {
+                        match (try satchel.pattern.Glob.path(p, satchel.fs.lossy(r.home), satchel.pattern.Case.platform())) {
+                            .Ok(_) => r.set.jump_exclude.push(p.clone())
+                            .Err(e) => r.wrong(f, "exclude \"$p\": ${e.say}")
+                        }
+                    }
+                } else {
+                    r.bad(f, "a list of folder patterns, like [\"/tmp/**\", \"**/node_modules\"]")
+                }
+            }
+            _ => r.wrong(f, "unknown setting '${f.name}' under 'jump' (settings are enabled, exclude)")
+        }
+    }
+}
+
+/// A section with one setting in it that's on or off: what it's set to, if it is.
+priv fn Reading.switch(mut r: Reading, t: Vec<satchel.json.Field>, section: str, name: str) -> Option<bool> {
+    let on: Option<bool> = .None
+    for i in 0..t.len() {
+        let f = t[i]
+        if f.value.is_null() { continue }
+        if f.name != name {
+            r.wrong(f, "unknown setting '${f.name}' under '$section' (settings are $name)")
+        } else if f.value.as_bool() is .Some(b) {
+            on = .Some(b)
+        } else {
+            r.bad(f, "true or false")
+        }
+    }
+    on
+}
+
+priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {
+    for i in 0..t.len() {
+        let f = t[i]
+        if f.value.is_null() { continue }
+        match f.name {
+            "default" => {
+                if f.value.as_str() is .Some(s) && satchel.grid.ViewMode.named(s) is .Some(v) {
+                    r.set.view_default = v
+                } else {
+                    r.bad(f, "\"list\", \"icons\", \"columns\" or \"tiles\"")
+                }
+            }
+            "icon_size" => {
+                if f.value.as_str() is .Some(s) && satchel.grid.IconSize.named(s) is .Some(v) {
+                    r.set.icon_size = v
+                } else {
+                    r.bad(f, "\"small\", \"medium\" or \"large\"")
+                }
+            }
+            _ => r.wrong(f, "unknown setting '${f.name}' under 'view' (settings are default, icon_size)")
+        }
+    }
+}
+
+priv fn Reading.keys(mut r: Reading, t: Vec<satchel.json.Field>) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    for i in 0..t.len() {
+        let f = t[i]
+        if f.value.is_null() { continue }
+        let .Some(cmd) = satchel.commands.Cmd.from_id(f.name) else {
+            let hint = if satchel.commands.closest_id(f.name) is .Some(c) { " (did you mean '$c'?)" } else { "" }
+            r.wrong(f, "unknown command '${f.name}'$hint")
+            continue
+        }
+        let specs: Vec<str> = if f.value.as_str() is .Some(s) {
+            [s.to_owned()]
+        } else if f.value.as_strs() is .Some(v) {
+            v
+        } else {
+            r.bad(f, "a list of keys, like [\"cmd+k\"] ([] unbinds it)")
+            continue
+        }
+        let chords: Vec<satchel.commands.Chord> = []
+        for spec in specs {
+            match (try satchel.commands.parse_chord(spec)) {
+                .Ok(c) => if !chords.contains(c) { chords.push(c) }
+                .Err(e) => r.wrong(f, e.say)
+            }
+        }
+        // Only `[]` unbinds: a list whose every key is a typo keeps the defaults (the typos are
+        // reported above), so a mistake never silently takes a command's keys away.
+        if chords.is_empty() && !specs.is_empty() { continue }
+        out.push(Bound { cmd, chords, line: line_at(r.lines, f.at) })
+    }
+    out
+}
+
+/// A key as it's bound so far, and the line that did it: 0 for a default.
+@derive(Copy)
+priv struct Held { chord: satchel.commands.Chord, cmd: satchel.commands.Cmd, line: u64 }
+
+/// Defaults, then the file's bindings in order; each replaces its command's defaults, and a chord
+/// bound again goes to the later binding (see `config.blood`).
+priv fn build_keymap(user: Vec<Bound>, platform: satchel.commands.KeyPlatform, mut errors: Vec<str>) -> satchel.commands.Keymap {
+    let defaults = satchel.commands.Keymap.defaults()
+    let binds: Vec<Held> = []
+    for cmd in satchel.commands.Cmd.ALL {
+        let theirs = for u in user { if u.cmd == cmd { break true } } else { false }
+        if theirs { continue }
+        for c in defaults.chords(cmd) { binds.push(Held { chord: c, cmd, line: 0 }) }
+    }
+    for u in user {
+        for c in u.chords {
+            // The same keys on this platform ("cmd+g" and "ctrl+g" off macOS): bound once.
+            let have = false
+            let taken: Vec<Held> = []
+            for b in binds {
+                if !b.chord.same_keys(c, platform) { continue }
+                if b.cmd == u.cmd { have = true; break }
+                taken.push(b)
+            }
+            if have { continue }
+            // Every other command's binding of these keys goes, so the later line really wins.
+            if !taken.is_empty() { binds.retain { b => b.cmd == u.cmd || !b.chord.same_keys(c, platform) } }
+            for i in 0..taken.len() {
+                let t = taken[i]
+                if t.line == 0 { continue }
+                let told = for j in 0..i { if taken[j].cmd == t.cmd && taken[j].line == t.line { break true } } else { false }
+                if told { continue }
+                errors.push("line ${u.line}: ${satchel.commands.chord_spec(c)} is also bound to ${t.cmd.id()} on line ${t.line}; ${u.cmd.id()} gets it")
+            }
+            binds.push(Held { chord: c, cmd: u.cmd, line: u.line })
+        }
+    }
+    // Keep each command's chords in the order written, for "the main one first".
+    let ordered: Vec<satchel.commands.Bind> = []
+    for cmd in satchel.commands.Cmd.ALL { for b in binds { if b.cmd == cmd { ordered.push(satchel.commands.Bind { chord: b.chord, cmd }) } } }
+    satchel.commands.Keymap.from_binds(move ordered)
+}
