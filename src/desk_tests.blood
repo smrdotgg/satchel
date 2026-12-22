@@ -1,0 +1,46 @@
+namespace satchel
+
+test "a folder asked for is answered" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        desk.ask(3, 1, .List { dir: "/" })
+        let got = desk.take_within(5000)
+        assert got is .Some(_)
+        if move got is .Some(d) {
+            assert d.lane == 3
+            assert d.answer is .Listed(_)
+        }
+        desk.release()
+    }
+}
+
+test "only the newest request in a lane is answered" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        for i in 1..=20 { desk.ask(0, i, .List { dir: "/" }) }
+        let got = desk.take_within(5000)
+        assert got is .Some(d) && d.req == 20
+        assert desk.take_within(50) is .None
+        desk.release()
+    }
+}
+
+test "a cancelled lane answers nothing" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        desk.ask(0, 1, .List { dir: "/" })
+        desk.cancel(0)
+        assert desk.take_within(50) is .None
+        desk.release()
+    }
+}
+
+test "a stop is seen by everyone who shares it" {
+    let s = Stop.new()
+    let other = s.share()
+    assert !other.now()
+    s.set()
+    assert other.now()
+    other.release()
+    s.release()
+}
