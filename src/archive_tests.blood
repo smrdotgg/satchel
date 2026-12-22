@@ -1,0 +1,232 @@
+namespace satchel.archive
+
+priv fn file(name: str, size: u64) -> Entry { Entry { name: name.clone(), kind: .File { size }, mode: .Some(0o644), mtime: .None, lossy: false } }
+priv fn folder(name: str) -> Entry { Entry { name: name.clone(), kind: .Dir, mode: .Some(0o755), mtime: .None, lossy: false } }
+priv fn link(name: str, to: str) -> Entry { Entry { name: name.clone(), kind: .Link(to.clone()), mode: .None, mtime: .None, lossy: false } }
+
+/// Why `entries` are refused; empty when they aren't, or for another reason.
+priv fn refused(archive: str, entries: [Entry]) -> str {
+    try { let _ = plan(archive, entries, .Linux)?; "" } catch { Error.Refused(s) => s, _ => "" }
+}
+
+priv fn noted(p: Plan, what: str) -> bool { p.notes.any { n => n.contains(what) } }
+priv fn joined(p: Plan) -> str { std.text.join(p.items.map { i => std.text.join(i.rel, "/") }, " ") }
+
+test "every way out of the folder is refused" {
+    for name in [
+        "/etc/passwd", "\\etc\\passwd", "\\\\server\\share\\x", "//server/share/x", "C:\\Windows\\x", "c:x", "..", "../x", "a/../../x",
+        "a/b/../../../x", "a\\..\\..\\x", "ok/..", "a\0b",
+    ] {
+        assert (try { let _ = parts(name)?; false } catch { _ => true })
+        // And the whole archive with it, whatever else is there.
+        assert refused("a.zip", [file("fine.txt", 1), file(name, 1)]) != ""
+    }
+    assert parts("a/./b//c/")? == ["a", "b", "c"]
+    assert parts("./")?.len() == 0
+    // A backslash separates, as Windows tools write it.
+    assert parts("a\\b")? == ["a", "b"]
+    // Dots inside names are names.
+    assert parts("..a/b..")? == ["..a", "b.."]
+}
+
+test "paths too long or too deep are refused" {
+    assert refused("a.zip", [file("x".repeat(limits.PATH + 1), 1)]).contains("longer than 16384 bytes")
+    assert refused("a.zip", [file("${"d/".repeat(limits.DEPTH + 1)}f", 1)]).contains("deep")
+    assert refused("a.zip", [file("${"d/".repeat(limits.DEPTH - 1)}f", 1)]) == ""
+}
+
+test "names invalid here are renamed validly" {
+    assert fix("a:b", .Windows) == .Some("a_b")
+    assert fix("what?.txt", .Windows) == .Some("what_.txt")
+    assert fix("CON.txt", .Windows) == .Some("_CON.txt")
+    assert fix("nul", .Windows) == .Some("_nul")
+    assert fix("trailing. ", .Windows) == .Some("trailing_")
+    assert fix("tab\there", .Windows) == .Some("tab_here")
+    assert fix("a:b", .Linux) == .None
+    assert fix("CON.txt", .Mac) == .None
+    let fixed = fix("${"é".repeat(200)}.txt", .Linux) ?? ""
+    assert fixed.len() == 254 && fixed.ends_with("é.txt")
+    assert satchel.rename.invalid(fixed, .Linux) is .None
+    assert (fix("x".repeat(300), .Windows) ?? "").len() == 255
+    // Characters outside the basic plane are two units on Windows, and never cut in half.
+    let wide = fix("${"😀".repeat(200)}.jpeg", .Windows) ?? ""
+    assert wide == "${"😀".repeat(125)}.jpeg"
+    // What looks like an extension but is far too long is part of the name.
+    assert (fix("a.${"b".repeat(300)}", .Linux) ?? "").len() == 255
+    // In a plan: the name changes, and a note says so.
+    let p = plan("a.zip", [file("d/a:b.txt", 1), file("d/c", 1)], .Windows)?
+    assert p.items[0].rel == ["a_b.txt"]
+    assert noted(p, "“a:b.txt” was renamed “a_b.txt”, a name that's valid here")
+}
+
+test "a very long name is cut quickly" {
+    // As long as a path may be, on the platform that counts characters.
+    let long = "é".repeat(8000)
+    let t = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+    for _ in 0..100 { assert (fix(long, .Windows) ?? "").len() == 510 }
+    assert provide { std.sys.Clock.Live } { std.sys.Clock.now() } - t < 2_000_000_000
+}
+
+test "one folder holding everything is the folder made" {
+    let p = plan("Photos.zip", [folder("Photos/"), file("Photos/a.jpg", 1), folder("Photos/sub/"), file("Photos/sub/b.jpg", 1)], .Linux)?
+    assert p.root == "Photos"
+    assert joined(p) == "a.jpg sub sub/b.jpg"
+    // Without its own entry too.
+    assert plan("x.zip", [file("Other/a", 1)], .Linux)?.root == "Other"
+    // Several items, or one file: a folder named after the archive.
+    let p = plan("Stuff.tar.gz", [file("a", 1), file("b/c", 1)], .Linux)?
+    assert p.root == "Stuff" && p.items.len() == 2
+    assert plan("one.zip", [file("notes.txt", 1)], .Linux)?.root == "one"
+    assert Format.stem("A.B.TGZ") == "A.B"
+    assert Format.stem(".zip") == "Archive"
+    assert Format.stem("...tar") == "Archive"
+    assert Format.stem(" é.zip") == "é"
+}
+
+test "the folder made gets its own time" {
+    let top = folder("Photos/")
+    top.mtime = .Some(1_600_000_000)
+    let p = plan("x.zip", [file("Photos/a", 1), top.clone()], .Linux)?
+    assert p.root_mtime == .Some(1_600_000_000)
+    assert plan("x.zip", [file("a", 1), top], .Linux)?.root_mtime == .None
+}
+
+/// What's planned from `entries` when a link is left out, and the note saying so.
+priv fn left_out(entries: [Entry]) -> (Plan, str) fails { Error } {
+    let p = plan("a.zip", entries, .Linux)?
+    assert p.items.all { i => if i.kind is .Link(t) { stays(i.rel.len() - 1, t) } else { true } }
+    let note = ""
+    for n in p.notes { if n.starts_with("Left out") { note = n.clone() } }
+    (p, note)
+}
+
+test "links that leave the folder are left out" {
+    for (at, to) in [
+        ("l", "../outside"), ("l", "/etc/passwd"), ("l", "C:\\Windows"), ("d/l", "../../x"), ("d/e/l", "../../../x"), ("l", "a/../../x"),
+        ("l", "\\\\server\\share"),
+    ] {
+        let (p, note) = left_out([file("f", 1), link(at, to)])?
+        assert p.items.len() == 1
+        assert note.contains("“$at” → “$to”")
+    }
+    // The top folder is the folder made: "../x" from inside it is outside.
+    let p = plan("Photos.zip", [folder("Photos/"), file("Photos/a", 1), link("Photos/l", "../x")], .Linux)?
+    assert p.items.len() == 1
+    assert noted(p, "“l” → “../x”")
+    // Down and back up: never followed, whatever the names on the way are (they may be links,
+    // or renamed when made).
+    for to in ["x/y/l/../..", "x/y/L/../..", "a/./../b", "a/b/../../.."] {
+        let (p, note) = left_out([folder("x/y/"), link("x/y/l", ".."), link("m", to), file("f", 1)])?
+        assert p.items.len() == 3
+        assert note.contains("“m”")
+    }
+    // Several: three named, the rest counted.
+    let (_, note) = left_out([link("l0", "/"), link("l1", "/"), link("l2", "/"), link("l3", "/"), link("l4", "/"), file("f", 1)])?
+    assert note.contains("“l2” → “/”") && note.ends_with("(and 2 more)")
+    // Down through another link of the archive: that link keeps to the same rule, so this stays
+    // inside.
+    assert plan("a.zip", [folder("x/y/"), link("x/y/l", ".."), link("m", "x/y/l/z"), file("f", 1)], .Linux)?.notes.len() == 0
+    // Links that stay inside are fine.
+    let p = plan("a.zip", [file("lib/libfoo.so.1", 1), link("lib/libfoo.so", "libfoo.so.1"), link("bin/foo", "../lib/libfoo.so"), link("here", "."), file("z", 1)], .Linux)?
+    assert p.items.len() == 5
+    // Windows makes none, and says so.
+    let p = plan("a.zip", [file("f", 1), link("l", "f")], .Windows)?
+    assert p.items.len() == 1
+    assert noted(p, "“l” was left out: links aren't extracted on Windows")
+}
+
+/// A folder `a/b/c/Y`, a link `a/b/c/Y → ../../..` (which gets the free name "Y 2" when it's made,
+/// the folder having taken "Y"), and a link through the renamed one that climbs four folders above
+/// the destination. Checked by names, it passes (the names don't match); by the target alone, it
+/// goes down and back up.
+test "a link through a renamed link is refused" {
+    let p = plan("evil.zip", [folder("a/b/c/Y/"), link("a/b/c/Y", "../../.."), link("X", "a/b/c/Y 2/../../../../in1"), file("f", 1)], .Linux)?
+    assert p.items.all { i => i.rel != ["X"] }
+    assert noted(p, "“X” → ")
+    assert stays(3, "../../..")
+    assert !stays(2, "../../..")
+    assert stays(0, "./.")
+    assert !stays(9, "") && !stays(9, "a\0b") && !stays(9, "x".repeat(limits.META + 1))
+}
+
+test "bombs are refused by size" {
+    // No ratio: any size up to the cap, whatever the archive's own size.
+    assert plan("b.zip", [file("a", 300 << 30)], .Linux)?.total == 300 << 30
+    // Past the absolute cap; sizes that would overflow add up to it.
+    assert refused("b.zip", [file("a", limits.TOTAL + 1)]).contains("more than Satchel extracts")
+    assert refused("b.zip", [file("a", std.u64.MAX), file("b", std.u64.MAX)]) != ""
+}
+
+test "macOS resource forks are left out" {
+    let p = plan("a.zip", [folder("a/"), file("a/x", 1), folder("__MACOSX/"), file("__MACOSX/a/._x", 1)], .Linux)?
+    // The one folder, once __MACOSX is left out.
+    assert p.root == "a"
+    assert p.items.len() == 1
+    assert p.notes.len() == 0
+}
+
+/// Why `total` bytes don't fit in `free`; empty when they do.
+priv fn cramped(total: u64, free: u64) -> str { try { room(total, free)?; "" } catch { satchel.Refused { say } => say } }
+
+test "the disk must keep room" {
+    let g: u64 = 1 << 30
+    assert cramped(9 * g, 10 * g) == ""
+    assert cramped(9 * g + 1, 10 * g) != ""
+    assert cramped(95 * g, 100 * g) == ""
+    let why = cramped(96 * g, 100 * g)
+    assert why == "it's too large to extract: it unpacks to 103 GB, and 107 GB is free on the disk (Satchel leaves at least 5.4 GB free)"
+    // Under the spare: nothing fits.
+    assert cramped(1, 100 << 20) != ""
+    assert cramped(std.u64.MAX, std.u64.MAX) != ""
+}
+
+test "skipped entries are noted" {
+    let hard = Entry { name: "hard", kind: .Skip("hard links aren't extracted"), mode: .None, mtime: .None, lossy: false }
+    let again = hard.clone()
+    again.name = "hard2"
+    let p = plan("t.tar", [file("f", 1), hard, again], .Linux)?
+    assert p.items.len() == 1
+    assert p.notes == ["“hard” was left out: hard links aren't extracted (and 1 more)"]
+}
+
+test "names that weren't UTF-8 are counted" {
+    let a = file("a\u{fffd}", 1)
+    a.lossy = true
+    assert plan("t.tar", [a, file("b", 1)], .Linux)?.notes == ["1 name weren't UTF-8 and got replacement characters"]
+}
+
+test "dos times and code page 437" {
+    provide { std.sys.Clock.Live } {
+        let (d, t) = to_dos(1_700_000_000)
+        let diff = (from_dos(d, t) ?? 0) - 1_700_000_000
+        assert diff >= -2 && diff <= 0
+        // Before 1980: its first day. After 2107: its last moment. However far.
+        assert to_dos(0) == (0x21, 0) && to_dos(-5) == (0x21, 0) && to_dos(std.i64.MIN) == (0x21, 0)
+        assert to_dos(5_000_000_000) == (0xFF9F, 0xBF7D) && to_dos(std.i64.MAX) == (0xFF9F, 0xBF7D)
+        assert from_dos(0, 0) == .None
+        // Every date and time there is gives a time or nothing.
+        for d in 0u16..=0xFFFF { let _ = from_dos(d, 0xBF7D) }
+        for t in 0u16..=0xFFFF { let _ = from_dos(0xFF9F, t) }
+        assert from_dos(0x21, 0xFFFF) == .None
+    }
+    assert decode_cp437(b"caf\x82 \x9c") == "café £"
+    // UTF-8 without the flag stays UTF-8.
+    assert decode_cp437("café") == "café"
+    assert decode_cp437(b"") == ""
+    assert group(1234567) == "1,234,567" && group(0) == "0" && group(100) == "100" && group(1000) == "1,000"
+}
+
+test "times as Unix seconds" {
+    assert to_unix(std.time.Timestamp { ns: 1_999_999_999 }) == 1
+    assert (from_unix(-1) ?? std.time.Timestamp { ns: 0 }).ns == -1_000_000_000
+    assert from_unix(std.i64.MAX) == .None && from_unix(std.i64.MIN) == .None
+}
+
+test "formats by name" {
+    assert Format.of("a.ZIP") == .Some(.Zip)
+    assert Format.of("a.tar.gz") == .Some(.TarGz)
+    assert Format.of("a.tgz") == .Some(.TarGz)
+    assert Format.of("a.tar") == .Some(.Tar)
+    assert Format.of("a.gz") == .None && Format.of("zip") == .None && Format.of(".zip") == .None && Format.of("é") == .None
+    assert is_archive("é.zip") && !is_archive("é.txt")
+}
