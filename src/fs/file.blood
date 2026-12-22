@@ -1,0 +1,488 @@
+/// Files and folders by the exact name they have, which `std`'s calls can't always say: a Unix
+/// name is any bytes, a Windows one may hold half a surrogate pair. An open `File` is also how a
+/// folder is held open (`dirfd`).
+namespace satchel.fs
+
+/// An open file or folder: a descriptor on Unix, a handle on Windows. Close it.
+pub linear struct File { priv raw: u64 }
+
+/// How to open one. `File.open`, `File.create` and `File.create_new` are the usual three.
+@derive(Copy)
+pub struct How {
+    pub read: bool = false
+    pub write: bool = false
+    /// Every write goes to the end.
+    pub append: bool = false
+    pub truncate: bool = false
+    /// Make it if it isn't there.
+    pub create: bool = false
+    /// Make it, and refuse one that's there already (a link too).
+    pub create_new: bool = false
+    /// Unix: a new one's permissions, less the umask.
+    pub mode: u32 = 0o666
+    /// Refuse a link (Unix), or open the link itself (Windows).
+    pub no_follow: bool = false
+    /// Unix: don't wait for the other end of a pipe.
+    pub no_wait: bool = false
+    /// Windows: what others may still do with it (1 read, 2 write, 4 rename and remove).
+    pub share: u32 = 7
+}
+
+pub fn File.open(p: std.path.OsPath) -> File needs { satchel.Os } fails { IoError } { File.open_how(p, How { read: true })? }
+
+/// For writing, emptied if it was there.
+pub fn File.create(p: std.path.OsPath) -> File needs { satchel.Os } fails { IoError } { File.open_how(p, How { write: true, create: true, truncate: true })? }
+
+/// For writing, and only if nothing had that name.
+pub fn File.create_new(p: std.path.OsPath) -> File needs { satchel.Os } fails { IoError } { File.open_how(p, How { write: true, create_new: true })? }
+
+pub fn File.open_how(p: std.path.OsPath, how: How) -> File needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        let reads = if how.read { GENERIC_READ } else { 0 }
+        // Everything writing means but writing over what's there.
+        let access = reads | (if how.append { FILE_APPEND } else if how.write { GENERIC_WRITE } else { 0 })
+        let make: u32 = if how.create_new { 1 } else if how.create && how.truncate { 2 } else if how.create { 4 } else if how.truncate { 5 } else { OPEN_EXISTING }
+        let h = satchel.ffi.Win.create_file(w.view_of(), access, how.share, .None, make, BACKUP_SEMANTICS | (if how.no_follow { OPEN_REPARSE_POINT } else { 0 }), 0)
+        if h == satchel.ffi.NO_HANDLE { fail IoError.last_win() }
+        return File { raw: h }
+    }
+    let flags = if how.append { std.os.O_APPEND } else { 0 }
+    flags |= if how.read && (how.write || how.append) { std.os.O_RDWR } else if how.write || how.append { std.os.O_WRONLY } else { std.os.O_RDONLY }
+    if how.truncate { flags |= std.os.O_TRUNC }
+    if how.create { flags |= std.os.O_CREAT }
+    if how.create_new { flags |= std.os.O_CREAT | std.os.O_EXCL }
+    if how.no_follow { flags |= std.os.o_nofollow() }
+    if how.no_wait { flags |= std.os.O_NONBLOCK }
+    let c = satchel.ffi.cstr(p)?
+    File.open_at(std.os.AT_FDCWD, c.view_of(), flags, how.mode)?
+}
+
+priv const GENERIC_READ: u32 = 0x8000_0000
+priv const GENERIC_WRITE: u32 = 0x4000_0000
+priv const FILE_APPEND: u32 = 0x0012_0114
+
+/// Unix: `openat`. `name` ends in a NUL.
+pub fn File.open_at(dir: i32, name: [u8], flags: i32, mode: u32) -> File needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        return File { raw: again({ => try satchel.ffi.Unix.openat(dir, name, flags | std.os.O_CLOEXEC, mode) })?.to_u64() }
+    }
+    fail IoError.of(.Unsupported, "not Unix")
+}
+
+/// `f`, once more each time a signal cut it short.
+pub fn again<T>(f: () -> Result<T, std.os.Errno>) -> T needs { satchel.Os } fails { IoError } {
+    loop {
+        match move f() {
+            .Ok(n) => return n,
+            .Err(e) => if e.code != std.os.EINTR { fail IoError.from_errno(e) },
+        }
+    }
+}
+
+pub fn File.close(move f: File) needs { satchel.Os } {
+    let File { raw } = move f
+    if std.os.target() is .Windows { let _ = satchel.ffi.Win.close(raw) }
+    if std.os.target() is .Linux | .MacOs { let _ = try satchel.ffi.Unix.close(raw.to_i32()) }
+}
+
+/// Unix: its descriptor, open for as long as the file is.
+pub fn File.fd(f: File) -> i32 { f.raw.to_i32() }
+
+/// Windows: its handle, open for as long as the file is.
+pub fn File.handle(f: File) -> u64 { f.raw }
+
+/// What the system says about the item held open, whatever is at its path by now.
+pub fn File.metadata(f: File) -> Meta needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows { return win_handle_meta(f.raw)? }
+    unix_meta(f.fd(), b"\0", 0)?
+}
+
+/// The most one call is asked for: macOS refuses more than 2 GB at once.
+priv const MOST: u64 = 1 << 30
+
+/// Reads into `buf`, as much as is there: how many bytes, 0 at the end.
+pub fn File.read(f: File, mut buf: [u8]) -> u64 needs { satchel.Os } fails { IoError } {
+    let n = if buf.len < MOST { buf.len } else { MOST }
+    if std.os.target() is .Windows {
+        let got = 0u32
+        if satchel.ffi.Win.read(satchel.ffi.Null.at(f.raw), mut buf[0..n], n.to_u32(), mut got, .None) == 0 {
+            let e = IoError.last_win()
+            // The other end of a pipe is gone: its end.
+            if e.code == 109 { return 0 }
+            fail e
+        }
+        return got.to_u64()
+    }
+    if std.os.target() is .Linux | .MacOs { return again({ => try satchel.ffi.Unix.read(f.fd(), mut buf[0..n]) })?.to_u64() }
+    fail IoError.of(.Unsupported, "not here")
+}
+
+/// Writes from `buf`: how many bytes were taken.
+pub fn File.write(f: File, buf: [u8]) -> u64 needs { satchel.Os } fails { IoError } {
+    let n = if buf.len < MOST { buf.len } else { MOST }
+    if std.os.target() is .Windows {
+        let got = 0u32
+        if satchel.ffi.Win.write(satchel.ffi.Null.at(f.raw), buf[0..n], n.to_u32(), mut got, .None) == 0 { fail IoError.last_win() }
+        return got.to_u64()
+    }
+    if std.os.target() is .Linux | .MacOs { return again({ => try satchel.ffi.Unix.write(f.fd(), buf[0..n]) })?.to_u64() }
+    fail IoError.of(.Unsupported, "not here")
+}
+
+pub fn File.write_all(f: File, buf: [u8]) needs { satchel.Os } fails { IoError } {
+    let at = 0u64
+    while at < buf.len {
+        let n = f.write(buf[at..])?
+        if n == 0 { fail IoError.of(.WriteZero, "failed to write whole buffer") }
+        at += n
+    }
+}
+
+/// Fills `buf`, or says the file ended first.
+pub fn File.read_exact(f: File, mut buf: [u8]) needs { satchel.Os } fails { IoError } {
+    let at = 0u64
+    while at < buf.len {
+        let n = f.read(mut buf[at..])?
+        if n == 0 { fail IoError.of(.UnexpectedEof, "failed to fill whole buffer") }
+        at += n
+    }
+}
+
+/// The rest of it, `most` bytes at the most (the caller tells a file cut off by getting that
+/// many).
+pub fn File.read_to_end(f: File, most: u64) -> std.bytes.Bytes needs { satchel.Os } fails { IoError } {
+    let left = if (try f.metadata()) is .Ok(m) && m.is_file() { m.len } else { 0 }
+    let first = if left < most { left } else { most }
+    let out = std.bytes.Bytes.with_capacity(if first < (1 << 26) { first + 1 } else { 1 << 26 })
+    let room = 0u64
+    while out.len() < most {
+        // A byte more than it says it has, so its end is seen without another try.
+        let want = if out.len() < first { first - out.len() + 1 } else { 64 * 1024 }
+        room = out.len()
+        let ask = min3(want, most - room, 1 << 26)
+        out.resize(room + ask, 0)
+        let n = f.read(mut out.slice_mut(room, room + ask))?
+        out.truncate(room + n)
+        if n == 0 { break }
+    }
+    out
+}
+
+priv fn min3(a: u64, b: u64, c: u64) -> u64 {
+    let ab = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+@derive(Copy)
+pub enum From { Start, Here, End }
+
+/// Moves to `by` from `from`: where that is.
+pub fn File.seek(f: File, by: i64, from: From) -> u64 needs { satchel.Os } fails { IoError } {
+    let whence: i32 = match from { .Start => 0, .Here => 1, .End => 2 }
+    if std.os.target() is .Windows {
+        let at = 0i64
+        if satchel.ffi.Win.seek(f.raw, by, mut at, whence.to_u32()) == 0 { fail IoError.last_win() }
+        return at.to_u64()
+    }
+    if std.os.target() is .Linux | .MacOs { return again({ => try satchel.ffi.Unix.lseek(f.fd(), by, whence) })?.to_u64() }
+    fail IoError.of(.Unsupported, "not here")
+}
+
+/// Waits until what was written is on the disk, so it's there after a power cut. macOS: `fsync`
+/// leaves it in the drive's own memory; this has the drive write it out.
+pub fn File.sync_all(f: File) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows { if satchel.ffi.Win.flush(f.raw) == 0 { fail IoError.last_win() } }
+    if std.os.target() is .Linux { let _ = again({ => try satchel.ffi.Unix.fsync(f.fd()) })? }
+    // F_FULLFSYNC
+    if std.os.target() is .MacOs { let _ = again({ => try satchel.ffi.Unix.fcntl(f.fd(), 51, 0) })? }
+}
+
+/// Unix: its permission bits, exactly (the umask has no say).
+pub fn File.set_mode(f: File, mode: u32) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Linux | .MacOs { let _ = again({ => try satchel.ffi.Unix.fchmod(f.fd(), mode & 0o7777) })? }
+}
+
+/// Stamps when it was last changed and read; `None` leaves that one alone.
+pub fn File.set_times(f: File, modified: Option<Time>, accessed: Option<Time>) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        let t = std.os.FileTimes { access: to_timespec(accessed), modified: to_timespec(modified) }
+        let _ = again({ => try satchel.ffi.Unix.futimens(f.fd(), t) })?
+    }
+    if std.os.target() is .Windows {
+        if satchel.ffi.Win.set_file_time(f.raw, .None, to_win_time(accessed), to_win_time(modified)) == 0 { fail IoError.last_win() }
+    }
+}
+
+priv fn to_timespec(t: Option<Time>) -> std.os.Timespec {
+    match t { .Some(t) => std.os.Timespec { sec: t.secs, nsec: t.nanos.to_i64() }, .None => std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT } }
+}
+
+priv fn to_win_time(t: Option<Time>) -> Option<satchel.ffi.FileTime> {
+    match t { .Some(t) => { let n = t.to_filetime(); .Some(satchel.ffi.FileTime { lo: (n & 0xffff_ffff).to_u32(), hi: (n >> 32).to_u32() }) }, .None => .None }
+}
+
+/// The whole of the file at `p`.
+pub fn read(p: std.path.OsPath) -> std.bytes.Bytes needs { satchel.Os } fails { IoError } {
+    let f = File.open(p)?
+    defer File.close(move f)
+    f.read_to_end(std.u64.MAX)?
+}
+
+/// The whole of the text file at `p`; one that isn't UTF-8 is `InvalidData`.
+pub fn read_to_string(p: std.path.OsPath) -> str needs { satchel.Os } fails { IoError } {
+    let b = read(p)?
+    try { b.to_str()? } catch { std.Malformed { .. } => fail IoError.of(.InvalidData, "stream did not contain valid UTF-8") }
+}
+
+/// Puts `bytes` in the file at `p`, over what was there. Settings go through `persist`, which
+/// never leaves half a file.
+pub fn write(p: std.path.OsPath, bytes: [u8]) needs { satchel.Os } fails { IoError } {
+    let f = File.create(p)?
+    defer File.close(move f)
+    f.write_all(bytes)?
+}
+
+/// A call on one path that answers yes or no.
+priv enum One { Unlink, Rmdir, Mkdir }
+
+priv fn one(p: std.path.OsPath, what: One) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        let ok = match what {
+            .Unlink => satchel.ffi.Win.delete_file(w.view_of()),
+            .Rmdir => satchel.ffi.Win.remove_dir(w.view_of()),
+            .Mkdir => satchel.ffi.Win.create_dir(w.view_of(), .None),
+        }
+        if ok == 0 { fail IoError.last_win() }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let c = satchel.ffi.cstr(p)?
+        let at = std.os.AT_FDCWD
+        let _ = again({ => match what {
+            .Unlink => try satchel.ffi.Unix.unlinkat(at, c.view_of(), 0),
+            .Rmdir => try satchel.ffi.Unix.unlinkat(at, c.view_of(), std.os.AT_REMOVEDIR),
+            .Mkdir => try satchel.ffi.Unix.mkdirat(at, c.view_of(), 0o777),
+        } })?
+    }
+}
+
+/// Removes a file or a link for good (a link itself, never what it points at). Not a folder.
+pub fn remove_file(p: std.path.OsPath) needs { satchel.Os } fails { IoError } { one(p, .Unlink)? }
+
+/// Removes a folder with nothing in it.
+pub fn remove_dir(p: std.path.OsPath) needs { satchel.Os } fails { IoError } { one(p, .Rmdir)? }
+
+pub fn create_dir(p: std.path.OsPath) needs { satchel.Os } fails { IoError } { one(p, .Mkdir)? }
+
+/// Makes the folder at `p` and any above it that aren't there. One that is there is fine.
+pub fn create_dir_all(p: std.path.OsPath) needs { satchel.Os } fails { IoError } {
+    if p.is_empty() { return }
+    try { create_dir(p)? } catch { e => {
+        if e.kind == .NotFound && parent(p) is .Some(up) && !up.is_empty() {
+            create_dir_all(up)?
+            // Someone else may have made it meanwhile.
+            try { create_dir(p)? } catch { e => if !is_dir(p) { fail e } }
+            return
+        }
+        if !is_dir(p) { fail e }
+    } }
+}
+
+/// The folder `p` is in, `None` for a root.
+pub fn parent(p: std.path.OsPath) -> Option<std.path.OsPath> {
+    match p.parent() { .Some(b) => .Some(std.path.OsPath.from_bytes(b)), .None => .None }
+}
+
+/// The last part of `p`, `None` for a root.
+pub fn file_name(p: std.path.OsPath) -> Option<std.path.OsPath> {
+    match p.file_name() { .Some(b) => .Some(std.path.OsPath.from_bytes(b)), .None => .None }
+}
+
+/// The system's own rename, which puts `from` over whatever file is at `to`. For the user's
+/// files use `noclobber.rename`, which never does.
+pub fn rename(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let (a, b) = (satchel.ffi.wide_path(from)?, satchel.ffi.wide_path(to)?)
+        // MOVEFILE_REPLACE_EXISTING
+        if satchel.ffi.Win.move_file(a.view_of(), b.view_of(), 1) == 0 { fail IoError.last_win() }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let (a, b) = (satchel.ffi.cstr(from)?, satchel.ffi.cstr(to)?)
+        let at = std.os.AT_FDCWD
+        let _ = again({ => try satchel.ffi.Unix.renameat(at, a.view_of(), at, b.view_of()) })?
+    }
+}
+
+/// Another name, `to`, for the file `from` (a link's own, not its target's).
+pub fn hard_link(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let (a, b) = (satchel.ffi.wide_path(from)?, satchel.ffi.wide_path(to)?)
+        if satchel.ffi.Win.hard_link(b.view_of(), a.view_of(), .None) == 0 { fail IoError.last_win() }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let (a, b) = (satchel.ffi.cstr(from)?, satchel.ffi.cstr(to)?)
+        let at = std.os.AT_FDCWD
+        let _ = again({ => try satchel.ffi.Unix.linkat(at, a.view_of(), at, b.view_of(), 0) })?
+    }
+}
+
+/// Makes a link at `at` that points to `target`. Windows keeps two sorts of link: `to_folder` says
+/// which (elsewhere it's not asked).
+pub fn symlink(target: std.path.OsPath, at: std.path.OsPath, to_folder: bool) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let (t, a) = (satchel.ffi.wide(target)?, satchel.ffi.wide_path(at)?)
+        // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: with Developer Mode on, anyone may.
+        let flags = 2 | (if to_folder { 1u32 } else { 0 })
+        if satchel.ffi.Win.symbolic_link(a.view_of(), t.view_of(), flags) == 0 { fail IoError.last_win() }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let (t, a) = (satchel.ffi.cstr(target)?, satchel.ffi.cstr(at)?)
+        let _ = again({ => try satchel.ffi.Unix.symlinkat(t.view_of(), std.os.AT_FDCWD, a.view_of()) })?
+    }
+}
+
+/// Where the link at `p` points, as it says it.
+pub fn read_link(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows { return win_read_link(p)? }
+    let c = satchel.ffi.cstr(p)?
+    read_link_raw(std.os.AT_FDCWD, c.view_of())?
+}
+
+/// Unix: `readlinkat`. `name` ends in a NUL.
+pub fn read_link_raw(dir: i32, name: [u8]) -> std.path.OsPath needs { satchel.Os } fails { IoError } {
+    let cap = 256u64
+    if std.os.target() is .Linux | .MacOs {
+        loop {
+            let buf: Vec<u8> = Vec.filled(cap, 0)
+            let n = again({ => try satchel.ffi.Unix.readlinkat(dir, name, mut buf) })?.to_u64()
+            // Filled to the brim: it may have been cut short.
+            if n < cap { return std.path.OsPath.from_bytes(buf.view_of()[0..n]) }
+            cap *= 4
+        }
+    }
+    fail IoError.of(.Unsupported, "not Unix")
+}
+
+/// A symlink's or a junction's target, from the record that makes it one.
+priv fn win_read_link(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        let h = satchel.ffi.Win.create_file(w.view_of(), 0, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT, 0)
+        if h == satchel.ffi.NO_HANDLE { fail IoError.last_win() }
+        defer { let _ = satchel.ffi.Win.close(h) }
+        let buf: Vec<u8> = Vec.filled(16 * 1024, 0)
+        let got = 0u32
+        // FSCTL_GET_REPARSE_POINT
+        if satchel.ffi.Win.device_io(h, 0x000900a8, .None, 0, mut buf, 16 * 1024, mut got, .None) == 0 { fail IoError.last_win() }
+        return link_target(buf.view_of()[0..got.to_u64()])?
+    }
+    fail IoError.of(.Unsupported, "not Windows")
+}
+
+/// The target in a `REPARSE_DATA_BUFFER`: the name Windows follows, without its `\??\`.
+priv fn link_target(b: [u8]) -> std.path.OsPath fails { IoError } {
+    let odd = IoError.of(.InvalidData, "not a link this can read")
+    if b.len < 16 { fail odd }
+    let tag = std.bytes.load_u32_le(b, 0)
+    let (names, relative) = match tag {
+        // A symlink: its flags come before the names.
+        0xa000_000c => if b.len < 20 { fail odd } else { (20u64, std.bytes.load_u32_le(b, 16) & 1 != 0) },
+        // A junction.
+        0xa000_0003 => (16u64, false),
+        _ => fail IoError.of(.Other, "Unsupported reparse point type"),
+    }
+    let at = names + std.bytes.load_u16_le(b, 8).to_u64()
+    let len = std.bytes.load_u16_le(b, 10).to_u64()
+    if at + len > b.len { fail odd }
+    let units: Vec<u16> = [std.bytes.load_u16_le(b, at + i * 2) for i in 0..len / 2]
+    let p = satchel.ffi.from_wide(units.view_of())
+    if !relative && std.bytes.starts_with(p.view_of(), r"\??\") {
+        let rest = p.view_of()[4..]
+        // A whole path, unless it can only be said the long way (a volume by its id).
+        if rest.len >= 2 && rest[1] == ':' { return std.path.OsPath.from_bytes(rest) }
+        if std.bytes.starts_with(rest, r"UNC\") {
+            let share: Vec<u8> = [92, 92]
+            for i in 4..rest.len { share.push(rest[i]) }
+            return std.path.OsPath.from_bytes(share.view_of())
+        }
+        let long: Vec<u8> = []
+        long.push_str(r"\\?\")
+        for x in rest { long.push(x) }
+        return std.path.OsPath.from_bytes(long.view_of())
+    }
+    p
+}
+
+/// `p` with every link in it followed and no `.` or `..`. Everything in it must be there.
+/// Windows: in the long form, as the system gives it (`\\?\C:\…`).
+pub fn canonicalize(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        let h = satchel.ffi.Win.create_file(w.view_of(), 0, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+        if h == satchel.ffi.NO_HANDLE { fail IoError.last_win() }
+        defer { let _ = satchel.ffi.Win.close(h) }
+        let room = 512u32
+        loop {
+            let buf: Vec<u16> = Vec.filled(room.to_u64(), 0)
+            let n = satchel.ffi.Win.final_path(h, mut buf, room, 0)
+            if n == 0 { fail IoError.last_win() }
+            if n < room { return satchel.ffi.from_wide(buf.view_of()) }
+            room = n + 1
+        }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let c = satchel.ffi.cstr(p)?
+        let buf: Vec<u8> = Vec.filled(PATH_MAX, 0)
+        if satchel.ffi.Unix.realpath(c.view_of(), mut buf) is .None { fail IoError.from_raw(errno()) }
+        let n = 0u64
+        while buf[n] != 0 { n += 1 }
+        return std.path.OsPath.from_bytes(buf.view_of()[0..n])
+    }
+    fail IoError.of(.Unsupported, "not here")
+}
+
+/// As long as `realpath`'s answer can be.
+priv const PATH_MAX: u64 = 4097
+
+/// Unix: why the call just made failed, for one that answers with a pointer.
+priv fn errno() -> i32 needs { satchel.Os } {
+    if std.os.target() is .Linux && satchel.ffi.Unix.errno_linux() is .Some(p) { return p.read() }
+    if std.os.target() is .MacOs && satchel.ffi.Unix.errno_macos() is .Some(p) { return p.read() }
+    0
+}
+
+/// Unix: the permission bits of the item at `p`, following a link.
+pub fn set_mode(p: std.path.OsPath, mode: u32) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        let c = satchel.ffi.cstr(p)?
+        let _ = again({ => try satchel.ffi.Unix.chmod(c.view_of(), mode & 0o7777) })?
+    }
+}
+
+/// Windows: the file attributes of the item at `p`.
+pub fn set_attributes(p: std.path.OsPath, attrs: u32) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        if satchel.ffi.Win.set_attrs(w.view_of(), attrs) == 0 { fail IoError.last_win() }
+    }
+}
+
+/// Stamps when the item at `p` was last changed and read (a folder too); `None` leaves that one
+/// alone. A link is followed.
+pub fn set_times(p: std.path.OsPath, modified: Option<Time>, accessed: Option<Time>) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        let c = satchel.ffi.cstr(p)?
+        let t = std.os.FileTimes { access: to_timespec(accessed), modified: to_timespec(modified) }
+        let _ = again({ => try satchel.ffi.Unix.utimensat(std.os.AT_FDCWD, c.view_of(), t, 0) })?
+    }
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        // FILE_WRITE_ATTRIBUTES
+        let h = satchel.ffi.Win.create_file(w.view_of(), 0x100, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+        if h == satchel.ffi.NO_HANDLE { fail IoError.last_win() }
+        let f = File { raw: h }
+        defer File.close(move f)
+        f.set_times(modified, accessed)?
+    }
+}
