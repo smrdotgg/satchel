@@ -72,3 +72,41 @@ test "text is what's left when there are no files to be had" {
     let (asked, _) = pasted([], "", "", "", "x")
     assert asked == [at.utf8]
 }
+
+test "a drag is left behind only with the left button up" {
+    assert drag_left_behind(0)
+    // Only the right button down.
+    assert drag_left_behind(2)
+    assert !drag_left_behind(1)
+    assert !drag_left_behind(3)
+}
+
+test "operations map to what became of the files" {
+    let done: Vec<Option<Act>> = [act_done(op) for op in [OP_COPY, OP_MOVE, OP_DELETE, OP_GENERIC, OP_LINK, 0]]
+    assert done == [.Some(.Copy), .Some(.Move), .Some(.Move), .Some(.Move), .Some(.Link), .None]
+}
+
+test "a drag is answered with something it offers" {
+    let all = OP_COPY | OP_LINK | OP_GENERIC | OP_MOVE
+    assert op_for(.Some(.Copy), all) == OP_COPY
+    assert op_for(.Some(.Move), all) == OP_GENERIC
+    assert op_for(.Some(.Move), OP_COPY | OP_MOVE) == OP_MOVE
+    assert op_for(.Some(.Move), OP_COPY) == OP_COPY
+    assert op_for(.Some(.Copy), OP_MOVE) == OP_MOVE
+    assert op_for(.None, all) == 0
+    assert op_for(.Some(.Copy), 0) == 0
+}
+
+test "the keys held narrow what a drag proposes" {
+    assert act_offered(OP_COPY | OP_GENERIC | OP_MOVE) == .Copy
+    assert act_offered(OP_GENERIC) == .Move
+    assert act_offered(OP_LINK) == .Link
+}
+
+test "the Mac's modifiers in ui's bits" {
+    assert mac_mods(0x10_0000) == MOD_MAIN
+    assert mac_mods(0x2_0000 | 0x8_0000) == MOD_SHIFT | MOD_ALT
+    assert mac_mods(0x4_0000) == MOD_OTHER
+    // Which side the key is on, and Caps Lock, say nothing.
+    assert mac_mods(0x1_0108) == 0
+}

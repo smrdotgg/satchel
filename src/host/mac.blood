@@ -1,0 +1,162 @@
+/// macOS: the buttons `ui` drops, files dragged over the windows and out of them, and the wait.
+///
+/// `ui`'s window and view don't answer AppKit's messages about these, so Satchel teaches their
+/// classes to: a method added to a class is there for every window, and one `ui` grows itself
+/// one day wins over ours. AppKit calls with nothing but the object, so what the methods and the
+/// loop share is a box the object carries.
+namespace satchel.host
+
+struct Post {
+    inbox: std.VecDeque<Happening> = std.VecDeque.new()
+    wins: Vec<MacWin> = []
+    /// What dropping here would do, as the window last said.
+    would: Option<Act> = .None
+    over: Option<Hover> = .None
+    /// The object AppKit asks about Satchel's own drags.
+    source: u64 = 0
+    /// The window a drag of Satchel's own began in.
+    from: Option<MacWin> = .None
+    /// It began since the loop last looked.
+    fresh: bool = false
+    /// The releases it was given again.
+    given: u32 = 0
+}
+
+@derive(Copy)
+struct MacWin { win: u64, view: u64, ui: u64 }
+
+pub linear struct Mac { priv post: u64 }
+
+/// `NSDragOperation`.
+const OP_COPY: u64 = 1
+const OP_LINK: u64 = 2
+const OP_GENERIC: u64 = 4
+const OP_MOVE: u64 = 16
+const OP_DELETE: u64 = 32
+
+const FILE_URL: str = "public.file-url"
+
+/// The associated object's key: any address nobody else would use.
+fn post_key() -> u64 needs { satchel.Os } { sel(c"satchelPost") }
+
+fn post_of(o: u64) -> u64 needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.attached(o, post_key()) } else { 0u64 } }
+
+pub fn Mac.open() -> Mac {
+    if std.os.target() is .MacOs { return Mac { post: std.hot.box_new<Post>(Post {}) } }
+    Mac { post: 0 }
+}
+
+/// Takes on the window `ui` calls `ui`. 0 when AppKit has no such window.
+pub fn Mac.adopt(m: Mac, ui: u64) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let pool = pool()
+    defer drain(pool)
+    let .Some(w) = find(ui) else { return 0 }
+    let view = Cocoa.class_of(w.view)
+    let _ = Cocoa.add_method(view, sel(c"rightMouseDown:"), Taught.right_down(), c"v@:@")
+    let _ = Cocoa.add_method(view, sel(c"rightMouseUp:"), Taught.right_up(), c"v@:@")
+    let _ = Cocoa.add_method(view, sel(c"otherMouseDown:"), Taught.other_down(), c"v@:@")
+    let _ = Cocoa.add_method(view, sel(c"otherMouseUp:"), Taught.other_up(), c"v@:@")
+    Cocoa.attach(w.view, post_key(), m.post, 0)
+    // A window passes what's dragged over it on to its delegate.
+    let delegate = Cocoa.get(w.win, sel(c"delegate"))
+    let cls = Cocoa.class_of(delegate)
+    let _ = Cocoa.add_method(cls, sel(c"draggingEntered:"), Taught.drag_in(), c"Q@:@")
+    let _ = Cocoa.add_method(cls, sel(c"draggingUpdated:"), Taught.drag_over(), c"Q@:@")
+    let _ = Cocoa.add_method(cls, sel(c"draggingExited:"), Taught.drag_out(), c"v@:@")
+    let _ = Cocoa.add_method(cls, sel(c"prepareForDragOperation:"), Taught.drag_ready(), c"B@:@")
+    let _ = Cocoa.add_method(cls, sel(c"performDragOperation:"), Taught.drag_drop(), c"B@:@")
+    Cocoa.attach(delegate, post_key(), m.post, 0)
+    // Set again: AppKit looks at what a delegate answers when it's set.
+    let _ = Cocoa.get1(w.win, sel(c"setDelegate:"), 0)
+    let _ = Cocoa.get1(w.win, sel(c"setDelegate:"), delegate)
+    let _ = Cocoa.get1(w.win, sel(c"registerForDraggedTypes:"), Cocoa.get1(class(c"NSArray"), sel(c"arrayWithObject:"), ns(FILE_URL)))
+    std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.wins.push(w) }
+    w.win
+}
+
+/// `ui`'s window and view for its handle `ui`, which both of them carry.
+priv fn find(ui: u64) -> Option<MacWin> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let handle = sel(c"shellHandle")
+    let answers = sel(c"respondsToSelector:")
+    let at = sel(c"objectAtIndex:")
+    let count = sel(c"count")
+    let wins = Cocoa.get(app(), sel(c"windows"))
+    for i in 0..Cocoa.get(wins, count) {
+        let win = Cocoa.get1(wins, at, i)
+        let d = Cocoa.get(win, sel(c"delegate"))
+        if d == 0 || Cocoa.yes1(d, answers, handle) == 0 || Cocoa.get(d, handle) != ui { continue }
+        let views = Cocoa.get(Cocoa.get(win, sel(c"contentView")), sel(c"subviews"))
+        for j in 0..Cocoa.get(views, count) {
+            let view = Cocoa.get1(views, at, j)
+            if Cocoa.yes1(view, answers, handle) != 0 && Cocoa.get(view, handle) == ui { return .Some(MacWin { win, view, ui }) }
+        }
+    }
+    .None
+}
+
+pub fn Mac.forget(m: Mac, ui: u64) {
+    if m.post != 0 { std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.wins.retain { w => w.ui != ui } } }
+}
+
+pub fn Mac.next(m: Mac) -> Option<Happening> needs { satchel.Os } {
+    if m.post == 0 { return .None }
+    let fresh = std.hot.with_box_mut<Post, bool>(m.post) { mut p => { let was = p.fresh; p.fresh = false; was } }
+    if fresh { give_release(m.post) }
+    std.hot.with_box_mut<Post, Option<Happening>>(m.post) { mut p => p.inbox.pop_front() }
+}
+
+fn Mac.pending(m: Mac) -> bool { m.post != 0 && std.hot.with_box<Post, bool>(m.post, { p => p.inbox.len() > 0 || p.fresh }) }
+
+pub fn Mac.hover(m: Mac, would: Option<Act>) {
+    if m.post != 0 { std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.would = would } }
+}
+
+/// Waits for the next event without taking it: `ui` does that.
+fn Mac.wait(m: Mac, bell: Bell, limit_ms: i32) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    if bell.hush() || m.pending() { return }
+    let pool = pool()
+    defer drain(pool)
+    let until = if limit_ms < 0 { Cocoa.get(class(c"NSDate"), sel(c"distantFuture")) } else { Cocoa.after(class(c"NSDate"), sel(c"dateWithTimeIntervalSinceNow:"), limit_ms.to_f64() / 1000.0) }
+    let _ = Cocoa.next_event(app(), sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), EVER, until, ns("kCFRunLoopDefaultMode"), 0u8)
+    let _ = bell.hush()
+}
+
+/// `NSEventModifierFlags` in `ui`'s bits.
+fn mac_mods(flags: u64) -> u32 {
+    (if flags & 0x10_0000 != 0 { MOD_MAIN } else { 0u32 }) | (if flags & 0x2_0000 != 0 { MOD_SHIFT } else { 0u32 })
+        | (if flags & 0x8_0000 != 0 { MOD_ALT } else { 0u32 }) | (if flags & 0x4_0000 != 0 { MOD_OTHER } else { 0u32 })
+}
+
+/// The modifier keys held now.
+pub fn Mac.mods(m: Mac) -> u32 needs { satchel.Os } {
+    if std.os.target() is .MacOs { return mac_mods(Cocoa.get(class(c"NSEvent"), sel(c"modifierFlags"))) }
+    0
+}
+
+pub fn Mac.close(move m: Mac) needs { satchel.Os } {
+    let Mac { post } = move m
+    if post == 0 { return }
+    // AppKit may still hold `ui`'s objects, and whatever they answer now, it isn't this.
+    let p = std.hot.box_into_inner<Post>(post)
+    if std.os.target() is .MacOs { if p.source != 0 { Cocoa.attach(p.source, post_key(), 0, 0) } }
+}
+
+/// What a drag's source leaves to choose from, as the keys held narrow it down.
+fn act_offered(ops: u64) -> Act { if ops & OP_COPY != 0 { .Copy } else if ops & (OP_GENERIC | OP_MOVE) != 0 { .Move } else if ops & OP_LINK != 0 { .Link } else { .Copy } }
+
+/// The answer to a drag that offers `ops`. A move is called generic where that's on offer: it
+/// shows no plus, and no source takes it as a wish to have its files deleted.
+fn op_for(would: Option<Act>, ops: u64) -> u64 {
+    let .Some(act) = would else { return 0 }
+    let want: [u64; 3] = match act { .Copy => [OP_COPY, OP_GENERIC, OP_MOVE], .Move => [OP_GENERIC, OP_MOVE, OP_COPY], .Link => [OP_LINK, OP_GENERIC, OP_COPY] }
+    for w in want { if ops & w != 0 { return w } }
+    0
+}
+
+/// What became of the files, from the operation a drag ended with.
+fn act_done(op: u64) -> Option<Act> {
+    if op & OP_COPY != 0 { .Some(.Copy) } else if op & (OP_MOVE | OP_DELETE | OP_GENERIC) != 0 { .Some(.Move) } else if op & OP_LINK != 0 { .Some(.Link) } else { .None }
+}
