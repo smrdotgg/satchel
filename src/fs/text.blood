@@ -1,0 +1,193 @@
+/// How names, sizes, times and permissions are written for the person at the window.
+namespace satchel.fs
+
+/// `p` as text to show: what isn't text in it becomes `\u{FFFD}`. Never for reaching the disk.
+pub fn lossy(p: std.path.OsPath) -> str { lossy_of(p.view_of()) }
+
+pub fn lossy_of(b: [u8]) -> str {
+    if std.os.target() is .Windows && !std.bytes.is_valid_utf8(b) {
+        // Half a surrogate pair is one mark, not one for each of its bytes.
+        let units: Vec<u16> = []
+        if (try std.utf16.wtf8_to_utf16_into(b, mut units)) is .Ok(_) { return std.utf16.utf16_to_utf8_lossy(units.view_of()) }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// `s` in lower case, for filtering and sorting names: compare it only with what this gives too.
+pub fn lower(s: str) -> str {
+    let b: [u8] = s
+    if std.bytes.is_ascii(b) { return std.text.ascii_lower_str(s) }
+    // Two letters need more than a table of letters: `İ` becomes two, and how `Σ` is written
+    // depends on where in the word it is.
+    let out: str = ""
+    let (from, at) = (0u64, 0u64)
+    while at + 1 < b.len {
+        let dotted = b[at] == 0xc4 && b[at + 1] == 0xb0
+        let sigma = b[at] == 0xce && b[at + 1] == 0xa3
+        if dotted || sigma {
+            out.push(std.text.lower(s[from..at]))
+            out.push(if dotted { "i\u{307}" } else if ends_word(s, at) { "ς" } else { "σ" })
+            from = at + 2
+            at += 1
+        }
+        at += 1
+    }
+    out.push(std.text.lower(s[from..]))
+    out
+}
+
+/// Whether the two-byte letter at `at` has letters before it in its word and none after.
+priv fn ends_word(s: str, at: u64) -> bool {
+    let b: [u8] = s
+    let i = at
+    let before = false
+    while i > 0 {
+        let end = i
+        i -= 1
+        while i > 0 && b[i] & 0xc0 == 0x80 { i -= 1 }
+        if !passed_over(s[i..end]) { before = has_case(s[i..end]); break }
+    }
+    if !before { return false }
+    i = at + 2
+    while i < b.len {
+        let from = i
+        i += 1
+        while i < b.len && b[i] & 0xc0 == 0x80 { i += 1 }
+        if !passed_over(s[from..i]) { return !has_case(s[from..i]) }
+    }
+    true
+}
+
+/// A letter with an upper and a lower case.
+priv fn has_case(c: str) -> bool { std.text.lower(c) != c || std.text.upper(c) != c }
+
+/// A mark inside a word (an apostrophe, an accent of its own), which doesn't end it.
+priv fn passed_over(c: str) -> bool {
+    let .Ok(d) = (try std.bytes.decode_utf8_at(c, 0)) else { return false }
+    match d.c { 0x27 | 0x2e | 0x3a | 0x5e | 0x60 | 0xa8 | 0xad | 0xaf | 0xb4 | 0xb7 | 0xb8 | 0x2019 | 0x2018 | 0x2024 | 0x2027 => true, n => (n >= 0x2b0 && n <= 0x36f) || (n >= 0x200b && n <= 0x200f) || (n >= 0xfe00 && n <= 0xfe0f) }
+}
+
+/// What a column shows when there's nothing to say.
+priv const NONE: str = "—"
+
+/// The Permissions column: `drwxr-xr-x` on Unix (as `ls -l`), the attributes' letters on Windows
+/// (`RHSA`, as Explorer's Attributes column), "—" when unknown.
+pub fn fmt_mode(e: Entry) -> str {
+    if e.mode == 0 { return NONE }
+    if std.os.target() is .Windows { fmt_attrs(e.mode) } else { fmt_unix_mode(e.mode) }
+}
+
+/// `st_mode` as `ls -l` writes it: the type, then owner, group and others' rwx, with setuid,
+/// setgid and sticky as s/S and t/T.
+pub fn fmt_unix_mode(m: u32) -> str {
+    let s: str = match m & 0o170000 { 0o040000 => "d", 0o120000 => "l", 0o010000 => "p", 0o140000 => "s", 0o020000 => "c", 0o060000 => "b", _ => "-" }
+    for who in 0u32..3 {
+        let bits = (m >> (6 - who * 3)) & 7
+        let special = m & (0o4000 >> who) != 0
+        s.push(if bits & 4 != 0 { "r" } else { "-" })
+        s.push(if bits & 2 != 0 { "w" } else { "-" })
+        s.push(match (bits & 1 != 0, special) {
+            (true, true) => if who == 2 { "t" } else { "s" },
+            (false, true) => if who == 2 { "T" } else { "S" },
+            (true, false) => "x",
+            (false, false) => "-",
+        })
+    }
+    s
+}
+
+/// Windows' file attributes as Explorer's Attributes column writes them: R (read-only), H (hidden),
+/// S (system), A (archive), those set, in that order; "—" when none is.
+pub fn fmt_attrs(a: u32) -> str {
+    let s: str = ""
+    for (bit, letter) in [(0x1u32, "R"), (0x2, "H"), (0x4, "S"), (0x20, "A")] { if a & bit != 0 { s.push(letter) } }
+    if s == "" { NONE } else { s }
+}
+
+/// The Extension column: what follows the name's last dot, as written ("JPG", "tar.gz" is "gz");
+/// "—" for a folder or a name without one (a leading dot isn't one: `.bashrc`).
+pub fn shown_ext(e: Entry) -> view str {
+    if e.is_dir || ext(e.name) == "" { "—" } else { ext(e.name) }
+}
+
+pub fn fmt_size(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let units = ["KB", "MB", "GB", "TB", "PB"]
+    let v = n.to_f64() / 1000.0
+    let u = 0u64
+    while v >= 1000.0 && u < 4 {
+        v /= 1000.0
+        u += 1
+    }
+    "${std.text.fmt_f64_fixed_ties_even(v, if v < 10.0 { 1 } else { 0 })} ${units[u]}"
+}
+
+/// A moment on the clock on the wall.
+@derive(Copy, Eq, Show)
+pub struct LocalTime {
+    pub year: i32
+    /// 1–12.
+    pub month: u32
+    /// 1–31.
+    pub day: u32
+    /// 0–23.
+    pub hour: u32
+    pub minute: u32
+    pub second: u32
+    /// Seconds east of UTC, daylight saving included.
+    pub offset: i32
+}
+
+/// Further from 1970 than this (in ms), a moment is read in UTC: the system isn't asked.
+priv const FAR: i64 = 9_000_000_000_000
+
+/// `ms` (since the Unix epoch) in the system's time zone, with the daylight saving of that moment;
+/// in UTC where the system has no answer.
+pub fn LocalTime.at(ms: i64) -> LocalTime needs { satchel.Os } {
+    if ms < -FAR || ms > FAR { return LocalTime.at_offset(ms, 0) }
+    let offset = (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1_000_000 })).ok() ?? 0
+    LocalTime.at_offset(ms, offset.to_i32())
+}
+
+/// `ms` on a clock `offset` seconds east of UTC.
+pub fn LocalTime.at_offset(ms: i64, offset: i32) -> LocalTime {
+    let secs = floor_div(ms, 1000) + offset.to_i64()
+    let days = floor_div(secs, 86_400)
+    let left = secs - days * 86_400
+    let far = days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY
+    let d = std.time.civil_from_days(if far { 0 } else { days })
+    LocalTime {
+        year: d.year, month: d.month.to_u32(), day: d.day.to_u32(), hour: (left / 3600).to_u32(), minute: (left / 60 % 60).to_u32(), second: (left % 60).to_u32(), offset,
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+/// The Date Modified column: the time for today, the day this year, else the date; "—" for 0.
+pub fn fmt_time(ms: i64, now: LocalTime) -> str needs { satchel.Os } {
+    if ms == 0 { NONE } else { fmt_local(LocalTime.at(ms), now) }
+}
+
+/// [`fmt_time`] for a moment already on the wall clock.
+pub fn fmt_local(t: LocalTime, now: LocalTime) -> str {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m = months[if t.month < 1 { 0u64 } else if t.month > 12 { 11 } else { t.month.to_u64() - 1 }]
+    if t.year != now.year { return "$m ${t.day} ${t.year}" }
+    let clock: str = ""
+    clock.push_u64_pad_start(t.hour.to_u64(), 2, std.text.Char('0'))
+    clock.push(":")
+    clock.push_u64_pad_start(t.minute.to_u64(), 2, std.text.Char('0'))
+    if t.month == now.month && t.day == now.day { "Today $clock" } else { "$m ${t.day} $clock" }
+}
+
+/// The Kind column.
+pub fn kind(e: Entry) -> view str {
+    if e.is_dir { return "Folder" }
+    if ext(e.lower) == "" { "File" } else { ext(e.lower) }
+}
+
+/// A file's kind from its name, as the Kind column shows it.
+pub fn kind_of(name: str) -> str {
+    let low = lower(name)
+    if ext(low) == "" { "File" } else { "${ext(low)}" }
+}
