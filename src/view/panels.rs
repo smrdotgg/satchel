@@ -118,13 +118,13 @@ pub(super) fn info_panel(s: &State, i: &crate::info::Info, l: Look, width: Optio
             .cursor(Cursor::Pointer)
     };
     let mut buttons = row().key("info-actions").w_full().px(14.0).py(10.0).gap(8.0);
-    buttons = buttons.child(button("Copy Path", "info-copy").on_press_tx(|s: &mut State, tx| {
+    buttons = buttons.child(button("Copy Path", "info-copy").on_click(l.press, |s: &mut State, tx| {
         tx.instant();
         s.info_copy_path(tx);
     }));
     // Rename is the list's own (undoable), for the one item selected.
     if single && s.cur().selected().is_some() && s.cur().marked.len() <= 1 {
-        buttons = buttons.child(button("Rename…", "info-rename").on_press_tx(|s: &mut State, tx| {
+        buttons = buttons.child(button("Rename…", "info-rename").on_click(l.press, |s: &mut State, tx| {
             tx.instant();
             if s.unavailable(Cmd::Rename).is_none() {
                 s.run(Cmd::Rename, tx);

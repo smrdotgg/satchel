@@ -1,6 +1,6 @@
 //! The sidebar's favorites: the folders listed under "Favorites", in the user's order. It's
 //! user data (NORTHSTAR: "User data is not a cache"), kept in `sidebar.toml` beside the settings
-//! file, not in `config.toml`, which people edit by hand.
+//! file, not in `settings.json`, which people edit by hand.
 //!
 //! - **No file:** the defaults, as before: the settings' `[general] places`, or the folders
 //!   found on this machine (`fs::places`). The first change writes the whole list.
@@ -33,7 +33,7 @@ use crate::app::State;
 use crate::fs;
 use crate::persist;
 
-/// The file's name, beside `config.toml`.
+/// The file's name, beside `settings.json`.
 pub const FILE: &str = "sidebar.toml";
 
 /// How far apart two sidebar rows are (26 pt rows, 1 pt gap): a drag that travels this far

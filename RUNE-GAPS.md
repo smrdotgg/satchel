@@ -845,6 +845,25 @@ Windows and Linux: the entry "Cold start on Windows and Linux" above.)
   ready, first frame submitted). Then cut the time before the window is created, for example by
   creating the window and drawing the first frame as soon as AppKit allows.
 
+## Pointer: no press-down handler
+
+- **Feature:** clicks that act as the button goes down (`mouse.click_on_press`, `src/click.rs`).
+- **What Rune is missing:** a handler for the button going down on a control. `on_press` runs on the
+  release (`runtime/input/pointer.rs`, `release`). The only thing that hears the way down is
+  `on_drag`'s `Phase::Down`, and having an `on_drag` changes more: a touch on it drags instead of
+  scrolling the list it's in (`runtime/input/touch.rs`, `press_drags`), and a drag over it doesn't
+  select text. An element with `drag_out` never runs its `on_drag`, so where a drag out works (macOS)
+  it hears nothing until the release.
+- **What we did instead:** controls have both. `on_drag`'s Down acts, and the `on_press` the release
+  brings is ignored, known by its `Tx::clock` being that of the drag's `Phase::Up`. With the setting off
+  controls have `on_press` alone. The window's root (the Back and Forward buttons) and a pane's own
+  background keep `on_press`, so text selection and touch scrolling inside them still work.
+- **What users lose:** on macOS, in one pane, clicking a file's name or icon, or a selected row, acts
+  when the button comes up. On a touchscreen, dragging a row of the palette, Jump, Drives or the
+  sidebar doesn't scroll it while the setting is on.
+- **Suggested Rune change:** `El::on_press_down` (primary and opted-in buttons, with the click count),
+  which runs on `drag_out` elements too and doesn't make the element a drag.
+
 ## Frame timing: no "presented at" for a frame
 
 - **Feature:** measuring "keypress to updated pixels under 8 ms" (`SATCHEL_TIMING`, `scripts/bench.sh`).

@@ -32,7 +32,9 @@ A folder is a module whose parts got their own files; `mod.rs` holds its interfa
 | | `folder.rs` | One folder on screen: listing, cursor, selection, filter, sort, history; `TabMemo` |
 | | `panes.rs` | Tabs and split view |
 | Commands | `commands.rs` | The command table (`Cmd`: id, title, default keys), `Keymap`, palette scoring |
-| | `config.rs` | `config.toml`: settings and key bindings, the template |
+| | `config.rs`, `json.rs` | `settings.json`: settings and key bindings, its writer, taking over an older `config.toml`; the JSON reader and the in-place edit |
+| | `settings.rs` | The Settings page: which settings it has, changing one in every window |
+| | `click.rs` | When a click acts, as the button goes down or comes up: `on_click`, and what the release then ignores |
 | | `palette.rs`, `menu.rs`, `confirm.rs` | Palette, Linux's in-window context menu, the one dialog |
 | File ops | `actions.rs` | UI side of file operations: clipboard, paste, rename, drag and drop, context menu |
 | | `ops/` | The operation worker (`worker.rs`), undo and redo (`undo.rs`), batch rename (`batch.rs`), fingerprints (`print.rs`), Empty Trash and Put Back (`trashed.rs`), New File and Make Symbolic Link with their undo and Windows' shortcut fallback (`links.rs`), Compress and Extract Here (`archive/`) |
@@ -58,7 +60,7 @@ A folder is a module whose parts got their own files; `mod.rs` holds its interfa
 | | `listcols.rs` | The list's columns after the name: which show, their widths, how they fit a pane, `columns.toml` and its writer, the header's drag |
 | Platform glue | `handler/` | Making Satchel the default for folders, and restoring (`linux.rs`, `windows.rs`, `mac.rs`) |
 | | `incoming/` | Folders other apps send (`mac.rs` Apple events, `linux.rs` D-Bus, `windows.rs` a pipe) |
-| UI | `view/` | Every element: root and status bar (`mod.rs`), `sidebar`, `pane` (path bar, tabs, view switch), `drives` (This PC / Drives cards and usage bars), `list` (rows, item presses and drags, the selection rectangle), `grid` (the icon and tiles views, type icons), `columns` (the column view), `panels`, `overlays`, `batch` |
+| UI | `view/` | Every element: root and status bar (`mod.rs`), `sidebar`, `pane` (path bar, tabs, view switch), `drives` (This PC / Drives cards and usage bars), `list` (rows, item presses and drags, the selection rectangle), `grid` (the icon and tiles views, type icons), `columns` (the column view), `panels`, `settings` (the Settings page), `overlays`, `batch` |
 | Shared | `bounded.rs`, `persist.rs`, `mounts.rs`, `dirfd.rs`, `ffi.rs`, `fs.rs` | See [Patterns](#patterns-to-reuse); folder reads, sorting, formatting |
 | | `gpu.rs` | The window's GPU made early: Rune's prewarm (macOS) and warm-up (Linux); nothing on Windows, where Rune draws the first frame on the CPU |
 | Tooling | `timing.rs`, `coldstart.rs` | Opt-in speed logs (`SATCHEL_TIMING`, `SATCHEL_TIMING_FILE`, the bench); the cold-start probes' clock and line, shared with `examples/win32_hello.rs` and `examples/rune_hello.rs`; `examples/gpu_probe.rs` times Rune's GPU setup phase by phase |
@@ -69,7 +71,7 @@ A folder is a module whose parts got their own files; `mod.rs` holds its interfa
 Nothing runs in the background unless the user did something, and nothing polls.
 
 - **Startup read** (`app::boot`): started by `main` before Rune's loop; reads
-  `config.toml`, `sidebar.toml`, `columns.toml`, then the first folder. A later window reads nothing but its
+  `settings.json`, `sidebar.toml`, `columns.toml`, then the first folder. A later window reads nothing but its
   folder (`State::new_window`). The first window waits at most
   `FIRST_PAINT_WAIT` (8 ms) for it, then lands it in `poll`.
 - **GPU warm-up** (`gpu.rs`): started first thing in `main`. On Linux Rune's `rune-gpu-warm`
@@ -91,7 +93,8 @@ Nothing runs in the background unless the user did something, and nothing polls.
   workers' bells rung for an OS wait). Idle between grids.
 - **Search pool** (`search::Pool`): up to four walker threads, started by the first search,
   below the window's priority, sharing one queue and a stop flag per walk.
-- **Writers**: `satchel-history` (`jump::history`: appends, load, compaction, clear, under a
+- **Writers**: `config::Writer` (one setting changed in place in `settings.json`, under its lock,
+  atomically), `satchel-history` (`jump::history`: appends, load, compaction, clear, under a
   lock file), `satchel-sidebar` (`sidebar::Writer`: edits merged into the file under its
   lock, then an atomic rewrite) and `satchel-columns` (`listcols::Writer`: the whole file, the
   last change queued, an atomic rewrite), each started by its first write. One of each for every window (`Shared`), waking the open window
@@ -187,7 +190,7 @@ Nothing runs in the background unless the user did something, and nothing polls.
 ## How a command flows
 
 1. A key arrives in `State::on_key` (`app/dispatch.rs`), which handles text fields and overlays first,
-   then looks the chord up in the `Keymap` built from `commands.rs` and `config.toml`. The
+   then looks the chord up in the `Keymap` built from `commands.rs` and `settings.json`. The
    palette and the context menus resolve to the same `Cmd`, and dim or skip it when
    `State::unavailable(cmd)` gives a reason (each command's own code says it again).
 2. `State::run(cmd)` asks first through `confirm.rs` when `Cmd::asks` (what can't be undone,

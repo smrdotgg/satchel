@@ -380,12 +380,12 @@ fn main() {
         for i in 0..ENTRIES {
             std::fs::write(colbig.join(format!("IMG_{i:05}.jpg")), b"x").expect("a file");
         }
-        // Its own settings: the bench's folder as the sidebar's one place (a literal string,
-        // so a Windows path needs no escaping).
+        // Its own settings: the bench's folder as the sidebar's one place.
         let dir =
             root.join("dirs-columns").join("config").join(if cfg!(any(target_os = "macos", windows)) { "Satchel" } else { "satchel" });
         std::fs::create_dir_all(&dir).expect("settings folder");
-        std::fs::write(dir.join("config.toml"), format!("[general]\nplaces = ['{}']\n", root.display())).expect("settings");
+        std::fs::write(dir.join("settings.json"), format!("{{\"general\": {{\"places\": [{:?}]}}}}\n", root.display().to_string()))
+            .expect("settings");
     }
     for run in 0..column_runs {
         match run_once(&bin, &colbig, rounds, Mode::Columns) {

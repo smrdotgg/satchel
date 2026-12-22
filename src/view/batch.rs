@@ -60,7 +60,7 @@ pub(super) fn batch_view(s: &State, b: &crate::batch::BatchBox, l: Look) -> El {
                 .radius(5.0)
                 .cursor(Cursor::Pointer)
                 .help(help)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_click(l.press, move |s: &mut State, tx| {
                     tx.instant();
                     s.batch_set(flip);
                 })
@@ -104,7 +104,7 @@ pub(super) fn batch_view(s: &State, b: &crate::batch::BatchBox, l: Look) -> El {
             .center()
             .radius(4.0)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 tx.instant();
                 s.batch_set(|b| b.case = c);
             })
@@ -123,7 +123,7 @@ pub(super) fn batch_view(s: &State, b: &crate::batch::BatchBox, l: Look) -> El {
         .center_y()
         .cursor(Cursor::Pointer)
         .help("Rename the extension too (⌥E); off, only the name before it changes")
-        .on_press_tx(|s: &mut State, tx| {
+        .on_click(l.press, |s: &mut State, tx| {
             tx.instant();
             s.batch_set(|b| b.include_ext = !b.include_ext);
         })
@@ -200,7 +200,7 @@ pub(super) fn batch_view(s: &State, b: &crate::batch::BatchBox, l: Look) -> El {
             .center_y()
             .radius(6.0)
             .cursor(if on { Cursor::Pointer } else { Cursor::Default })
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_click(l.press, move |s: &mut State, tx| {
                 tx.instant();
                 if yes { s.batch_apply(tx) } else { s.close_batch(tx) }
             })

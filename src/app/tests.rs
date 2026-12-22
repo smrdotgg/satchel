@@ -246,8 +246,8 @@ fn file_operations_are_unavailable_while_one_runs() {
 fn reload_settings_reads_off_the_ui_thread() {
     let d = folder("reload", 1);
     std::fs::write(d.join(".h"), "x").unwrap();
-    let p = d.join("config.toml");
-    std::fs::write(&p, "[general]\nshow_hidden = true\n").unwrap();
+    let p = d.join("settings.json");
+    std::fs::write(&p, r#"{"general": {"show_hidden": true}}"#).unwrap();
     let mut s = state_in(&d);
     assert!(!s.show_hidden);
     s.reload_settings_from(Some(p));
@@ -1334,9 +1334,9 @@ fn folders_first_turns_off_and_on() {
     let mut s = State::boot(Booting::spawn(Duration::ZERO, move || settings_for(dir, off)), Duration::from_secs(5));
     settle_all(&mut s);
     assert_eq!(listed(&s), ["a.txt", "b", "c.txt", "d"]);
-    let cfg = d.join("config.toml");
+    let cfg = d.join("settings.json");
     s.set_sort(SortKey::Size);
-    std::fs::write(&cfg, "[general]\nfolders_first = true\n").unwrap();
+    std::fs::write(&cfg, r#"{"general": {"folders_first": true}}"#).unwrap();
     s.reload_settings_from(Some(cfg));
     let until = Instant::now() + Duration::from_secs(10);
     while !s.folders_first && Instant::now() < until {
@@ -2762,10 +2762,10 @@ fn a_listing_landing_in_a_split_copies_nothing() {
 fn default_start_opens_drives_on_windows_and_folder_elsewhere() {
     assert!(crate::drives::is_drives(&default_start_dir(true)));
     assert!(!crate::drives::is_drives(&default_start_dir(false)));
-    let c = Config::parse("[general]\nstart_folder = \"drives\"\n", rune::KeyPlatform::Linux);
+    let c = Config::parse(r#"{"general": {"start_folder": "drives"}}"#, rune::KeyPlatform::Linux);
     assert!(c.errors.is_empty(), "{:?}", c.errors);
     assert_eq!(c.settings.start_folder, Some(crate::drives::path()));
-    let c2 = Config::parse("[general]\nstart_folder = \"this_pc\"\n", rune::KeyPlatform::Windows);
+    let c2 = Config::parse(r#"{"general": {"start_folder": "this_pc"}}"#, rune::KeyPlatform::Windows);
     assert!(c2.errors.is_empty(), "{:?}", c2.errors);
     assert_eq!(c2.settings.start_folder, Some(crate::drives::path()));
 }

@@ -44,7 +44,7 @@ pub fn is_drives(p: &Path) -> bool {
     p == Path::new(SENTINEL)
 }
 
-/// True when a `start_folder` value in `config.toml` names the Drives view.
+/// True when a `start_folder` value in `settings.json` names the Drives view.
 pub fn is_setting(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "drives" | "this_pc" | "this-pc" | "this pc" | "computer")
 }

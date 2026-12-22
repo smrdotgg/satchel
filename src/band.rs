@@ -7,7 +7,8 @@
 //! and name. A press anywhere else in the list starts a rectangle once it moves 6 pt: the empty
 //! part of an unselected row (its ▸, the room after its name, its Kind, Size and Date cells),
 //! the empty space below the rows, and the gutters between grid cells. A click there that doesn't move
-//! still selects the row; one below the rows (or in a grid's gutter) clears a multiple selection,
+//! still selects the row (as the button goes down, unless `mouse.click_on_press` is off: a
+//! rectangle then starts from the selection as it was before); one below the rows (or in a grid's gutter) clears a multiple selection,
 //! as Finder's and Explorer's do.
 //!
 //! **What it selects.** Every item whose row (list view: a row spans the width) or icon cell
@@ -167,6 +168,9 @@ pub struct Band {
     /// The cursor and the anchor as they were, and whether nothing was selected, for Esc.
     pub before: (usize, usize),
     pub none_before: bool,
+    /// The selection as it was, when the press itself changed it (`mouse.click_on_press`): the
+    /// rectangle starts from there, as if the press hadn't acted.
+    pub pressed: Option<crate::marked::Marked>,
     /// It started below the rows or in a gutter: a click there (no rectangle) clears the
     /// selection.
     pub on_empty: bool,
@@ -336,6 +340,15 @@ fn ends(cols: usize, h: &Hits, n: usize) -> Option<(usize, usize)> {
     Some((first, last))
 }
 
+/// A click in empty space clears a multiple selection (the cursor stays: a folder always has
+/// one).
+fn clear(f: &mut Folder) {
+    if !f.marked.is_empty() {
+        f.picks += 1;
+        f.marked.clear();
+    }
+}
+
 impl crate::app::State {
     /// A press that may become a rectangle, in pane `id`'s list: the list's `on_drag` (empty
     /// space below the rows, a grid's gutters) and an unselected row's (the room after its
@@ -366,6 +379,7 @@ impl crate::app::State {
                     seeded: None,
                     before: (f.sel, f.anchor),
                     none_before: f.none,
+                    pressed: self.settings.click_on_press.then(|| f.marked.clone()),
                     on_empty,
                 };
                 b.start = b.content(d.window_point(), scroll);
@@ -387,6 +401,12 @@ impl crate::app::State {
                         return tx.live_only();
                     }
                     b.moved = true;
+                    if let Some(m) = b.pressed.take() {
+                        f.marked = m;
+                        (f.sel, f.anchor) = b.before;
+                        f.none = b.none_before;
+                        f.picks += 1;
+                    }
                 }
                 let p = d.window_point();
                 let mut scroll = f.scroll.get();
@@ -422,14 +442,21 @@ impl crate::app::State {
                     return;
                 }
                 self.band_click = b.moved;
-                // A click in empty space clears a multiple selection (the cursor stays: a folder
-                // always has one).
-                if !b.moved && b.on_empty && b.mode == Mode::Replace && !f.marked.is_empty() {
-                    f.picks += 1;
-                    f.marked.clear();
+                if !b.moved && b.on_empty && b.mode == Mode::Replace {
+                    clear(f);
                 }
                 self.sync_preview();
             }
+        }
+    }
+
+    /// The button went down in pane `id`'s empty space, when clicks act then: what the release
+    /// of a rectangle that never moved does otherwise.
+    pub(crate) fn band_click_empty(&mut self, id: u64) {
+        let plain = self.band.as_ref().is_some_and(|b| b.pane == id && b.mode == Mode::Replace);
+        if let Some(ix) = self.pane_ix(id).filter(|_| plain) {
+            clear(&mut self.panes[ix].f);
+            self.sync_preview();
         }
     }
 }
@@ -535,6 +562,7 @@ mod tests {
             seeded: None,
             before: (0, 0),
             none_before: false,
+            pressed: None,
             on_empty: false,
         }
     }

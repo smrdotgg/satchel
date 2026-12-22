@@ -35,6 +35,16 @@ impl ViewMode {
         }
     }
 
+    /// Its name in the settings.
+    pub fn id(self) -> &'static str {
+        match self {
+            ViewMode::List => "list",
+            ViewMode::Icons => "icons",
+            ViewMode::Columns => "columns",
+            ViewMode::Tiles => "tiles",
+        }
+    }
+
     /// Laid out as a grid of cells (the icon view's machinery: 2-D arrows, cell hits,
     /// thumbnails for the rows on screen).
     pub fn is_grid(self) -> bool {
@@ -83,6 +93,15 @@ impl IconSize {
             "medium" => Some(IconSize::Medium),
             "large" => Some(IconSize::Large),
             _ => None,
+        }
+    }
+
+    /// Its name in the settings.
+    pub fn id(self) -> &'static str {
+        match self {
+            IconSize::Small => "small",
+            IconSize::Medium => "medium",
+            IconSize::Large => "large",
         }
     }
 

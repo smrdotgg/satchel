@@ -11,6 +11,39 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-22 · Clicks act as the button goes down (Review).** The owner asked for it everywhere, on
+  by default, with a setting to go back ("Click on mouse down", `mouse.click_on_press`). How it's
+  built is in `src/click.rs`. The judgment calls:
+  - **The confirmation dialog's buttons wait for the release.** They do what can't be undone, and
+    letting go somewhere else is the last way out.
+  - **⌘-click on a selected item waits too:** it may be the start of dragging the selection.
+  - **A rectangle (drag-select) starts from the selection before its press**, so ⇧ and ⌘ work as
+    before, though the press has selected the row under it by then.
+  - **Dragging a favorite to reorder it opens it as well**, as pressing a tab shows it.
+  - **Limits, from Rune** (`RUNE-GAPS.md`): on macOS, in one pane, a file's name or icon and a
+    selected row still click on the release. The Back and Forward buttons do everywhere. With the
+    setting on, a finger can't scroll the palette, Jump's list, Drives or the sidebar by dragging a
+    row; the wheel and trackpad aren't affected.
+  - **A double-click on an unselected file's name now opens it.** The first click used to change
+    which element was under the pointer, so Rune didn't pair the second with it.
+  - Not checked with a real mouse on any platform, only through Rune's headless runtime.
+  - Undo: `click_on_press: false` in `Settings::default` (`src/config.rs`).
+
+- **2026-12-22 · The settings are `settings.json`, with a page for them (Review).** The owner asked
+  for a settings page backed by a JSON file to keep with dotfiles. It replaces `config.toml`, rather
+  than sitting beside it: two files with the same settings would leave it unclear which wins.
+  - **Nobody's settings are lost:** `config.toml` is read while there's no `settings.json`; the first
+    change copies what it says over, says so in the status bar, and leaves it where it is.
+  - **The page edits the file in place**, one setting at a time, so comments and layout survive, and a
+    link stays a link. It never writes a file it can't read whole.
+  - **A new file is plain JSON with every setting in it**, not a commented template as the TOML was:
+    tools that read dotfiles choke on comments. Reading allows comments. The README lists every
+    setting and command id.
+  - **⌘, opens the page.** "Open Settings File" has no key now; its id is `app.settings_file`, and
+    `app.settings` is the page.
+  - Sort order, sidebar places, Jump's exclusions and keys are in the file only.
+  - Undo: revert the commit; a `config.toml` that was there still is.
+
 - **2026-12-22 · Every push to `main` is a release (Review).** The owner asked for a release on
   every push or merge to `main` and left the how to the agent. CI's `release` job
   (`.github/workflows/ci.yml`) tags the commit and publishes the packages that run built, after

@@ -78,6 +78,10 @@ pub struct Shared {
     pub(crate) cols_set: std::cell::Cell<bool>,
     pub(crate) cols_file: RefCell<Option<std::path::PathBuf>>,
     pub(crate) cols_writer: RefCell<Option<crate::listcols::Writer>>,
+    /// Where the settings file is, and the one thread writing it, from the first change made on
+    /// the Settings page on.
+    pub(crate) settings_file: RefCell<Option<std::path::PathBuf>>,
+    pub(crate) settings_writer: RefCell<Option<crate::config::Writer>>,
     members: RefCell<Vec<Member>>,
     /// The open windows' wakers, the one focused last at the end: what a shared writer wakes
     /// (`live_waker`), so it never holds a window that has closed.
@@ -100,6 +104,8 @@ impl Shared {
             cols_set: std::cell::Cell::new(false),
             cols_file: RefCell::default(),
             cols_writer: RefCell::default(),
+            settings_file: RefCell::default(),
+            settings_writer: RefCell::default(),
             members: RefCell::default(),
             live: Arc::default(),
         }

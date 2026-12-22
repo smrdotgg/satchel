@@ -31,7 +31,7 @@ pub(super) fn header(f: &Folder, c: Ctx) -> El {
             .align(align)
             .truncate();
         if let Some(key) = key {
-            t = t.cursor(Cursor::Pointer).on_press_tx(move |s: &mut State, tx| {
+            t = t.cursor(Cursor::Pointer).on_click(l.press, move |s: &mut State, tx| {
                 if in_pane(s, id, tx) {
                     s.set_sort(key);
                     s.reveal(tx);
@@ -248,6 +248,10 @@ pub(super) fn band_on(c: Ctx, layout: crate::band::Layout, on_empty: bool) -> im
             return;
         }
         s.band_drag(id, d, layout, view, on_empty, tx);
+        // (An item's own click is noted by `click_item`.)
+        if on_empty {
+            s.click_down(d, tx, |s, _| s.band_click_empty(id));
+        }
     }
 }
 
@@ -322,6 +326,52 @@ pub(super) fn open_item(s: &mut State, tx: &mut rune::Tx, id: u64, i: usize, ver
     }
 }
 
+/// The button on item `i`, for the drag handlers of its name, its row and its grid cell: with
+/// `mouse.click_on_press`, going down selects it (as [`press_item`]) and the second time soon
+/// after opens it. ⌘ on a selected item waits for the release: it may be starting a drag of
+/// the selection.
+pub(super) fn click_item(s: &mut State, d: &Drag, tx: &mut rune::Tx, id: u64, i: usize, version: u64) {
+    match d.phase {
+        Phase::Down => {
+            s.clicks_done();
+            let Some(f) = s.pane(id).map(|p| &p.f).filter(|f| f.version == version) else { return };
+            let Some(&e) = f.visible.get(i) else { return };
+            let m = tx.mods();
+            if m.cmd && f.is_selected(i) {
+                return;
+            }
+            let name = f.entries[e as usize].os.clone();
+            let second = s.second_click(id, &name, d, tx) && !m.cmd && !m.shift;
+            s.click_down(d, tx, |s, tx| {
+                if second && s.rename.is_none() {
+                    open_item(s, tx, id, i, version);
+                } else {
+                    press_item(s, tx, id, i, version);
+                }
+            });
+        }
+        Phase::Move => s.click_dragged(d),
+        Phase::Up => {
+            s.click_down(d, tx, |_, _| {});
+        }
+    }
+}
+
+/// Whether an item's drag, in one pane, is the system's, out to other apps. Rune has those on
+/// macOS only.
+fn system_drags() -> bool {
+    #[cfg(test)]
+    return SYSTEM_DRAGS.get();
+    #[cfg(not(test))]
+    return cfg!(target_os = "macos");
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests drag as on macOS, whatever they run on, unless they say not to.
+    pub(crate) static SYSTEM_DRAGS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 /// Item `i`'s file drags on `e` (its name, its selected row, its grid cell): out to other apps
 /// (macOS, one pane), or Satchel's own inside the window, onto the other pane or the sidebar.
 pub(super) fn item_drags(e: El, c: Ctx, i: usize, version: u64) -> El {
@@ -333,13 +383,16 @@ pub(super) fn item_drags(e: El, c: Ctx, i: usize, version: u64) -> El {
     let row_name = move |s: &State| -> String {
         s.pane(id).and_then(|p| p.f.visible.get(i).map(|&e| p.f.entries[e as usize].name.clone())).unwrap_or_default()
     };
-    let inside = move |s: &mut State, d: &mut Drag, tx: &mut rune::Tx| inside_drag(s, d, tx, id, i, version, split);
+    let inside = move |s: &mut State, d: &mut Drag, tx: &mut rune::Tx| {
+        click_item(s, d, tx, id, i, version);
+        inside_drag(s, d, tx, id, i, version, split);
+    };
     match c.split {
         // The column view's columns are one window: there the drag is Satchel's own, onto
         // another column, as between split panes (below).
-        None if c.narrow => e.on_drag(inside),
+        None if c.narrow || !system_drags() => e.on_drag(inside),
         // Out to other apps (macOS: Rune starts no system drag elsewhere, so there the
-        // drag stays in the window).
+        // drag stays in the window, above).
         None => {
             let e = e
                 .drag_out(move |s: &State| {
@@ -376,6 +429,10 @@ pub(super) fn item_drags(e: El, c: Ctx, i: usize, version: u64) -> El {
 /// the other pane (split), the sidebar, or in the column view a folder row or a column.
 pub(super) fn inside_drag(s: &mut State, d: &mut Drag, tx: &mut rune::Tx, id: u64, i: usize, version: u64, split: Option<Panes>) {
     tx.instant();
+    if d.phase == Phase::Down {
+        // Nothing is dragged yet; what the press itself did is drawn.
+        return;
+    }
     let far = d.dx.hypot(d.dy) > DRAG_START;
     let at = d.window_point();
     let side = far && at[0] < SIDEBAR_W;
@@ -483,16 +540,24 @@ pub(super) fn file_row(s: &State, f: &Folder, i: usize, c: Ctx) -> El {
             // The name text at its own width (not the room after it) is the part of an
             // unselected row a press acts on as the item, so the rest starts a rectangle.
             let mut label = text(name).font(BODY).color(name_color).truncate_middle().shrink();
-            if !whole {
-                label = item_drags(
-                    label
-                        .on_press_tx(move |s: &mut State, tx| press_item(s, tx, id, i, version))
-                        .on_double_press_tx(move |s: &mut State, tx| open_item(s, tx, id, i, version)),
-                    c,
-                    i,
-                    version,
-                );
-            }
+            // On a selected row it keeps them, so both presses of a double-click on it are on the
+            // one element.
+            label = item_drags(
+                label
+                    .on_press_tx(move |s: &mut State, tx| {
+                        if !s.click_over(tx) {
+                            press_item(s, tx, id, i, version);
+                        }
+                    })
+                    .on_double_press_tx(move |s: &mut State, tx| {
+                        if !s.click_over(tx) {
+                            open_item(s, tx, id, i, version);
+                        }
+                    }),
+                c,
+                i,
+                version,
+            );
             row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(glyph).child(label)
         }
     };
@@ -512,12 +577,16 @@ pub(super) fn file_row(s: &State, f: &Folder, i: usize, c: Ctx) -> El {
             // The release of a selection rectangle dragged from this row isn't a click. Only a
             // row that starts rectangles asks: its own press began one (which cleared the flag),
             // so a flag left by another gesture never swallows a click.
-            if !whole && std::mem::take(&mut s.band_click) {
+            if (!whole && std::mem::take(&mut s.band_click)) || s.click_over(tx) {
                 return;
             }
             press_item(s, tx, id, i, version);
         })
-        .on_double_press_tx(move |s: &mut State, tx| open_item(s, tx, id, i, version))
+        .on_double_press_tx(move |s: &mut State, tx| {
+            if !s.click_over(tx) {
+                open_item(s, tx, id, i, version);
+            }
+        })
         .on_secondary_press(move |s: &mut State, press, tx| {
             if in_pane(s, id, tx) && s.cur().version == version {
                 s.context_menu(Some(i), press, tx);
@@ -527,7 +596,16 @@ pub(super) fn file_row(s: &State, f: &Folder, i: usize, c: Ctx) -> El {
     if renaming.is_none() {
         // A selected row drags its files from anywhere in it; an unselected one only from its
         // name (above), and from the rest drags out a selection rectangle.
-        r = if whole { item_drags(r, c, i, version) } else { r.on_drag(band_on(c, crate::band::Layout::List { row_h: ROW_H }, false)) };
+        r = if whole {
+            item_drags(r, c, i, version)
+        } else {
+            let band = band_on(c, crate::band::Layout::List { row_h: ROW_H }, false);
+            r.on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                // The rectangle first: it notes the selection the click changes, to start from.
+                band(s, d, tx);
+                click_item(s, d, tx, id, i, version);
+            })
+        };
     }
     r = folder_drop(r, f, c, e);
     if c.narrow {

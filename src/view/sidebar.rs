@@ -47,7 +47,7 @@ pub(super) fn sidebar(s: &State, l: Look, under_titlebar: bool) -> El {
     for i in s.places.len()..s.place_count() {
         c = c.child(place_row(s, i, l));
     }
-    outer.child(c).child(hr(l)).child(version_footer(l))
+    outer.child(c).child(settings_row(s, l)).child(hr(l)).child(version_footer(l))
 }
 
 /// Subtle bottom-of-sidebar footer aligned with the 28 pt status bar: shows the current
@@ -65,12 +65,37 @@ fn version_footer(l: Look) -> El {
         .center_y()
         .hover(l.t.hover)
         .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut State, tx| {
+        .on_click(l.press, |s: &mut State, tx| {
             tx.instant();
             s.open_updates();
         })
         .child(text(ver).font(NUM).color(l.t.text_secondary).grow(1.0).min_w(0.0))
         .child(text("Updates").font(SMALL).color(l.t.text_secondary.alpha(0.75)))
+}
+
+/// Settings, at the foot of the sidebar whatever scrolls above it.
+fn settings_row(s: &State, l: Look) -> El {
+    let keys = s.keymap.label(Cmd::Settings);
+    let item = row()
+        .key("settings-button")
+        .role("button")
+        .label("Settings")
+        .w_full()
+        .h(28.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .hover(l.t.hover)
+        .cursor(Cursor::Pointer)
+        .on_click(l.press, |s: &mut State, tx| {
+            tx.instant();
+            s.run(Cmd::Settings, tx);
+        })
+        .child(text("Settings").font(BODY).color(l.t.text).truncate().grow(1.0).min_w(0.0));
+    if keys.is_empty() {
+        return item;
+    }
+    item.child(text(keys.clone()).font(SMALL).color(l.t.text_secondary.alpha(0.6)).a11y_hidden()).shortcut_hint(keys)
 }
 
 /// Sidebar item `i` (favorites first, then volumes): a click goes there, a right-click opens
@@ -91,10 +116,6 @@ pub(super) fn place_row(s: &State, i: usize, l: Look) -> El {
         .center_y()
         .radius(5.0)
         .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut State, tx| {
-            tx.instant();
-            s.go_place(i);
-        })
         .on_secondary_press(move |s: &mut State, press, tx| {
             tx.instant();
             s.sidebar_menu(i, press, tx);
@@ -103,9 +124,24 @@ pub(super) fn place_row(s: &State, i: usize, l: Look) -> El {
     if missing {
         item = item.help(format!("{} isn't there any more", fs::pretty(&path)));
     }
-    if fav {
-        item = item.on_drag(move |s: &mut State, d: &mut Drag, tx| s.drag_favorite(i, d, tx));
-    }
+    let go = move |s: &mut State, tx: &mut rune::Tx| {
+        tx.instant();
+        s.go_place(i);
+    };
+    item = if fav {
+        // It drags too, so the click and the drag share the handler.
+        item.on_press_tx(move |s: &mut State, tx| {
+            if !s.click_over(tx) {
+                go(s, tx);
+            }
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            s.click_down(d, tx, go);
+            s.drag_favorite(i, d, tx);
+        })
+    } else {
+        item.on_click(l.press, go)
+    };
     let hint = Cmd::ALL.get(Cmd::ALL.iter().position(|&c| c == Cmd::Place1).unwrap_or(0) + i).filter(|c| c.place() == Some(i));
     if let Some(&cmd) = hint {
         let label = s.keymap.label(cmd);
@@ -128,7 +164,7 @@ pub(super) fn place_row(s: &State, i: usize, l: Look) -> El {
                 .radius(4.0)
                 .hover(l.t.hover)
                 .help(format!("Eject “{name}”"))
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_click(l.press, move |s: &mut State, tx| {
                     tx.instant();
                     s.eject_at(&path);
                 }),
@@ -157,7 +193,7 @@ pub(super) fn drives_row(s: &State, l: Look) -> El {
         .center_y()
         .radius(5.0)
         .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut State, tx| {
+        .on_click(l.press, |s: &mut State, tx| {
             tx.instant();
             s.go_drives(tx);
         })
@@ -179,7 +215,7 @@ pub(super) fn trash_row(s: &State, path: &std::path::Path, l: Look) -> El {
         .center_y()
         .radius(5.0)
         .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut State, tx| {
+        .on_click(l.press, |s: &mut State, tx| {
             tx.instant();
             if s.unavailable(Cmd::GoTrash).is_none() {
                 s.run(Cmd::GoTrash, tx);

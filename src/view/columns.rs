@@ -93,7 +93,7 @@ pub(super) fn columns(s: &State, f: &Folder, c: Ctx, cx: &mut Cx<State>, active:
                 .hover(l.t.hover)
                 .cursor(Cursor::Pointer)
                 .raise()
-                .on_press_tx(move |s: &mut State, tx| s.columns_back(id, tx)),
+                .on_click(l.press, move |s: &mut State, tx| s.columns_back(id, tx)),
         );
     }
     strip
@@ -318,8 +318,12 @@ fn column_drags(r: El, c: Ctx, path: PathBuf, name: std::ffi::OsString) -> El {
     let id = c.id;
     let split = c.split;
     r.on_drag(move |s: &mut State, d: &mut Drag, tx: &mut rune::Tx| {
-        if d.phase == Phase::Down && !s.activate_column(id, &path, Some(&name), tx) {
-            return;
+        if d.phase == Phase::Down {
+            if !s.activate_column(id, &path, Some(&name), tx) {
+                return;
+            }
+            // Its second press, on the row this becomes, opens it.
+            s.second_click(id, &name, d, tx);
         }
         // Where the item is now, in the folder that's active.
         let f = s.cur();

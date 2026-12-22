@@ -1,7 +1,7 @@
 //! The list view's columns after the name: which are shown and how wide, for every window, the
 //! list and a search's results alike. It's user data (NORTHSTAR: "User data is not a cache"),
-//! kept in `columns.toml` beside the settings file, not in `config.toml`, which people edit by
-//! hand and Satchel never rewrites.
+//! kept in `columns.toml` beside the settings file, not in `settings.json`, which is for what
+//! people choose and may share between machines.
 //!
 //! - **Columns:** Kind, Size and Date Modified are shown to start with; Extension, Date Created
 //!   and Permissions can be. Every one of them comes from what the listing reads anyway (one
@@ -27,7 +27,7 @@ use crate::commands::Cmd;
 use crate::fs::{self, SortKey};
 use crate::persist;
 
-/// The file's name, beside `config.toml`.
+/// The file's name, beside `settings.json`.
 pub const FILE: &str = "columns.toml";
 
 /// The narrowest the name column gets: a column that would leave it less isn't shown, and a

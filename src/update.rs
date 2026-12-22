@@ -23,6 +23,7 @@ use rune::{Key, KeyEvent, Tx};
 
 use crate::app::State;
 use crate::fs;
+use crate::json::Node;
 
 /// GitHub Releases API endpoint for `smrdotgg/satchel` (includes pre-releases, newest first).
 pub const RELEASES_API: &str = "https://api.github.com/repos/smrdotgg/satchel/releases?per_page=10";
@@ -253,245 +254,11 @@ fn trim_notes(body: &str) -> String {
     s
 }
 
-// ---- Minimal zero-dependency JSON parser for GitHub Releases ------------------------------
-
-#[derive(Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(entries) => entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Json::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-    fn as_u64(&self) -> Option<u64> {
-        match self {
-            Json::Num(n) if *n >= 0.0 && n.is_finite() => Some(*n as u64),
-            _ => None,
-        }
-    }
-    fn as_arr(&self) -> Option<&[Json]> {
-        match self {
-            Json::Arr(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn skip_ws(&mut self) {
-        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
-            self.i += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    fn value(&mut self, depth: usize) -> Result<Json, String> {
-        if depth > 64 {
-            return Err("JSON nested too deeply".into());
-        }
-        self.skip_ws();
-        match self.peek().ok_or("unexpected end of JSON")? {
-            b'"' => self.string().map(Json::Str),
-            b'{' => self.object(depth + 1),
-            b'[' => self.array(depth + 1),
-            b't' => self.lit(b"true", Json::Bool(true)),
-            b'f' => self.lit(b"false", Json::Bool(false)),
-            b'n' => self.lit(b"null", Json::Null),
-            b'-' | b'0'..=b'9' => self.number(),
-            c => Err(format!("unexpected byte 0x{c:02x} in JSON")),
-        }
-    }
-
-    fn lit(&mut self, want: &[u8], out: Json) -> Result<Json, String> {
-        if self.b.get(self.i..self.i + want.len()) == Some(want) {
-            self.i += want.len();
-            Ok(out)
-        } else {
-            Err("invalid JSON literal".into())
-        }
-    }
-
-    fn number(&mut self) -> Result<Json, String> {
-        let start = self.i;
-        while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-            self.i += 1;
-        }
-        let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "invalid number")?;
-        s.parse::<f64>().map(Json::Num).map_err(|_| "invalid number".into())
-    }
-
-    fn hex4(&mut self) -> Result<u16, String> {
-        let slice = self.b.get(self.i..self.i + 4).ok_or("truncated \\u escape")?;
-        self.i += 4;
-        let s = std::str::from_utf8(slice).map_err(|_| "invalid \\u escape")?;
-        u16::from_str_radix(s, 16).map_err(|_| "invalid \\u escape".into())
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err("expected string".into());
-        }
-        self.i += 1;
-        let mut out = String::new();
-        while self.i < self.b.len() {
-            let start = self.i;
-            while self.i < self.b.len() && !matches!(self.b[self.i], b'"' | b'\\') {
-                self.i += 1;
-            }
-            out.push_str(std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "invalid UTF-8 in JSON string")?);
-            match self.peek().ok_or("unterminated JSON string")? {
-                b'"' => {
-                    self.i += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.i += 1;
-                    match self.peek().ok_or("unterminated escape")? {
-                        b'"' => {
-                            out.push('"');
-                            self.i += 1;
-                        }
-                        b'\\' => {
-                            out.push('\\');
-                            self.i += 1;
-                        }
-                        b'/' => {
-                            out.push('/');
-                            self.i += 1;
-                        }
-                        b'b' => {
-                            out.push('\x08');
-                            self.i += 1;
-                        }
-                        b'f' => {
-                            out.push('\x0c');
-                            self.i += 1;
-                        }
-                        b'n' => {
-                            out.push('\n');
-                            self.i += 1;
-                        }
-                        b'r' => {
-                            out.push('\r');
-                            self.i += 1;
-                        }
-                        b't' => {
-                            out.push('\t');
-                            self.i += 1;
-                        }
-                        b'u' => {
-                            self.i += 1;
-                            let u = self.hex4()?;
-                            if (0xD800..=0xDBFF).contains(&u) && self.b.get(self.i..self.i + 2) == Some(b"\\u") {
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&lo) {
-                                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                                    out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
-                                } else {
-                                    out.push(char::REPLACEMENT_CHARACTER);
-                                }
-                            } else {
-                                out.push(char::from_u32(u as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
-                            }
-                        }
-                        _ => return Err("unknown JSON escape".into()),
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        Err("unterminated JSON string".into())
-    }
-
-    fn array(&mut self, depth: usize) -> Result<Json, String> {
-        self.i += 1; // '['
-        let mut out = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(Json::Arr(out));
-        }
-        loop {
-            out.push(self.value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Json::Arr(out));
-                }
-                _ => return Err("expected ',' or ']' in JSON array".into()),
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<Json, String> {
-        self.i += 1; // '{'
-        let mut out = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Json::Obj(out));
-        }
-        loop {
-            self.skip_ws();
-            let k = self.string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected ':' in JSON object".into());
-            }
-            self.i += 1;
-            let v = self.value(depth)?;
-            out.push((k, v));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Json::Obj(out));
-                }
-                _ => return Err("expected ',' or '}' in JSON object".into()),
-            }
-        }
-    }
-}
-
 /// Parses GitHub's `/repos/.../releases` JSON array.
 pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
-    let mut p = Parser { b: json.as_bytes(), i: 0 };
-    let val = p.value(0)?;
-    let arr = val.as_arr().ok_or_else(|| {
-        if let Some(msg) = val.get("message").and_then(Json::as_str) {
+    let val = crate::json::parse(json).map_err(|e| format!("couldn't read GitHub's answer: {e}"))?;
+    let arr = val.as_list().ok_or_else(|| {
+        if let Some(msg) = val.get("message").and_then(Node::as_str) {
             format!("GitHub API: {msg}")
         } else {
             "unexpected response from GitHub Releases".into()
@@ -499,17 +266,17 @@ pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
     })?;
     let mut out = Vec::new();
     for item in arr {
-        let Some(tag) = item.get("tag_name").and_then(Json::as_str) else { continue };
+        let Some(tag) = item.get("tag_name").and_then(Node::as_str) else { continue };
         let assets = item
             .get("assets")
-            .and_then(Json::as_arr)
+            .and_then(Node::as_list)
             .map(|list| {
                 list.iter()
                     .filter_map(|a| {
                         Some(Asset {
                             name: a.get("name")?.as_str()?.to_string(),
                             url: a.get("browser_download_url")?.as_str()?.to_string(),
-                            size: a.get("size").and_then(Json::as_u64).unwrap_or(0),
+                            size: a.get("size").and_then(Node::as_u64).unwrap_or(0),
                         })
                     })
                     .collect()
@@ -517,12 +284,12 @@ pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
             .unwrap_or_default();
         out.push(Release {
             tag: tag.to_string(),
-            name: item.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
-            html_url: item.get("html_url").and_then(Json::as_str).unwrap_or("").to_string(),
-            body: item.get("body").and_then(Json::as_str).unwrap_or("").to_string(),
-            draft: item.get("draft").and_then(Json::as_bool).unwrap_or(false),
-            prerelease: item.get("prerelease").and_then(Json::as_bool).unwrap_or(false),
-            published_at: item.get("published_at").and_then(Json::as_str).unwrap_or("").to_string(),
+            name: item.get("name").and_then(Node::as_str).unwrap_or("").to_string(),
+            html_url: item.get("html_url").and_then(Node::as_str).unwrap_or("").to_string(),
+            body: item.get("body").and_then(Node::as_str).unwrap_or("").to_string(),
+            draft: item.get("draft").and_then(Node::as_bool).unwrap_or(false),
+            prerelease: item.get("prerelease").and_then(Node::as_bool).unwrap_or(false),
+            published_at: item.get("published_at").and_then(Node::as_str).unwrap_or("").to_string(),
             assets,
         });
     }

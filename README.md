@@ -99,7 +99,7 @@ available, **"Download & Install"** downloads the platform package over HTTPS wi
 verifies and extracts it with Satchel's archive reader (or `ditto` on macOS for `.app` bundles),
 atomically replaces the binary or app bundle with rollback on failure (Windows renames the
 running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch), and offers
-**"Restart Satchel"**. `[updates] include_prereleases` in `config.toml` controls whether
+**"Restart Satchel"**. `updates.include_prereleases` in the settings controls whether
 alpha/beta releases are offered (on by default while Satchel is in `0.1.x`).
 
 ### Make Satchel the default for folders
@@ -287,7 +287,11 @@ Typing, outside the palette:
   text, Space types a space, since names have spaces; a filter never starts with one.
 - Tab switches to the other pane (in go-to mode it completes the path, above).
 
-Off macOS, ⌘ is Ctrl. Mouse: click to select, ⇧-click and ⌘-click to select several,
+Off macOS, ⌘ is Ctrl. **Clicks act as the button goes down**, not when you let go; "Click on mouse
+down" in the [settings](#settings) turns that off. (What still waits for the release: the buttons of a
+dialog that asks before something that can't be undone, ⌘-click on a selected item, the Back and
+Forward buttons, and on macOS, in a single pane, a file's name or icon and a selected row, because they
+drag out to other apps: `RUNE-GAPS.md`.) Mouse: click to select, ⇧-click and ⌘-click to select several,
 double-click to open, click a breadcrumb or place to jump there (in a narrow pane the
 leading folders fold into “…”, which opens the deepest hidden one), click a column header to sort
 (click again to reverse). The mouse's **Back** and **Forward** side buttons go back and forward
@@ -367,7 +371,7 @@ one costs nothing more per item; Date Created shows "—" where the disk keeps n
 (ext2/3, some network disks). A search's results also have their Folder column.
 
 The columns and their widths are the same in every window and every tab, and are kept in
-`columns.toml` beside the settings file (user data; `config.toml`, which you edit, is never
+`columns.toml` beside the settings file (user data; `settings.json` is never
 rewritten). Satchel rewrites it, whole, when you show, hide or resize a column (a resize when you
 let go); delete it to go back to the defaults. A file that can't be read or isn't valid gives
 the defaults and a note in the status bar, and your next change replaces it.
@@ -476,7 +480,7 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   Sidebar** (the folder itself stays), **Move Up** and **Move Down**; or drag it up or down
   the list. "Remove from Sidebar" in the palette removes the folder on screen.
 - The list is yours (user data, not a cache), kept in `sidebar.toml` beside the settings file
-  (not in `config.toml`, which is for editing by hand). It's read at startup by the thread that
+  (not in `settings.json`). It's read at startup by the thread that
   reads the first folder, never the window's, and written by a thread of its own after each
   change (a temporary file renamed over the old one; several changes in a row are written
   once; quitting gives it up to 100 ms). Each change is applied to the file as it is then,
@@ -498,7 +502,7 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   every mounted disk as a card with its capacity and a storage usage bar (blue normally, red at
   or above 90% used — matching Windows Explorer). On Windows, Satchel opens in **This PC** by
   default when launched without a folder; on macOS and Linux it opens at your current or home
-  folder (set `start_folder = "drives"` in `config.toml` to open Drives on any platform, or
+  folder (set `"start_folder": "drives"` in the settings to open Drives on any platform, or
   `start_folder = "~"` on Windows to start at Home). Pressing Backspace / ↑ from a drive root
   (`C:\`) on Windows goes up to This PC; double-clicking or pressing Enter on a drive opens it,
   a click in empty space deselects, typing filters drives by name, and ⌘R (or
@@ -1044,7 +1048,8 @@ Every command, with its default keys (generated from `src/commands.rs`; a test k
 | Open With… |  |  | `file.open_with` |
 | Get Info | ⌘I | Ctrl+I | `file.info` |
 | Command Palette | ⌘K, ⇧⌘P | Ctrl+K, Ctrl+Shift+P | `app.palette` |
-| Open Settings File | ⌘, | Ctrl+, | `app.settings` |
+| Settings… | ⌘, | Ctrl+, | `app.settings` |
+| Open Settings File |  |  | `app.settings_file` |
 | Reload Settings |  |  | `app.reload_settings` |
 | Check for Updates… |  |  | `app.check_updates` |
 | Make Satchel the Default for Folders… |  |  | `app.make_default` |
@@ -1216,47 +1221,71 @@ builds (unit tests); no screen reader has been run against it yet.
 
 ## Settings
 
-One file holds settings and keybindings. "Open Settings File" (⌘, or from the palette) creates it
-with every setting and every command listed, all commented out, and opens it. Nothing watches the
-file: run "Reload Settings" after saving (or restart).
+**The Settings page** (⌘, or Ctrl+,, "Settings" at the foot of the sidebar, or the palette) has the
+everyday ones. A change applies at once, in every window, and is saved. ↑ ↓ move, Space or Enter
+changes, ← → step through choices, Esc closes.
+
+**Everything is in one JSON file**, `settings.json`, keybindings included, so you can keep it with
+your dotfiles. The page's "Open settings.json" (or "Open Settings File" in the palette) opens it,
+and makes it first if it isn't there, with every setting at its default. Nothing watches the file:
+run "Reload Settings" after saving (or restart).
 
 | Platform | File |
 | --- | --- |
-| macOS | `~/Library/Application Support/Satchel/config.toml` |
-| Linux | `$XDG_CONFIG_HOME/satchel/config.toml` (default `~/.config/satchel/config.toml`) |
-| Windows | `%APPDATA%\Satchel\config.toml` |
+| macOS | `~/Library/Application Support/Satchel/settings.json` |
+| Linux | `$XDG_CONFIG_HOME/satchel/settings.json` (default `~/.config/satchel/settings.json`) |
+| Windows | `%APPDATA%\Satchel\settings.json` |
 
-```toml
-[general]
-show_hidden = false        # show hidden files in new windows (⌘. toggles)
-sort = "name"              # "name", "kind", "size", "modified" or "created"
-sort_descending = false    # default: size and the dates sort largest and newest first
-folders_first = true       # folders above files under any sort ("Folders First" toggles it)
-start_folder = "~"         # when none is given on the command line (or "drives" for This PC / Drives)
-places = ["~", "~/Projects", "/"]   # the sidebar's default favorites (until you change them in Satchel)
+The page changes only the setting you change, in place: your comments, order and layout stay. If the
+file is a link (as dotfile managers make them), what it points to is written and the link stays. A
+file with a mistake in it is never written: the change applies, and the status bar says which line
+to fix.
 
-[jump]
-enabled = true                              # remember visited folders for Jump (⌘J)
-exclude = ["/tmp/**", "**/node_modules"]    # never remembered; "dir/**" is dir and all in it
-
-[select]
-case_sensitive = false     # Select by Pattern; default true on Linux, false on macOS and Windows
-
-[search]
-cross_devices = false      # Search in This Folder also walks file systems mounted inside it
-
-[view]
-default = "list"           # how new tabs show their folder: "list", "icons", "columns" or "tiles"
-icon_size = "medium"       # the icon view's icons to start with: "small", "medium" or "large"
-
-[updates]
-include_prereleases = true # offer alpha/beta releases in "Check for Updates…"
-
-[keys]
-"file.trash" = ["cmd+backspace", "delete"]   # replaces the command's default keys
-"file.duplicate" = []                        # unbinds it
-"app.palette" = ["cmd+p"]
+```jsonc
+{
+  "general": {
+    "show_hidden": false,       // show hidden files in new windows (⌘. toggles)
+    "sort": "name",             // "name", "kind", "size", "modified" or "created"
+    "sort_descending": null,    // null: size and the dates sort largest and newest first
+    "folders_first": true,      // folders above files under any sort ("Folders First" toggles it)
+    "start_folder": null,       // when none is given on the command line: "~/Projects", or "drives" for This PC / Drives
+    "places": null              // the sidebar's default favorites, until you change them in Satchel: ["~", "~/Projects"]
+  },
+  "mouse": {
+    "click_on_press": true      // clicks act as the button goes down; false: when you let go
+  },
+  "view": {
+    "default": "list",          // how new tabs show their folder: "list", "icons", "columns" or "tiles"
+    "icon_size": "medium"       // the icon view's icons to start with: "small", "medium" or "large"
+  },
+  "jump": {
+    "enabled": true,            // remember visited folders for Jump (⌘J)
+    "exclude": []               // never remembered: ["/tmp/**", "**/node_modules"]; "dir/**" is dir and all in it
+  },
+  "search": {
+    "cross_devices": false      // Search in This Folder also walks file systems mounted inside it
+  },
+  "select": {
+    "case_sensitive": null      // Select by Pattern; null: true on Linux, false on macOS and Windows
+  },
+  "updates": {
+    "include_prereleases": true // offer alpha/beta releases in "Check for Updates…"
+  },
+  "keys": {                     // ids are in the key table above
+    "file.trash": ["cmd+backspace", "delete"], // replaces the command's default keys
+    "file.duplicate": [],                      // unbinds it
+    "app.palette": ["cmd+p"]
+  }
+}
 ```
+
+Comments and trailing commas are fine; what Satchel writes itself is plain JSON. `null`, or leaving a
+setting out, is its default.
+
+**From `config.toml`:** the settings file was `config.toml` up to v0.1.0-alpha.11. It's still read
+while there's no `settings.json`. The first change on the page (or "Open Settings File") makes
+`settings.json` with everything it says, and from then on only that is read; `config.toml` is left
+as it was, yours to delete.
 
 In a key, `cmd` is ⌘ on macOS and Ctrl elsewhere; `ctrl`, `alt` (`option`), `shift` and
 `super` name those keys. A binding takes its key from any command that had it by default, and if
@@ -1264,7 +1293,8 @@ two lines bind the same key the later one gets it (and the status bar says so). 
 `cmd+g` and `ctrl+g` are the same key. Only `[]` unbinds: a list whose keys are all typos keeps
 the defaults. Mistakes never stop Satchel: the status bar shows the first one ("Settings: line 12:
 unknown command 'file.trahs' (did you mean 'file.trash'?)"), everything valid still applies, and
-the rest keeps its default. A line that isn't valid TOML is skipped. `places` is the sidebar's default list: once you add,
+the rest keeps its default. A missing comma is read past; after a worse slip, the rest of
+the file isn't read. `places` is the sidebar's default list: once you add,
 remove or move a favorite, the list lives in `sidebar.toml` beside this file (see
 [The sidebar](#the-sidebar-favorites-and-locations)), and `places` waits until that file is
 deleted. The file is read at

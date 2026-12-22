@@ -27,6 +27,7 @@ impl State {
     }
 
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.clicks_done();
         // A key after the leftover note came: it's been seen.
         self.forget_leftovers();
         let cmd = crate::draglog::on().then(|| self.keymap.find(|c| c.matches_tx(ev, tx))).flatten();
@@ -81,6 +82,9 @@ impl State {
         }
         if self.updates.is_some() {
             return self.update_key(ev, tx);
+        }
+        if self.prefs.is_some() {
+            return self.prefs_key(ev, tx);
         }
         // In a search with the results focused, ⌫ edits the query (as typing does, below).
         let m = ev.mods;
@@ -256,7 +260,8 @@ impl State {
                 }
                 MakeDefault | RestoreDefault => when(self.handler_job.is_pending(), "Already changing the default for folders"),
                 ClosePreview => when(self.preview.is_none(), "The preview isn't open"),
-                GoTo | Reload | Palette | OpenSettings | ReloadSettings | CheckUpdates | NewTab | NewWindow | Split | ClearJump => None,
+                GoTo | Reload | Palette | Settings | OpenSettings | ReloadSettings | CheckUpdates | NewTab | NewWindow | Split
+                | ClearJump => None,
                 _ => Some(NEED_DRIVE),
             };
         }
@@ -358,9 +363,9 @@ impl State {
             ShowOriginal => when(!f.selected().is_some_and(|e| e.is_link), "Select a symbolic link first"),
             MakeDefault | RestoreDefault => when(self.handler_job.is_pending(), "Already changing the default for folders"),
             Reveal | CopyPath | Info | SidebarAdd => None,
-            GoTo | GoDrives | Reload | Palette | OpenSettings | ReloadSettings | CheckUpdates | Hidden | SortReverse | NewTab
-            | NewWindow | Split | ClearJump | Search | FoldersFirst | ColumnOptions | ColumnKind | ColumnExtension | ColumnSize
-            | ColumnModified | ColumnCreated | ColumnPermissions => None,
+            GoTo | GoDrives | Reload | Palette | Settings | OpenSettings | ReloadSettings | CheckUpdates | Hidden | SortReverse
+            | NewTab | NewWindow | Split | ClearJump | Search | FoldersFirst | ColumnOptions | ColumnKind | ColumnExtension
+            | ColumnSize | ColumnModified | ColumnCreated | ColumnPermissions => None,
         }
     }
 
@@ -509,6 +514,7 @@ impl State {
             SelectPattern => self.open_pick(tx),
             InvertSelection => self.invert_selection(tx),
             SelectKind => self.select_kind(tx),
+            Settings => self.open_prefs(tx),
             OpenSettings => self.open_settings(),
             ReloadSettings => self.reload_settings(),
             CheckUpdates => self.open_updates(),

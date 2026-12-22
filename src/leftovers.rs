@@ -42,7 +42,7 @@ pub struct Leftover {
     pub why: String,
 }
 
-/// Where the record lives (beside `config.toml`).
+/// Where the record lives (beside `settings.json`).
 pub fn file() -> Option<PathBuf> {
     crate::config::path().and_then(|p| p.parent().map(|d| d.join("leftovers.txt")))
 }

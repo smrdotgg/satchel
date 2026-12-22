@@ -149,8 +149,16 @@ fn cell(s: &State, f: &Folder, i: usize, g: Geom, c: Ctx) -> El {
         .focus_selected(selected)
         .position_in_set(i + 1, f.visible.len())
         .radius(6.0)
-        .on_press_tx(move |s: &mut State, tx| press_item(s, tx, id, i, version))
-        .on_double_press_tx(move |s: &mut State, tx| open_item(s, tx, id, i, version))
+        .on_press_tx(move |s: &mut State, tx| {
+            if !s.click_over(tx) {
+                press_item(s, tx, id, i, version);
+            }
+        })
+        .on_double_press_tx(move |s: &mut State, tx| {
+            if !s.click_over(tx) {
+                open_item(s, tx, id, i, version);
+            }
+        })
         .on_secondary_press(move |s: &mut State, press, tx| {
             if in_pane(s, id, tx) && s.cur().version == version {
                 s.context_menu(Some(i), press, tx);
