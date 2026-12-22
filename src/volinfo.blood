@@ -1,0 +1,205 @@
+/// Free space, and who may still ask for it: a `statvfs` (Windows: `GetDiskFreeSpaceExW`) can't be
+/// interrupted, and on a hung network volume it never returns, so it must never hold the threads
+/// that listings need.
+///
+/// This is the count of what's out, as plain data the UI thread keeps. The reads themselves run on
+/// the desk's workers: hand it each [`Query`] that [`Queue.start`] gives, and its answer to
+/// [`Queue.done`].
+///
+/// - **At most [`THREADS`] reads at once.** A stuck query holds its thread (a blocked call can't be
+///   killed, and uses no CPU); the desk has plenty more, so listings never wait on them.
+/// - **Volumes by device** (Unix `st_dev`, Windows' volume serial number), from the folder's
+///   listing; a folder whose identity isn't known isn't asked about (no free space shown).
+/// - **One query in flight per volume**, whose answer goes to every folder that asked about that
+///   volume meanwhile (free space is the volume's). A query for a volume with none in flight waits
+///   for a free slot; while every slot is stuck it doesn't start, and the folder shows no free
+///   space ([`Started.Waiting`]).
+/// - **Newer supersedes older; interest can go.** Each folder's [`Inbox`] wants one request (the
+///   newest): a query nobody wants any more is never started, and an answer nobody wants (navigated
+///   away, the tab hidden or closed) is dropped.
+/// - **Asked** when a folder's listing lands and after a file operation; never on a timer.
+namespace satchel.volinfo
+
+/// The most volumes read at once, in the whole app.
+pub const THREADS: u64 = 4
+
+/// How a query is told from another: by device number for a folder's status bar, or by root path
+/// for the Drives view.
+@derive(Eq)
+priv enum VolKey { Dev { id: u64 }, Path { at: std.path.OsPath } }
+
+/// Someone waiting for a volume's space.
+priv struct Waiter { req: u64, path: std.path.OsPath }
+
+priv struct Volume {
+    key: VolKey
+    who: Vec<Waiter>
+    /// `None` while it waits for one.
+    slot: Option<u64> = .None
+    /// Its query has been handed out.
+    started: bool = false
+}
+
+/// The one queue of the whole app.
+pub struct Queue {
+    /// The newest request; the first is 1.
+    priv last: u64 = 0
+    /// The requests somebody still wants, at most one for each inbox.
+    priv wanted: Set<u64> = Set.new()
+    /// The volumes being read and those waiting, oldest first.
+    priv volumes: Vec<Volume> = []
+}
+
+/// A read to run on a worker: [`satchel.fs.volume_space`] of `path`. Each `slot` (below [`THREADS`])
+/// needs a lane of its own, in which nothing else is asked until its answer is in.
+@derive(Eq, Show)
+pub struct Query { pub slot: u64, pub path: std.path.OsPath }
+
+/// An answer: the request it answers, the folder or drive asked about, its volume's space.
+@derive(Eq, Show)
+pub struct Answer { pub req: u64, pub path: std.path.OsPath, pub space: Option<satchel.fs.DiskSpace> }
+
+/// What [`ask`] did.
+@derive(Copy, Eq, Show)
+pub enum Started {
+    /// It's being read (or its volume's query in flight will answer it).
+    Yes
+    /// Every slot is busy (stuck, perhaps): it waits for one, and may never get one.
+    Waiting
+    /// The folder's volume isn't known: not asked.
+    Unknown
+}
+
+/// Where one folder's answers land, and which request it still wants. A folder that goes away calls
+/// [`Inbox.forget`] first.
+pub struct Inbox {
+    /// The request whose answer is wanted; 0: none.
+    priv want: u64 = 0
+    priv got: Option<Answer> = .None
+}
+
+/// No answer is wanted any more (the folder left, its tab was hidden or closed).
+pub fn Inbox.forget(mut i: Inbox, mut q: Queue) {
+    let _ = q.wanted.remove(i.want)
+    i.want = 0
+    i.got = .None
+}
+
+/// Keeps an answer if it's the one wanted, and says whether it was.
+pub fn Inbox.deliver(mut i: Inbox, a: Answer) -> bool {
+    if i.want == 0 || a.req != i.want { return false }
+    i.got = .Some(a.clone())
+    true
+}
+
+/// The wanted answer, once it's in: the folder and its volume's free bytes.
+pub fn Inbox.take(mut i: Inbox) -> Option<(std.path.OsPath, Option<u64>)> {
+    let Answer { req: _, path, space } = std.mem.take(mut i.got)?
+    .Some((path, if space is .Some(s) { .Some(s.free) } else { .None }))
+}
+
+/// Where a Drives view's space answers land, and which batch it still wants.
+pub struct DrivesInbox {
+    /// The batch whose answers are wanted; 0: none.
+    priv want: u64 = 0
+    priv got: Vec<Answer> = []
+}
+
+/// No answers are wanted any more (left Drives, tab hidden or closed, or superseded by a reload).
+pub fn DrivesInbox.forget(mut i: DrivesInbox, mut q: Queue) {
+    let _ = q.wanted.remove(i.want)
+    i.want = 0
+    i.got = []
+}
+
+/// Keeps an answer if its batch is the one wanted, and says whether it was.
+pub fn DrivesInbox.deliver(mut i: DrivesInbox, a: Answer) -> bool {
+    if i.want == 0 || a.req != i.want { return false }
+    i.got.push(a.clone())
+    true
+}
+
+/// The wanted answers that have arrived so far.
+pub fn DrivesInbox.take_all(mut i: DrivesInbox) -> Vec<(std.path.OsPath, Option<satchel.fs.DiskSpace>)> {
+    [(a.path.clone(), a.space) for a in std.mem.take(mut i.got)]
+}
+
+/// Asks for the free space of the volume `device` (`None`: not known), which holds `path`, for
+/// `inbox`, superseding what it asked before.
+pub fn ask(mut q: Queue, mut inbox: Inbox, device: Option<u64>, path: std.path.OsPath) -> Started {
+    inbox.forget(mut q)
+    let .Some(id) = device else { return .Unknown }
+    inbox.want = q.request()
+    q.enqueue(VolKey.Dev { id }, Waiter { req: inbox.want, path: path.clone() })
+}
+
+/// Asks for total and free space for each drive root in `paths`, sharing the same [`THREADS`],
+/// superseding any earlier batch for `inbox`. Returns how many drives were queued.
+pub fn ask_drives(mut q: Queue, mut inbox: DrivesInbox, paths: Vec<std.path.OsPath>) -> u64 {
+    inbox.forget(mut q)
+    if paths.is_empty() { return 0 }
+    inbox.want = q.request()
+    for p in paths { let _ = q.enqueue(VolKey.Path { at: p.clone() }, Waiter { req: inbox.want, path: p.clone() }) }
+    paths.len()
+}
+
+priv fn Queue.request(mut q: Queue) -> u64 {
+    q.last += 1
+    let _ = q.wanted.insert(q.last)
+    q.last
+}
+
+/// Drops who has gone, and the volumes that wait and nobody waits for any more.
+priv fn Queue.tidy(mut q: Queue) {
+    let kept: Vec<Volume> = []
+    for v in move std.mem.take(mut q.volumes) {
+        v.who.retain { w => q.wanted.contains(w.req) }
+        if v.started || !v.who.is_empty() { kept.push(move v) }
+    }
+    q.volumes = move kept
+}
+
+/// Gives the volumes waiting longest whichever slots are free.
+priv fn Queue.seat(mut q: Queue) {
+    for slot in 0..THREADS {
+        if q.volumes.any({ v => v.slot == .Some(slot) }) { continue }
+        let .Some(next) = q.volumes.find_index({ v => v.slot is .None }) else { return }
+        q.volumes[next].slot = .Some(slot)
+    }
+}
+
+priv fn Queue.enqueue(mut q: Queue, move key: VolKey, move who: Waiter) -> Started {
+    q.tidy()
+    let at = q.volumes.find_index({ v => v.key == key }) ?? q.volumes.len()
+    if at < q.volumes.len() { q.volumes[at].who.push(move who) } else { q.volumes.push(Volume { key: move key, who: [move who] }) }
+    q.seat()
+    if q.volumes[at].slot is .Some(_) { .Yes } else { .Waiting }
+}
+
+/// The next read to hand to a worker, if one is due. Call it until it has none, after [`ask`],
+/// [`ask_drives`] and [`Queue.done`].
+pub fn Queue.start(mut q: Queue) -> Option<Query> {
+    // What was asked and given up on before it was handed out leaves its slot to the next.
+    q.tidy()
+    q.seat()
+    for v in mut q.volumes {
+        if v.started { continue }
+        if v.slot is .Some(slot) { v.started = true; return .Some(Query { slot, path: v.who[0].path.clone() }) }
+    }
+    .None
+}
+
+/// The read in `slot` has answered: who is to be told ([`Inbox.deliver`], [`DrivesInbox.deliver`]).
+/// The slot goes to whichever volume waited longest.
+pub fn Queue.done(mut q: Queue, slot: u64, space: Option<satchel.fs.DiskSpace>) -> Vec<Answer> {
+    let .Some(at) = q.volumes.find_index({ v => v.started && v.slot == .Some(slot) }) else { return [] }
+    let .Some(v) = q.volumes.try_remove(at) else { return [] }
+    [Answer { req: w.req, path: w.path.clone(), space } for w in v.who if q.wanted.contains(w.req)]
+}
+
+/// How many volumes are being read, or stuck.
+pub fn Queue.threads(q: Queue) -> u64 {
+    let n: u64 = 0
+    for v in q.volumes { if v.started { n += 1 } }
+    n
+}
