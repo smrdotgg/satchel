@@ -1,0 +1,31 @@
+/// Asking slow work to give up, and saying why something was refused.
+namespace satchel
+
+/// Why something wasn't done, in words for the person at the window.
+@derive(Eq, Show)
+pub struct Refused { pub say: str }
+
+/// Whether the work holding this should give up. Work checks it between entries and between
+/// blocks of a big file; whoever asked sets it, or asks for something else in the same lane.
+pub linear struct Stop {
+    priv want: Shared<Mutex<Vec<u64>>>
+    priv lane: u64
+    priv req: u64
+}
+
+/// One of its own, for work that isn't in a [`Desk`]'s lane, and for tests.
+pub fn Stop.new() -> Stop { Stop { want: Shared.new_mutex([1u64]), lane: 0, req: 1 } }
+
+/// The one for request `req` of a desk's `lane`.
+pub fn Stop.of(want: Shared<Mutex<Vec<u64>>>, lane: u64, req: u64) -> Stop { Stop { want: want.share(), lane, req } }
+
+pub fn Stop.share(s: Stop) -> Stop { Stop { want: s.want.share(), lane: s.lane, req: s.req } }
+
+pub fn Stop.now(s: Stop) -> bool { Shared.with_mutex(s.want) { mut w => w[s.lane] != s.req } }
+
+pub fn Stop.set(s: Stop) { Shared.with_mutex(s.want) { mut w => if w[s.lane] == s.req { w[s.lane] = 0 } } }
+
+pub fn Stop.release(move s: Stop) {
+    let Stop { want, lane: _, req: _ } = move s
+    Shared.release_mutex(move want)
+}
