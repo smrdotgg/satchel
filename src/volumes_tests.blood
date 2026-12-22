@@ -258,3 +258,22 @@ test "the user is who the home folder says when nothing else does" {
     assert user_name(.Some(""), os("/home/bob")) == "bob" && user_name(.None, os("/home/bob/")) == "bob"
     assert user_name(.None, os("/")) == ""
 }
+
+// What the OS's callback does, short of the OS calling it: it's remembered until asked, and it ends
+// the window's wait.
+test "a volume coming or going is told once and rings the bell" {
+    provide { satchel.Live, std.Unsafe } {
+        let bell = satchel.host.Bell.new()
+        let w = watch(bell, 0)
+        defer w.release()
+        assert !w.take()
+        w.seen.tell()
+        w.seen.tell()
+        if std.os.target() is .Linux {
+            let from = std.sys.Clock.now()
+            satchel.host.wait(bell, [], 20_000)
+            assert std.sys.Clock.now() - from < 10_000_000_000
+        }
+        assert w.take() && !w.take()
+    }
+}
