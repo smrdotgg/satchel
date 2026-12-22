@@ -1,0 +1,69 @@
+/// Comparing paths part by part: `/media/a` holds `/media/a/b` and not `/media/ab`, and a doubled
+/// or trailing separator or a `.` in the middle changes nothing. On Windows either slash separates
+/// and a drive letter's case doesn't matter.
+namespace satchel.volumes
+
+priv struct Parts {
+    /// What the path starts with: a drive or share on Windows, nothing elsewhere.
+    prefix: std.path.WinPrefix
+    /// Where each part lies.
+    at: Vec<(u64, u64)>
+}
+
+priv const NO_PREFIX: std.path.WinPrefix = std.path.WinPrefix { kind: .Relative, prefix_end: 0, root_end: 0, drive: 0, has_root: false }
+
+priv fn parts(flavor: std.path.PathFlavor, p: [u8]) -> Parts {
+    let prefix = if flavor is .Windows { std.path.parse_win_prefix(p) } else { NO_PREFIX }
+    if flavor is .Posix && p.len() > 0 && p[0] == '/' { prefix = std.path.WinPrefix { root_end: 1, has_root: true, ..prefix } }
+    let literal = std.path.win_kind_seps_literal(prefix.kind)
+    let at: Vec<(u64, u64)> = []
+    let from = prefix.root_end
+    for i in prefix.root_end..=p.len() {
+        if i < p.len() && !(if literal { p[i] == '\\' } else { std.path.is_sep_in(flavor, p[i]) }) { continue }
+        let part = p[from..i]
+        // A `.` says something only when it's what a relative path starts with.
+        let here = part.len() == 1 && part[0] == '.' && !(at.is_empty() && !prefix.has_root && from == 0) && !literal
+        if part.len() > 0 && !here { at.push((from, i)) }
+        from = i + 1
+    }
+    Parts { prefix, at }
+}
+
+priv fn same_start(flavor: std.path.PathFlavor, a: [u8], x: std.path.WinPrefix, b: [u8], y: std.path.WinPrefix) -> bool {
+    if x.has_root != y.has_root { return false }
+    if flavor is .Posix { return true }
+    if x.drive != 0 || y.drive != 0 { return x.drive == y.drive && std.path.win_kind_is_verbatim(x.kind) == std.path.win_kind_is_verbatim(y.kind) }
+    let (l, r) = (a[..x.prefix_end], b[..y.prefix_end])
+    if l.len() != r.len() { return false }
+    for i in 0..l.len() {
+        if l[i] != r[i] && !(std.path.is_sep_in(flavor, l[i]) && std.path.is_sep_in(flavor, r[i])) { break false }
+    } else { true }
+}
+
+/// Whether `p` is `base` or lies in it.
+pub fn under_in(flavor: std.path.PathFlavor, p: std.path.OsPath, base: std.path.OsPath) -> bool { rest_in(flavor, p, base) is .Some(_) }
+
+/// What's left of `p` after `base`, without separators around it; nothing left when they're the same.
+pub fn rest_in(flavor: std.path.PathFlavor, p: std.path.OsPath, base: std.path.OsPath) -> Option<Vec<u8>> {
+    let (whole, front) = (p.view_of(), base.view_of())
+    let (a, b) = (parts(flavor, whole), parts(flavor, front))
+    if front.len() == 0 { return .Some(whole.to_vec()) }
+    if !same_start(flavor, whole, a.prefix, front, b.prefix) || a.at.len() < b.at.len() { return .None }
+    for i in 0..b.at.len() {
+        if !whole[a.at[i].0..a.at[i].1].eq(front[b.at[i].0..b.at[i].1]) { return .None }
+    }
+    if a.at.len() == b.at.len() { return .Some([]) }
+    .Some(whole[a.at[b.at.len()].0..a.at[a.at.len() - 1].1].to_vec())
+}
+
+pub fn same_in(flavor: std.path.PathFlavor, a: std.path.OsPath, b: std.path.OsPath) -> bool {
+    under_in(flavor, a, b) && under_in(flavor, b, a)
+}
+
+/// How many parts a path is made of, without its drive and root.
+pub fn depth_in(flavor: std.path.PathFlavor, p: std.path.OsPath) -> u64 { parts(flavor, p.view_of()).at.len() }
+
+pub fn under(p: std.path.OsPath, base: std.path.OsPath) -> bool { under_in(std.path.host_flavor(), p, base) }
+pub fn rest(p: std.path.OsPath, base: std.path.OsPath) -> Option<Vec<u8>> { rest_in(std.path.host_flavor(), p, base) }
+pub fn same(a: std.path.OsPath, b: std.path.OsPath) -> bool { same_in(std.path.host_flavor(), a, b) }
+pub fn depth(p: std.path.OsPath) -> u64 { depth_in(std.path.host_flavor(), p) }

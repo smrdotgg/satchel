@@ -1,0 +1,260 @@
+namespace satchel.volumes
+
+priv fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+test "paths compare part by part" {
+    let p = std.path.PathFlavor.Posix
+    assert under_in(p, os("/media/a/b"), os("/media/a")) && under_in(p, os("/media/a"), os("/media/a/"))
+    assert !under_in(p, os("/media/ab"), os("/media/a")) && !under_in(p, os("/media"), os("/media/a"))
+    assert under_in(p, os("/media"), os("/")) && !under_in(p, os("media"), os("/"))
+    assert same_in(p, os("/a//b/./c/"), os("/a/b/c")) && !same_in(p, os("/a/../c"), os("/c"))
+    assert !same_in(p, os("./a"), os("a")) && !same_in(p, os("/A"), os("/a"))
+    assert same_in(p, os(""), os("")) && !same_in(p, os(""), os("a")) && !same_in(p, os("a"), os(""))
+    assert (rest_in(p, os("/media/a/b//c/"), os("/media/a")) ?? []) == b"b//c".to_vec()
+    assert rest_in(p, os("/media/a"), os("/media/a/")) is .Some(r) && r.is_empty()
+    assert !same_in(p, os("a\\b"), os("a/b"))
+}
+
+test "Windows paths compare part by part" {
+    let w = std.path.PathFlavor.Windows
+    assert under_in(w, os("E:\\Photos/2024"), os("e:/")) && under_in(w, os("E:\\"), os("E:\\"))
+    assert !under_in(w, os("E:\\x"), os("F:\\")) && !under_in(w, os("E:\\Photos2"), os("E:\\Photos"))
+    assert !under_in(w, os("E:\\Photos"), os("E:\\photos")) && !same_in(w, os("E:x"), os("E:\\x"))
+    assert same_in(w, os("\\\\nas\\share\\a"), os("//nas/share/a/")) && !same_in(w, os("\\\\nas\\share"), os("\\\\nas\\other"))
+    assert (rest_in(w, os("C:\\Users\\me\\a b"), os("c:\\users")) is .None) && (rest_in(w, os("C:\\Users\\me\\a b"), os("c:\\Users")) ?? []) == b"me\\a b".to_vec()
+}
+
+priv const MOUNTS: str = """
+    sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+    proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+    /dev/nvme0n1p2 / ext4 rw,relatime 0 0
+    tmpfs /run tmpfs rw,nosuid,nodev 0 0
+    /dev/sdb1 /media/smr/USB\\040Stick vfat rw,nosuid,nodev,relatime 0 0
+    /dev/sdc1 /run/media/smr/Backup ext4 rw,nosuid,nodev 0 0
+    nas:/export /mnt/nas nfs4 rw,relatime 0 0
+    /dev/sdd1 /mnt/data/deeper ext4 rw 0 0
+    systemd-1 /mnt/auto autofs rw 0 0
+    /dev/sde1 /media/smr/Old ext4 rw 0 0
+    /dev/sdf1 /media/smr/Old ext4 rw 0 0
+    /dev/loop3 /snap/core/1 squashfs ro 0 0
+    /dev/sdg1 /media/cdrom iso9660 ro 0 0
+
+    """
+
+test "the last mount at a point is its source" {
+    assert mount_source(MOUNTS, os("/media/smr/Old")) == .Some("/dev/sdf1")
+    assert mount_source(MOUNTS, os("/media/smr/USB Stick")) == .Some("/dev/sdb1")
+    assert mount_source(MOUNTS, os("/media/smr")) is .None
+}
+
+// Another stick given the same device name and number, mounted at the same place, used to pass for
+// the one picked. Its file system's UUID tells them apart.
+test "a volume's identity includes its file system's UUID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.with_prefix("satchel-eject-uuid")?
+        defer d.close_quiet()
+        let at = d.path()
+        std.sys.Fs.make_dir_all("$at/dev")?
+        std.sys.Fs.make_dir_all("$at/by-uuid")?
+        std.sys.Fs.write("$at/dev/sdb1", [])?
+        std.sys.Fs.write("$at/dev/sdc1", [])?
+        std.sys.Fs.symlink("../dev/sdc1", "$at/by-uuid/1111-AAAA")?
+        std.sys.Fs.symlink("../dev/sdb1", "$at/by-uuid/2222-BBBB")?
+        assert fs_uuid("$at/dev/sdb1", "$at/by-uuid") == .Some("2222-BBBB")
+        std.sys.Fs.remove("$at/by-uuid/2222-BBBB")?
+        std.sys.Fs.symlink("../dev/sdb1", "$at/by-uuid/3333-CCCC")?
+        // Another stick at sdb1.
+        assert fs_uuid("$at/dev/sdb1", "$at/by-uuid") == .Some("3333-CCCC")
+        assert fs_uuid("$at/dev/none", "$at/by-uuid") is .None
+    }
+}
+
+// Another volume mounted at the picked one's place since: nothing is ejected, and it says so.
+test "a volume that changed since it was picked is left alone" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-eject-changed")?
+        defer d.close_quiet()
+        let path = os(d.path())
+        let v = Volume { name: "USB", path: path.clone(), eject: true, id: identity(path) }
+        assert v.id is .Some(_)
+        let same_one = try eject(v, .Pretend)
+        assert same_one is .Ok(_)
+        v.id = .Some("another disk")
+        let r = try eject(v, .Pretend)
+        assert why(r) == .Some(EjectError.Changed)
+        assert eject_note("USB", r) == "“USB” changed since; refresh and try again"
+        v.id = .None
+        let unknown = try eject(v, .Pretend)
+        assert why(unknown) == .Some(EjectError.Changed)
+    }
+}
+
+priv fn why(r: Result<(), EjectError>) -> Option<EjectError> { match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) } }
+
+priv fn script(at: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(os(at), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+// udisks unmounts but can't power the drive off: said as such, not "Ejected".
+test "a drive that unmounts but won't power off says so" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        if !(std.os.target() is .Linux) { return }
+        let d = std.r#test.TempDir.with_prefix("satchel-eject-udisks")?
+        defer d.close_quiet()
+        script("${d.path()}/udisksctl", "#!/bin/sh\n[ \"$$1\" = unmount ] && exit 0\necho 'Error powering off drive: not a removable device' >&2\nexit 1\n")?
+        let v = Volume { name: "USB", path: os("/media/u/USB"), eject: true, device: .Some("/dev/sdx1") }
+        let r = try linux_eject(v, .Some(os(d.path())))
+        assert why(r) == .Some(EjectError.NotPoweredOff { why: "Error powering off drive: not a removable device" })
+        assert eject_note("USB", r) == "Unmounted “USB”, but it couldn't be powered off: Error powering off drive: not a removable device"
+    }
+}
+
+// The tools' own words, and `gio` given the mount point byte for byte.
+test "a busy volume, a refusal and gio's fallback" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        if !(std.os.target() is .Linux) { return }
+        let d = std.r#test.TempDir.with_prefix("satchel-eject-gio")?
+        defer d.close_quiet()
+        let path = Option<std.path.OsPath>.Some(os(d.path()))
+        let v = Volume { name: "caf", path: std.path.OsPath.from_bytes(b"/media/u/caf\xe9"), eject: true, device: .Some("/dev/sdx1") }
+        let none = try linux_eject(v, path)
+        assert why(none) == .Some(EjectError.Failed { why: "ejecting needs udisksctl (udisks2) or gio, and neither is installed" })
+        script("${d.path()}/gio", "#!/bin/sh\nprintf '%s ' \"$$@\" > '${d.path()}/asked'\n")?
+        let gio = try linux_eject(v, path)
+        assert gio is .Ok(_)
+        assert std.sys.Fs.read("${d.path()}/asked")? == b"mount -e /media/u/caf\xe9 ".to_vec()
+        script("${d.path()}/udisksctl", "#!/bin/sh\necho 'Error unmounting /dev/sdx1: target is busy' >&2\nexit 1\n")?
+        let busy = try linux_eject(v, path)
+        assert why(busy) == .Some(EjectError.InUse)
+        std.sys.Fs.remove("${d.path()}/udisksctl")?
+        script("${d.path()}/udisksctl", "#!/bin/sh\necho 'a warning' >&2\necho 'Not authorized' >&2\nexit 1\n")?
+        let refused = try linux_eject(v, path)
+        assert why(refused) == .Some(EjectError.Failed { why: "Not authorized" })
+    }
+}
+
+priv fn paths_of(v: Vec<Volume>) -> Vec<(str, str, bool)> { [(x.name.clone(), x.path.to_str_lossy(), x.eject) for x in v] }
+
+test "Linux lists the user's mounts only" {
+    let v = from_mounts(MOUNTS, "smr")
+    assert paths_of(v) == [
+        ("USB Stick", "/media/smr/USB Stick", true),
+        ("Backup", "/run/media/smr/Backup", true),
+        ("nas", "/mnt/nas", false),
+        ("Old", "/media/smr/Old", true),
+        ("cdrom", "/media/cdrom", true),
+    ]
+    assert v[0].device == .Some("/dev/sdb1")
+    // The later mount on a point wins.
+    assert v[3].device == .Some("/dev/sdf1")
+    assert !(from_mounts(MOUNTS, "someone").any { v => under(v.path, os("/media/someone")) })
+}
+
+// A folder of the user's own under /media is where volumes are, not one.
+test "the user's own folder under /media isn't a volume" {
+    assert from_mounts("tmpfs /media/smr tmpfs rw 0 0\n", "smr").is_empty()
+    assert from_mounts("tmpfs /media/smr/ tmpfs rw 0 0\nno fields\n\n", "smr").is_empty()
+    assert paths_of(from_mounts("tmpfs /media/smr tmpfs rw 0 0", "")) == [("smr", "/media/smr", false)]
+}
+
+test "mount escapes are undone" {
+    assert unescape_mount("/media/a\\040b\\011c\\134d") == .Some("/media/a b\tc\\d")
+    // A short escape stays as it is.
+    assert unescape_mount("/x\\04") == .Some("/x\\04")
+}
+
+priv fn table_is_exact(mut r: satchel.prop.Rng) -> bool {
+    let text = ""
+    let fields: Vec<(str, str)> = []
+    for _ in 0..r.len(6) {
+        let dev = r.pick(["/dev/sdb1", "/dev/x\\377", "tmpfs", "server:/share"])
+        let base = r.pick(["/media/smr/", "/run/media/smr/", "/media/", "/mnt/", "/home/", "/media/smr"])
+        let name = r.joined(["a", "\\040", "\\377", "\\303\\251", "\\134", "é", "\\777"], 4)
+        let kind = r.pick(["ext4", "vfat", "proc", "nfs"])
+        text.push("$dev $base$name $kind rw 0 0\n")
+        fields.push((dev, "$base$name"))
+    }
+    for v in from_mounts(text, "smr") {
+        if !fields.any({ f => same(std.path.OsPath.from_bytes(unescape_bytes(f.1)), v.path) }) { return false }
+        if v.device is .Some(_) && !fields.any({ f => unescape_mount(f.0) == v.device }) { return false }
+    }
+    true
+}
+
+// Any mount table: every volume's path is a mount point exactly as the table writes it (escapes
+// undone, byte for byte), and its device is one as written or none.
+test "any mount table gives volumes at their exact paths" {
+    assert satchel.prop.check("volumes_from_mounts", 2000) { mut r => table_is_exact(mut r) } == .None
+}
+
+// A mount point whose name isn't UTF-8 was once listed with U+FFFD in it, a path where nothing is
+// (and Eject's fallback would name it to `gio`). It's the mount point, byte for byte, whether the
+// table escapes it or not.
+test "a mount point that isn't UTF-8 is listed exactly" {
+    let v = from_mounts("/dev/sdb1 /media/smr/caf\\351 vfat rw 0 0\n/dev/\\377 /media/smr/b ext4 rw 0 0\n", "smr")
+    assert v[0].path.eq_bytes(b"/media/smr/caf\xe9")
+    // A device named in bytes that aren't UTF-8 isn't guessed at.
+    assert v[1].device is .None && !v[1].eject
+    let raw = from_mounts(b"/dev/sdb1 /media/smr/caf\xe9 vfat rw 0 0\n/dev/sdc1 /media/smr/a\xc2\xa0b vfat rw 0 0\n", "smr")
+    assert raw.len() == 2 && raw[0].path.eq_bytes(b"/media/smr/caf\xe9") && raw[0].name == "caf\u{fffd}"
+    assert raw[1].name == "a\u{a0}b"
+}
+
+test "macOS skips the boot alias and leftover folders" {
+    let e: Vec<VolumesEntry> = [
+        VolumesEntry { name: "Macintosh HD", root_link: true, mounted: false },
+        VolumesEntry { name: "USB", root_link: false, mounted: true },
+        VolumesEntry { name: "old", root_link: false, mounted: false },
+        VolumesEntry { name: ".timemachine", root_link: false, mounted: true },
+        VolumesEntry { name: "com.apple.TimeMachine.localsnapshots", root_link: false, mounted: true },
+        VolumesEntry { name: "archive", root_link: false, mounted: true },
+    ]
+    assert paths_of(from_volumes_dir(e, os("/Volumes"))) == [("archive", "/Volumes/archive", true), ("USB", "/Volumes/USB", true)]
+}
+
+test "Windows drives with types and labels" {
+    // A, C, E
+    let v = from_drives(0b10101, { l => if l == 'A' { DRIVE_REMOVABLE } else if l == 'C' { 3 } else { DRIVE_REMOTE } }) { l, k =>
+        if k != DRIVE_REMOTE && l == 'C' { .Some("Windows") } else { .None }
+    }
+    assert paths_of(v) == [("A:", "A:\\", true), ("Windows (C:)", "C:\\", false), ("E:", "E:\\", false)]
+}
+
+test "eject says what happened" {
+    assert eject_note("USB", .Ok(())) == "Ejected “USB”"
+    assert eject_note("USB", .Err(EjectError.InUse)) == "“USB” is in use by another app, so it wasn't ejected"
+    assert says_busy("Error unmounting /dev/sdb1: target is busy")
+    assert says_busy("Volume USB on disk4s1 failed to eject: dissented by PID 312")
+    assert !says_busy("Not authorized")
+}
+
+test "programs are found on the PATH" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let d = std.r#test.TempDir.with_prefix("satchel-vol-path")?
+        defer d.close_quiet()
+        std.sys.Fs.write("${d.path()}/udisksctl", [])?
+        std.sys.Fs.make_dir_all("${d.path()}/gvfs")?
+        let sep = if std.os.windows() { ";" } else { ":" }
+        let path = Option<std.path.OsPath>.Some(os("/nonexistent$sep${d.path()}"))
+        assert find_program("udisksctl", path) == .Some(os("${d.path()}/udisksctl"))
+        assert find_program("gio", path) is .None && find_program("gvfs", path) is .None && find_program("gio", .None) is .None
+    }
+}
+
+test "the volume here is the innermost that can be ejected" {
+    let v: Vec<Volume> = [
+        Volume { name: "USB", path: os("/media/me/USB"), eject: true }
+        Volume { name: "inner", path: os("/media/me/USB/inner"), eject: true }
+        Volume { name: "nas", path: os("/mnt/nas"), eject: false }
+    ]
+    assert volume_here(v, os("/media/me/USB/a")) == .Some(0) && volume_here(v, os("/media/me/USB/inner/x")) == .Some(1)
+    assert volume_here(v, os("/mnt/nas/x")) is .None && volume_here(v, os("/media/me/USB2")) is .None
+}
+
+test "the user is who the home folder says when nothing else does" {
+    assert user_name(.Some("ann"), os("/home/bob")) == "ann"
+    assert user_name(.Some(""), os("/home/bob")) == "bob" && user_name(.None, os("/home/bob/")) == "bob"
+    assert user_name(.None, os("/")) == ""
+}
