@@ -1,0 +1,210 @@
+/// "Make Satchel the Default for Folders…" and "Restore the System Default for Folders…": the
+/// opt-in that has other apps open folders in Satchel, and the command that undoes it. Neither
+/// ever runs by itself: both go through Satchel's dialog, which says what changes and how to undo
+/// it.
+///
+/// Before the first change, whatever it replaces is saved in `folder-handler-backup.txt` beside
+/// the settings file (user data: the disk can't regenerate it). Restore puts exactly that back,
+/// but only where the setting is still the one Satchel wrote: anything another app or the user
+/// changed since is left alone and named. Without a backup, Restore still removes what Satchel
+/// wrote. Making Satchel the default again while it already is keeps the first backup.
+///
+/// - **macOS:** LaunchServices' viewer for `public.folder` (`LSSetDefaultRoleHandlerForContentType`),
+///   from the app bundle only. Restore sets the saved handler back, or Finder.
+/// - **Linux:** `inode/directory=satchel.desktop` in `$XDG_CONFIG_HOME/mimeapps.list` (the
+///   freedesktop.org file `xdg-mime` and `gio` write), and a D-Bus activation file for
+///   `org.freedesktop.FileManager1`, so "Show in folder" from browsers and other apps starts
+///   Satchel when it isn't running (`satchel.incoming` serves it).
+/// - **Windows:** an "Open in Satchel" verb as the default for folders and drives, and Win+E,
+///   under `HKEY_CURRENT_USER` only (no administrator rights): see [`plan`].
+///
+/// It all runs on a worker: files, the registry and LaunchServices are disk work.
+namespace satchel.handler
+
+/// Which command.
+@derive(Copy, Eq, Show)
+pub enum Change { Make, Restore }
+
+/// Beside the settings file.
+pub const BACKUP_FILE: str = "folder-handler-backup.txt"
+
+/// Restore, when nothing was Satchel's.
+pub const NOT_DEFAULT: str = "Satchel isn't the default for folders, so there was nothing to restore"
+
+/// Runs `change` for this platform, with the backup beside the settings file at `settings`. The
+/// message is for the status bar. A `headless` run changes nothing.
+pub fn run(change: Change, dirs: Dirs, settings: Option<std.path.OsPath>, headless: bool) -> str needs { satchel.Os } fails { satchel.Refused } {
+    if headless { fail satchel.Refused { say: "The default for folders isn't changed in tests or headless runs" } }
+    let .Some(file) = settings else { fail satchel.Refused { say: "There's no settings folder to keep the backup in" } }
+    let backup = std.path.OsPath.from_bytes(file.parent() ?? []).join_str(BACKUP_FILE)
+    match std.os.target() {
+        .Linux => run_linux(change, dirs, backup)?
+        .MacOs => provide { Handlers.LaunchServices(dirs.home) } { run_mac(change, bundle_id(), backup)? }
+        .Windows => {
+            let exe = exe_of(dirs)?
+            // Told either way: a change that failed halfway was put back.
+            defer notify_shell()
+            provide { Store.Hkcu } { run_windows(change, CLASSES, exe.to_str_lossy(), backup)? }
+        }
+        _ => fail satchel.Refused { say: NOT_DEFAULT }
+    }
+}
+
+/// Satchel's own path, or why it isn't known.
+priv fn exe_of(d: Dirs) -> std.path.OsPath fails { satchel.Refused } {
+    match d.exe { .Some(p) => p.clone(), .None => fail satchel.Refused { say: "Can't tell where Satchel is" } }
+}
+
+// ---- the backup ---------------------------------------------------------------------------------
+
+priv struct Entry { key: str, value: Option<Vec<u8>> }
+
+/// What a change replaced: named entries, each a value or "there was none".
+pub struct Backup { priv entries: Vec<Entry> = [] }
+
+impl Eq for Backup { fn eq(a: Self, b: Self) -> bool { a.encode() == b.encode() } }
+
+pub const BACKUP_HEADER: str = "# What \"Make Satchel the Default for Folders\" replaced. \"Restore the System Default for Folders\" puts it back. Keep this file."
+
+/// `None` when nothing was recorded under `key`; `Some(None)` when it was recorded as absent.
+pub fn Backup.get(b: Backup, key: str) -> Option<Option<Vec<u8>>> {
+    for e in b.entries { if e.key == key { return .Some(e.value.clone()) } }
+    .None
+}
+
+/// What was recorded under `key`, if anything was there.
+pub fn Backup.value(b: Backup, key: str) -> Option<Vec<u8>> { b.get(key) ?? .None }
+
+/// `key` never holds a line break.
+pub fn Backup.put(mut b: Backup, key: str, value: Option<Vec<u8>>) {
+    assert !key.contains("\n") && !key.contains("\r")
+    for e in mut b.entries { if e.key == key { e.value = value.clone(); return } }
+    b.entries.push(Entry { key: key.clone(), value: value.clone() })
+}
+
+pub fn Backup.put_text(mut b: Backup, key: str, value: Option<str>) {
+    b.put(key, if value is .Some(v) { .Some(bytes_of(v)) } else { .None })
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out
+}
+
+/// One line per entry: the value in hex (or `-` for none), a tab, the name.
+pub fn Backup.encode(b: Backup) -> str {
+    let s = "$BACKUP_HEADER\n"
+    for e in b.entries {
+        s.push(if e.value is .Some(v) { std.text.to_hex(v) } else { "-" })
+        s.push("\t")
+        s.push(e.key)
+        s.push("\n")
+    }
+    s
+}
+
+pub fn Backup.decode(s: str) -> Backup fails { satchel.Refused } {
+    let lines = lines_of(s)
+    // An empty or truncated file isn't a backup with nothing in it: it's damaged.
+    if lines.is_empty() || lines[0] != BACKUP_HEADER {
+        fail satchel.Refused { say: "it isn't a backup Satchel wrote (its first line is missing or changed)" }
+    }
+    let b = Backup {}
+    for n in 0..lines.len() {
+        let line = lines[n].clone()
+        if line.starts_with("#") || satchel.openwith.trim(line).is_empty() { continue }
+        let bad = "line ${n + 1} isn't what Satchel wrote"
+        let .Some(at) = line.find_byte_from(0, { c => c == '\t' }) else { fail satchel.Refused { say: bad } }
+        let hex = line[..at].clone()
+        let key = line[at + 1..].clone()
+        // A name never holds a line break (`put`); a lone CR is damage.
+        if key.contains("\r") { fail satchel.Refused { say: bad } }
+        let value: Option<Vec<u8>> = .None
+        if hex != "-" {
+            value = (try std.text.from_hex(hex)).ok()
+            if value is .None { fail satchel.Refused { say: bad } }
+        }
+        if b.get(key) is .Some(_) { fail satchel.Refused { say: "line ${n + 1} records $key again" } }
+        b.entries.push(Entry { key: move key, value: move value })
+    }
+    b
+}
+
+/// The lines of `text`, each without its line break (`\n` or `\r\n`). A `\r` anywhere else is part
+/// of its line.
+pub fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = text.find_byte_from(from, { c => c == '\n' }) ?? text.len()
+        let cr = end < text.len() && end > from && text.byte(end - 1) == '\r'
+        out.push(text[from..if cr { end - 1 } else { end }].clone())
+        from = end + 1
+    }
+    out
+}
+
+/// The saved backup, or `None` when there's none.
+pub fn Backup.read(path: std.path.OsPath) -> Option<Backup> needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(raw) = read_bytes(path)? else { return .None }
+    try { .Some(Backup.decode(std.bytes.to_str(raw.view_of())?)?) } catch {
+        satchel.Refused { say } => fail satchel.Refused { say: "${satchel.fs.pretty(path)}: $say, so nothing was changed" }
+        std.Malformed { .. } => fail satchel.Refused { say: "${satchel.fs.pretty(path)}: it isn't text, so nothing was changed" }
+    }
+}
+
+pub fn Backup.write(b: Backup, path: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } { write_file(path, b.encode())? }
+
+/// Checks that `backup` (read from `path`) records every one of `keys`, as every backup this
+/// platform's Make writes does; otherwise it's damaged, and nothing should be changed on its word.
+priv fn require_all(backup: Option<Backup>, keys: Vec<str>, path: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(b) = backup else { return }
+    for k in keys {
+        if b.get(k) is .None {
+            fail satchel.Refused { say: "${satchel.fs.pretty(path)} isn't complete (it has no “$k”), so nothing was changed. Put back a good copy, or delete it to have Restore take back only what Satchel wrote" }
+        }
+    }
+}
+
+/// The saved backup, if there's one, and it's whole.
+priv fn saved_backup(path: std.path.OsPath, keys: Vec<str>) -> Option<Backup> needs { satchel.Os } fails { satchel.Refused } {
+    let b = Backup.read(path)?
+    require_all(b, keys, path)?
+    b
+}
+
+// ---- files --------------------------------------------------------------------------------------
+
+/// "~/x: Permission denied".
+priv fn about(path: std.path.OsPath, why: std.sys.IoKind) -> satchel.Refused needs { satchel.Os } {
+    satchel.Refused { say: "${satchel.fs.pretty(path)}: ${why.message()}" }
+}
+
+/// A file's bytes as they are, `None` when there's none.
+priv fn read_bytes(path: std.path.OsPath) -> Option<Vec<u8>> needs { satchel.Os } fails { satchel.Refused } {
+    try { .Some(std.sys.Fs.read_os(path)?) } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { fail about(path, kind) } }
+}
+
+/// Writes `data` to `path` durably: a crash never leaves half a file, and a backup is on the disk
+/// before anything it records is changed.
+priv fn write_file(path: std.path.OsPath, data: [u8]) needs { satchel.Os } fails { satchel.Refused } {
+    try { satchel.persist.replace(path, data, .Durable)? } catch {
+        satchel.fs.IoError { say, .. } => fail satchel.Refused { say: "${satchel.fs.pretty(path)}: $say" }
+    }
+}
+
+priv fn remove_file(path: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    try { std.sys.Fs.remove_os(path)? } catch { std.sys.IoError { kind, .. } => fail about(path, kind) }
+}
+
+priv fn remove_backup(path: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    try { std.sys.Fs.remove_os(path)? } catch { std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail about(path, kind) } }
+}
+
+/// " (x and y were left as they are)" for settings changed since Satchel wrote them.
+priv fn kept_note(kept: Vec<str>) -> str {
+    if kept.is_empty() { return "" }
+    if kept.len() == 1 { return " (${kept[0]} was changed since, so it was left as it is)" }
+    " (${std.text.join(kept, ", ")} were changed since, so they were left as they are)"
+}
