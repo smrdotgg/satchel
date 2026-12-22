@@ -1,0 +1,464 @@
+/// JPEG: its markers, and the scans that fill each colour plane. Shrinking starts in the block
+/// transform (to 1/8, 1/4 or 1/2 where that is still enough), so a baseline picture needs memory for
+/// about what is shown; a progressive one keeps every coefficient until its last scan, and has the
+/// lower limit for that. There is a look at the stop flag for every row of blocks.
+namespace satchel.preview
+
+@derive(Copy, Eq)
+enum Process { Baseline, Extended, Progressive, Lossless }
+
+/// One colour plane.
+struct Plane {
+    id: u8
+    /// Blocks across and down in one unit of an interleaved scan.
+    h: u64
+    v: u64
+    /// Which quantization table is its own.
+    table: u64
+    /// Blocks kept across and down: whole units.
+    across: u64
+    down: u64
+    /// Blocks across and down in a scan of its own.
+    own_across: u64
+    own_down: u64
+    /// Its size as decoded, in samples; rows are `across * scale` apart.
+    w: u64
+    rows: u64
+    px: Vec<u8>
+    /// Progressive: every block's coefficients.
+    coefs: Vec<i16>
+    /// The coefficients that are complete, a bit each.
+    done: u64
+}
+
+/// What the file has said so far.
+struct Jpeg {
+    process: Process
+    /// Bits a sample.
+    depth: u32
+    w: u64
+    h: u64
+    /// Units of an interleaved scan across and down.
+    across: u64
+    down: u64
+    /// Samples a block side is decoded to: 1, 2, 4 or 8.
+    scale: u64
+    planes: Vec<Plane>
+    /// Each empty until the file gives it.
+    quant: Vec<Vec<i32>>
+    dc: Vec<Huff>
+    ac: Vec<Huff>
+    /// Units between restart markers, or 0.
+    restart: u64
+    jfif: bool
+    /// Motion JPEG: the usual Huffman tables are left out.
+    motion: bool
+    adobe: Option<u8>
+    /// EXIF orientation, 1 to 8.
+    turn: u32
+    meta: u64
+}
+
+fn jpeg(mut s: Source, fit: [u32; 2]) -> Decoded needs { std.sys.Fs } fails { Halt } {
+    s.skip(2)
+    let j = Jpeg {
+        process: .Baseline, depth: 8, w: 0, h: 0, across: 0, down: 0, scale: 8, planes: [], quant: Vec.from_fn(4) { _ => Vec.new<i32>() },
+        dc: Vec.from_fn(4) { _ => Huff.none() }, ac: Vec.from_fn(4) { _ => Huff.none() }, restart: 0, jfif: false, motion: false, adobe: .None, turn: 1, meta: 0,
+    }
+    // The marker a scan ended at, and whether the last thing was a scan.
+    let next: Option<u8> = .None
+    let scanned = false
+    loop {
+        let m = next ?? marker(mut s)?
+        next = .None
+        let after_scan = scanned
+        scanned = false
+        match m {
+            0xD9 => break
+            0xC4 => j.huffman(mut s)?
+            0xDB => j.quantization(mut s)?
+            0xDD => {
+                if length(mut s)? != 2 { fail Halt.Bad("its restart interval is corrupt") }
+                j.restart = s.u16_be()?.to_u64()
+            }
+            0xDA => {
+                if j.planes.is_empty() { fail Halt.Bad("its pixels come before its size") }
+                next = j.scan(mut s)?
+                scanned = true
+            }
+            0xC0 | 0xC1 | 0xC2 | 0xC3 => j.frame(m, mut s, fit)?
+            0xC5 | 0xC6 | 0xC7 | 0xCD | 0xCE | 0xCF | 0xDE | 0xDF => fail Halt.Bad("hierarchical JPEG isn't supported")
+            0xC9 | 0xCA | 0xCB | 0xCC => fail Halt.Bad("arithmetic coding isn't supported")
+            0xDC => fail Halt.Bad("its height isn't in its header, which isn't supported")
+            // Some encoders leave one more restart marker after the pixels.
+            _ if m >= 0xD0 && m <= 0xD7 && after_scan => {}
+            _ if (m >= 0xE0 && m <= 0xEF) || m == 0xFE => j.metadata(m, mut s)?
+            _ => fail Halt.Bad("marker $m found where there should be none")
+        }
+    }
+    if j.planes.is_empty() { fail Halt.Bad("it has no pixels") }
+    j.finish(s, fit)?
+}
+
+/// The next marker. Bytes between markers that belong to nothing are skipped, as other programs do.
+priv fn marker(mut s: Source) -> u8 needs { std.sys.Fs } fails { Halt } {
+    loop {
+        while s.byte()? != 0xFF {}
+        let m = s.byte()?
+        while m == 0xFF { m = s.byte()? }
+        if m != 0 { return m }
+    }
+}
+
+/// How many bytes follow in this part of the header.
+priv fn length(mut s: Source) -> u64 needs { std.sys.Fs } fails { Halt } {
+    let n = s.u16_be()?.to_u64()
+    if n < 2 { fail Halt.Bad("a part of its header has no length") }
+    n - 2
+}
+
+/// Comments and application data: what tells its colours and which way up it goes, and a limit on how
+/// much of it there is.
+priv fn Jpeg.metadata(mut j: Jpeg, m: u8, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    let n = length(mut s)?
+    j.meta += n
+    if j.meta > MAX_JPEG_META { fail Halt.Bad("$TOO_LARGE: its metadata is over ${MAX_JPEG_META >> 20} MB") }
+    let end = s.pos() + n
+    if m == 0xE0 && n >= 5 {
+        let b = s.exact(5)?
+        if std.bytes.eq(b, b"JFIF\0") { j.jfif = true }
+        if std.bytes.eq(b, b"AVI1\0") { j.motion = true }
+    }
+    // Only what comes before the size turns the picture.
+    if m == 0xE1 && n >= 6 && j.planes.is_empty() {
+        let b = s.exact(n)?
+        if starts(b, b"Exif\0\0") { j.turn = orientation(b.view_of()[6..]) }
+    }
+    if m == 0xEE && n >= 12 {
+        let b = s.exact(12)?
+        if starts(b, b"Adobe\0") {
+            if b[11] > 2 { fail Halt.Bad("its color transform is unknown") }
+            j.adobe = .Some(b[11])
+        }
+    }
+    // Moving past the end is found out by the next read.
+    s.seek(end)
+}
+
+/// The orientation an EXIF block gives, from 1 to 8; 1, as it is, when it gives none.
+fn orientation(b: [u8]) -> u32 {
+    let little = starts(b, b"II\x2A\0")
+    if !little && !starts(b, b"MM\0\x2A") { return 1 }
+    let at = exif_u32(b, 4, little)
+    let entries = exif_u16(b, at, little)
+    for i in 0..entries.to_u64() {
+        let e = at + 2 + i * 12
+        if e + 12 > b.len() { return 1 }
+        if exif_u16(b, e, little) == 0x112 && exif_u16(b, e + 2, little) == 3 && exif_u32(b, e + 4, little) == 1 {
+            let v = exif_u16(b, e + 8, little)
+            return if v >= 1 && v <= 8 { v } else { 1 }
+        }
+    }
+    1
+}
+
+/// A number in an EXIF block, 0 past its end.
+priv fn exif_u16(b: [u8], at: u64, little: bool) -> u32 {
+    if at + 2 > b.len() { return 0 }
+    let (x, y) = (b[at].to_u32(), b[at + 1].to_u32())
+    if little { x | (y << 8) } else { (x << 8) | y }
+}
+
+priv fn exif_u32(b: [u8], at: u64, little: bool) -> u64 {
+    let (x, y) = (exif_u16(b, at, little).to_u64(), exif_u16(b, at + 2, little).to_u64())
+    if little { x | (y << 16) } else { (x << 16) | y }
+}
+
+priv fn Jpeg.quantization(mut j: Jpeg, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    let left = length(mut s)?
+    while left > 0 {
+        let b = s.byte()?
+        let (wide, i) = (b >> 4, b & 15)
+        let n = if wide == 0 { 65u64 } else { 129 }
+        if wide > 1 || i > 3 || left < n { fail Halt.Bad("a quantization table is corrupt") }
+        let t = Vec.filled(64, 0i32)
+        for k in 0..64u64 {
+            let q = if wide == 0 { s.byte()?.to_u32() } else { s.u16_be()? }
+            if q == 0 { fail Halt.Bad("a quantization table has a zero") }
+            t[image.jpeg.ZIGZAG[k]] = q.to_i32()
+        }
+        j.quant[i] = t
+        left -= n
+    }
+}
+
+priv fn Jpeg.huffman(mut j: Jpeg, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    let left = length(mut s)?
+    while left > 17 {
+        let b = s.byte()?
+        let (class, i) = (b >> 4, b & 15)
+        let most = if j.process is .Baseline && !j.planes.is_empty() { 1u8 } else { 3 }
+        if class > 1 || i > most { fail Halt.Bad("a Huffman table is corrupt") }
+        let counts = s.exact(16)?
+        let n = 0u64
+        for k in 0..16u64 { n += counts[k].to_u64() }
+        if n == 0 || n > 256 || n > left - 17 { fail Halt.Bad("a Huffman table is corrupt") }
+        let t = Huff.new(counts, s.exact(n)?)?
+        if class == 0 { j.dc[i] = t } else { j.ac[i] = t }
+        left -= 17 + n
+    }
+    if left != 0 { fail Halt.Bad("a Huffman table is corrupt") }
+}
+
+fn up(n: u64, by: u64) -> u64 { (n + by - 1) / by }
+
+/// The frame header: the size, checked before anything is made for it, and the planes.
+priv fn Jpeg.frame(mut j: Jpeg, m: u8, mut s: Source, fit: [u32; 2]) needs { std.sys.Fs } fails { Halt } {
+    if !j.planes.is_empty() { fail Halt.Bad("hierarchical JPEG isn't supported") }
+    j.process = if m == 0xC0 { .Baseline } else if m == 0xC1 { .Extended } else if m == 0xC2 { .Progressive } else { .Lossless }
+    let len = length(mut s)?
+    j.depth = s.byte()?.to_u32()
+    j.h = s.u16_be()?.to_u64()
+    j.w = s.u16_be()?.to_u64()
+    if j.w > 0 && j.h == 0 { fail Halt.Bad("its height isn't in its header, which isn't supported") }
+    refuse(j.w, j.h, j.process is .Progressive || j.process is .Lossless || j.depth > 8)?
+    let lossless = j.process is .Lossless
+    if j.depth != 8 && (!lossless || j.depth < 2 || j.depth > 16) { fail Halt.Bad("${j.depth} bits a color isn't supported") }
+    let n = s.byte()?.to_u64()
+    if n != 1 && n != 3 && n != 4 { fail Halt.Bad("$n color channels aren't supported") }
+    if len != 6 + 3 * n { fail Halt.Bad("its header is corrupt") }
+    let (planes, most_h, most_v) = (Vec.new<Plane>(), 1u64, 1u64)
+    for _ in 0..n {
+        let (id, by, table) = (s.byte()?, s.byte()?, s.byte()?.to_u64())
+        let (h, v) = ((by >> 4).to_u64(), (by & 15).to_u64())
+        if h == 0 || h > 4 || v == 0 || v > 4 || table > 3 || (lossless && table != 0) { fail Halt.Bad("its header is corrupt") }
+        for p in planes { if p.id == id { fail Halt.Bad("its header is corrupt") } }
+        most_h = std.num.max<u64>(most_h, h)
+        most_v = std.num.max<u64>(most_v, v)
+        planes.push(Plane { id, h, v, table, across: 0, down: 0, own_across: 0, own_down: 0, w: 0, rows: 0, px: [], coefs: [], done: 0 })
+    }
+    for p in planes {
+        if most_h % p.h != 0 || most_v % p.v != 0 { fail Halt.Bad("its color sampling isn't supported") }
+    }
+    // It is the turned picture that has to fit.
+    let want = if j.turn > 4 { [fit[1], fit[0]] } else { fit }
+    let (want_w, want_h) = fit_size(j.w.to_u32(), j.h.to_u32(), want)
+    j.scale = 8
+    if !lossless {
+        for by in [4u64, 2, 1] {
+            if up(j.w * by, 8) >= want_w.to_u64() || up(j.h * by, 8) >= want_h.to_u64() { j.scale = by }
+        }
+    }
+    j.across = up(j.w, most_h * 8)
+    j.down = up(j.h, most_v * 8)
+    for i in 0..planes.len() {
+        let (h, v) = (planes[i].h, planes[i].v)
+        planes[i].across = j.across * h
+        planes[i].down = j.down * v
+        planes[i].own_across = up(up(j.w * h, most_h), 8)
+        planes[i].own_down = up(up(j.h * v, most_v), 8)
+        planes[i].w = up(j.w * h * j.scale, most_h * 8)
+        planes[i].rows = up(j.h * v * j.scale, most_v * 8)
+    }
+    j.planes = planes
+}
+
+/// A plane in a scan, and the Huffman tables it uses there.
+@derive(Copy)
+priv struct Part { plane: u64, dc: u64, ac: u64 }
+
+/// Every coefficient of a block.
+const ALL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// One scan: its header, then its data into the planes. The marker that ended it, if it was reached.
+priv fn Jpeg.scan(mut j: Jpeg, mut s: Source) -> Option<u8> needs { std.sys.Fs } fails { Halt } {
+    let len = length(mut s)?
+    let n = s.byte()?.to_u64()
+    if n == 0 || n > 4 || len != 4 + 2 * n { fail Halt.Bad("a scan's header is corrupt") }
+    let (parts, blocks, most) = (Vec.new<Part>(), 0u64, if j.process is .Baseline { 1u8 } else { 3 })
+    let at = 0u64
+    for _ in 0..n {
+        let (id, t) = (s.byte()?, s.byte()?)
+        // Planes come in the frame's order, each once.
+        while at < j.planes.len() && j.planes[at].id != id { at += 1 }
+        if at >= j.planes.len() || t >> 4 > most || t & 15 > most { fail Halt.Bad("a scan's header is corrupt") }
+        parts.push(Part { plane: at, dc: (t >> 4).to_u64(), ac: (t & 15).to_u64() })
+        blocks += j.planes[at].h * j.planes[at].v
+        at += 1
+    }
+    if n > 1 && blocks > 10 { fail Halt.Bad("a scan's header is corrupt") }
+    let (from, to, by) = (s.byte()?.to_u64(), s.byte()?.to_u64(), s.byte()?.to_u32())
+    let (high, low) = (by >> 4, by & 15)
+    let ok = match j.process {
+        .Progressive => to < 64 && from <= to && (from > 0 || to == 0) && (from == 0 || n == 1) && high <= 13 && low <= 13 && (high == 0 || high == low + 1)
+        .Lossless => from < 8 && to == 0 && high == 0 && low < j.depth
+        _ => from == 0 && (to == 63 || to == 0) && by == 0
+    }
+    if !ok { fail Halt.Bad("a scan's header is corrupt") }
+    if j.motion { j.usual_tables(parts) }
+    if j.process is .Lossless { return j.lossless(mut s, parts, from, low)? }
+    let band = Band { from, to: if j.process is .Progressive { to + 1 } else { 64 }, high, low }
+    for p in parts {
+        if j.quant[j.planes[p.plane].table].is_empty() { fail Halt.Bad("a quantization table is missing") }
+        if (band.from == 0 && high == 0 && !j.dc[p.dc].ready) || (band.to > 1 && !j.ac[p.ac].ready) { fail Halt.Bad("a Huffman table is missing") }
+    }
+    j.blocks(mut s, parts, band)?
+}
+
+/// The tables motion JPEG leaves out, where a scan uses them.
+priv fn Jpeg.usual_tables(mut j: Jpeg, parts: Vec<Part>) {
+    let (dc, ac) = (image.jpeg.DEFAULT_DC_LUMA_COUNTS, image.jpeg.DEFAULT_AC_LUMA_COUNTS)
+    let (dc2, ac2) = (image.jpeg.DEFAULT_DC_CHROMA_COUNTS, image.jpeg.DEFAULT_AC_CHROMA_COUNTS)
+    for p in parts {
+        if p.dc < 2 && !j.dc[p.dc].ready { usual(mut j.dc[p.dc], if p.dc == 0 { dc[1..] } else { dc2[1..] }, image.jpeg.DEFAULT_DC_SYMBOLS) }
+        if p.ac == 0 && !j.ac[0].ready { usual(mut j.ac[0], ac[1..], image.jpeg.DEFAULT_AC_LUMA_SYMBOLS) }
+        if p.ac == 1 && !j.ac[1].ready { usual(mut j.ac[1], ac2[1..], image.jpeg.DEFAULT_AC_CHROMA_SYMBOLS) }
+    }
+}
+
+priv fn usual(mut h: Huff, counts: [u8], values: [u8]) {
+    try { h = Huff.new(counts, values)? } catch { Halt.Stopped | Halt.Read(_) | Halt.Bad(_) => {} }
+}
+
+/// The data of a scan of blocks. Each block of a baseline picture goes straight to its plane.
+priv fn Jpeg.blocks(mut j: Jpeg, mut s: Source, parts: Vec<Part>, band: Band) -> Option<u8> needs { std.sys.Fs } fails { Halt } {
+    let progressive = j.process is .Progressive
+    // Which planes this scan completes. One that was complete before is only read past.
+    let ends = Vec.filled(4, false)
+    for i in 0..parts.len() { ends[i] = j.planes[parts[i].plane].begin(band, progressive, j.scale) }
+    let one = parts.len() == 1
+    let first = parts[0].plane
+    let (across, down) = if one { (j.planes[first].own_across, j.planes[first].own_down) } else { (j.across, j.down) }
+    let (bits, block, before) = (Bits.new(), Vec.filled(64, 0i16), [0i32; 4])
+    let (left, rst) = (j.restart, 0u8)
+    let scale = j.scale.to_u32()
+    for my in 0..down {
+        s.check()?
+        for mx in 0..across {
+            if j.restart > 0 {
+                if left == 0 {
+                    bits.restart(mut s, rst)?
+                    before = [0; 4]
+                    rst = (rst + 1) & 7
+                    left = j.restart
+                }
+                left -= 1
+            }
+            for i in 0..parts.len() {
+                let part = parts[i]
+                let (k, wide) = (part.plane, j.planes[part.plane].across)
+                let (h, v) = if one { (1u64, 1u64) } else { (j.planes[k].h, j.planes[k].v) }
+                for y in my * v..my * v + v {
+                    for x in mx * h..mx * h + h {
+                        if progressive {
+                            let base = (y * wide + x) * 64
+                            if band.high == 0 { bits.block(mut s, mut j.planes[k].coefs, base, band, j.dc[part.dc], j.ac[part.ac], mut before[i])? } else { bits.refine(mut s, mut j.planes[k].coefs, base, band, j.ac[part.ac])? }
+                        } else {
+                            for k in 0..64u64 { block[k] = 0 }
+                            bits.block(mut s, mut block, 0, band, j.dc[part.dc], j.ac[part.ac], mut before[i])?
+                            if ends[i] {
+                                image.jpeg.idct_block_q32(block, 0, j.quant[j.planes[k].table], scale, .Pillow, mut j.planes[k].px, wide * j.scale, x.to_u32() * scale, y.to_u32() * scale)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let end = bits.end(mut s)?
+    while end is .Some(m) && m >= 0xD0 && m <= 0xD7 { end = .Some(marker(mut s)?) }
+    if progressive { for i in 0..parts.len() { if ends[i] { j.transform(parts[i].plane, s)? } } }
+    end
+}
+
+/// Marks what a scan gives this plane, and makes room for it: whether the plane is complete then.
+priv fn Plane.begin(mut p: Plane, band: Band, progressive: bool, scale: u64) -> bool {
+    let old = p.done
+    if band.low == 0 { for k in band.from..band.to { p.done |= 1u64 << k } }
+    let ends = p.done == ALL && old != ALL
+    if progressive && p.coefs.is_empty() { p.coefs = Vec.filled(p.across * p.down * 64, 0i16) }
+    if ends && !progressive { p.px = Vec.zeroed_u8(p.across * p.down * scale * scale) }
+    ends
+}
+
+/// A progressive plane's samples from its coefficients.
+priv fn Plane.transform(mut p: Plane, quant: [i32], scale: u32, s: Source) fails { Halt } {
+    if quant.len() < 64 || p.coefs.is_empty() { return }
+    let stride = p.across * scale.to_u64()
+    p.px = Vec.zeroed_u8(stride * p.down * scale.to_u64())
+    for y in 0..p.down {
+        s.check()?
+        for x in 0..p.across {
+            image.jpeg.idct_block_q32(p.coefs, (y * p.across + x) * 64, quant, scale, .Pillow, mut p.px, stride, x.to_u32() * scale, y.to_u32() * scale)
+        }
+    }
+}
+
+fn Jpeg.transform(mut j: Jpeg, i: u64, s: Source) fails { Halt } {
+    let table = j.planes[i].table
+    j.planes[i].transform(j.quant[table], j.scale.to_u32(), s)?
+}
+
+/// The data of a lossless scan: each sample is the difference from a guess made of its neighbours,
+/// which `guess` says how to make. The lowest `low` bits were left out.
+priv fn Jpeg.lossless(mut j: Jpeg, mut s: Source, parts: Vec<Part>, guess: u64, low: u32) -> Option<u8> needs { std.sys.Fs } fails { Halt } {
+    let one = parts.len() == 1
+    for i in 0..parts.len() {
+        let k = parts[i].plane
+        if !j.dc[parts[i].dc].ready { fail Halt.Bad("a Huffman table is missing") }
+        if !one && (j.planes[k].h != 1 || j.planes[k].v != 1) { fail Halt.Bad("its color sampling isn't supported") }
+        j.planes[k].px = Vec.zeroed_u8(j.planes[k].across * j.planes[k].down * 64)
+    }
+    let first = parts[0].plane
+    let (w, rows) = if one { (j.planes[first].w, j.planes[first].rows) } else { (j.w, j.h) }
+    // The row above and this one, a plane after another.
+    let above = Vec.filled(w * parts.len(), 0i32)
+    let here = above.clone()
+    let bits = Bits.new()
+    let (left, rst) = (j.restart, 0u8)
+    let middle = 1i32 << (j.depth - low - 1).to_i32()
+    // The row the guesses started over in, and whether they start over at this sample.
+    let (top, fresh) = (0u64, true)
+    for y in 0..rows {
+        s.check()?
+        for x in 0..w {
+            if j.restart > 0 {
+                if left == 0 {
+                    bits.restart(mut s, rst)?
+                    rst = (rst + 1) & 7
+                    left = j.restart
+                    top = y
+                    fresh = true
+                }
+                left -= 1
+            }
+            for i in 0..parts.len() {
+                let at = i * w + x
+                let by = if fresh { middle } else if y == top { here[at - 1] } else if x == 0 { above[at] } else { guessed(guess, here[at - 1], above[at], above[at - 1]) }
+                let v = (by + bits.difference(mut s, j.dc[parts[i].dc])?) & 0xFFFF
+                here[at] = v
+                let (k, full) = (parts[i].plane, (v << low.to_i32()) & ((1i32 << j.depth.to_i32()) - 1))
+                j.planes[k].px[y * j.planes[k].across * 8 + x] = if j.depth > 8 { (full >> (j.depth - 8).to_i32()).to_u8() } else { (full << (8 - j.depth).to_i32()).to_u8() }
+            }
+            fresh = false
+        }
+        std.mem.swap(mut above, mut here)
+    }
+    let end = bits.end(mut s)?
+    while end is .Some(m) && m >= 0xD0 && m <= 0xD7 { end = .Some(marker(mut s)?) }
+    end
+}
+
+/// A guess from the samples to the left, above, and above that one.
+priv fn guessed(how: u64, a: i32, b: i32, c: i32) -> i32 {
+    match how {
+        0 => 0
+        1 => a
+        2 => b
+        3 => c
+        4 => a + b - c
+        5 => a + ((b - c) >> 1)
+        6 => b + ((a - c) >> 1)
+        _ => (a + b) >> 1
+    }
+}
