@@ -1,0 +1,131 @@
+/// TOML's dates and times: checked, and written one way.
+namespace satchel.toml
+
+@derive(Copy, Eq)
+priv enum Mark { Digits, Dash, Colon, Dot, T, Space, Z, Plus, Other, None_ }
+
+/// The next mark in `s` at `i`, and how long it is.
+priv fn mark(s: str, i: u64) -> (Mark, u64) {
+    if i >= s.len() { return (.None_, 0) }
+    match s.byte(i) {
+        c if std.text.is_ascii_digit(c) => (.Digits, s.skip_bytes(i, std.text.is_ascii_digit) - i)
+        '-' => (.Dash, 1)
+        ':' => (.Colon, 1)
+        '.' => (.Dot, 1)
+        'T' | 't' => (.T, 1)
+        ' ' => (.Space, 1)
+        'Z' | 'z' => (.Z, 1)
+        '+' => (.Plus, 1)
+        _ => (.Other, s.len() - i)
+    }
+}
+
+/// Takes the mark at `i`, which must be a `want`.
+priv fn need(s: str, mut i: u64, want: Mark, say: str, at: u64) -> str fails { Problem } {
+    let (m, n) = mark(s, i)
+    if m != want { fail wrong(at, say) }
+    i += n
+    cut(s, i - n, i)
+}
+
+/// Two digits, from `least` to `most`.
+priv fn two(s: str) -> u64 { (s.byte(0) - '0').to_u64() * 10 + (s.byte(1) - '0').to_u64() }
+
+/// `s`, a date, a time, or both with or without an offset, as `1979-05-27T07:32:00.5+01:00`.
+/// Anything wrong with it is told at `at`, where it starts.
+priv fn date(s: str, at: u64) -> str fails { Problem } {
+    let i: u64 = 0
+    let out = ""
+    let first = need(s, mut i, .Digits, "invalid datetime, expected year or hour", at)?
+    let dated = match mark(s, i).0 {
+        .Dash => true
+        .Colon => false
+        _ => fail wrong(at, "invalid datetime, expected `-` (YYYY-MM) or `:` (HH:MM)")
+    }
+    if dated {
+        i += 1
+        let month = need(s, mut i, .Digits, "invalid date, expected month", at)?
+        let _ = need(s, mut i, .Dash, "invalid date, expected `-` (MM-DD)", at)?
+        let day = need(s, mut i, .Digits, "invalid date, expected day", at)?
+        if first.len() != 4 { fail wrong(at, "invalid date, expected a four-digit year (YYYY)") }
+        if month.len() != 2 { fail wrong(at, "invalid date, expected a two-digit month (MM)") }
+        if day.len() != 2 { fail wrong(at, "invalid date, expected a two-digit day (DD)") }
+        let year = two(first) * 100 + two(first[2..])
+        let m = two(month)
+        if m < 1 || m > 12 { fail wrong(at, "invalid date, expected month between 01 and 12") }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let most: u64 = match m {
+            2 => if leap { 29 } else { 28 }
+            4 | 6 | 9 | 11 => 30
+            _ => 31
+        }
+        if two(day) < 1 || two(day) > most { fail wrong(at, "invalid date, expected day between 01 and $most") }
+        out.push("$first-$month-$day")
+        match mark(s, i).0 {
+            .T | .Space => {
+                i += 1
+                out.push("T")
+            }
+            .None_ => return out
+            _ => fail wrong(at, "invalid date-time, expected `T` between date and time")
+        }
+    } else {
+        i = 0
+    }
+    time(s, mut i, mut out, at)?
+    if dated { offset(s, mut i, mut out, at)? }
+    if i < s.len() { fail wrong(at, "invalid datetime") }
+    out
+}
+
+priv fn time(s: str, mut i: u64, mut out: str, at: u64) fails { Problem } {
+    let hour = need(s, mut i, .Digits, "invalid time, expected hour", at)?
+    let _ = need(s, mut i, .Colon, "invalid time, expected `:` (HH:MM)", at)?
+    let minute = need(s, mut i, .Digits, "invalid time, expected minute", at)?
+    let second = ""
+    let part = ""
+    if mark(s, i).0 == .Colon {
+        i += 1
+        second = need(s, mut i, .Digits, "invalid time, expected second", at)?
+        if mark(s, i).0 == .Dot {
+            i += 1
+            part = need(s, mut i, .Digits, "invalid time, expected nanosecond", at)?
+        }
+    }
+    if hour.len() != 2 { fail wrong(at, "invalid time, expected a two-digit hour (HH)") }
+    if minute.len() != 2 { fail wrong(at, "invalid time, expected a two-digit minute (MM)") }
+    if !second.is_empty() && second.len() != 2 { fail wrong(at, "invalid time, expected a two-digit second (SS)") }
+    if two(hour) > 23 { fail wrong(at, "invalid time, expected hour between 00 and 23") }
+    if two(minute) > 59 { fail wrong(at, "invalid time, expected minute between 00 and 59") }
+    if !second.is_empty() && two(second) > 60 { fail wrong(at, "invalid time, expected second between 00 and 60") }
+    out.push("$hour:$minute")
+    if !second.is_empty() { out.push(":$second") }
+    if part.is_empty() { return }
+    // Nine digits at most, and no more zeros than there have to be.
+    let kept = part.rskip_bytes(std.num.min(part.len(), 9), { c => c == '0' })
+    out.push(if kept == 0 { ".0" } else { ".${part[..kept]}" })
+}
+
+priv fn offset(s: str, mut i: u64, mut out: str, at: u64) fails { Problem } {
+    let sign = match mark(s, i).0 {
+        .None_ => return
+        .Z => {
+            i += 1
+            out.push("Z")
+            return
+        }
+        .Plus => "+"
+        .Dash => "-"
+        _ => fail wrong(at, "invalid offset, expected `Z`, +OFFSET, -OFFSET")
+    }
+    i += 1
+    let hours = need(s, mut i, .Digits, "invalid offset, expected hour", at)?
+    let _ = need(s, mut i, .Colon, "invalid offset, expected `:` (HH:MM)", at)?
+    let minutes = need(s, mut i, .Digits, "invalid offset, expected minute", at)?
+    if hours.len() != 2 { fail wrong(at, "invalid offset, expected a two-digit hour (HH)") }
+    if minutes.len() != 2 { fail wrong(at, "invalid offset, expected a two-digit minute (MM)") }
+    if two(hours) > 23 { fail wrong(at, "invalid offset, expected hours between 00 and 23") }
+    if two(minutes) > 59 { fail wrong(at, "invalid offset, expected minutes between 00 and 59") }
+    let none = two(hours) == 0 && two(minutes) == 0
+    out.push("${if none { "+" } else { sign }}$hours:$minutes")
+}

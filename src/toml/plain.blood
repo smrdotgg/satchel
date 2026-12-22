@@ -1,0 +1,294 @@
+/// What a TOML key or value says: names, strings, numbers and dates.
+namespace satchel.toml
+
+/// The name a piece of a key gives.
+priv fn key_text(text: str, p: Piece) -> str fails { Problem } {
+    if p.quote == .Literal { return literal(text, p)? }
+    if p.quote == .Basic { return basic(text, p, false)? }
+    if p.quote == .MlLiteral { fail wrong(p.from, "keys cannot be multi-line literal strings, expected basic string, literal string") }
+    if p.quote == .MlBasic { fail wrong(p.from, "keys cannot be multi-line basic strings, expected basic string, literal string") }
+    if p.from == p.to { fail wrong(p.from, "unquoted keys cannot be empty, expected letters, numbers, `-`, `_`") }
+    let bad = text.skip_bytes(p.from, { c => std.text.is_ascii_alnum(c) || c == '-' || c == '_' })
+    if bad < p.to { fail wrong(bad, "invalid unquoted key, expected letters, numbers, `-`, `_`") }
+    cut(text, p.from, p.to)
+}
+
+/// Bytes `from..to` of `s`, as text of their own.
+priv fn cut(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+priv fn plain(text: str, p: Piece) -> Value fails { Problem } {
+    match p.quote {
+        .Literal => .Str(literal(text, p)?)
+        .MlLiteral => .Str(ml_literal(text, p)?)
+        .Basic => .Str(basic(text, p, false)?)
+        .MlBasic => .Str(basic(text, p, true)?)
+        .Bare => bare(text[p.from..p.to], p.from)?
+    }
+}
+
+/// What a string may hold as it is: anything but control characters, a tab apart.
+priv fn printable(c: u8) -> bool { c == '\t' || (c >= ' ' && c != 0x7F) }
+
+/// The bytes inside `p`'s quotes, `n` of them at each end.
+priv fn inside(text: str, p: Piece, quotes: str, what: str, wants: str) -> (u64, u64) fails { Problem } {
+    let n = quotes.len()
+    if p.to - p.from < n || !text.matches_at(p.from, quotes) { fail wrong(p.from, "$what, expected $wants") }
+    if p.to - p.from < 2 * n || !text.matches_at(p.to - n, quotes) { fail wrong(p.to, "$what, expected $wants") }
+    (p.from + n, p.to - n)
+}
+
+priv fn literal(text: str, p: Piece) -> str fails { Problem } {
+    let (from, to) = inside(text, p, "'", "invalid literal string", "`'`")?
+    let bad = text.skip_bytes(from, { c => printable(c) && c != '\'' })
+    if bad < to { fail wrong(bad, "invalid literal string, expected non-single-quote visible characters") }
+    cut(text, from, to)
+}
+
+/// Past a line's end just after the opening quotes, which isn't part of the string.
+priv fn past_newline(text: str, from: u64) -> u64 {
+    if text.matches_at(from, "\n") { from + 1 } else if text.matches_at(from, "\r\n") { from + 2 } else { from }
+}
+
+priv const LONE_RETURN: str = "carriage return must be followed by newline, expected newline"
+
+priv fn ml_literal(text: str, p: Piece) -> str fails { Problem } {
+    let (open, to) = inside(text, p, "'''", "invalid multi-line literal string", "`'`")?
+    let from = past_newline(text, open)
+    let i = from
+    while i < to {
+        i = text.skip_bytes(i, { c => printable(c) || c == '\n' })
+        if i >= to { break }
+        if text.byte(i) != '\r' { fail wrong(i, "invalid multi-line literal string, expected non-single-quote characters") }
+        i += 1
+        if i == to || text.byte(i) != '\n' { fail wrong(i, LONE_RETURN) }
+    }
+    cut(text, from, to)
+}
+
+/// A string with escapes; `many`: one that may go over several lines.
+priv fn basic(text: str, p: Piece, many: bool) -> str fails { Problem } {
+    let what = if many { "invalid multi-line basic string" } else { "invalid basic string" }
+    let (open, to) = inside(text, p, if many { "\"\"\"" } else { "\"" }, what, "`\"`")?
+    let i = if many { past_newline(text, open) } else { open }
+    let out = ""
+    loop {
+        let from = i
+        i = std.num.min(to, text.skip_bytes(i, { c => printable(c) && c != '\\' && (many || c != '"') || (many && c == '\n') }))
+        out.push(text[from..i])
+        if i == to { return out }
+        let c = text.byte(i)
+        if c == '\\' {
+            i += 1
+            if many && i < to && (text.byte(i) is ' ' | '\t' | '\r' | '\n') { past_break(text, mut i, to, what)? } else { escape(text, mut i, to, mut out)? }
+        } else if many && c == '\r' {
+            if i + 1 == to || text.byte(i + 1) != '\n' { fail wrong(i + 1, LONE_RETURN) }
+            out.push("\r\n")
+            i += 2
+        } else {
+            fail wrong(i, "$what, expected ${if many { "`\\`, characters" } else { "non-double-quote visible characters, `\\`" }}")
+        }
+    }
+}
+
+/// After a `\` at the end of a line: on to the next thing that isn't space.
+priv fn past_break(text: str, mut i: u64, to: u64, what: str) fails { Problem } {
+    i = std.num.min(to, text.skip_bytes(i, { c => c == ' ' || c == '\t' }))
+    if i == to || !(text.byte(i) is '\r' | '\n') { fail wrong(i, "$what, expected newline") }
+    while i < to && (text.byte(i) is ' ' | '\t' | '\r' | '\n') {
+        if text.byte(i) == '\r' && (i + 1 == to || text.byte(i + 1) != '\n') { fail wrong(i + 1, LONE_RETURN) }
+        i += 1
+    }
+}
+
+/// The escape whose letter is at `i`.
+priv fn escape(text: str, mut i: u64, to: u64, mut out: str) fails { Problem } {
+    let c: u8 = if i < to { text.byte(i) } else { 0 }
+    let plain: u32 = match c {
+        'b' => 8
+        'e' => 27
+        'f' => 12
+        'n' => '\n'
+        'r' => '\r'
+        't' => '\t'
+        '\\' => '\\'
+        '"' => '"'
+        'x' | 'u' | 'U' => 0
+        _ => fail wrong(i, "missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`")
+    }
+    i += 1
+    if plain != 0 {
+        out.push_scalar(plain)
+        return
+    }
+    let from = i
+    let digits: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+    let n: u64 = 0
+    while i < to && i - from < digits && std.text.is_ascii_hexdigit(text.byte(i)) {
+        n = n * 16 + digit(text.byte(i))
+        i += 1
+    }
+    if i - from != digits { fail wrong(i, "too few unicode value digits, expected unicode hexadecimal value") }
+    if n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) { fail wrong(from, "invalid value, expected unicode hexadecimal value") }
+    out.push_scalar(n.to_u32())
+}
+
+priv fn digit(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() } else { ((c | 0x20) - 'a').to_u64() + 10 } }
+
+/// A value without quotes, `s`, which starts at `at`: true or false, a number or a date.
+priv fn bare(s: str, at: u64) -> Value fails { Problem } {
+    let c: u8 = if s.is_empty() { 0 } else { s.byte(0) }
+    // Only a date can have a space in it.
+    if s.is_empty() || (!std.text.is_ascii_digit(c) && s.contains(" ")) { fail unquoted(s, at) }
+    match c {
+        '+' | '-' => signed(s, at)?
+        '0' => zero(s, 0, at)?
+        c if c == '_' || std.text.is_ascii_digit(c) => number(s, 0, at)?
+        '.' => float(s, 0, at)?
+        't' | 'T' => {
+            if s != "true" { fail wrong(at, "invalid boolean, expected `true`") }
+            .Bool(true)
+        }
+        'f' | 'F' => {
+            if s != "false" { fail wrong(at, "invalid boolean, expected `false`") }
+            .Bool(false)
+        }
+        'i' | 'I' => {
+            if s != "inf" { fail wrong(at, "invalid float, expected `inf`") }
+            .Float(std.f64.INFINITY)
+        }
+        'n' | 'N' => {
+            if s != "nan" { fail wrong(at, "invalid float, expected `nan`") }
+            .Float(std.f64.NAN)
+        }
+        _ => fail unquoted(s, at)
+    }
+}
+
+/// Text that isn't in quotes, or lacks the first of them.
+priv fn unquoted(s: str, at: u64) -> Problem {
+    for q in ["'''", "\"\"\"", "'", "\""] {
+        if s.ends_with(q) { return wrong(at, "missing opening quote, expected `$q`") }
+    }
+    wrong(at, "string values must be quoted, expected literal string")
+}
+
+priv fn signed(s: str, at: u64) -> Value fails { Problem } {
+    let v: view str = s[1..]
+    if v.is_empty() { fail unquoted(s, at) }
+    match v.byte(0) {
+        '+' | '-' => fail wrong(at + 1, "redundant numeric sign, expected nothing")
+        '0' => zero(s, 1, at)?
+        c if c == '_' || std.text.is_ascii_digit(c) => number(s, 1, at)?
+        '.' => float(s, 0, at)?
+        'i' | 'I' => {
+            if v != "inf" { fail wrong(at + 1, "invalid float, expected `inf`") }
+            .Float(if s.byte(0) == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+        }
+        'n' | 'N' => {
+            if v != "nan" { fail wrong(at + 1, "invalid float, expected `nan`") }
+            .Float(std.f64.NAN)
+        }
+        _ => fail unquoted(s, at)
+    }
+}
+
+/// A number whose digits, after a sign of `sign` bytes, start with 0.
+priv fn zero(s: str, sign: u64, at: u64) -> Value fails { Problem } {
+    let v: view str = s[sign..]
+    if v.len() == 1 { return .Int(0) }
+    let mark = v.byte(1)
+    let base: u64 = match mark | 0x20 { 'x' => 16, 'o' => 8, 'b' => 2, 'd' => 10, _ => return number(s, sign, at)? }
+    if v.contains(" ") { fail unquoted(s, at) }
+    if sign > 0 { fail wrong(at, "integers with a radix cannot be signed, expected nothing") }
+    if base == 10 { fail wrong(at, "redundant integer number prefix, expected nothing") }
+    if mark < 'a' { fail wrong(at, "radix must be lowercase, expected `0${std.text.from_scalar((mark | 0x20).to_u32())}`") }
+    let digits: view str = v[2..]
+    if digits.starts_with("+") || digits.starts_with("-") { fail wrong(at + 2, "unexpected sign, expected nothing") }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c != '_' && (!std.text.is_ascii_hexdigit(c) || digit(c) >= base) {
+            fail wrong(at + 2 + i, "invalid ${if base == 16 { "hexadecimal" } else if base == 8 { "octal" } else { "binary" }} number")
+        }
+    }
+    let plain = ungrouped(s, 2, at, false)?
+    .Int(whole(plain, base, at)?)
+}
+
+priv fn number(s: str, sign: u64, at: u64) -> Value fails { Problem } {
+    let v: view str = s[sign..]
+    let end = v.skip_bytes(0, std.text.is_ascii_digit)
+    let rest: view str = v[end..]
+    if rest.starts_with("-") || rest.starts_with(":") { return .Date(date(s, at)?) }
+    if rest.contains(" ") { fail unquoted(s, at) }
+    if rest.contains(".") || rest.contains("e") || rest.contains("E") { return float(s, sign, at)? }
+    if !rest.is_empty() && !rest.starts_with("_") { fail unquoted(s, at) }
+    if v.starts_with("0") { fail wrong(at + sign, "unexpected leading zero, expected nothing") }
+    .Int(whole(ungrouped(s, 0, at, false)?, 10, at)?)
+}
+
+/// `s` from `from` on, without the `_` between its digits. (`tens`: only 0 to 9 count as digits.)
+priv fn ungrouped(s: str, from: u64, at: u64, tens: bool) -> str fails { Problem } {
+    let out = ""
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c != '_' {
+            out.push_scalar(c.to_u32())
+        } else if i == from || i + 1 == s.len() || !groups(s.byte(i - 1), tens) || !groups(s.byte(i + 1), tens) {
+            fail wrong(at + i, "`_` may only go between digits, expected nothing")
+        }
+    }
+    out
+}
+
+priv fn groups(c: u8, tens: bool) -> bool { if tens { std.text.is_ascii_digit(c) } else { std.text.is_ascii_hexdigit(c) } }
+
+/// The number `s` is in `base`, with or without a sign.
+priv fn whole(s: str, base: u64, at: u64) -> i64 fails { Problem } {
+    let big = "integer number overflowed"
+    let less = s.starts_with("-")
+    let from: u64 = if less || s.starts_with("+") { 1 } else { 0 }
+    if from == s.len() { fail wrong(at, big) }
+    let most: u64 = if less { 1 << 63 } else { (1 << 63) - 1 }
+    let n: u64 = 0
+    for i in from..s.len() {
+        let d = if std.text.is_ascii_hexdigit(s.byte(i)) { digit(s.byte(i)) } else { base }
+        if d >= base || n > (most - d) / base { fail wrong(at, big) }
+        n = n * base + d
+    }
+    // The least number has no opposite, so by way of the one above it.
+    if less && n > 0 { -1 - (n - 1).to_i64() } else { n.to_i64() }
+}
+
+priv fn float(s: str, sign: u64, at: u64) -> Value fails { Problem } {
+    let i = sign
+    digits(s, mut i, false, "invalid mantissa", at)?
+    if s.matches_at(i, ".") {
+        i += 1
+        digits(s, mut i, true, "invalid fraction", at)?
+    }
+    if s.matches_at(i, "e") || s.matches_at(i, "E") {
+        i += 1
+        if s.matches_at(i, "+") || s.matches_at(i, "-") { i += 1 }
+        digits(s, mut i, true, "invalid exponent", at)?
+    }
+    if i < s.len() { fail wrong(at + i, "invalid float, expected nothing") }
+    let plain = ungrouped(s, 0, at, true)?
+    let n = std.num.parse_f64(plain) catch { _ => fail wrong(at, "invalid float") }
+    if n.is_infinite() { fail wrong(at, "floating-point number overflowed") }
+    .Float(n)
+}
+
+/// Past the digits at `i`, at least one; a 0 may come first only when `zeros`.
+priv fn digits(s: str, mut i: u64, zeros: bool, what: str, at: u64) fails { Problem } {
+    let from = i
+    let n: u64 = 0
+    while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '_') {
+        if s.byte(i) != '_' { n += 1 }
+        i += 1
+    }
+    if n == 0 { fail wrong(at + from, "$what, expected digits") }
+    if n > 1 && !zeros && s.byte(from) == '0' { fail wrong(at + from, "unexpected leading zero, expected nothing") }
+}

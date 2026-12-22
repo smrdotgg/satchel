@@ -1,0 +1,387 @@
+/// How a TOML text is put together: its headers and `key = value` lines, with where each key and
+/// value is but not what they say.
+namespace satchel.toml
+
+/// How a key or value is written.
+@derive(Copy, Eq)
+priv enum Quote { Bare, Literal, Basic, MlLiteral, MlBasic }
+
+/// A key or a value as written, quotes and all: bytes `from..to`. Nothing where there should have
+/// been one is a piece too, an empty one, and is told when it's read: what's wrong further down
+/// comes first.
+@derive(Copy)
+priv struct Piece { from: u64, to: u64, quote: Quote }
+
+priv enum Raw { Plain(Piece), List(Vec<Raw>), Inline(Vec<RawPair>) }
+
+priv struct RawPair { key: Vec<Piece>, value: Raw }
+
+priv enum Line { Header { tables: bool, key: Vec<Piece> }, Pair(RawPair) }
+
+@derive(Copy, Eq)
+priv enum Is { Dot, Equals, Comma, Open, Close, OpenBrace, CloseBrace, Space, Note, Newline, Word, End }
+
+@derive(Copy)
+priv struct Token { is_: Is, from: u64, to: u64, quote: Quote = .Bare }
+
+@derive(Copy)
+priv struct Lexer {
+    /// The one that comes next.
+    next: Token
+    /// Where the last one ended that isn't space, a comment or a line's end.
+    past: u64 = 0
+    depth: u64 = 0
+}
+
+priv fn shape(text: str) -> Vec<Line> fails { Problem } {
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let l = Lexer { next: lex(text, from) }
+    let out: Vec<Line> = []
+    loop {
+        let t = l.next
+        match t.is_ {
+            .End => break
+            .Space | .Newline | .Note => l.skip(text)?
+            .Open => { out.push(l.header(text)?) }
+            .Close => fail wrong(t.from, "missing table open, expected `[`")
+            .Comma | .OpenBrace | .CloseBrace => fail wrong(t.from, "invalid key-value pair, expected key")
+            .Word | .Dot | .Equals => {
+                let key: Vec<Piece> = []
+                l.key(text, mut key)
+                if l.next.is_ != .Equals {
+                    fail wrong(l.next.from, if t.is_ == .Dot { "missing value for key, expected `=`" } else { "key with no value, expected `=`" })
+                }
+                let _ = l.step(text)
+                l.space(text)
+                let v = l.value(text)?
+                l.line_end(text)?
+                out.push(.Pair(RawPair { key: move key, value: move v }))
+            }
+        }
+    }
+    out
+}
+
+priv fn wrong(at: u64, say: str) -> Problem { Problem { at, say: say.clone() } }
+
+priv fn is_special(c: u8) -> bool {
+    match c {
+        '.' | '=' | ',' | '[' | ']' | '{' | '}' | ' ' | '\t' | '#' | '\r' | '\n' => true
+        _ => false
+    }
+}
+
+/// The token at `at`.
+priv fn lex(text: str, at: u64) -> Token {
+    if at >= text.len() { return Token { is_: .End, from: at, to: at } }
+    match text.byte(at) {
+        '.' => Token { is_: .Dot, from: at, to: at + 1 }
+        '=' => Token { is_: .Equals, from: at, to: at + 1 }
+        ',' => Token { is_: .Comma, from: at, to: at + 1 }
+        '[' => Token { is_: .Open, from: at, to: at + 1 }
+        ']' => Token { is_: .Close, from: at, to: at + 1 }
+        '{' => Token { is_: .OpenBrace, from: at, to: at + 1 }
+        '}' => Token { is_: .CloseBrace, from: at, to: at + 1 }
+        '\n' => Token { is_: .Newline, from: at, to: at + 1 }
+        '\r' => Token { is_: .Newline, from: at, to: if text.matches_at(at, "\r\n") { at + 2 } else { at + 1 } }
+        ' ' | '\t' => Token { is_: .Space, from: at, to: text.skip_bytes(at, { c => c == ' ' || c == '\t' }) }
+        '#' => Token { is_: .Note, from: at, to: text.skip_bytes(at, { c => c != '\r' && c != '\n' }) }
+        '\'' => lex_literal(text, at)
+        '"' => lex_basic(text, at)
+        _ => Token { is_: .Word, from: at, to: text.skip_bytes(at, { c => !is_special(c) }) }
+    }
+}
+
+/// A string never closed ends with its line, or the text when it may go over several.
+priv fn lex_literal(text: str, at: u64) -> Token {
+    if text.matches_at(at, "'''") {
+        let end = (text.find_from("'''", at + 3) ?? text.len()) + 3
+        if end > text.len() { return Token { is_: .Word, from: at, to: text.len(), quote: .MlLiteral } }
+        // The quotes just before the closing ones are the string's own.
+        for _ in 0..2 { if text.matches_at(end, "'") { end += 1 } }
+        return Token { is_: .Word, from: at, to: end, quote: .MlLiteral }
+    }
+    let end = text.skip_bytes(at + 1, { c => c != '\'' && c != '\n' })
+    Token { is_: .Word, from: at, to: if text.matches_at(end, "'") { end + 1 } else { end }, quote: .Literal }
+}
+
+priv fn lex_basic(text: str, at: u64) -> Token {
+    let many = text.matches_at(at, "\"\"\"")
+    let end = if many { at + 3 } else { at + 1 }
+    loop {
+        end = text.skip_bytes(end, { c => c != '"' && c != '\\' && (many || c != '\n') })
+        if end >= text.len() || text.byte(end) == '\n' { break }
+        if text.byte(end) == '\\' {
+            end += 1
+            if text.matches_at(end, "\\") || text.matches_at(end, "\"") { end += 1 }
+        } else if !many {
+            end += 1
+            break
+        } else if text.matches_at(end, "\"\"\"") {
+            end += 3
+            for _ in 0..2 { if text.matches_at(end, "\"") { end += 1 } }
+            break
+        } else {
+            end += 1
+        }
+    }
+    Token { is_: .Word, from: at, to: end, quote: if many { .MlBasic } else { .Basic } }
+}
+
+priv fn Lexer.step(mut l: Lexer, text: str) -> Token {
+    let t = l.next
+    if !(t.is_ is .Space | .Note | .Newline | .End) { l.past = t.to }
+    l.next = lex(text, t.to)
+    t
+}
+
+/// Past space, a comment or a line's end, which must be made of what TOML allows there.
+priv fn Lexer.skip(mut l: Lexer, text: str) fails { Problem } {
+    let t = l.step(text)
+    if t.is_ == .Note {
+        let bad = text.skip_bytes(t.from, { c => c == '\t' || (c >= ' ' && c != 0x7F) })
+        if bad < t.to { fail wrong(bad, "invalid comment character, expected printable characters") }
+    }
+    if t.is_ == .Newline && text.byte(t.to - 1) == '\r' { fail wrong(t.to, "carriage return must be followed by newline, expected newline") }
+}
+
+priv fn Lexer.space(mut l: Lexer, text: str) { if l.next.is_ == .Space { let _ = l.step(text) } }
+
+/// After a header or a value: nothing more on the line but a comment.
+priv fn Lexer.line_end(mut l: Lexer, text: str) fails { Problem } {
+    loop {
+        match l.next.is_ {
+            .End => return
+            .Space | .Note => l.skip(text)?
+            .Newline => return l.skip(text)?
+            _ => fail wrong(l.next.from, "unexpected key or value, expected newline, `#`")
+        }
+    }
+}
+
+priv fn nothing(at: u64, quote: Quote) -> Piece { Piece { from: at, to: at, quote } }
+
+/// `[a.b]` or `[[a.b]]`, to the end of its line.
+priv fn Lexer.header(mut l: Lexer, text: str) -> Line fails { Problem } {
+    let _ = l.step(text)
+    let tables = l.next.is_ == .Open
+    if tables { let _ = l.step(text) }
+    let key: Vec<Piece> = []
+    let whole = l.header_key(text, mut key)
+    l.space(text)
+    if l.next.is_ == .Close {
+        let close = l.step(text)
+        if tables {
+            if l.next.is_ != .Close { fail wrong(close.to, "unclosed array table, expected `]`") }
+            let _ = l.step(text)
+        }
+        l.line_end(text)?
+        return .Header { tables, key: move key }
+    }
+    if whole { fail wrong(l.past, if tables { "unclosed array table, expected `]]`" } else { "unclosed table, expected `]`" }) }
+    // The key it lacks is told when it's read. The rest of the line says nothing.
+    while !(l.next.is_ is .Newline | .End) {
+        if l.next.is_ == .Note { l.skip(text)? } else { let _ = l.step(text) }
+    }
+    if l.next.is_ == .Newline { l.skip(text)? }
+    .Header { tables, key: move key }
+}
+
+/// A header's key into `key`. False when part of it isn't there.
+priv fn Lexer.header_key(mut l: Lexer, text: str, mut key: Vec<Piece>) -> bool {
+    loop {
+        let t = l.next
+        match t.is_ {
+            .Space => l.space(text)
+            .Dot => {
+                key.push(nothing(t.from, .Bare))
+                let _ = l.step(text)
+            }
+            .Word => {
+                key.push(Piece { from: t.from, to: t.to, quote: t.quote })
+                let _ = l.step(text)
+                return l.dot_keys(text, mut key)
+            }
+            _ => {
+                key.push(nothing(t.from, .Bare))
+                return false
+            }
+        }
+    }
+}
+
+/// The key of `key = value` into `key`, up to where the `=` should be.
+priv fn Lexer.key(mut l: Lexer, text: str, mut key: Vec<Piece>) {
+    let t = l.next
+    if t.is_ == .Word {
+        key.push(Piece { from: t.from, to: t.to, quote: t.quote })
+        let _ = l.step(text)
+    } else {
+        key.push(nothing(t.from, .Bare))
+    }
+    let _ = l.dot_keys(text, mut key)
+    l.space(text)
+}
+
+/// The `.b.c` of `a.b.c`, if there is any. False when a part isn't there.
+priv fn Lexer.dot_keys(mut l: Lexer, text: str, mut key: Vec<Piece>) -> bool {
+    l.space(text)
+    while l.next.is_ == .Dot {
+        let _ = l.step(text)
+        loop {
+            let t = l.next
+            match t.is_ {
+                .Space => l.space(text)
+                .Dot => {
+                    key.push(nothing(t.from, .Bare))
+                    let _ = l.step(text)
+                }
+                .Word => {
+                    key.push(Piece { from: t.from, to: t.to, quote: t.quote })
+                    let _ = l.step(text)
+                    l.space(text)
+                    break
+                }
+                _ => {
+                    key.push(nothing(t.from, .Bare))
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The value after an `=`.
+priv fn Lexer.value(mut l: Lexer, text: str) -> Raw fails { Problem } {
+    let t = l.next
+    match t.is_ {
+        .Equals => fail wrong(t.from, "extra `=`, expected nothing")
+        .CloseBrace => fail wrong(t.from, "missing inline table opening, expected `{`")
+        .Close => fail wrong(t.from, "missing array opening, expected `[`")
+        .OpenBrace => l.inline(text)?
+        .Open => l.list(text)?
+        .Word | .Dot => .Plain(l.scalar(text))
+        _ => .Plain(nothing(t.from, .Bare))
+    }
+}
+
+/// A value on its own. One without quotes goes on over dots and spaces: a number, a date, or text
+/// that lacks its quotes.
+priv fn Lexer.scalar(mut l: Lexer, text: str) -> Piece {
+    let t = l.step(text)
+    let to = t.to
+    if t.quote == .Bare {
+        loop {
+            let n = l.next
+            if n.is_ == .Space {
+                let after = lex(text, n.to)
+                if after.is_ != .Word || after.quote != .Bare { break }
+                let _ = l.step(text)
+            } else if n.quote != .Bare || !(n.is_ is .Dot | .Word) {
+                break
+            }
+            to = l.step(text).to
+        }
+    }
+    Piece { from: t.from, to, quote: t.quote }
+}
+
+/// Into a list or a table: refused when it's too deep.
+priv fn Lexer.enter(mut l: Lexer, text: str) fails { Problem } {
+    let t = l.step(text)
+    l.depth += 1
+    if l.depth > DEEPEST { fail wrong(t.from, "cannot recurse further; max recursion depth met") }
+}
+
+priv fn Lexer.list(mut l: Lexer, text: str) -> Raw fails { Problem } {
+    l.enter(text)?
+    let out: Vec<Raw> = []
+    let comma = true
+    loop {
+        let t = l.next
+        match t.is_ {
+            .Space | .Note | .Newline => l.skip(text)?
+            .End => fail wrong(l.past, "unclosed array, expected `]`")
+            .Equals => fail wrong(t.from, "unexpected `=` in array, expected value, `]`")
+            .Comma => {
+                if comma { fail wrong(t.from, "extra comma in array, expected value") }
+                comma = true
+                let _ = l.step(text)
+            }
+            .Close => {
+                let _ = l.step(text)
+                l.depth -= 1
+                return .List(move out)
+            }
+            _ => {
+                if !comma { fail wrong(t.from, "missing comma between array elements, expected `,`") }
+                out.push(l.value(text)?)
+                comma = false
+            }
+        }
+    }
+}
+
+/// What an inline table lacks next.
+@derive(Copy, Eq)
+priv enum Lacks { Key, Equals, Value, Comma }
+
+priv fn Lacks.say(n: Lacks) -> str {
+    match n {
+        .Key => "key"
+        .Equals => "`=`"
+        .Value => "value"
+        .Comma => "`,`"
+    }
+}
+
+priv fn Lexer.inline(mut l: Lexer, text: str) -> Raw fails { Problem } {
+    l.enter(text)?
+    let out: Vec<RawPair> = []
+    let key: Vec<Piece> = []
+    let lacks: Lacks = .Key
+    loop {
+        let t = l.next
+        let wants = lacks.say()
+        match t.is_ {
+            .Space | .Note | .Newline => l.skip(text)?
+            .End => fail wrong(l.past, "unclosed inline table, expected `}`")
+            .Comma => {
+                if lacks != .Comma { fail wrong(t.from, "extra comma in inline table, expected $wants") }
+                let _ = l.step(text)
+                lacks = .Key
+            }
+            .Equals => {
+                if lacks == .Value || lacks == .Comma { fail wrong(t.from, "extra assignment between key-value pairs, expected $wants") }
+                if lacks == .Key { key = [nothing(t.from, .Bare)] }
+                let _ = l.step(text)
+                lacks = .Value
+            }
+            .CloseBrace => {
+                if lacks == .Equals || lacks == .Value { out.push(RawPair { key: std.mem.take(mut key), value: .Plain(nothing(t.from, .Literal)) }) }
+                let _ = l.step(text)
+                l.depth -= 1
+                return .Inline(move out)
+            }
+            .Close => {
+                if lacks == .Value { fail wrong(t.from, "missing array opening, expected `[`") }
+                fail wrong(t.from, "invalid inline table element, expected $wants")
+            }
+            .Word | .Dot | .Open | .OpenBrace => match lacks {
+                .Value => {
+                    let v = l.value(text)?
+                    out.push(RawPair { key: std.mem.take(mut key), value: move v })
+                    lacks = .Comma
+                }
+                .Equals => fail wrong(t.from, "missing assignment between key-value pairs, expected $wants")
+                .Key | .Comma => {
+                    if t.is_ is .Open | .OpenBrace { fail wrong(t.from, "missing key for inline table element, expected $wants") }
+                    if lacks == .Comma { fail wrong(t.from, "missing comma between key-value pairs, expected $wants") }
+                    l.key(text, mut key)
+                    lacks = .Equals
+                }
+            }
+        }
+    }
+}
