@@ -66,6 +66,7 @@ pub fn X11.fd(x: X11) -> i32 needs { satchel.Os } {
 }
 
 priv fn atom(c: u64, name: str) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
     let r = Xcb.intern_reply(c, Xcb.intern(c, 0u8, name.len().to_u16(), name), 0)
     if r == 0 { return 0 }
     let a = std.ffi.Ptr.from_raw<u32>(r + 8).read()
@@ -74,6 +75,7 @@ priv fn atom(c: u64, name: str) -> u32 needs { satchel.Os } {
 }
 
 priv fn pid_of(c: u64, win: u32, prop: u32) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
     let r = Xcb.property_reply(c, Xcb.property(c, 0u8, win, prop, CARDINAL, 0, 1), 0)
     if r == 0 { return 0 }
     let p = std.ffi.Ptr.from_raw<u32>(r)
@@ -83,6 +85,7 @@ priv fn pid_of(c: u64, win: u32, prop: u32) -> u32 needs { satchel.Os } {
 }
 
 priv fn collect(c: u64, win: u32, prop: u32, pid: u32, depth: u32, mut out: Vec<u32>) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
     if pid_of(c, win, prop) == pid { out.push(win); return }
     if depth == 0u32 { return }
     let r = Xcb.tree_reply(c, Xcb.tree(c, win), 0)
@@ -94,10 +97,10 @@ priv fn collect(c: u64, win: u32, prop: u32, pid: u32, depth: u32, mut out: Vec<
 }
 
 /// This process's windows. A window manager may have put each inside a frame of its own.
-pub fn X11.windows(x: X11, pid: u32) -> Vec<u32> needs { satchel.Os } {
+pub fn X11.windows(x: X11) -> Vec<u32> needs { satchel.Os } {
     let out: Vec<u32> = []
     if std.os.target() is .Linux {
-        if x.c != 0 { collect(x.c, x.root, x.pid_atom, pid, 3u32, mut out) }
+        if x.c != 0 { collect(x.c, x.root, x.pid_atom, Posix.getpid().to_u32(), 3u32, mut out) }
     }
     out
 }
@@ -122,6 +125,7 @@ pub fn X11.next(x: X11) -> Option<Extra> needs { satchel.Os } {
 }
 
 priv fn next_button(c: u64) -> Option<Extra> needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return .None }
     loop {
         let e = Xcb.event(c)
         if e == 0 { return .None }
