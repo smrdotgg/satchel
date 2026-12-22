@@ -1,0 +1,165 @@
+/// Listing and starting apps for real, on a desktop made of files in a temporary folder.
+namespace satchel.openwith
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// A desktop with nothing in it but `tmp`: no `xdg-mime`, no apps of this machine's.
+priv fn bare(tmp: str) -> Env {
+    Env {
+        config_home: p("$tmp/config"), config_dirs: [p("$tmp/etc")], data_home: p("$tmp/data"), data_dirs: [p("$tmp/system")]
+        desktops: ["gnome"], lang: "C", path: .Some(p("$tmp/bin")), vars: [p("PATH=/usr/bin:/bin"), p("SAID=here")]
+    }
+}
+
+priv fn put(path: str, text: str) needs { satchel.Os } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        let bytes: Vec<u8> = []
+        bytes.push_str(text)
+        std.sys.Fs.write(path, bytes)?
+    } catch { _ => assert false }
+}
+
+priv fn names(apps: Vec<Handler>) -> str { std.text.join([if a.default { "${a.name}*" } else { a.name.clone() } for a in apps], ",") }
+
+priv fn listed(file: str, env: Env) -> str needs { satchel.Os } {
+    try { names(list(p(file), env)?) } catch { satchel.Refused { say } => say }
+}
+
+test "the apps for a file come from the desktop's files" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-openwith")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let env = bare(tmp)
+        put("$tmp/a.md", "# hi\n")
+        put("$tmp/a.bin", "a\0b")
+        put("$tmp/plain", "words")
+        assert listed("$tmp/a.md", env) == "No apps are set up to open text/plain files"
+        put("$tmp/system/mime/globs2", "50:text/markdown:*.md\n")
+        put("$tmp/system/applications/md.desktop", "[Desktop Entry]\nName=Marker\nExec=md %f\nMimeType=text/markdown;\n")
+        put("$tmp/system/applications/ed.desktop", "[Desktop Entry]\nName=Ed\nExec=ed %F\nMimeType=text/plain;\n")
+        put("$tmp/system/applications/notes.txt", "[Desktop Entry]\nName=No\nExec=no\nMimeType=text/plain;\n")
+        // Its own apps, then the text editors.
+        assert listed("$tmp/a.md", env) == "Marker,Ed"
+        assert listed("$tmp/plain", env) == "Ed"
+        assert listed("$tmp/a.bin", env) == "No apps are set up to open application/octet-stream files"
+        // A cache is believed over the desktop files beside it.
+        put("$tmp/system/applications/mimeinfo.cache", "[MIME Cache]\ntext/plain=ed.desktop;\n")
+        assert listed("$tmp/a.md", env) == "Ed"
+        // The desktop's own list is read before the general one, the user's before the system's.
+        put("$tmp/data/applications/kde/kw.desktop", "[Desktop Entry]\nName=KWrite\nExec=kw %U\n")
+        put("$tmp/etc/mimeapps.list", "[Default Applications]\ntext/markdown=ed.desktop\n")
+        assert listed("$tmp/a.md", env) == "Ed*"
+        put("$tmp/config/mimeapps.list", "[Default Applications]\ntext/markdown=md.desktop\n")
+        assert listed("$tmp/a.md", env) == "Marker*,Ed"
+        put("$tmp/config/gnome-mimeapps.list", "[Default Applications]\ntext/markdown=kde-kw.desktop\n")
+        assert listed("$tmp/a.md", env) == "KWrite*,Ed"
+    }
+}
+
+priv fn runnable(path: str) needs { satchel.Os } {
+    assert run_to_end(["/bin/chmod", "+x", path.clone()]) is .Some(_)
+}
+
+priv fn run_to_end(argv: [str]) -> Option<str> needs { satchel.Os } {
+    let args: Vec<std.path.OsPath> = [p(a) for a in argv]
+    let said = output(args, [p("PATH=/usr/bin:/bin"), p("SAID=here")])?
+    .Some(std.text.from_utf8_lossy(said.view_of()))
+}
+
+test "xdg-mime is asked first, when it answers" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-openwith")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let env = bare(tmp)
+        put("$tmp/a b.txt", "x")
+        put("$tmp/bin/xdg-mime", "#!/bin/sh\necho \"noise\" >&2\n[ \"$1 $2\" = \"query filetype\" ] && [ -f \"$3\" ] && echo \"image/x-$$SAID; charset=binary\"\n")
+        runnable("$tmp/bin/xdg-mime")
+        assert mime_of(p("$tmp/a b.txt"), [], env) == "image/x-here"
+        // One that fails, or says nothing of use, isn't believed.
+        put("$tmp/bin/xdg-mime", "#!/bin/sh\necho image/png\nexit 1\n")
+        assert mime_of(p("$tmp/a b.txt"), [], env) == "text/plain"
+        put("$tmp/bin/xdg-mime", "#!/bin/sh\necho unknown\n")
+        assert mime_of(p("$tmp/a b.txt"), [], env) == "text/plain"
+    }
+}
+
+test "a program's output is all read, and a failure gives none" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        // More than a pipe holds.
+        assert (run_to_end(["sh", "-c", "yes | head -c 300000"]) ?? "").len() == 300000
+        assert run_to_end(["sh", "-c", "echo $$SAID"]) == .Some("here\n")
+        assert run_to_end(["false"]) is .None
+        assert run_to_end(["/no/such/program"]) is .None
+        // Nothing to read.
+        assert run_to_end(["cat"]) == .Some("")
+    }
+}
+
+/// Waits for the program that's to write the file at `path` to have written a whole line.
+priv fn line_in(path: str) -> std.bytes.Bytes needs { satchel.Os } {
+    for _ in 0..2000 {
+        let got = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_into_os(p(path), mut got)).ok() is .Some(_) && got.view_of().ends_with(b"\n.\n") { return got }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.bytes.Bytes.new()
+}
+
+test "the app gets each file's name byte for byte" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-openwith")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        put("$tmp/app", "#!/bin/sh\nout=\"$1\"; shift\nfor a in \"$@\"; do printf '%s\\n' \"$$a\"; done > \"$$out.part\"\necho . >> \"$$out.part\"\nmv \"$$out.part\" \"$$out\"\n")
+        runnable("$tmp/app")
+        let h = Handler { name: "App", id: "app.desktop", default: true, exec: .Some("\"$tmp/app\" $tmp/got %F") }
+        let odd = std.path.OsPath.from_bytes(b"/caf\xe9 \"x\" $HOME.txt")
+        // A headless run starts nothing, and neither does opening no files.
+        launch(h, [odd.clone()], bare(tmp), true)?
+        launch(h, [], bare(tmp), false)?
+        launch(h, [odd.clone(), p("-rf")], bare(tmp), false)?
+        assert line_in("$tmp/got").view_of() == b"/caf\xe9 \"x\" $HOME.txt\n-rf\n.\n"
+        let say = try { launch(Handler { name: "Gone", id: "g", default: false, exec: .Some("/no/such/app %f") }, [odd.clone()], bare(tmp), false)?; "" } catch { satchel.Refused { say } => say }
+        assert say == "/no/such/app: No such file or directory (os error 2)"
+        let empty = try { launch(Handler { name: "Gone", id: "g", default: false }, [odd.clone()], bare(tmp), false)?; "" } catch { satchel.Refused { say } => say }
+        assert empty == "it has no Exec line"
+    }
+}
+
+test "files that changed since they were chosen aren't opened" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-openwith")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        put("$tmp/a", "1")
+        put("$tmp/b", "2")
+        let a = Chosen { path: p("$tmp/a"), id: satchel.fs.ident_at(p("$tmp/a")) }
+        let b = Chosen { path: p("$tmp/b"), id: satchel.fs.ident_at(p("$tmp/b")) }
+        let unknown = Chosen { path: p("$tmp/c"), id: .None }
+        let all: Vec<Chosen> = [move a, move b, move unknown]
+        assert changed_since(all) is .None
+        std.sys.Fs.remove("$tmp/b")?
+        assert changed_since(all) == .Some("“b” changed since it was chosen, so nothing was opened: choose it again")
+    }
+}
+
+test "the environment is read once, as it is" {
+    let map = std.sys.EnvMap.from([("HOME", "/h"), ("XDG_DATA_HOME", ""), ("XDG_CONFIG_DIRS", "/a:rel::/b"), ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"), ("LANG", "de_DE.UTF-8"), ("LC_ALL", "")])?
+    provide { std.sys.Env.Fixed(map) } {
+        let e = Env.read()
+        assert e.config_home == p("/h/.config") && e.data_home == p("/h/.local/share")
+        assert e.config_dirs == [p("/a"), p("/b")] && e.data_dirs == [p("/usr/local/share"), p("/usr/share")]
+        assert e.desktops == ["ubuntu", "gnome"]
+        // Set, though to nothing: that's the C locale.
+        assert e.lang == ""
+        assert e.path is .None
+        assert e.vars.contains(p("HOME=/h")) && e.vars.contains(p("XDG_DATA_HOME="))
+    }
+}
