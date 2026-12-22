@@ -1,0 +1,174 @@
+namespace satchel.marked
+
+/// Entry `i` of a made-up folder: a folder every seventh, else `i * 10 + 1` bytes.
+priv fn weight(i: u64) -> Weight { if i % 7 == 3 { Weight { size: 0, is_dir: true } } else { Weight { size: i * 10 + 1, is_dir: false } } }
+
+/// The rows for `n` entries, those whose number ends in 5 hidden.
+priv fn some_rows(n: u64) -> Rows { Rows.of(0, n) { i => if i % 10 == 5 { .None } else { .Some(weight(i)) } } }
+
+priv fn plain_rows(n: u64) -> Rows { Rows.of(0, n) { i => .Some(Weight { size: i, is_dir: i % 50 == 0 }) } }
+
+/// The selected rows, both ways of going through them.
+priv fn chosen(m: Marked) -> Vec<u64> {
+    let (out, steps): (Vec<u64>, Vec<u64>) = ([], [])
+    m.each { r => out.push(r) }
+    let at = m.next(0)
+    while at is .Some(r) {
+        steps.push(r)
+        at = m.next(r + 1)
+    }
+    if out == steps { out } else { [] }
+}
+
+/// Any run of clicks, ⌘-clicks, ⇧ ranges, inversions and clears leaves exactly the rows a plain
+/// set would have, with the totals adding them up from scratch gives.
+test "every change matches a plain set" {
+    let r = some_rows(300)
+    let n = r.len()
+    assert n == 270
+    let bad = satchel.prop.check("marked_rows", 400) { mut g =>
+        let m = Marked.new()
+        let want: Vec<bool> = [false for _ in 0..n]
+        let same = true
+        for _ in 0..g.below(30) {
+            match g.below(6) {
+                0 | 1 => {
+                    let x = g.below(n + 3)
+                    m.toggle(x, r)
+                    if x < n { want[x] = !want[x] }
+                }
+                2 | 3 => {
+                    let (a, b) = (g.below(n), g.below(n))
+                    m.select_range(a, b, r)
+                    for x in 0..n { want[x] = x >= std.num.min(a, b) && x <= std.num.max(a, b) }
+                }
+                4 => {
+                    m.invert(r)
+                    for x in 0..n { want[x] = !want[x] }
+                }
+                _ => {
+                    m.clear()
+                    for x in 0..n { want[x] = false }
+                }
+            }
+            let sum = Picked { count: 0, bytes: 0, folders: 0 }
+            for x in 0..n {
+                if m.contains(x) != want[x] { same = false }
+                if !want[x] { continue }
+                let w = weight(r.at(x))
+                sum.count += 1
+                if w.is_dir { sum.folders += 1 } else { sum.bytes += w.size }
+            }
+            let rows = [x for x in 0..n if want[x]]
+            if chosen(m) != rows || m.picked() != sum || m.len() != rows.len() || m.is_empty() != (rows.len() == 0) { same = false }
+        }
+        same
+    }
+    assert bad == .None
+}
+
+test "running sums add up any run of rows" {
+    let r = some_rows(200)
+    let n = r.len()
+    for (a, b) in [(0u64, 0u64), (0, n), (17, 90), (n - 1, n)] {
+        let sum = Picked { count: b - a, bytes: 0, folders: 0 }
+        for i in r.entries()[a..b] {
+            let w = weight(i.to_u64())
+            if w.is_dir { sum.folders += 1 } else { sum.bytes += w.size }
+        }
+        assert span(r, a, b) == sum
+    }
+}
+
+test "rows are added after the others" {
+    let r = plain_rows(10)
+    r.extend(20, 25) { i => if i == 22 { .None } else { .Some(Weight { size: 100, is_dir: i == 21 }) } }
+    assert r.len() == 14
+    assert r.at(10) == 20 && r.at(13) == 24
+    assert span(r, 10, 14) == Picked { count: 4, bytes: 300, folders: 1 }
+    assert Rows.new().is_empty() && Rows.new() == Rows.default()
+}
+
+/// A disk can say anything about a file's size: totals past the end of a `u64` don't stop the
+/// window, and come right again.
+test "absurd sizes don't stop the window" {
+    let r = Rows.of(0, 5) { i => .Some(Weight { size: if i == 4 { 7 } else { std.u64.MAX }, is_dir: false }) }
+    let m = Marked.new()
+    m.select_range(0, 4, r)
+    for row in 0u64..4 { let _ = m.set(row, false, r) }
+    assert m.picked() == Picked { count: 1, bytes: 7, folders: 0 }
+    m.invert(r)
+    m.invert(r)
+    assert m.picked() == Picked { count: 1, bytes: 7, folders: 0 }
+}
+
+test "the same rows are the same selection, however they were selected" {
+    let r = plain_rows(200)
+    let (a, b) = (Marked.new(), Marked.new())
+    a.select_range(3, 5, r)
+    for row in [5u64, 3, 4] { b.toggle(row, r) }
+    assert a == b && a.next(0) == .Some(3)
+    assert a.next(4) == .Some(4) && a.next(6) == .None && a.next(1_000) == .None
+    b.toggle(190, r)
+    assert a != b
+    b.toggle(3, r)
+    assert a != b
+    b.clear()
+    assert b == Marked.new() && b.next(0) == .None
+    // A row past the last one can't be selected.
+    assert !a.set(200, true, r)
+    a.select_range(500, 190, r)
+    assert a.len() == 10
+    a.select_range(0, 5, Rows.new())
+    assert a.is_empty()
+}
+
+test "a set of entries" {
+    let b = Bits.new()
+    assert b.last() == .None && b.count() == 0 && !b.get(1000)
+    for i in [0u64, 63, 64, 130] { b.set(i) }
+    assert b.get(63) && b.get(64) && !b.get(65)
+    assert b.count() == 4 && b.last() == .Some(130)
+    let moved = Bits.new()
+    for i in [1u64, 2] { moved.set(i) }
+    // Entry 1 came from 63, and 2 from 130.
+    assert b.permuted([5, 63, 130, 7]) == moved
+    b.clear()
+    assert b == Bits.new()
+}
+
+/// Every selection change at 500,000 rows costs what it changes, not the folder: a click,
+/// ⌘-click, ⇧ growing and shrinking a range by a row, ⌘A, Invert and Esc.
+@tag("speed")
+test "every selection change is quick at 500,000 rows" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        for n in [100_000u64, 500_000] {
+            let built = satchel.prop.best(5, Rows.new()) { mut r => r = plain_rows(n) }
+            let rows = plain_rows(n)
+            std.sys.Stdio.write_out("$n rows made: ${built / 1000} µs\n")?
+            let empty = Marked.new()
+            empty.select_range(0, n - 1, rows)
+            empty.clear()
+            let all = empty.clone()
+            all.select_range(0, n - 1, rows)
+            let short = all.clone()
+            short.select_range(0, n - 2, rows)
+            let picked = all.clone()
+            picked.toggle(10, rows)
+            let times = [
+                ("⌘A", satchel.prop.best(5, empty) { mut m => m.select_range(0, n - 1, rows) })
+                ("a click", satchel.prop.best(5, all) { mut m => m.select_range(n / 2, n / 2, rows) })
+                ("⇧ to the end", satchel.prop.best(5, picked) { mut m => m.select_range(n / 2, n - 1, rows) })
+                ("⇧ shrinks a row", satchel.prop.best(5, all) { mut m => m.select_range(0, n - 2, rows) })
+                ("⇧ grows a row", satchel.prop.best(5, short) { mut m => m.select_range(0, n - 1, rows) })
+                ("⌘-click", satchel.prop.best(5, all) { mut m => m.toggle(10, rows) })
+                ("Invert", satchel.prop.best(5, picked) { mut m => m.invert(rows) })
+                ("Esc", satchel.prop.best(5, all) { mut m => m.clear() })
+            ]
+            for (what, ns) in times {
+                std.sys.Stdio.write_out("  $what: ${ns / 1000}.${ns % 1000 / 100} µs\n")?
+                assert ns < 1_000_000
+            }
+        }
+    }
+}
