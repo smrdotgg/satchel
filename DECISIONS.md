@@ -26,7 +26,8 @@ _The project was called Arbor until 14 November 2026._
     row; the wheel and trackpad aren't affected.
   - **A double-click on an unselected file's name now opens it.** The first click used to change
     which element was under the pointer, so Rune didn't pair the second with it.
-  - Not checked with a real mouse on any platform, only through Rune's headless runtime.
+  - Checked with real button events on Linux (X11, a virtual display). On macOS and Windows only
+    through Rune's headless runtime.
   - Undo: `click_on_press: false` in `Settings::default` (`src/config.rs`).
 
 - **2026-12-22 · The settings are `settings.json`, with a page for them (Review).** The owner asked
