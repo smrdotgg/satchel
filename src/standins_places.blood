@@ -34,3 +34,39 @@ pub fn fmt_size(n: u64) -> str {
     std.text.push_f64_ties_even(mut out, size, if size < 10.0 { 1u8 } else { 0u8 })
     "$out $unit"
 }
+
+/// A refusal, in the system's words with its number, or in ours.
+@derive(Eq, Copy, Show)
+pub enum ErrorKind { NotFound, Other }
+
+@derive(Eq)
+pub struct IoError { pub kind: ErrorKind, pub code: i32, pub say: str }
+
+/// `p` as text to show.
+pub fn lossy(p: std.path.OsPath) -> str { p.to_str_lossy() }
+
+/// Expands a leading `~`, with `h` as the user's folder.
+pub fn expand_in(input: str, h: std.path.OsPath) -> std.path.OsPath {
+    if input == "~" { return h.clone() }
+    // `~\` only on Windows: elsewhere a backslash is part of a name.
+    if input.starts_with("~/") || (std.os.windows() && input.starts_with("~\\")) { return h.join_str(input[2..]) }
+    std.path.OsPath.from_str(input)
+}
+
+/// Shows `p` with the user's folder `h` as `~`.
+pub fn pretty_in(p: std.path.OsPath, h: std.path.OsPath) -> str {
+    let .Some(rest) = satchel.volumes.rest(p, h) else { return lossy(p) }
+    if rest.is_empty() { return "~" }
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    "~$sep${std.text.from_utf8_lossy(rest.view_of())}"
+}
+
+/// Which item is at a path: here its device and inode.
+@derive(Copy, Eq, Show)
+pub struct Ident { priv dev: u64, priv ino: u64 }
+
+/// What's at `path` now, not following a link; `None` when nothing is.
+pub fn ident_at(path: std.path.OsPath) -> Option<Ident> needs { satchel.Os } {
+    let s = (try std.sys.Fs.stat_os(path)).ok()?
+    .Some(Ident { dev: s.dev, ino: s.inode })
+}

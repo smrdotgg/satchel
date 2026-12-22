@@ -1,0 +1,200 @@
+/// The sidebar's favorites: the folders listed under "Favorites", in the user's order. It's user
+/// data (NORTHSTAR: "User data is not a cache"), kept in `sidebar.toml` beside the settings file, not
+/// in `settings.json`, which people edit by hand.
+///
+/// - **No file:** the defaults: the settings' `places`, or the folders found on this machine
+///   ([`satchel.fs.places`]). The first change writes the whole list.
+/// - **Read** once at startup on a worker ([`load`]), with the settings. A file that can't be read or
+///   isn't valid gives the defaults and a note in the status bar; the next change replaces it.
+/// - **Written** by one worker at a time (`sidebar/save.blood`): the window hands it the change and
+///   goes on. It writes a temporary file and renames it over the old one, so a crash never leaves half
+///   a list. Several changes in a row are written once. A failed write is said once in the status bar.
+/// - **A favorite that's gone** shows dimmed, and a click says so instead of opening it. Each
+///   favorite is looked at once per launch, on a worker, after the window is up (not by the startup
+///   read): one `stat` per favorite, never repeated, never watched. One that's added is known to be
+///   there.
+/// - **Editing** (`sidebar/side.blood`): "Add to Sidebar" (the selected folders, or the folder on
+///   screen), "Remove from Sidebar", "Move Up" and "Move Down" in an item's context menu, dragging an
+///   item up or down the list, and dropping folders on the sidebar (from another app, or rows from the
+///   list). ⌘1–9 follow the order.
+///
+/// Two paths are the same favorite when their parts are ([`satchel.volumes.same`]): `/a` and `/a/`
+/// are one folder. `home` is the user's folder everywhere here.
+namespace satchel.sidebar
+
+/// The file's name, beside `settings.json`.
+pub const FILE: str = "sidebar.toml"
+
+/// How far apart two sidebar rows are (26 pt rows, 1 pt gap): a drag that travels this far moves the
+/// item one place.
+pub const ROW_STEP: f32 = 27.0
+
+/// Where the favorites live, beside the settings file.
+pub fn file_path(settings: std.path.OsPath) -> std.path.OsPath {
+    match settings.parent() {
+        .Some(dir) => std.path.OsPath.from_bytes(dir).join_str(FILE)
+        .None => std.path.OsPath.from_str(FILE)
+    }
+}
+
+/// What the startup read found: the user's list, or nothing (no file: the defaults), and a problem to
+/// show.
+@derive(Eq, Show)
+pub struct Loaded {
+    pub list: Option<Vec<std.path.OsPath>> = .None
+    pub error: Option<str> = .None
+}
+
+/// Reads the favorites file at `path` (at startup, on a worker).
+pub fn load(path: Option<std.path.OsPath>, home: std.path.OsPath) -> Loaded needs { satchel.Os } {
+    let .Some(at) = path else { return Loaded {} }
+    try {
+        let .Some(text) = satchel.config.read_text(at, home)? else { return Loaded {} }
+        Loaded { list: .Some(parse(text, home)?) }
+    } catch {
+        satchel.Refused { say } => Loaded {
+            error: .Some("Sidebar: couldn't use ${satchel.fs.pretty_in(at, home)} ($say); showing the default favorites. Your next change to the sidebar replaces it")
+        }
+    }
+}
+
+/// The list in `text`: `favorites = ["~/a", "/b"]`. A leading `~` is the home folder.
+pub fn parse(text: str, home: std.path.OsPath) -> Vec<std.path.OsPath> fails { satchel.Refused } {
+    let top = try { satchel.toml.parse(text)? } catch {
+        satchel.toml.Problem { at, say } => {
+            let lines = say.lines()
+            let said = if lines.is_empty() { "not valid TOML" } else { lines[0].trim() }
+            while said.ends_with(".") { said = said[..said.len() - 1].clone() }
+            fail satchel.Refused { say: "line ${line_at(text, at)}: $said" }
+        }
+    }
+    let .Some(i) = top.find_index({ f => f.name == "favorites" }) else { fail satchel.Refused { say: "it has no favorites list" } }
+    let .List(all) = top[i].value else { fail satchel.Refused { say: "favorites isn't a list" } }
+    let out: Vec<std.path.OsPath> = []
+    for v in all {
+        let .Str(s) = v else { fail satchel.Refused { say: "favorites has something that isn't a path" } }
+        let p = satchel.fs.expand_in(s, home)
+        if !is_full(p) { fail satchel.Refused { say: "“$s” isn't a full path" } }
+        if !has(out, p) { out.push(move p) }
+    }
+    out
+}
+
+/// Which line of `text` the byte `at` is on, from 1.
+priv fn line_at(text: str, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min(at, text.len()) { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Whether `p` says where it starts. On Windows that takes a drive or a share: `\a` is on whichever
+/// drive is the current one.
+priv fn is_full(p: std.path.OsPath) -> bool {
+    p.is_absolute() && !(std.os.windows() && std.path.parse_win_prefix(p.view_of()).prefix_end == 0)
+}
+
+fn has(list: Vec<std.path.OsPath>, p: std.path.OsPath) -> bool { place_of(list, p) is .Some(_) }
+
+fn place_of(list: Vec<std.path.OsPath>, p: std.path.OsPath) -> Option<u64> { list.find_index({ q => satchel.volumes.same(q, p) }) }
+
+/// The file's text for `paths`, or `None` when one of them isn't valid Unicode (TOML can't hold it).
+/// Paths in the home folder are written with `~`.
+pub fn serialize(paths: Vec<std.path.OsPath>, home: std.path.OsPath) -> Option<str> {
+    let s = "# Satchel's sidebar favorites, in order. Satchel rewrites this file when you add, remove or move\n# a favorite. Delete it to go back to the default list.\nfavorites = [\n"
+    for p in paths {
+        s.push("    \"")
+        push_escaped(mut s, shown(p, home)?)
+        s.push("\",\n")
+    }
+    s.push("]\n")
+    .Some(s)
+}
+
+/// A path as the file has it.
+priv fn shown(p: std.path.OsPath, home: std.path.OsPath) -> Option<str> {
+    let text = (try p.to_str()).ok()?
+    let .Some(rest) = satchel.volumes.rest(p, home) else { return .Some(text) }
+    if rest.is_empty() { return .Some("~") }
+    if home.is_empty() || satchel.volumes.depth(home) == 0 { return .Some(text) }
+    let inside = (try std.text.from_utf8(rest)).ok()?
+    // `/` after the tilde everywhere; on Windows the rest's `\` too, but elsewhere a backslash is part
+    // of a name.
+    .Some("~/${if std.os.windows() { inside.replace("\\", "/") } else { inside }}")
+}
+
+/// `s` as it goes between a TOML string's quotes.
+priv fn push_escaped(mut out: str, s: str) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let mark = c == '"' || c == '\\'
+        if !mark && c >= 0x20 && c != 0x7F { continue }
+        out.push(s[from..i])
+        from = i + 1
+        if mark { out.push("\\"); out.push(s[i..i + 1]) } else { out.push("\\u"); std.text.push_hex_u64_upper(mut out, c.to_u64(), 4) }
+    }
+    out.push(s[from..])
+}
+
+/// A favorite's name in the sidebar: Home, Root, a drive (`C:`), or the folder's own name.
+pub fn name_for(p: std.path.OsPath, home: std.path.OsPath) -> str {
+    if satchel.volumes.same(p, home) { return "Home" }
+    if satchel.volumes.leaf(p) is .Some(n) { return satchel.fs.lossy(std.path.OsPath.from_bytes(n.view_of())) }
+    if p.eq_bytes("/") { return "Root" }
+    let all = satchel.fs.lossy(p)
+    let end = all.len()
+    while end > 0 && (all.byte(end - 1) == '/' || all.byte(end - 1) == '\\') { end -= 1 }
+    all[..end].clone()
+}
+
+/// The favorites with their names.
+pub fn named(paths: Vec<std.path.OsPath>, home: std.path.OsPath) -> Vec<(str, std.path.OsPath)> { [(name_for(p, home), p.clone()) for p in paths] }
+
+/// One change to the favorites, as an operation, so it can be made on what's in the file now:
+/// another Satchel may have changed it since this one read it.
+@derive(Eq, Show)
+pub enum Edit {
+    /// These folders, before `before` (at the end when it's `None` or gone); those already there stay
+    /// where they are.
+    Add { dirs: Vec<std.path.OsPath>, before: Option<std.path.OsPath> }
+    Remove { path: std.path.OsPath }
+    /// This favorite, moved before `before` (to the end when it's `None` or gone).
+    Move { path: std.path.OsPath, before: Option<std.path.OsPath> }
+}
+
+pub fn Edit.apply(e: Edit, mut list: Vec<std.path.OsPath>) {
+    match e {
+        .Add { dirs, before } => {
+            let new = [d.clone() for d in dirs if !has(list, d)]
+            let at = before_in(list, before)
+            for d in new { put(mut list, at, d.clone()); at += 1 }
+        }
+        .Remove { path } => list.retain { q => !satchel.volumes.same(q, path) }
+        .Move { path, before } => {
+            let .Some(from) = place_of(list, path) else { return }
+            let .Some(item) = list.try_remove(from) else { return }
+            let at = before_in(list, before)
+            put(mut list, at, move item)
+        }
+    }
+}
+
+/// Puts `x` in at `at`, which is at most the list's length (all that `insert` refuses is more).
+fn put<T>(mut list: Vec<T>, at: u64, move x: T) { let _ = try list.insert(at, move x) }
+
+priv fn before_in(list: Vec<std.path.OsPath>, before: Option<std.path.OsPath>) -> u64 {
+    if before is .Some(b) { place_of(list, b) ?? list.len() } else { list.len() }
+}
+
+/// The favorite or volume at sidebar index `i` (favorites first): its name and folder.
+pub fn place_at(places: Vec<(str, std.path.OsPath)>, volumes: Vec<satchel.volumes.Volume>, i: u64) -> Option<(str, std.path.OsPath)> {
+    if i < places.len() { return .Some((places[i].0.clone(), places[i].1.clone())) }
+    let at = i - places.len()
+    if at < volumes.len() { .Some((volumes[at].name.clone(), volumes[at].path.clone())) } else { .None }
+}
+
+/// How many sidebar items there are (favorites and volumes).
+pub fn place_count(places: Vec<(str, std.path.OsPath)>, volumes: Vec<satchel.volumes.Volume>) -> u64 { places.len() + volumes.len() }
+
+/// The favorite showing the folder `cwd`, for "Remove from Sidebar" from the palette.
+pub fn favorite_here(places: Vec<(str, std.path.OsPath)>, cwd: std.path.OsPath) -> Option<u64> { places.find_index({ p => satchel.volumes.same(p.1, cwd) }) }

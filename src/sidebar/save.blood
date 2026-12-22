@@ -1,0 +1,134 @@
+/// Writing `sidebar.toml`: what's still to be written, as plain data the UI thread keeps ([`Saver`],
+/// one for the app), and the writing itself ([`Batch.write`]), which runs on a worker.
+///
+/// Each batch of edits holds the file's lock, reads it, makes the edits on what it holds, writes it (a
+/// temporary file renamed over it) and answers with the result, so two Satchels never lose each
+/// other's changes, whichever read the file first.
+///
+/// - **One batch at a time**, in a lane of the desk that nothing else uses: an answer dropped because
+///   something newer was asked in its lane would leave the saver waiting. Edits made meanwhile wait
+///   and go together in the next batch.
+/// - **An edit stays until it's in the file.** When a write fails it's made again with the next change
+///   (never on a timer), so what's on screen and what's saved come together again.
+/// - **Quitting** gives it up to 100 ms: until [`Saver.idle`], or the time is up.
+namespace satchel.sidebar
+
+/// The favorites as of a revision.
+pub struct Favorites { pub rev: u64, pub list: Vec<(str, std.path.OsPath)> }
+
+/// The one saver of the whole app, whichever window an edit came from.
+pub struct Saver {
+    /// Where the list is saved; `None`: nowhere.
+    priv file: Option<std.path.OsPath>
+    priv home: std.path.OsPath
+    /// The favorites' newest revision, in any window: it counts the edits.
+    priv rev: u64 = 0
+    /// Not in the file yet and not in the batch that's out, oldest first.
+    priv edits: Vec<Edit> = []
+    /// The whole list after the last of them, written as it is when the file is missing or can't be
+    /// read.
+    priv mine: Vec<std.path.OsPath> = []
+    /// There's something new to write.
+    priv due: bool = false
+    /// The edits in the batch that's out.
+    priv out: Option<Vec<Edit>> = .None
+    /// The last write failed, and that was said.
+    priv failing: bool = false
+}
+
+pub fn Saver.new(file: Option<std.path.OsPath>, home: std.path.OsPath) -> Saver { Saver { file: file.clone(), home: home.clone() } }
+
+/// The favorites' newest revision, in any window.
+pub fn Saver.rev(s: Saver) -> u64 { s.rev }
+
+/// Takes `edit`, already made to `list` on screen, to be saved. Its revision; `None` when `list` can't
+/// be written because a folder's name isn't valid Unicode: then it waits for a change that leaves a
+/// list that can.
+pub fn Saver.save(mut s: Saver, edit: Edit, list: Vec<std.path.OsPath>) -> Option<u64> {
+    if s.file is .Some(_) { s.edits.push(edit.clone()) }
+    if serialize(list, s.home) is .None { return .None }
+    s.rev += 1
+    if s.file is .Some(_) { s.mine = list.clone(); s.due = true }
+    .Some(s.rev)
+}
+
+/// What a worker is to write ([`Batch.write`]).
+@derive(Eq, Show)
+pub struct Batch { file: std.path.OsPath, home: std.path.OsPath, rev: u64, edits: Vec<Edit>, mine: Vec<std.path.OsPath> }
+
+/// The next batch for a worker, if one is due and none is out. Ask after [`Saver.save`] and
+/// [`Saver.done`].
+pub fn Saver.start(mut s: Saver) -> Option<Batch> {
+    let .Some(file) = s.file else { return .None }
+    if !s.due || s.out is .Some(_) { return .None }
+    s.due = false
+    let edits = std.mem.take(mut s.edits)
+    s.out = .Some(edits.clone())
+    .Some(Batch { file: file.clone(), home: s.home.clone(), rev: s.rev, edits: move edits, mine: s.mine.clone() })
+}
+
+/// Whether everything there is to write is written.
+pub fn Saver.idle(s: Saver) -> bool { !s.due && s.out is .None }
+
+/// How a batch went: the list as written, or why it wasn't.
+pub struct Written { rev: u64, list: Result<Vec<std.path.OsPath>, str> }
+
+/// Writes the batch: on a worker (the lock can be held by another Satchel, and the disk can be slow).
+pub fn Batch.write(b: Batch) -> Written needs { satchel.Os } {
+    match (try b.locked()) {
+        .Ok(list) => Written { rev: b.rev, list: .Ok(list) }
+        .Err(e) => Written { rev: b.rev, list: .Err(e.say) }
+    }
+}
+
+priv fn Batch.locked(b: Batch) -> Vec<std.path.OsPath> needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.persist.locked<Vec<std.path.OsPath>, satchel.fs.IoError>(b.file, || -> Vec<std.path.OsPath> { b.merge()? })?
+}
+
+/// The file's list with the edits made on it, once it's in the file.
+priv fn Batch.merge(b: Batch) -> Vec<std.path.OsPath> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let list = try {
+        let .Some(text) = satchel.config.read_text(b.file, b.home)? else { fail satchel.Refused { say: "" } }
+        let there = parse(text, b.home)?
+        for e in b.edits { e.apply(mut there) }
+        there
+    } catch {
+        satchel.Refused { .. } => b.mine.clone()
+    }
+    // A name the file can't hold was said when it was added.
+    list.retain { p => p.is_valid_utf8() }
+    let .Some(text) = serialize(list, b.home) else { fail satchel.fs.IoError { kind: .Other, code: 0, say: "a folder's name isn't valid Unicode" } }
+    satchel.persist.replace(b.file, text, .Plain)?
+    list
+}
+
+/// What a finished batch leaves for the windows to do.
+pub struct Saved {
+    /// The list as written, with any other Satchel's changes, for every window to show
+    /// ([`Side.take_favorites`]). `None` when it failed, or when a newer list is on its way: an answer
+    /// to an older edit never puts back a list without the newer one.
+    pub list: Option<Favorites> = .None
+    /// To say in the status bar, as an alert: once per run of failures.
+    pub say: Option<str> = .None
+}
+
+/// A batch's answer is in.
+pub fn Saver.done(mut s: Saver, w: Written) -> Saved {
+    let out = std.mem.take(mut s.out) ?? []
+    match w.list {
+        .Ok(list) => {
+            s.failing = false
+            if w.rev != s.rev || !s.edits.is_empty() { return Saved {} }
+            Saved { list: .Some(Favorites { rev: w.rev, list: named(list, s.home) }) }
+        }
+        .Err(why) => {
+            // They go first in the next batch.
+            out.append_move(std.mem.take(mut s.edits))
+            s.edits = move out
+            if s.failing { return Saved {} }
+            s.failing = true
+            let at = if s.file is .Some(f) { satchel.fs.pretty_in(f, s.home) } else { FILE }
+            Saved { say: .Some("Couldn't save the sidebar ($at): $why") }
+        }
+    }
+}
