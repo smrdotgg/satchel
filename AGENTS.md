@@ -24,6 +24,10 @@ Recording permission prompts. GUI checks go through the project manager's Codex 
 When the owner is away, don't block on questions: pick the recommended option, carry on, and
 record it in [`DECISIONS.md`](DECISIONS.md) so it can be reviewed and undone.
 
+**Every push to `main` is a release.** Once CI passes it tags the commit and publishes it to users
+(README, "Releasing"). Never make a `v*` tag or bump the version to release; only push to `main`
+what is ready to ship.
+
 **Satchel has a dossier.** It lives in the `dossier` app under the name `satchel` and holds what
 earlier sessions learned — decisions, releases, naming, signing and launch history. Wake it before
 you start, and note anything lasting there before you finish.

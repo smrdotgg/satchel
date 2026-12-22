@@ -231,7 +231,7 @@ impl State {
                 GoDrives => Some(if cfg!(windows) { "Already showing This PC" } else { "Already showing Drives" }),
                 GoTrash => when(self.trash_place.is_none(), "The Recycle Bin is a shell folder Satchel can't show: open it in Explorer"),
                 Clear => when(!self.owns_job() && f.filter.is_empty() && !f.goto && self.note.is_none(), "Nothing to clear"),
-                Up | Down | PageUp | PageDown | First | Last => when(drive_selected.is_none(), "No drives"),
+                Up | Down | PageUp | PageDown | First | Last => when(f.drives.as_ref().is_none_or(|d| d.visible.is_empty()), "No drives"),
                 CopyPath | Reveal | SidebarAdd | OpenInNewWindow => when(drive_selected.is_none(), "Select a drive first"),
                 Eject => when(self.ejecting.is_some(), "Already ejecting a volume")
                     .or(when(busy, "Wait for the file operation to finish, then eject"))
