@@ -1,0 +1,65 @@
+/// Helpers for feeding the decoders whole and broken files.
+namespace satchel.preview
+
+/// What a decode came to.
+pub enum Outcome { Shown(Decoded), Stopped, Refused(str) }
+
+priv fn outcome(format: Format, mut s: Source, fit: [u32; 2]) -> Outcome needs { std.sys.Fs } {
+    try {
+        match move image(format, mut s, fit)? {
+            .Some(d) => .Shown(d)
+            .None => .Stopped
+        }
+    } catch { satchel.Refused { say } => .Refused(say) }
+}
+
+/// Decodes a file with its own format, as the panel would.
+pub fn decode_path(p: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop) -> Outcome needs { std.sys.Fs } {
+    let head: Vec<u8> = std.sys.Fs.read_os(p) ?? []
+    let .Some(format) = sniff_image(head) else { return .Refused("not an image") }
+    try {
+        let fd = std.sys.Fs.open_os(p, .ReadNonBlock)?
+        let s = Source.file(move fd, stop)
+        defer s.close()
+        outcome(format, mut s, fit)
+    } catch { std.sys.IoError { .. } => .Refused("can't open") }
+}
+
+/// Decodes bytes in memory with the format they start with; not an image is refused.
+pub fn decode_bytes(move b: Vec<u8>, fit: [u32; 2], stop: satchel.Stop) -> Outcome needs { std.sys.Fs } {
+    let .Some(format) = sniff_image(b) else { return .Refused("not an image") }
+    let s = Source.bytes(move b, stop)
+    defer s.close()
+    outcome(format, mut s, fit)
+}
+
+/// `whole` with a few bytes changed, or cut short.
+pub fn broken(whole: [u8], mut r: satchel.prop.Rng) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(whole)
+    for _ in 0..1 + r.below(6) {
+        // The first bytes say which format it is: broken there, nothing is decoded.
+        let at = if b.len() > 16 && !r.one_in(16) { 12 + r.below(b.len() - 12) } else { r.below(b.len()) }
+        match r.below(5) {
+            0 => b[at] = (r.next() & 255).to_u8()
+            1 | 2 => b[at] = b[at] ^ (1u8 << r.below(8).to_u8())
+            3 => b[at] = 255
+            _ => b[at] = 0
+        }
+    }
+    if r.one_in(8) { b.truncate(r.below(b.len())) }
+    if starts(b, b"\x89PNG") && !r.one_in(8) { mend(mut b) }
+    b
+}
+
+/// Makes a broken PNG's checksums right again, so what broke gets past them to the decoder.
+priv fn mend(mut b: Vec<u8>) {
+    let at = 8u64
+    while at + 12 <= b.len() {
+        let len = std.bytes.load_u32_be(b, at).to_u64()
+        if len > b.len() - at - 12 { return }
+        let sum = std.hash.crc32(b.view_of()[at + 4..at + 8 + len])
+        b.put_u32_be(at + 8 + len, sum)
+        at += 12 + len
+    }
+}

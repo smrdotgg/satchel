@@ -1,0 +1,288 @@
+/// PNG: rows are unpacked, unfiltered and shrunk one at a time, with a look at the stop flag between
+/// them, so a 100-megapixel picture needs two rows of memory. Interlaced ones come in seven passes,
+/// not in row order: they are decoded whole, then shrunk.
+namespace satchel.preview
+
+/// The pixel data: every IDAT chunk's bytes, one after another, each chunk's checksum checked.
+struct Idat {
+    priv inp: Vec<u8>
+    priv at: u64
+    priv end: u64
+    /// Bytes of this chunk still in the file, and its checksum so far.
+    priv left: u64
+    priv crc: u32
+    priv over: bool
+}
+
+/// From the first IDAT chunk, whose header was just read and says `len` bytes.
+priv fn Idat.new(len: u32) -> Idat { Idat { inp: Vec.zeroed_u8(CHUNK), at: 0, end: 0, left: len.to_u64(), crc: std.hash.crc32(b"IDAT"), over: false } }
+
+/// Reads the next piece of the pixel data into `inp`; false when there's no more.
+priv fn Idat.more(mut d: Idat, mut s: Source) -> bool needs { std.sys.Fs } fails { Halt } {
+    d.at = 0
+    d.end = 0
+    while !d.over && d.left == 0 {
+        if s.u32_be()? != d.crc { fail Halt.Bad("its pixel data doesn't match its checksum") }
+        let len = s.u32_be()?
+        if !std.bytes.eq(s.exact(4)?, b"IDAT") {
+            d.over = true
+            break
+        }
+        d.left = len.to_u64()
+        d.crc = std.hash.crc32(b"IDAT")
+    }
+    if d.over { return false }
+    let n = s.read(mut d.inp, 0, std.num.min<u64>(d.left, CHUNK))?
+    if n == 0 { fail Halt.Bad(ENDS_EARLY) }
+    d.crc = std.hash.crc32_from(d.crc, d.inp.view_of()[0..n])
+    d.left -= n
+    d.end = n
+    true
+}
+
+@inline
+fn Idat.next(mut d: Idat, mut s: Source) -> Option<u8> needs { std.sys.Fs } fails { Halt } {
+    if d.at >= d.end && !d.more(mut s)? { return .None }
+    let b = d.inp[d.at]
+    d.at += 1
+    .Some(b)
+}
+
+/// Copies bytes to `out` from `from` to `to`: how many, 0 at the end of the data.
+fn Idat.read(mut d: Idat, mut s: Source, mut out: Vec<u8>, from: u64, to: u64) -> u64 needs { std.sys.Fs } fails { Halt } {
+    if d.at >= d.end && !d.more(mut s)? { return 0 }
+    let n = std.num.min<u64>(to - from, d.end - d.at)
+    out.copy_from_slice(from, d.inp, d.at, n)
+    d.at += n
+    n
+}
+
+@derive(Copy, Eq)
+priv enum Color { Gray, Rgb, Indexed, GrayAlpha, Rgba }
+
+/// What the header and the chunks before the pixels say.
+priv struct Sheet {
+    w: u32
+    h: u32
+    depth: u32
+    color: Color
+    interlaced: bool
+    /// 256 colours, RGBA: opaque black where the file gives none.
+    palette: Vec<u8>
+    has_palette: bool
+    /// The gray or colour that is transparent, at the file's own depth.
+    clear: Option<[u32; 3]>
+    indexed_alpha: bool
+}
+
+/// How many samples a pixel has in the file, and how many bytes one takes once expanded.
+priv fn Sheet.samples(p: Sheet) -> u64 { match p.color { .Gray | .Indexed => 1, .GrayAlpha => 2, .Rgb => 3, .Rgba => 4 } }
+
+priv fn Sheet.channels(p: Sheet) -> u64 {
+    match p.color {
+        .Gray => if p.clear is .Some(_) { 2 } else { 1 }
+        .GrayAlpha => 2
+        .Rgb => if p.clear is .Some(_) { 4 } else { 3 }
+        .Rgba => 4
+        .Indexed => if p.indexed_alpha { 4 } else { 3 }
+    }
+}
+
+/// Bytes in a row of `w` pixels, before its filter byte.
+priv fn Sheet.row_bytes(p: Sheet, w: u32) -> u64 { (w.to_u64() * p.samples() * p.depth.to_u64() + 7) / 8 }
+
+fn png(mut s: Source, fit: [u32; 2]) -> Decoded needs { std.sys.Fs } fails { Halt } {
+    let (p, first) = sheet(mut s)?
+    let d = Idat.new(first)
+    let z = Inflate.new()
+    let head = Vec.zeroed_u8(2)
+    // The zlib header: deflate, a window of at most 32 KB, no dictionary.
+    if d.read(mut s, mut head, 0, 1)? == 0 || d.read(mut s, mut head, 1, 2)? == 0 { fail Halt.Bad(ENDS_EARLY) }
+    let (cmf, flg) = (head[0].to_u32(), head[1].to_u32())
+    if cmf & 15 != 8 || cmf >> 4 > 7 || flg & 32 != 0 || (cmf * 256 + flg) % 31 != 0 { fail Halt.Bad("corrupt zlib header") }
+    let channels = p.channels()
+    let step = std.num.max<u64>(p.samples() * p.depth.to_u64() / 8, 1)
+    if p.interlaced {
+        let all = Vec.zeroed_u8(p.w.to_u64() * p.h.to_u64() * channels)
+        for pass in 0..7u64 { interlace(p, pass, step, mut z, mut d, mut s, mut all)? }
+        return picture(.Png, p.w, p.h, shrink_whole(p.w, p.h, all, channels, fit, s.stop)?)
+    }
+    let (dw, dh) = fit_size(p.w, p.h, fit)
+    let out = Shrink.new(p.w, p.h, dw, dh)
+    let n = p.row_bytes(p.w)
+    // Each row after its filter byte, the one above it, and the row as 8-bit samples.
+    let (row, above, px) = (Vec.zeroed_u8(n + 1), Vec.zeroed_u8(n + 1), Vec.zeroed_u8(p.w.to_u64() * channels))
+    let plain = p.depth == 8 && !(p.color is .Indexed) && p.clear is .None
+    for y in 0..p.h {
+        s.check()?
+        if !z.read(mut d, mut s, mut row, n + 1)? { fail Halt.Bad("its pixel data ends early") }
+        unfilter(mut row, above, step)?
+        if plain { out.row(y, row.view_of()[1..], channels) } else {
+            expand(p, row.view_of()[1..], p.w, mut px)
+            out.row(y, px, channels)
+        }
+        std.mem.swap(mut row, mut above)
+    }
+    picture(.Png, p.w, p.h, out.done())
+}
+
+/// The first pixel of each interlacing pass and the steps between its pixels: x, y, across, down.
+priv const PASSES: [[u32; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+/// One pass of an interlaced picture into `all`, the whole picture at `channels` bytes a pixel.
+priv fn interlace(p: Sheet, pass: u64, step: u64, mut z: Inflate, mut d: Idat, mut s: Source, mut all: Vec<u8>) needs { std.sys.Fs } fails { Halt } {
+    let (x0, y0, dx, dy) = (PASSES[pass][0], PASSES[pass][1], PASSES[pass][2], PASSES[pass][3])
+    if p.w <= x0 || p.h <= y0 { return }
+    let w = (p.w - x0 + dx - 1) / dx
+    let channels = p.channels()
+    let n = p.row_bytes(w)
+    let (row, above, px) = (Vec.zeroed_u8(n + 1), Vec.zeroed_u8(n + 1), Vec.zeroed_u8(w.to_u64() * channels))
+    let y = y0
+    while y < p.h {
+        s.check()?
+        if !z.read(mut d, mut s, mut row, n + 1)? { fail Halt.Bad("its pixel data ends early") }
+        unfilter(mut row, above, step)?
+        expand(p, row.view_of()[1..], w, mut px)
+        let to = (y.to_u64() * p.w.to_u64() + x0.to_u64()) * channels
+        for x in 0..w.to_u64() { for c in 0..channels { all[to + x * dx.to_u64() * channels + c] = px[x * channels + c] } }
+        std.mem.swap(mut row, mut above)
+        y += dy
+    }
+}
+
+/// The header and everything else before the pixels, up to the first IDAT chunk's length.
+priv fn sheet(mut s: Source) -> (Sheet, u32) needs { std.sys.Fs } fails { Halt } {
+    s.skip(8)
+    let len = s.u32_be()?
+    if len != 13 || !std.bytes.eq(s.exact(4)?, b"IHDR") { fail Halt.Bad("it doesn't start with an image header") }
+    let h = s.exact(13)?
+    let (w64, h64) = (std.bytes.load_u32_be(h, 0).to_u64(), std.bytes.load_u32_be(h, 4).to_u64())
+    refuse(w64, h64, h[12] != 0)?
+    check_sum(b"IHDR", h, mut s)?
+    let depth = h[8].to_u32()
+    let color: Color = match h[9] {
+        0 => .Gray
+        2 => .Rgb
+        3 => .Indexed
+        4 => .GrayAlpha
+        6 => .Rgba
+        n => fail Halt.Bad("unknown color type $n")
+    }
+    let fits = match color {
+        .Gray => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+        .Indexed => depth == 1 || depth == 2 || depth == 4 || depth == 8
+        _ => depth == 8 || depth == 16
+    }
+    if !fits { fail Halt.Bad("unknown bit depth $depth") }
+    if h[10] != 0 || h[11] != 0 || h[12] > 1 { fail Halt.Bad("unknown compression, filter or interlacing") }
+    let p = Sheet {
+        w: w64.to_u32(), h: h64.to_u32(), depth, color, interlaced: h[12] == 1, palette: Vec.zeroed_u8(1024), has_palette: false,
+        clear: .None, indexed_alpha: false,
+    }
+    for i in 0..256u64 { p.palette[i * 4 + 3] = 255 }
+    loop {
+        let len = s.u32_be()?
+        let name = s.exact(4)?
+        if std.bytes.eq(name, b"IDAT") {
+            if color is .Indexed && !p.has_palette { fail Halt.Bad("it has no palette") }
+            return (move p, len)
+        }
+        if std.bytes.eq(name, b"IEND") { fail Halt.Bad("it has no pixel data") }
+        if len > 0x7FFF_FFFF { fail Halt.Bad("corrupt chunk") }
+        if std.bytes.eq(name, b"PLTE") {
+            // Rounded down to whole colours, 256 at most: more says nothing a pixel can use.
+            if len > 65_536 { fail Halt.Bad("corrupt palette") }
+            let c = s.exact(len.to_u64())?
+            check_sum(name, c, mut s)?
+            for i in 0..std.num.min<u64>(c.len() / 3, 256) { for k in 0..3 { p.palette[i * 4 + k] = c[i * 3 + k] } }
+            p.has_palette = true
+        } else if std.bytes.eq(name, b"tRNS") && len <= 256 {
+            let c = s.exact(len.to_u64())?
+            check_sum(name, c, mut s)?
+            match color {
+                .Indexed => {
+                    for i in 0..c.len() { p.palette[i * 4 + 3] = c[i] }
+                    p.indexed_alpha = true
+                }
+                .Gray => if c.len() >= 2 { p.clear = .Some([std.bytes.load_u16_be(c, 0).to_u32(), 0, 0]) }
+                .Rgb => if c.len() >= 6 { p.clear = .Some([std.bytes.load_u16_be(c, 0).to_u32(), std.bytes.load_u16_be(c, 2).to_u32(), std.bytes.load_u16_be(c, 4).to_u32()]) }
+                _ => {}
+            }
+        } else { s.skip(len.to_u64() + 4) }
+    }
+}
+
+priv fn check_sum(name: [u8], body: [u8], mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    if s.u32_be()? != std.hash.crc32_from(std.hash.crc32(name), body) { fail Halt.Bad("its header doesn't match its checksum") }
+}
+
+/// Undoes a row's filter (its first byte says which) with the row above it. `step` is how far back
+/// the same sample of the pixel to the left is. Adding wraps: that is how the filters are defined.
+@overflow(wrap)
+priv fn unfilter(mut row: [u8], above: [u8], step: u64) fails { Halt } {
+    let n = std.num.min<u64>(row.len(), above.len())
+    let first = std.num.min<u64>(step + 1, n)
+    match row[0] {
+        0 => {}
+        1 => for i in first..n { row[i] = row[i] + row[i - step] }
+        2 => for i in 1..n { row[i] = row[i] + above[i] }
+        3 => {
+            for i in 1..first { row[i] = row[i] + (above[i] >> 1) }
+            for i in first..n { row[i] = row[i] + ((row[i - step].to_u32() + above[i].to_u32()) >> 1).to_u8() }
+        }
+        4 => {
+            for i in 1..first { row[i] = row[i] + above[i] }
+            for i in first..n {
+                let (a, b, c) = (row[i - step].to_i32(), above[i].to_i32(), above[i - step].to_i32())
+                let (pa, pb) = (b - c, a - c)
+                let pc = pa + pb
+                let (da, db, dc) = (if pa < 0 { 0 - pa } else { pa }, if pb < 0 { 0 - pb } else { pb }, if pc < 0 { 0 - pc } else { pc })
+                let near = if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+                row[i] = row[i] + (near & 255).to_u8()
+            }
+        }
+        k => fail Halt.Bad("unknown filter method $k")
+    }
+}
+
+/// A row of `w` pixels as the file has them (`raw`, unfiltered), as 8-bit samples in `out`: palette
+/// colours looked up, 16-bit samples cut to their high byte, small ones widened, and the file's
+/// transparent colour given its alpha.
+priv fn expand(p: Sheet, raw: [u8], w: u32, mut out: [u8]) {
+    let channels = p.channels()
+    match p.color {
+        .Indexed => {
+            let (per, mask) = (8 / p.depth, (1u32 << p.depth) - 1)
+            for x in 0..w {
+                let b = raw[x / per].to_u32()
+                let i = ((b >> (8 - p.depth * (x % per + 1))) & mask).to_u64() * 4
+                let to = x.to_u64() * channels
+                for c in 0..channels { out[to + c] = p.palette[i + c] }
+            }
+        }
+        .Gray if p.depth < 8 => {
+            let (per, mask) = (8 / p.depth, (1u32 << p.depth) - 1)
+            let widen = 255 / mask
+            for x in 0..w {
+                let v = (raw[x / per].to_u32() >> (8 - p.depth * (x % per + 1))) & mask
+                let to = x.to_u64() * channels
+                out[to] = (v * widen).to_u8()
+                if p.clear is .Some(c) { out[to + 1] = if c[0] == v { 0 } else { 255 } }
+            }
+        }
+        _ => {
+            let (n, wide) = (p.samples(), p.depth == 16)
+            for x in 0..w.to_u64() {
+                let (from, to) = (x * n, x * channels)
+                for c in 0..n { out[to + c] = if wide { raw[(from + c) * 2] } else { raw[from + c] } }
+                let .Some(clear) = p.clear else { continue }
+                let same = true
+                for c in 0..n {
+                    let v = if wide { (raw[(from + c) * 2].to_u32() << 8) | raw[(from + c) * 2 + 1].to_u32() } else { raw[from + c].to_u32() }
+                    same = same && v == clear[c]
+                }
+                out[to + n] = if same { 0 } else { 255 }
+            }
+        }
+    }
+}
