@@ -1,0 +1,145 @@
+/// What `ui` leaves out on X11, over Satchel's own connection to the same server.
+///
+/// `ui`'s window only reports the left button and the vertical wheel. A passive grab from a second
+/// client may sit on any window and any button, so the others are grabbed here, and each press is
+/// handed back for the loop to give to `ui` as the event its own host would have sent.
+namespace satchel.host
+
+@target(os: "linux")
+pub shareable extern service Xcb {
+    fn connect(name: u64, screen: u64) -> u64 = "xcb_connect";
+    fn disconnect(c: u64) = "xcb_disconnect";
+    fn has_error(c: u64) -> i32 = "xcb_connection_has_error";
+    fn fd(c: u64) -> i32 = "xcb_get_file_descriptor";
+    fn setup(c: u64) -> u64 = "xcb_get_setup";
+    /// Really `{ screen *, int, int }`; only the first word is wanted, and it comes back first.
+    fn roots(setup: u64) -> u64 = "xcb_setup_roots_iterator";
+    fn flush(c: u64) -> i32 = "xcb_flush";
+    fn event(c: u64) -> u64 = "xcb_poll_for_event";
+    fn intern(c: u64, only_if_exists: u8, len: u16, @ptr name: [u8]) -> u32 = "xcb_intern_atom";
+    fn intern_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_intern_atom_reply";
+    fn tree(c: u64, win: u32) -> u32 = "xcb_query_tree";
+    fn tree_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_query_tree_reply";
+    fn property(c: u64, delete: u8, win: u32, prop: u32, ty: u32, off: u32, len: u32) -> u32 = "xcb_get_property";
+    fn property_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_get_property_reply";
+    fn grab(c: u64, owner: u8, win: u32, mask: u16, pointer: u8, keys: u8, confine: u32, cursor: u32, button: u8, mods: u16) -> u32 = "xcb_grab_button";
+    fn free(p: u64) = "free";
+}
+
+/// A mouse button `ui` doesn't pass on, at a spot in pixels from the window's corner.
+@derive(Copy, Eq, Show)
+pub struct Extra { pub win: u32, pub button: u8, pub down: bool, pub x: i16, pub y: i16, pub state: u16 }
+
+pub struct X11 {
+    priv c: u64 = 0
+    priv root: u32 = 0
+    priv pid_atom: u32 = 0
+}
+
+priv const CARDINAL: u32 = 6
+priv const ANY_MODIFIER: u16 = 0x8000
+/// Middle, right, wheel left and right, back and forward.
+priv const BUTTONS: [u8; 6] = [2u8, 3u8, 6u8, 7u8, 8u8, 9u8]
+
+/// Opens the second connection, or answers one that does nothing when there's no X server.
+pub fn X11.open() -> X11 needs { satchel.Os } {
+    let x = X11 {}
+    if std.os.target() is .Linux {
+        let c = Xcb.connect(0, 0)
+        if c != 0 && Xcb.has_error(c) == 0 {
+            x.c = c
+            x.root = std.ffi.Ptr.from_raw<u32>(Xcb.roots(Xcb.setup(c))).read()
+            x.pid_atom = atom(c, "_NET_WM_PID")
+        } else if c != 0 {
+            Xcb.disconnect(c)
+        }
+    }
+    x
+}
+
+pub fn X11.is_open(x: X11) -> bool { x.c != 0 }
+
+/// The descriptor that turns readable when a grabbed button is pressed.
+pub fn X11.fd(x: X11) -> i32 needs { satchel.Os } {
+    if std.os.target() is .Linux { if x.c != 0 { return Xcb.fd(x.c) } }
+    -1
+}
+
+priv fn atom(c: u64, name: str) -> u32 needs { satchel.Os } {
+    let r = Xcb.intern_reply(c, Xcb.intern(c, 0u8, name.len().to_u16(), name), 0)
+    if r == 0 { return 0 }
+    let a = std.ffi.Ptr.from_raw<u32>(r + 8).read()
+    Xcb.free(r)
+    a
+}
+
+priv fn pid_of(c: u64, win: u32, prop: u32) -> u32 needs { satchel.Os } {
+    let r = Xcb.property_reply(c, Xcb.property(c, 0u8, win, prop, CARDINAL, 0, 1), 0)
+    if r == 0 { return 0 }
+    let p = std.ffi.Ptr.from_raw<u32>(r)
+    let pid = if p.read_at(4) >= 1u32 { p.read_at(8) } else { 0u32 }
+    Xcb.free(r)
+    pid
+}
+
+priv fn collect(c: u64, win: u32, prop: u32, pid: u32, depth: u32, mut out: Vec<u32>) needs { satchel.Os } {
+    if pid_of(c, win, prop) == pid { out.push(win); return }
+    if depth == 0u32 { return }
+    let r = Xcb.tree_reply(c, Xcb.tree(c, win), 0)
+    if r == 0 { return }
+    let n = std.ffi.Ptr.from_raw<u16>(r + 16).read().to_u64()
+    let kids: Vec<u32> = [std.ffi.Ptr.from_raw<u32>(r + 32).read_at(i) for i in 0..n]
+    Xcb.free(r)
+    for k in kids { collect(c, k, prop, pid, depth - 1u32, mut out) }
+}
+
+/// This process's windows. A window manager may have put each inside a frame of its own.
+pub fn X11.windows(x: X11, pid: u32) -> Vec<u32> needs { satchel.Os } {
+    let out: Vec<u32> = []
+    if std.os.target() is .Linux {
+        if x.c != 0 { collect(x.c, x.root, x.pid_atom, pid, 3u32, mut out) }
+    }
+    out
+}
+
+/// Takes the buttons `ui` drops on `win`; every one of them then comes out of [`X11.next`].
+pub fn X11.grab(x: X11, win: u32) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if x.c == 0 { return }
+        // Press and release, delivered as they happen, from any modifier.
+        for b in BUTTONS { let _ = Xcb.grab(x.c, 0u8, win, 0x000cu16, 1u8, 1u8, 0, 0, b, ANY_MODIFIER) }
+        let _ = Xcb.flush(x.c)
+    }
+}
+
+/// The next button waiting, if any. Never blocks.
+pub fn X11.next(x: X11) -> Option<Extra> needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if x.c == 0 { return .None }
+        return next_button(x.c)
+    }
+    .None
+}
+
+priv fn next_button(c: u64) -> Option<Extra> needs { satchel.Os } {
+    loop {
+        let e = Xcb.event(c)
+        if e == 0 { return .None }
+        let kind = std.ffi.Ptr.from_raw<u8>(e).read() & 0x7fu8
+        let got = Extra {
+            win: std.ffi.Ptr.from_raw<u32>(e + 12).read()
+            button: std.ffi.Ptr.from_raw<u8>(e + 1).read()
+            down: kind == 4u8
+            x: std.ffi.Ptr.from_raw<i16>(e + 24).read()
+            y: std.ffi.Ptr.from_raw<i16>(e + 26).read()
+            state: std.ffi.Ptr.from_raw<u16>(e + 28).read()
+        }
+        Xcb.free(e)
+        if kind == 4u8 || kind == 5u8 { return .Some(got) }
+    }
+}
+
+pub fn X11.close(mut x: X11) needs { satchel.Os } {
+    if std.os.target() is .Linux { if x.c != 0 { Xcb.disconnect(x.c) } }
+    x.c = 0
+}
