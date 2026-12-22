@@ -1,0 +1,235 @@
+/// BMP: rows are stored one after another, usually from the bottom up, so each is read, turned into
+/// 8-bit samples and shrunk by itself, with a look at the stop flag between them.
+namespace satchel.preview
+
+/// Where one channel is in a 16- or 32-bit pixel.
+@derive(Copy)
+priv struct Field { shift: u32, len: u32 }
+
+/// A mask's channel; its bits must be together and fit in a pixel of `most` bits. A mask over 8 bits
+/// wide counts by its highest 8.
+priv fn Field.of(mask: u32, most: u32) -> Field fails { Halt } {
+    if mask == 0 { return Field { shift: 0, len: 0 } }
+    let shift = 0u32
+    while mask >> shift & 1 == 0 { shift += 1 }
+    let len = 0u32
+    while shift + len < 32 && (mask >> (shift + len)) & 1 == 1 { len += 1 }
+    if shift + len < 32 && mask >> (shift + len) != 0 { fail Halt.Bad("a color mask has gaps") }
+    if shift + len > most { fail Halt.Bad("a color mask is wider than its pixels") }
+    if len > 8 { Field { shift: shift + len - 8, len: 8 } } else { Field { shift, len } }
+}
+
+/// The channel's value in `pixel`, widened to 8 bits: full stays full.
+@inline
+priv fn Field.read(f: Field, pixel: u32) -> u8 {
+    if f.len == 0 { return 255 }
+    let most = (1u32 << f.len) - 1
+    (((pixel >> f.shift & most) * 255 + most / 2) / most).to_u8()
+}
+
+@derive(Copy, Eq)
+priv enum Packing { Indexed, Masked, Bytes, Rle }
+
+priv struct Bitmap {
+    w: u32
+    h: u32
+    top_down: bool
+    bits: u32
+    packing: Packing
+    masks: [Field; 4]
+    /// 256 colours, RGB: black where the file gives none.
+    palette: Vec<u8>
+    /// Where the pixels start.
+    data: u64
+}
+
+fn bmp(mut s: Source, fit: [u32; 2]) -> Decoded needs { std.sys.Fs } fails { Halt } {
+    let b = bitmap(mut s)?
+    let (dw, dh) = fit_size(b.w, b.h, fit)
+    let out = Shrink.new(b.w, b.h, dw, dh)
+    s.seek(b.data)
+    if b.packing is .Rle { rle(b, mut s, mut out)? } else {
+        let stride = (b.w.to_u64() * b.bits.to_u64() + 31) / 32 * 4
+        let alpha = b.packing is .Masked && b.masks[3].len > 0
+        let channels: u64 = if alpha { 4 } else { 3 }
+        let (row, px) = (Vec.zeroed_u8(stride), Vec.zeroed_u8(b.w.to_u64() * channels))
+        for i in 0..b.h {
+            s.check()?
+            if s.read(mut row, 0, stride)? < stride { fail Halt.Bad(ENDS_EARLY) }
+            match b.packing {
+                .Indexed => indexed(b, row, mut px)
+                .Masked => masked(b, row, channels, mut px)
+                _ => bytes(b, row, mut px)
+            }
+            out.row(if b.top_down { i } else { b.h - 1 - i }, px, channels)
+        }
+    }
+    picture(.Bmp, b.w, b.h, out.done())
+}
+
+/// The headers and the palette.
+priv fn bitmap(mut s: Source) -> Bitmap needs { std.sys.Fs } fails { Halt } {
+    s.skip(10)
+    let data = s.u32_le()?.to_u64()
+    let start = s.pos()
+    let size = s.u32_le()?
+    if size != 12 && size != 40 && size != 52 && size != 56 && size != 108 && size != 124 { fail Halt.Bad("unknown header (its size is $size)") }
+    let b = Bitmap {
+        w: 0, h: 0, top_down: false, bits: 0, packing: .Bytes, masks: [Field { shift: 0, len: 0 }; 4], palette: Vec.zeroed_u8(768), data,
+    }
+    let (kind, used) = (0u32, 0u32)
+    if size == 12 {
+        b.w = s.u16_le()?
+        b.h = s.u16_le()?
+    } else {
+        b.w = s.u32_le()?
+        b.h = s.u32_le()?
+        if b.w >= 0x8000_0000 { fail Halt.Bad("its width is negative") }
+        // A height below zero says the rows run from the top down.
+        if b.h == 0x8000_0000 { fail Halt.Bad("its height makes no sense") }
+        if b.h > 0x8000_0000 {
+            b.h = 0u32.wrapping_sub(b.h)
+            b.top_down = true
+        }
+    }
+    refuse(b.w.to_u64(), b.h.to_u64(), true)?
+    if s.u16_le()? != 1 { fail Halt.Bad("it has more than one plane") }
+    b.bits = s.u16_le()?
+    if size != 12 {
+        kind = s.u32_le()?
+        s.skip(12)
+        used = s.u32_le()?
+        s.skip(4)
+        if b.top_down && kind != 0 && kind != 3 { fail Halt.Bad("a top-down one can't be compressed") }
+    }
+    let small = b.bits == 1 || b.bits == 4 || b.bits == 8 || (b.bits == 2 && size != 12)
+    b.packing = match kind {
+        0 if small => .Indexed
+        0 if b.bits == 24 => .Bytes
+        0 if b.bits == 32 && size != 12 => .Bytes
+        0 if b.bits == 16 && size != 12 => .Masked
+        1 if b.bits == 8 => .Rle
+        2 if b.bits == 4 => .Rle
+        3 if b.bits == 16 || b.bits == 32 => .Masked
+        4 => fail Halt.Bad("JPEG inside BMP isn't supported")
+        5 => fail Halt.Bad("PNG inside BMP isn't supported")
+        _ => fail Halt.Bad("${b.bits} bits a pixel with compression $kind isn't supported")
+    }
+    let after = start + size.to_u64()
+    if kind == 3 {
+        let (r, g, bl) = (s.u32_le()?, s.u32_le()?, s.u32_le()?)
+        let a: u32 = if size >= 56 { s.u32_le()? } else { 0 }
+        b.masks = [Field.of(r, b.bits)?, Field.of(g, b.bits)?, Field.of(bl, b.bits)?, Field.of(a, b.bits)?]
+        if r == 0 || g == 0 || bl == 0 { fail Halt.Bad("a color mask is missing") }
+    } else if b.packing is .Masked {
+        // 16 bits without masks: 5 for each colour.
+        b.masks = [Field { shift: 10, len: 5 }, Field { shift: 5, len: 5 }, Field { shift: 0, len: 5 }, Field { shift: 0, len: 0 }]
+    }
+    if b.packing is .Indexed | .Rle {
+        let most = 1u32 << b.bits
+        if used > most { fail Halt.Bad("its palette has $used colors, over the $most that ${b.bits} bits can use") }
+        let each: u64 = if size == 12 { 3 } else { 4 }
+        s.seek(after)
+        let c = s.exact((if used == 0 { most } else { used }).to_u64() * each)?
+        for i in 0..c.len() / each { for k in 0..3 { b.palette[i * 3 + k] = c[i * each + 2 - k] } }
+    }
+    b
+}
+
+/// A row of palette indexes, `bits` each from the highest, as RGB.
+priv fn indexed(b: Bitmap, row: [u8], mut px: [u8]) {
+    let (per, mask) = (8 / b.bits, (1u32 << b.bits) - 1)
+    for x in 0..b.w {
+        let i = (row[x / per].to_u32() >> (8 - b.bits * (x % per + 1)) & mask).to_u64() * 3
+        let to = x.to_u64() * 3
+        px[to] = b.palette[i]
+        px[to + 1] = b.palette[i + 1]
+        px[to + 2] = b.palette[i + 2]
+    }
+}
+
+/// A row of 16- or 32-bit pixels with a mask for each channel.
+priv fn masked(b: Bitmap, row: [u8], channels: u64, mut px: [u8]) {
+    let step: u64 = if b.bits == 16 { 2 } else { 4 }
+    for x in 0..b.w.to_u64() {
+        let v = if step == 2 { std.bytes.load_u16_le(row, x * 2).to_u32() } else { std.bytes.load_u32_le(row, x * 4) }
+        for c in 0..channels { px[x * channels + c] = b.masks[c].read(v) }
+    }
+}
+
+/// A row of blue, green, red, with an unused fourth byte in 32 bits.
+priv fn bytes(b: Bitmap, row: [u8], mut px: [u8]) {
+    let step: u64 = if b.bits == 24 { 3 } else { 4 }
+    for x in 0..b.w.to_u64() {
+        px[x * 3] = row[x * step + 2]
+        px[x * 3 + 1] = row[x * step + 1]
+        px[x * 3 + 2] = row[x * step]
+    }
+}
+
+/// Run-length pixels, 8 or 4 bits each: runs, literal stretches, and jumps, whose skipped pixels are
+/// black, as they are after an early end. Rows come from the bottom up.
+priv fn rle(b: Bitmap, mut s: Source, mut out: Shrink) needs { std.sys.Fs } fails { Halt } {
+    let (w, wide) = (b.w.to_u64(), b.bits == 8)
+    let px = Vec.zeroed_u8(w * 3)
+    // The rows left, this one with them, the next pixel in it, and where the file thinks that is.
+    let (left, at, x) = (b.h, 0u64, 0u64)
+    while left > 0 {
+        let n = s.byte()?.to_u64()
+        let op = s.byte()?
+        if n > 0 {
+            // An 8-bit run past the end of its row is common in real files, and is cut.
+            if !wide && n > w - at { fail Halt.Bad("corrupt run-length data") }
+            let end = std.num.min<u64>(at + n, w)
+            let second = false
+            while at < end {
+                let i = if wide { op } else if second { op & 15 } else { op >> 4 }
+                b.put(mut px, at, i)
+                second = !second
+                at += 1
+            }
+            x += n
+            continue
+        }
+        if op == 0 || op == 1 {
+            left = b.rows_done(mut s, mut out, mut px, left, if op == 0 { 1 } else { left })?
+            at = 0
+            x = 0
+        } else if op == 2 {
+            let (dx, dy) = (s.byte()?.to_u64(), s.byte()?.to_u32())
+            if dy > 0 {
+                if dy >= left { fail Halt.Bad("corrupt run-length data") }
+                left = b.rows_done(mut s, mut out, mut px, left, dy)?
+                at = x
+            }
+            if at > w || dx > w - at { fail Halt.Bad("corrupt run-length data") }
+            at += dx
+            x += dx
+        } else {
+            let count = op.to_u64()
+            let size = if wide { count } else { (count + 1) / 2 }
+            let c = s.exact(size + size % 2)?
+            if count > w - at { fail Halt.Bad("corrupt run-length data") }
+            for i in 0..count {
+                b.put(mut px, at, if wide { c[i] } else if i % 2 == 0 { c[i / 2] >> 4 } else { c[i / 2] & 15 })
+                at += 1
+            }
+            x += count
+        }
+    }
+}
+
+priv fn Bitmap.put(b: Bitmap, mut px: [u8], at: u64, i: u8) {
+    for k in 0..3u64 { px[at * 3 + k] = b.palette[i.to_u64() * 3 + k] }
+}
+
+/// Hands over the row in `px`, then black ones, `n` rows in all, of the `left` there are: how many
+/// are left after them. `px` is black again.
+priv fn Bitmap.rows_done(b: Bitmap, mut s: Source, mut out: Shrink, mut px: Vec<u8>, left: u32, n: u32) -> u32 fails { Halt } {
+    for i in 0..n {
+        s.check()?
+        out.row(left - 1 - i, px, 3)
+        if i == 0 { for k in 0..px.len() { px[k] = 0 } }
+    }
+    left - n
+}
