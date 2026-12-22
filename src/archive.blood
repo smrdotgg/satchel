@@ -93,7 +93,7 @@ pub fn Error.say(e: Error) -> str {
         .Cancelled => "cancelled"
         .Corrupt(s) => "it's damaged ($s)"
         .Refused(s) | .Unsupported(s) => s.clone()
-        .Io(e) => e.kind.message()
+        .Io(why) => why.kind.message()
     }
 }
 
@@ -296,7 +296,7 @@ pub fn plan(archive: str, entries: [Entry], p: satchel.rename.Platform) -> Plan 
     if single {
         for i in items { if i.rel.len() == 1 { root_mtime = i.mtime; break } }
         items.retain { i => i.rel.len() > 1 }
-        for i in 0..items.len() { items[i].rel.drop_front(1) }
+        for i in mut items { i.rel.drop_front(1) }
     }
     // After the folder is chosen: a link's target is checked against the folder made, so
     // "Photos/l → ../x" in a "Photos.zip" made as "Photos" is outside.
@@ -354,7 +354,7 @@ priv fn unsafe_links(mut items: Vec<Planned>, mut notes: Vec<str>) {
     notes.push("Left out $what outside the folder, or down and back up: ${std.text.join(named, ", ")}$rest")
 }
 
-priv fn stays(depth: u64, target: str) -> bool { try { link_target(depth, target)?; true } catch { _ => false } }
+priv fn stays(depth: u64, target: str) -> bool { try { link_target(depth, target)?; true } catch { satchel.Refused { .. } => false } }
 
 /// Whether a link `depth` folders down inside the folder made may have `target`, by the target
 /// alone, never by the names of other entries (which can be renamed when they're made, or
@@ -385,7 +385,7 @@ pub fn group(n: u64) -> str {
     let out = ""
     for i in 0..s.len() {
         if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
-        out.push_byte(s.byte(i))
+        out.push(s[i..i + 1])
     }
     out
 }

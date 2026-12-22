@@ -158,7 +158,7 @@ priv fn extras(x: [u8], name: [u8], mut e: Extra) {
                 e.mtime = .Some((u64_at(d, 8) / 10_000_000).to_i64() - 11_644_473_600)
             }
             0x7075 => if size > 5 && d[0] == 1 && u32_at(d, 1) == std.hash.crc32(name) {
-                e.name = try { .Some(std.text.from_utf8_slice(d[5..])?) } catch { _ => .None }
+                e.name = try { .Some(std.text.from_utf8_slice(d[5..])?) } catch { std.Malformed { .. } => .None }
             }
             _ => ()
         }
@@ -202,15 +202,15 @@ pub fn list(fd: std.os.Fd, len: u64, stop: satchel.Stop) -> Listing needs { std.
 
 /// Adds the entry whose directory record is `head`, with its name and extra fields: whether it's a
 /// link (its target is read later).
-priv fn Listing.add(mut l: Listing, head: [u8], name: [u8], extra: [u8], shift: u64) -> bool needs { std.sys.Clock } fails { satchel.archive.Error } {
+priv fn Listing.add(mut l: Listing, head: [u8], raw: [u8], extra: [u8], shift: u64) -> bool needs { std.sys.Clock } fails { satchel.archive.Error } {
     let flags = u16_at(head, 8)
     let method = u16_at(head, 10)
     let e = Extra { size: u32_at(head, 24).to_u64(), csize: u32_at(head, 20).to_u64(), offset: u32_at(head, 42).to_u64(), mtime: .None, name: .None }
-    extras(extra, name, mut e)
-    let (nlen, csize, size) = (name.len(), e.csize, e.size)
+    extras(extra, raw, mut e)
+    let (nlen, csize, size) = (raw.len(), e.csize, e.size)
     let name = if move e.name is .Some(u) { u } else if flags & 0x800 != 0 {
-        std.text.from_utf8_slice(name) catch { _ => fail corrupt("an entry's UTF-8 name isn't UTF-8") }
-    } else { satchel.archive.decode_cp437(name) }
+        std.text.from_utf8_slice(raw) catch { _ => fail corrupt("an entry's UTF-8 name isn't UTF-8") }
+    } else { satchel.archive.decode_cp437(raw) }
     if flags & 1 != 0 { fail unsupported("“${satchel.archive.shown(name)}” is encrypted, and Satchel can't extract encrypted archives") }
     if method != 0 && method != 8 { fail unsupported("“${satchel.archive.shown(name)}” uses ${method_name(method)}, which Satchel can't extract") }
     if method == 0 && csize != size { fail corrupt("a stored entry's sizes don't match") }
