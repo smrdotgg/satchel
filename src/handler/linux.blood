@@ -1,0 +1,274 @@
+/// The freedesktop.org side. Plain files, so it builds and is tested on every platform.
+namespace satchel.handler
+
+/// Installed by the tarball's `install.sh`.
+pub const DESKTOP_ID: str = "satchel.desktop"
+pub const MIME: str = "inode/directory"
+pub const BUS_NAME: str = "org.freedesktop.FileManager1"
+/// The first line of the D-Bus activation file Satchel writes: how it knows the file is its own.
+pub const MARKER: str = "# Written by Satchel"
+priv const SECTION: str = "[Default Applications]"
+priv const MIME_KEY: str = "mimeapps.list inode/directory"
+priv const SERVICE_KEY: str = "dbus-1/services/org.freedesktop.FileManager1.service"
+
+/// Where the desktop keeps things, and Satchel's own path. Read on the main thread and handed to
+/// the worker.
+pub struct Dirs {
+    pub home: std.path.OsPath
+    pub config_home: std.path.OsPath
+    pub data_home: std.path.OsPath
+    pub data_dirs: Vec<std.path.OsPath>
+    /// `None` when the system doesn't say.
+    pub exe: Option<std.path.OsPath>
+    /// `XDG_CURRENT_DESKTOP`, lowercase (for `$desktop-mimeapps.list`).
+    pub desktops: Vec<str>
+    /// The session bus to ask to read its service files again after a change (none in tests).
+    pub reload_bus: Option<satchel.incoming.Bus>
+}
+
+/// A folder the environment names: a full path, or it counts as not set.
+priv fn env_dir(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let b = std.sys.Env.var_bytes(name)?
+    let p = std.path.OsPath.from_owned_bytes(move b)
+    if p.is_absolute() { .Some(move p) } else { .None }
+}
+
+pub fn Dirs.from_env() -> Dirs needs { std.sys.Env, std.sys.Process, satchel.Os } fails { satchel.Refused } {
+    let set = env_dir("HOME")
+    // Windows doesn't set it, and doesn't need it.
+    if set is .None && !(std.os.target() is .Windows) { fail satchel.Refused { say: "HOME isn't set" } }
+    let home = set ?? std.path.OsPath.new()
+    let listed = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    Dirs {
+        config_home: env_dir("XDG_CONFIG_HOME") ?? home.join_str(".config")
+        data_home: data_home() ?? home.join_str(".local/share")
+        data_dirs: satchel.openwith.dirs_in(std.path.OsPath.from_str(if listed.is_empty() { "/usr/local/share:/usr/share" } else { listed }))
+        exe: if (try std.sys.Process.self_path()).ok() is .Some(p) { .Some(std.path.OsPath.from_str(p)) } else { .None }
+        desktops: satchel.openwith.desktops_of(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "")
+        reload_bus: .Some(satchel.incoming.Bus.from_env())
+        home: move home
+    }
+}
+
+/// `$XDG_DATA_HOME`, else `~/.local/share`.
+pub fn data_home() -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let set = env_dir("XDG_DATA_HOME")
+    if set is .Some(_) { return set }
+    .Some(env_dir("HOME")?.join_str(".local/share"))
+}
+
+/// The session bus's activation file for the FileManager1 name, in the user's data folder.
+pub fn service_file(data_home: std.path.OsPath) -> std.path.OsPath { data_home.join_str(SERVICE_KEY) }
+
+/// Whether Satchel wrote this activation file (so it should serve the name).
+pub fn is_ours(text: [u8]) -> bool { std.bytes.starts_with(text, MARKER) }
+
+/// The activation file: the session bus runs Satchel when something asks for the name and
+/// nothing owns it.
+pub fn service_text(exe: std.path.OsPath) -> str {
+    "$MARKER (\"Make Satchel the Default for Folders\"). \"Restore the System Default for Folders\" removes it.\n[D-BUS Service]\nName=$BUS_NAME\nExec=${quote(exe.to_str_lossy())}\n"
+}
+
+/// A path as the bus's `Exec=` reads it (shell-like quoting).
+priv fn quote(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() { if !(std.text.is_ascii_alnum(s.byte(i)) || "/._-+,:@".find_byte_from(0, { c => c == s.byte(i) }) is .Some(_)) { plain = false } }
+    if plain { return s.clone() }
+    let q = "\""
+    for i in 0..s.len() {
+        if s.byte(i) == '"' || s.byte(i) == '\\' || s.byte(i) == '$' || s.byte(i) == '`' { q.push("\\") }
+        q.push_byte(s.byte(i))
+    }
+    q.push("\"")
+    q
+}
+
+/// The value for `mime` in `[Default Applications]`, as written.
+pub fn default_app(text: str, mime: str) -> Option<str> {
+    let inside = false
+    for line in lines_of(text) {
+        let t = satchel.openwith.trim(line).to_owned()
+        if t.starts_with("[") { inside = t == SECTION; continue }
+        if !inside { continue }
+        let .Some(at) = equals(t) else { continue }
+        if satchel.openwith.trim(t[..at]) == mime { return .Some(satchel.openwith.trim(t[at + 1..]).to_owned()) }
+    }
+    .None
+}
+
+priv fn equals(line: str) -> Option<u64> { line.find_byte_from(0, { c => c == '=' }) }
+
+/// `text` with `mime` set to `value` in `[Default Applications]` (or its line removed for
+/// `None`), every other line as it was.
+pub fn set_default_app(text: str, mime: str, value: Option<str>) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    let seen = false
+    for line in lines_of(text) {
+        let t = satchel.openwith.trim(line).to_owned()
+        if t.starts_with("[") {
+            inside = t == SECTION
+            out.push(line.clone())
+            if inside && !seen && value is .Some(v) { out.push("$mime=$v") }
+            seen = seen || inside
+            continue
+        }
+        if inside && equals(t) is .Some(at) && satchel.openwith.trim(t[..at]) == mime { continue }
+        out.push(line.clone())
+    }
+    if !seen && value is .Some(v) {
+        if !out.is_empty() && !satchel.openwith.trim(out[out.len() - 1]).is_empty() { out.push("") }
+        out.push(SECTION.clone())
+        out.push("$mime=$v")
+    }
+    let s = std.text.join(out, "\n")
+    if !s.is_empty() { s.push("\n") }
+    s
+}
+
+priv fn first(value: str) -> str { satchel.openwith.trim(value.split(";")[0]).to_owned() }
+
+/// A key file Satchel edits (`mimeapps.list`): its text, `None` when there's none. One that
+/// isn't UTF-8 (the spec says it is) is an error: rewriting it would turn every byte that isn't
+/// into U+FFFD, changing lines of the user's that aren't Satchel's.
+priv fn read_key_file(path: std.path.OsPath) -> Option<str> needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(b) = read_bytes(path)? else { return .None }
+    try { .Some(std.bytes.to_str(b.view_of())?) } catch {
+        std.Malformed { .. } => fail satchel.Refused { say: "${satchel.fs.pretty(path)} isn't text (UTF-8), so nothing was changed" }
+    }
+}
+
+/// The folder default a backup recorded, as a value for `mimeapps.list`: one line of text. A
+/// line break in it would add lines of its own to the file, so it's damage.
+pub fn saved_default(b: Backup, backup: std.path.OsPath) -> Option<str> needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(v) = b.value(MIME_KEY) else { return .None }
+    let text = (try std.bytes.to_str(v.view_of())).ok()
+    if text is .Some(t) && !has_control(t) { return .Some(t.clone()) }
+    fail satchel.Refused { say: "${satchel.fs.pretty(backup)} is damaged (the folder default it recorded isn't one line of text), so nothing was changed" }
+}
+
+/// Whether `s` holds a control character (Unicode's `Cc`).
+pub fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f || (b == 0xc2 && i + 1 < s.len() && s.byte(i + 1) < 0xa0) { return true }
+    }
+    false
+}
+
+/// Whether `satchel.desktop` is installed where the desktop finds it.
+priv fn installed(d: Dirs) -> bool needs { satchel.Os } {
+    if is_app(d.data_home) { return true }
+    for p in d.data_dirs { if is_app(p) { return true } }
+    false
+}
+
+priv fn is_app(data: std.path.OsPath) -> bool needs { satchel.Os } {
+    let at = (try std.sys.Fs.stat_follow_os(data.join_str("applications").join_str(DESKTOP_ID))).ok()
+    if at is .Some(s) { s.kind is .File } else { false }
+}
+
+pub fn run_linux(change: Change, d: Dirs, backup: std.path.OsPath) -> str needs { satchel.Os } fails { satchel.Refused } {
+    match change { .Make => make_linux(d, backup)?, .Restore => restore_linux(d, backup)? }
+}
+
+/// What every backup Make writes here records.
+priv fn required_linux() -> Vec<str> { [MIME_KEY, SERVICE_KEY] }
+
+/// Has the session bus read its service files again, so the activation file counts at once: a bus
+/// started before `~/.local/share/dbus-1/services` existed doesn't watch it, and would keep
+/// starting the old file manager until the next login. Best effort: without a bus there's nothing
+/// to tell.
+priv fn reload(d: Dirs) needs { satchel.Os } { if d.reload_bus is .Some(bus) { satchel.incoming.reload_config(bus) } }
+
+priv fn make_linux(d: Dirs, backup: std.path.OsPath) -> str needs { satchel.Os } fails { satchel.Refused } {
+    if !installed(d) {
+        fail satchel.Refused { say: "Install Satchel first: the download's install.sh puts $DESKTOP_ID where the desktop finds it (~/.local/share/applications)" }
+    }
+    let exe = exe_of(d)?
+    let mimeapps = d.config_home.join_str("mimeapps.list")
+    let old = read_key_file(mimeapps)?
+    let had = old is .Some(_)
+    let text = old ?? ""
+    let service = service_file(d.data_home)
+    let old_service = read_bytes(service)?
+    // The backup is on the disk before anything changes.
+    let fresh = saved_backup(backup, required_linux())? is .None
+    if fresh {
+        let b = Backup {}
+        b.put_text(MIME_KEY, default_app(text, MIME))
+        let theirs = if old_service is .Some(s) { !is_ours(s.view_of()) } else { false }
+        b.put(SERVICE_KEY, if theirs { old_service.clone() } else { .None })
+        b.write(backup)?
+    }
+    let new_text = set_default_app(text, MIME, .Some(DESKTOP_ID))
+    try {
+        write_file(mimeapps, new_text)?
+        write_file(service, service_text(exe))?
+    } catch {
+        satchel.Refused { say } => {
+            // Halfway: the folder default goes back to what it was (if it's still what Satchel
+            // wrote), and a backup made just now goes too.
+            try { put_back(mimeapps, new_text, text, had)? } catch {
+                satchel.Refused { say: say2 } => fail satchel.Refused { say: "Couldn't make Satchel the default for folders ($say), and putting the folder default back failed too ($say2): run Restore the System Default for Folders once that's fixed" }
+            }
+            if fresh { let _ = (try remove_backup(backup)).ok() }
+            fail satchel.Refused { say: "Couldn't make Satchel the default for folders ($say), so nothing was changed" }
+        }
+    }
+    reload(d)
+    "Satchel is now the default for folders${winner(d)}. \"Show in folder\" in other apps opens it too. Restore the System Default for Folders undoes it."
+}
+
+/// `mimeapps.list` as it was before Make wrote `new_text` to it, unless something else has written
+/// to it since.
+priv fn put_back(mimeapps: std.path.OsPath, new_text: str, text: str, had: bool) needs { satchel.Os } fails { satchel.Refused } {
+    let now = (try read_key_file(mimeapps)).ok() ?? .None
+    if now is .Some(n) && n == new_text && n != text {
+        if had { write_file(mimeapps, text)? } else { remove_file(mimeapps)? }
+    }
+}
+
+/// A desktop's own list (`$desktop-mimeapps.list`) is read first and wins: said if it does.
+priv fn winner(d: Dirs) -> str needs { satchel.Os } {
+    let note = ""
+    for name in d.desktops {
+        let p = d.config_home.join_str("$name-mimeapps.list")
+        let .Some(text) = (try read_key_file(p)).ok() ?? .None else { continue }
+        let .Some(v) = default_app(text, MIME) else { continue }
+        if first(v) != DESKTOP_ID { note = ", but ${satchel.fs.pretty(p)} names ${first(v)} for folders and wins over it" }
+    }
+    note
+}
+
+priv fn restore_linux(d: Dirs, backup: std.path.OsPath) -> str needs { satchel.Os } fails { satchel.Refused } {
+    let saved = saved_backup(backup, required_linux())?
+    let had = saved is .Some(_)
+    let b = saved ?? Backup {}
+    let kept: Vec<str> = []
+    let changed = false
+    let mimeapps = d.config_home.join_str("mimeapps.list")
+    let before = saved_default(b, backup)?
+    if read_key_file(mimeapps)? is .Some(text) && default_app(text, MIME) is .Some(v) {
+        if first(v) == DESKTOP_ID {
+            write_file(mimeapps, set_default_app(text, MIME, before))?
+            changed = true
+        } else {
+            kept.push("the folder default in ${satchel.fs.pretty(mimeapps)}")
+        }
+    }
+    let service = service_file(d.data_home)
+    if read_bytes(service)? is .Some(text) {
+        if is_ours(text.view_of()) {
+            if b.value(SERVICE_KEY) is .Some(old) { write_file(service, old.view_of())? } else { remove_file(service)? }
+            changed = true
+        } else if had {
+            kept.push(satchel.fs.pretty(service))
+        }
+    }
+    remove_backup(backup)?
+    if changed { reload(d) }
+    if !changed && kept.is_empty() { return NOT_DEFAULT }
+    let to = if before is .Some(v) { first(v) } else { "the desktop's own file manager" }
+    "Folders open in $to again${kept_note(kept)}"
+}
