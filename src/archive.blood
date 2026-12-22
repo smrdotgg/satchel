@@ -1,0 +1,396 @@
+/// Archives: Compress makes a `.zip`, and Extract Here unpacks `.zip`, `.tar`, `.tar.gz` and
+/// `.tgz`. This module reads and writes the formats (`zip.blood`, `tar.blood`), decides what an
+/// archive's entries become on disk ([`plan`]) and writes them there without following any link
+/// (`out.blood`). The operation worker drives both: progress, cancel, cleanup, undo.
+///
+/// Extracting reads the whole list of entries first and refuses the archive before writing
+/// anything when one entry would land outside the folder it makes: an absolute path, a `..`,
+/// a drive letter, a UNC path or a NUL byte. Links whose target could lead out are left out with
+/// a note, judged by the target alone ([`link_target`]). Names that aren't valid here are
+/// changed (batch rename's rules, [`satchel.rename.invalid`]) and said so. Sizes are bounded
+/// against decompression bombs ([`limits.TOTAL`] and the rest): the total and the number of
+/// entries are checked up front, and every entry is cut off at the size it declared. Files,
+/// folders and links are created relative to an open folder, refusing links and anything already
+/// there, so nothing the archive made (or anyone else put there) is ever followed or overwritten;
+/// links are made last.
+///
+/// Sizes and offsets in an archive are whatever its maker wrote: sums of them saturate or are
+/// checked, because plain arithmetic that overflows stops Satchel.
+namespace satchel.archive
+
+/// An archive format Extract Here reads, told by the name's extension.
+@derive(Copy, Eq, Show)
+pub enum Format { Zip, Tar, TarGz }
+
+/// The format of a file named `name`, from its extension (any case).
+/// Allocates nothing: the palette asks it for every selected item.
+pub fn Format.of(name: str) -> Option<Format> {
+    if ends(name, ".zip") { return .Some(.Zip) }
+    if ends(name, ".tar.gz") || ends(name, ".tgz") { return .Some(.TarGz) }
+    if ends(name, ".tar") { return .Some(.Tar) }
+    .None
+}
+
+/// Whether `name` is more than `ext` and ends with it, in any case.
+priv fn ends(name: [u8], ext: [u8]) -> bool {
+    if name.len() <= ext.len() { return false }
+    let from = name.len() - ext.len()
+    for i in 0..ext.len() { if std.text.ascii_lower(name[from + i]) != ext[i] { return false } }
+    true
+}
+
+/// `name` without its archive extension ("Photos.zip" → "Photos", "a.tar.gz" → "a"), or
+/// "Archive" when nothing would be left.
+pub fn Format.stem(name: str) -> str {
+    let cut: u64 = 0
+    for ext in [".tar.gz", ".tgz", ".tar", ".zip"] {
+        if ends(name, ext) || std.text.eq_ignore_ascii_case(name, ext) { cut = ext.len(); break }
+    }
+    let s: view str = std.text.trim_view(name[0..name.len() - cut])
+    if s.len() == 0 || s == "." || s == ".." { "Archive" } else { s.to_owned() }
+}
+
+/// Whether a file named `name` is an archive Extract Here reads.
+pub fn is_archive(name: str) -> bool { Format.of(name) is .Some(_) }
+
+// The bounds against decompression bombs, checked on the list before anything is written. No
+// ratio of contents to archive size: real archives pass any useful one (logs at 294 times,
+// zeros at 1,000, a sparse disk image far more). What declares sizes is held to them while
+// it's written (each entry is cut off at its size, and must reach it with its CRC), entries
+// may not share data (`zip.blood`), the disk must have room ([`room`]), and Esc stops it.
+
+/// Entries in one archive (each is a file, folder or link to create).
+pub const satchel.archive.limits.ENTRIES: u64 = 1_000_000
+/// Total size of what an archive unpacks to.
+pub const satchel.archive.limits.TOTAL: u64 = 1 << 40
+/// What's left free on the disk after extracting: at least this, and [`limits.SPARE_PART`] of
+/// what was free.
+pub const satchel.archive.limits.SPARE: u64 = 1 << 30
+pub const satchel.archive.limits.SPARE_PART: u64 = 20
+/// Folders inside folders, and bytes in an entry's path.
+pub const satchel.archive.limits.DEPTH: u64 = 256
+pub const satchel.archive.limits.PATH: u64 = 16_384
+/// A link's target, a tar's long name or extended header.
+pub const satchel.archive.limits.META: u64 = 1_048_576
+
+/// Why an archive can't be extracted or made: what the status bar says after its name.
+@derive(Eq)
+pub enum Error {
+    /// Asked to stop.
+    Cancelled
+    /// Damaged or not an archive of its format (truncated, bad CRC, impossible sizes).
+    Corrupt(str)
+    /// Refused for safety: an entry would land outside the folder, or a bomb.
+    Refused(str)
+    /// A feature Satchel doesn't read (encryption, another compression method).
+    Unsupported(str)
+    Io(std.sys.IoError)
+}
+
+/// The words for the person at the window.
+pub fn Error.say(e: Error) -> str {
+    match e {
+        .Cancelled => "cancelled"
+        .Corrupt(s) => "it's damaged ($s)"
+        .Refused(s) | .Unsupported(s) => s.clone()
+        .Io(e) => e.kind.message()
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) { s.push(e.say()) }
+}
+
+/// What an entry is, as the archive says.
+@derive(Eq, Show)
+pub enum Kind {
+    File { size: u64 }
+    Dir
+    /// A symbolic link, and its target as stored.
+    Link(str)
+    /// Something Satchel doesn't make (a hard link, a device, a FIFO): left out, with this note.
+    Skip(str)
+}
+
+/// One entry of an archive's list: its name (`/`-separated as stored, decoded), what it is,
+/// its Unix mode bits when the archive has them, and its modification time in Unix seconds.
+@derive(Show)
+pub struct Entry {
+    pub name: str
+    pub kind: Kind
+    pub mode: Option<u32>
+    pub mtime: Option<i64>
+    /// The name wasn't valid UTF-8 (a tar's raw bytes): shown with replacement characters.
+    pub lossy: bool
+}
+
+/// Where an entry goes, below the folder Extract makes.
+@derive(Show)
+pub struct Planned {
+    /// Its index in the archive's list.
+    pub index: u64
+    /// Its path below the folder, each part valid here.
+    pub rel: Vec<str>
+    pub kind: Kind
+    pub mode: Option<u32>
+    pub mtime: Option<i64>
+}
+
+/// What an archive becomes: the folder made next to it (named `root`; its own time when the
+/// archive has an entry for it) and the entries inside, in archive order.
+@derive(Show)
+pub struct Plan {
+    pub root: str
+    pub root_mtime: Option<i64>
+    pub items: Vec<Planned>
+    /// Bytes of files to write.
+    pub total: u64
+    /// Notes for the status bar: names changed, entries left out.
+    pub notes: Vec<str>
+}
+
+/// As much of `s` as a message shows: 80 characters.
+pub fn shown(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == 80 { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// Whether `s` starts with a drive letter ("C:").
+priv fn drive(s: [u8]) -> bool { s.len() >= 2 && std.text.is_ascii_alpha(s[0]) && s[1] == ':' }
+
+/// Whether `s` starts with a separator, of either kind.
+priv fn rooted(s: [u8]) -> bool { s.len() > 0 && (s[0] == '/' || s[0] == '\\') }
+
+/// The part of path `s` from `at` to the next `/` or `\`, moving `at` past it; `None` at the end.
+priv fn part(s: str, mut at: u64) -> Option<view str> {
+    if at > s.len() { return .None }
+    let from = at
+    while at < s.len() && s.byte(at) != '/' && s.byte(at) != '\\' { at += 1 }
+    let to = at
+    at += 1
+    .Some(s[from..to])
+}
+
+/// The parts of entry name `name`, refusing one that would land outside the folder it's
+/// extracted into. `\` separates too (archives made on Windows), so `a\..\..\x` is a `..`
+/// everywhere. Empty and `.` parts are dropped; nothing left means nothing to make.
+pub fn parts(name: str) -> Vec<str> fails { satchel.Refused } {
+    if std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { fail refuse("“${shown(name)}” has a NUL character in its name") }
+    if rooted(name) { fail refuse("“${shown(name)}” is an absolute path") }
+    if drive(name) { fail refuse("“${shown(name)}” starts with a drive letter") }
+    if name.len() > limits.PATH { fail refuse("“${shown(name)}…” has a path longer than ${limits.PATH} bytes") }
+    let v: Vec<str> = []
+    let at: u64 = 0
+    while part(name, mut at) is .Some(p) {
+        if p == "" || p == "." { continue }
+        if p == ".." { fail refuse("“${shown(name)}” goes up out of the folder (“..”)") }
+        v.push(p.to_owned())
+    }
+    if v.len() > limits.DEPTH { fail refuse("“${shown(name)}…” is more than ${limits.DEPTH} folders deep") }
+    v
+}
+
+priv fn refuse(say: str) -> satchel.Refused { satchel.Refused { say: say.clone() } }
+
+/// `part` made valid as a name on `p`, or `None` when it already is: characters the platform
+/// doesn't allow become `_`, a reserved device name gets `_` in front, a trailing dot or space
+/// (Windows) becomes `_`, and a name that's too long is cut, keeping its extension.
+pub fn fix(part: str, p: satchel.rename.Platform) -> Option<str> {
+    if satchel.rename.invalid(part, p) is .None { return .None }
+    let windows = p == .Windows
+    let s = ""
+    for c in part.chars() { if c == '/' || c == 0 || (windows && bad_on_windows(c)) { s.push("_") } else { s.push_char(c) } }
+    if windows {
+        let kept = s.len()
+        while kept > 0 && (s.byte(kept - 1) == '.' || s.byte(kept - 1) == ' ') { kept -= 1 }
+        if kept < s.len() { s = "${s[0..kept]}_" }
+        if satchel.rename.invalid(s, p) is .Some(why) && why.contains("reserved") { s = "_$s" }
+    }
+    if units(s, windows) > satchel.rename.MAX_NAME {
+        let dot = s.len()
+        for i in 1..s.len() { if s.byte(i) == '.' { dot = i } }
+        if s.len() - dot > 16 { dot = s.len() }
+        let ext = s[dot..].clone()
+        let room = satchel.rename.MAX_NAME.saturating_sub(units(ext, windows))
+        // As many whole characters of the stem as fit.
+        let (used, end): (u64, u64) = (0, 0)
+        for c in s[0..dot].chars() {
+            let size = std.text.from_scalar(c).len()
+            let n: u64 = if !windows { size } else if c > 0xffff { 2 } else { 1 }
+            if used + n > room { break }
+            used += n
+            end += size
+        }
+        s = "${s[0..end]}$ext"
+    }
+    if satchel.rename.invalid(s, p) is .Some(_) { .Some("_") } else { .Some(s) }
+}
+
+/// How long a name is as the disk counts: UTF-16 units on Windows, bytes elsewhere.
+priv fn units(s: str, windows: bool) -> u64 {
+    if !windows { return s.len() }
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+priv fn bad_on_windows(c: std.text.Char) -> bool {
+    c < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '\\' || c == '|' || c == '?' || c == '*'
+}
+
+/// " (and 3 more)" when there are more than the one named.
+priv fn more(n: u64) -> str { if n > 1 { " (and ${n - 1} more)" } else { "" } }
+
+/// What `entries` (an archive's list, from a file named `archive`) become when extracted on `p`,
+/// or why the archive is refused (an entry outside the folder, too large: nothing is written
+/// then).
+///
+/// The folder is named after the archive, unless everything in it is inside one folder: then
+/// that folder is what's made (so "Photos.zip" holding "Photos/…" makes "Photos", not
+/// "Photos/Photos").
+pub fn plan(archive: str, entries: [Entry], p: satchel.rename.Platform) -> Plan fails { Error } {
+    if entries.len() > limits.ENTRIES { fail too_many() }
+    let notes: Vec<str> = []
+    let (renamed, lossy): (u64, u64) = (0, 0)
+    let first_renamed: (str, str) = ("", "")
+    let skipped: Vec<(str, u64, str)> = []
+    // Each entry's parts, valid here.
+    let items: Vec<Planned> = Vec.with_capacity(entries.len())
+    let total: u64 = 0
+    for index in 0..entries.len() {
+        let e = entries[index]
+        let raw = try { parts(e.name)? } catch { satchel.Refused { say } => fail Error.Refused(say) }
+        if e.kind is .Skip(why) {
+            let seen = false
+            for i in 0..skipped.len() { if skipped[i].0 == why { skipped[i].1 += 1; seen = true } }
+            if !seen { skipped.push((why.clone(), 1, e.name.clone())) }
+            continue
+        }
+        // "./" or "/": the folder itself.
+        if raw.len() == 0 { continue }
+        // macOS's resource forks and extended attributes, which its Archive Utility folds back
+        // into the files: nothing a user put there.
+        if raw[0] == "__MACOSX" { continue }
+        if e.lossy { lossy += 1 }
+        for i in 0..raw.len() {
+            if fix(raw[i], p) is .Some(fixed) {
+                if renamed == 0 { first_renamed = (raw[i].clone(), fixed.clone()) }
+                renamed += 1
+                raw[i] = fixed
+            }
+        }
+        if e.kind is .File { size } { total = total.saturating_add(size) }
+        items.push(Planned { index, rel: raw, kind: e.kind.clone(), mode: e.mode, mtime: e.mtime })
+    }
+    check_size(total)?
+    // One folder holding everything: it's the folder made.
+    let single = items.len() > 0 && items.all { i => i.rel[0] == items[0].rel[0] && (i.rel.len() > 1 || i.kind == .Dir) }
+    let root = if single { items[0].rel[0].clone() } else { fix(Format.stem(archive), p) ?? Format.stem(archive) }
+    let root_mtime: Option<i64> = .None
+    if single {
+        for i in items { if i.rel.len() == 1 { root_mtime = i.mtime; break } }
+        items.retain { i => i.rel.len() > 1 }
+        for i in 0..items.len() { items[i].rel.drop_front(1) }
+    }
+    // After the folder is chosen: a link's target is checked against the folder made, so
+    // "Photos/l → ../x" in a "Photos.zip" made as "Photos" is outside.
+    unsafe_links(mut items, mut notes)
+    // Windows makes links only for administrators or in Developer Mode: they're left out there.
+    if p == .Windows {
+        let n = items.count { i => i.kind is .Link(_) }
+        if n > 0 {
+            let first = ""
+            for i in items { if i.kind is .Link(_) { first = std.text.join(i.rel, "/"); break } }
+            items.retain { i => !(i.kind is .Link(_)) }
+            notes.push("“$first” was left out: links aren't extracted on Windows${more(n)}")
+        }
+    }
+    if renamed > 0 { notes.push("“${first_renamed.0}” was renamed “${first_renamed.1}”, a name that's valid here${more(renamed)}") }
+    if lossy > 0 { notes.push("$lossy name${if lossy == 1 { "" } else { "s" }} weren't UTF-8 and got replacement characters") }
+    for (why, n, first) in skipped { notes.push("“$first” was left out: $why${more(n)}") }
+    Plan { root, root_mtime, items, total, notes }
+}
+
+pub fn too_many() -> Error { Error.Refused("it has more than ${group(limits.ENTRIES)} entries") }
+
+/// Refuses `total` bytes of contents past [`limits.TOTAL`].
+pub fn check_size(total: u64) fails { Error } {
+    if total > limits.TOTAL {
+        fail Error.Refused("it's too large to extract: it would unpack to ${satchel.fs.fmt_size(total)}, more than Satchel extracts (${satchel.fs.fmt_size(limits.TOTAL)})")
+    }
+}
+
+/// Whether `total` bytes fit on a disk with `free` bytes free, leaving [`limits.SPARE`] or
+/// [`limits.SPARE_PART`] of it, whichever is more; why not, in words.
+pub fn room(total: u64, free: u64) fails { satchel.Refused } {
+    let spare = std.num.max<u64>(limits.SPARE, free / limits.SPARE_PART)
+    if total > free.saturating_sub(spare) {
+        fail refuse("it's too large to extract: it unpacks to ${satchel.fs.fmt_size(total)}, and ${satchel.fs.fmt_size(free)} is free on the disk (Satchel leaves at least ${satchel.fs.fmt_size(spare)} free)")
+    }
+}
+
+/// Leaves out every link whose target could lead out of the folder ([`link_target`]), with a
+/// note naming them; the rest of the archive is extracted. (An entry whose own path leads out
+/// refuses the whole archive: see [`parts`].)
+priv fn unsafe_links(mut items: Vec<Planned>, mut notes: Vec<str>) {
+    let n: u64 = 0
+    let named: Vec<str> = []
+    items.retain { i =>
+        if i.kind is .Link(target) && !stays(i.rel.len() - 1, target) {
+            n += 1
+            if n <= 3 { named.push("“${std.text.join(i.rel, "/")}” → “${shown(target)}”") }
+            false
+        } else { true }
+    }
+    if n == 0 { return }
+    let rest = if n > 3 { " (and ${n - 3} more)" } else { "" }
+    let what = if n == 1 { "a link that points" } else { "links that point" }
+    notes.push("Left out $what outside the folder, or down and back up: ${std.text.join(named, ", ")}$rest")
+}
+
+priv fn stays(depth: u64, target: str) -> bool { try { link_target(depth, target)?; true } catch { _ => false } }
+
+/// Whether a link `depth` folders down inside the folder made may have `target`, by the target
+/// alone, never by the names of other entries (which can be renamed when they're made, or
+/// spelled differently by the disk): it must be relative, its `..` parts may only come first,
+/// and there may be no more of them than `depth`. Empty and `.` parts are nothing. Such a
+/// target leads to the link's own folder or one of the folders holding it, then down by name,
+/// so it stays inside even through another link of the archive, which keeps to the same rule
+/// (the folders above a link are real folders: `out.blood` makes them without following
+/// anything, and makes links last).
+pub fn link_target(depth: u64, target: str) fails { satchel.Refused } {
+    if target.len() == 0 || std.bytes.find_byte(target, 0, target.len(), 0) < target.len() { fail refuse("has no usable target") }
+    if target.len() > limits.META { fail refuse("has a target too long to be real") }
+    if rooted(target) || drive(target) { fail refuse("points outside the folder (to “${shown(target)}”)") }
+    let (up, down): (u64, bool) = (0, false)
+    let at: u64 = 0
+    while part(target, mut at) is .Some(p) {
+        if p == "" || p == "." { continue }
+        if p != ".." { down = true; continue }
+        if down { fail refuse("goes down and back up (“${shown(target)}”), which Satchel doesn't follow") }
+        up += 1
+    }
+    if up > depth { fail refuse("points outside the folder (to “${shown(target)}”)") }
+}
+
+/// 1234567 as "1,234,567".
+pub fn group(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+/// Free bytes for this user on the disk of folder `dir`, when the OS says.
+pub fn free_space(dir: std.path.OsPath) -> Option<u64> needs { satchel.Os } {
+    if satchel.fs.volume_space(dir) is .Some(s) { .Some(s.free) } else { .None }
+}

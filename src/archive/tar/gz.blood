@@ -1,0 +1,129 @@
+/// The gzip around a `.tar.gz`.
+namespace satchel.archive.tar
+
+priv enum At { Header, Body, Between, End }
+
+/// A gzip stream, member after member (as `gzip -d` reads them), each member's CRC and length
+/// checked as it ends. Zero bytes after the last member are padding (tape blocks, some tools
+/// write them), the end; anything else after zero padding is damage. Once told the tar has
+/// ended ([`Reader.last`]), it ends with the member it's in: whatever follows isn't decompressed.
+pub struct Gz {
+    priv feed: satchel.archive.Feed
+    priv z: satchel.archive.Inflate
+    priv at: At
+    priv last: bool
+    /// The CRC and the length (its low 32 bits) of what this member held so far.
+    priv crc: u32
+    priv amount: u32
+}
+
+/// The gzip stream in the whole of a file.
+pub fn Gz.new() -> Gz { Gz.over(satchel.archive.Feed.new(0, std.u64.MAX)) }
+
+/// The gzip stream `feed` holds.
+pub fn Gz.over(move feed: satchel.archive.Feed) -> Gz {
+    Gz { feed, z: satchel.archive.Inflate.new(), at: .Header, last: false, crc: 0, amount: 0 }
+}
+
+/// Appends up to `most` decompressed bytes to `out`; how many, 0 at the end.
+pub fn Gz.read(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop, most: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+    if !g.more(fd, stop)? { return 0 }
+    out.push_bytes(g.z.view_of(most))
+    g.used(most)
+}
+
+/// Goes past up to `most` decompressed bytes; how many, 0 at the end.
+pub fn Gz.pass(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop, most: u64) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+    if !g.more(fd, stop)? { return 0 }
+    g.used(most)
+}
+
+@overflow(wrap)
+priv fn Gz.used(mut g: Gz, most: u64) -> u64 {
+    let v = g.z.view_of(most)
+    let n = v.len()
+    g.crc = std.hash.crc32_from(g.crc, v)
+    g.amount += n.to_u32()
+    g.z.take(n)
+    n
+}
+
+/// Reads on until there's something decompressed; false at the end.
+priv fn Gz.more(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop) -> bool needs { std.sys.Fs } fails { satchel.archive.Error } {
+    loop {
+        match g.at {
+            .Header => {
+                g.header(fd)?
+                g.z.reset()
+                g.crc = 0
+                g.amount = 0
+                g.at = .Body
+            }
+            .Body => {
+                if g.z.more(mut g.feed, fd, stop)? { return true }
+                if !g.feed.fill(fd, 8, CHUNK)? { fail short() }
+                let end = g.feed.view_of()
+                if std.bytes.load_u32_le(end, 0) != g.crc || std.bytes.load_u32_le(end, 4) != g.amount { fail mismatch() }
+                g.feed.skip(8)
+                g.at = if g.last { .End } else { .Between }
+            }
+            .Between => {
+                let zeros = false
+                while g.feed.fill(fd, 1, CHUNK)? {
+                    if stop.now() { fail satchel.archive.Error.Cancelled }
+                    let v = g.feed.view_of()
+                    let n: u64 = 0
+                    while n < v.len() && v[n] == 0 { n += 1 }
+                    let all = n == v.len()
+                    if n > 0 { zeros = true }
+                    g.feed.skip(n)
+                    if !all { break }
+                }
+                if g.feed.have() == 0 { g.at = .End } else if zeros { fail corrupt("data after the gzip stream's zero padding") } else { g.at = .Header }
+            }
+            .End => return false
+        }
+    }
+}
+
+priv fn mismatch() -> satchel.archive.Error { corrupt("corrupt gzip stream does not have a matching checksum") }
+
+/// Goes past a member's header, checked as far as it can be.
+priv fn Gz.header(mut g: Gz, fd: std.os.Fd) needs { std.sys.Fs } fails { satchel.archive.Error } {
+    if !g.feed.fill(fd, 10, CHUNK)? { fail short() }
+    let h = g.feed.view_of()
+    let flags = h[3]
+    // 8 is deflate; the top three flags mean nothing yet.
+    if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 || flags & 0xE0 != 0 { fail corrupt("invalid gzip header") }
+    let crc: u32 = 0
+    g.pass_header(10, mut crc)
+    if flags & 4 != 0 {
+        if !g.feed.fill(fd, 2, CHUNK)? { fail short() }
+        let n = std.bytes.load_u16_le(g.feed.view_of(), 0).to_u64()
+        if !g.feed.fill(fd, 2 + n, CHUNK)? { fail short() }
+        g.pass_header(2 + n, mut crc)
+    }
+    // A name, then a comment, each ended by a NUL.
+    for flag in [8u8, 16u8] {
+        if flags & flag == 0 { continue }
+        let _ = g.feed.fill(fd, LONGEST + 1, CHUNK)?
+        let v = g.feed.view_of()
+        let n = std.bytes.find_byte(v, 0, v.len(), 0)
+        if n > LONGEST { fail corrupt("gzip header field too long") }
+        if n == v.len() { fail short() }
+        g.pass_header(n + 1, mut crc)
+    }
+    if flags & 2 != 0 {
+        if !g.feed.fill(fd, 2, CHUNK)? { fail short() }
+        if std.bytes.load_u16_le(g.feed.view_of(), 0).to_u32() != crc & 0xFFFF { fail mismatch() }
+        g.feed.skip(2)
+    }
+}
+
+/// The longest name or comment in a header.
+priv const LONGEST: u64 = 65_535
+
+priv fn Gz.pass_header(mut g: Gz, n: u64, mut crc: u32) {
+    crc = std.hash.crc32_from(crc, g.feed.view_of()[0..n])
+    g.feed.skip(n)
+}

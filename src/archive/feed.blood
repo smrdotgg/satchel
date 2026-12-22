@@ -1,0 +1,124 @@
+/// Part of an open file, read in order through a buffer.
+namespace satchel.archive
+
+/// Zero bytes kept after what's been read, so the decoder can take eight bytes at a time up to the
+/// very end.
+priv const PAD: u64 = 16
+/// What's read at a time.
+priv const PIECE: u64 = 262_144
+
+/// The file itself is borrowed for each call: whoever opened it closes it.
+pub struct Feed {
+    /// What's been read and not used: `at..end`, then [`PAD`] zeros.
+    priv buf: std.bytes.Bytes
+    priv at: u64
+    priv end: u64
+    /// Where in the file the next read starts, and where the part ends.
+    priv next: u64
+    priv to: u64
+    priv read: u64
+}
+
+/// The bytes `from..to` of a file; a file that ends before `to` ends the part.
+pub fn Feed.new(from: u64, to: u64) -> Feed {
+    Feed { buf: std.bytes.Bytes.zeroed(PAD), at: 0, end: 0, next: from, to, read: 0 }
+}
+
+/// Another part, keeping the memory.
+pub fn Feed.restart(mut f: Feed, from: u64, to: u64) {
+    f.buf.clear()
+    f.buf.resize(PAD, 0)
+    f.at = 0
+    f.end = 0
+    f.next = from
+    f.to = to
+}
+
+/// How much is read and not used yet.
+pub fn Feed.have(f: Feed) -> u64 { f.end - f.at }
+
+/// Whether everything is read (what's in the buffer may still be there to use).
+pub fn Feed.eof(f: Feed) -> bool { f.next >= f.to }
+
+/// How much was read from the file: for progress.
+pub fn Feed.total(f: Feed) -> u64 { f.read }
+
+/// What's read and not used yet.
+pub fn Feed.view_of(f: Feed) -> [u8] { f.buf.view_of()[f.at..f.end] }
+
+/// Where in the file the next unused byte is.
+pub fn Feed.place(f: Feed) -> u64 { f.next - f.have() }
+
+/// Reads up to `piece` bytes more.
+pub fn Feed.more(mut f: Feed, fd: std.os.Fd, piece: u64) needs { std.sys.Fs } fails { Error } {
+    if f.eof() { return }
+    f.buf.truncate(f.end)
+    f.buf.consume(f.at)
+    f.end = f.buf.len()
+    f.at = 0
+    let n = std.num.min<u64>(piece, f.to - f.next)
+    let got = read_at(fd, f.next, n, mut f.buf)?
+    f.next += got
+    f.read = f.read.saturating_add(got)
+    if got < n { f.to = f.next }
+    f.end = f.buf.len()
+    f.buf.resize(f.end + PAD, 0)
+}
+
+/// Reads until `n` bytes are there to use, `piece` at a time; false when the part ends first.
+pub fn Feed.fill(mut f: Feed, fd: std.os.Fd, n: u64, piece: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    while f.have() < n && !f.eof() { f.more(fd, std.num.max<u64>(piece, n - f.have()))? }
+    f.have() >= n
+}
+
+/// Moves on `n` bytes without reading them, at most to the end of the part.
+pub fn Feed.skip(mut f: Feed, n: u64) {
+    let have = f.have()
+    if n <= have { f.at += n; return }
+    f.at = f.end
+    f.next = std.num.min<u64>(f.next.saturating_add(n - have), std.num.max<u64>(f.to, f.next))
+}
+
+/// Ends the part at `to` of the file, at or after where it is now.
+pub fn Feed.limit(mut f: Feed, to: u64) {
+    if f.next > to {
+        f.end -= std.num.min<u64>(f.next - to, f.have())
+        f.buf.truncate(f.end)
+        f.buf.resize(f.end + PAD, 0)
+        f.next = to
+    }
+    f.to = to
+}
+
+/// Appends up to `most` bytes to `out`: what's in the buffer, or straight from the file. How many;
+/// 0 at the end.
+pub fn Feed.take(mut f: Feed, fd: std.os.Fd, most: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    if f.have() > 0 {
+        let n = std.num.min<u64>(most, f.have())
+        out.push_bytes(f.buf.view_of()[f.at..f.at + n])
+        f.at += n
+        return n
+    }
+    if f.eof() { return 0 }
+    let n = std.num.min<u64>(std.num.min<u64>(most, PIECE), f.to - f.next)
+    let got = read_at(fd, f.next, n, mut out)?
+    f.next += got
+    f.read = f.read.saturating_add(got)
+    if got < n { f.to = f.next }
+    got
+}
+
+/// Appends `n` bytes of the file from `at` to `into`; fewer only where the file ends.
+pub fn read_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_at(fd, at, n, mut into)? } catch { e => fail Error.Io(e) }
+}
+
+/// Writes all of `bytes` at `at`.
+pub fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = try { std.sys.Fs.write_at(fd, at + done, bytes[done..])? } catch { e => fail Error.Io(e) }
+        if n == 0 { fail Error.Io(std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "" }) }
+        done += n
+    }
+}
