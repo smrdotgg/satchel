@@ -30,9 +30,7 @@ pub linear struct Rig {
 /// An app with one window, whose home is a new temporary folder.
 pub fn Rig.new(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix(name)?
-    // Its real path: on macOS the temporary folder is reached through a link.
-    let given = std.path.OsPath.from_str(temp.path())
-    Rig.made((try satchel.fs.canonicalize(given)).ok() ?? given, move temp)
+    Rig.made(satchel.fs.real(temp.path()), move temp)
 }
 
 /// Another Satchel with `home`, the home folder of one that goes on (and whose test sees to it).
@@ -132,7 +130,10 @@ pub fn Rig.can(mut r: Rig, cmd: satchel.commands.Cmd) needs { satchel.Os } {
 pub fn Rig.at(r: Rig) -> std.path.OsPath { r.s.panes[r.s.active].f.cwd.clone() }
 
 /// `name` in the home folder.
-pub fn Rig.path(r: Rig, name: str) -> std.path.OsPath { r.home.join_str(name) }
+pub fn Rig.path(r: Rig, name: str) -> std.path.OsPath { satchel.fs.inside(r.home, name) }
+
+/// `name` in the home folder, as a note says it.
+pub fn Rig.told(r: Rig, name: str) -> str { satchel.fs.pretty_in(r.path(name), r.home) }
 
 /// Runs a command, as a menu would.
 pub fn Rig.run(mut r: Rig, cmd: satchel.commands.Cmd) needs { satchel.Os } { r.on(.Run(cmd)) }
