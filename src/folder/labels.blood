@@ -130,6 +130,17 @@ priv fn Folder.rename_listed(mut f: Folder, renames: Vec<(u64, std.path.OsPath)>
         i += 1
     }
     f.entries = move kept
+    f.index = .None
+    if !f.order.is_empty() {
+        // Each place, less the ones gone before it.
+        let less: Vec<u32> = Vec.with_capacity(i)
+        let n: u32 = 0
+        for k in 0..i {
+            less.push(n)
+            if gone.contains(k) { n += 1 }
+        }
+        f.order = [o - less[o.to_u64()] for o in f.order if !gone.contains(o.to_u64())]
+    }
     f.carry = move carry
     let _ = f.refilter_carried(to)
 }
@@ -139,6 +150,7 @@ priv fn Folder.rename_entry(mut f: Folder, ix: u64, new: std.path.OsPath) {
     let q = f.query()
     let before = passes(f.entries[ix], q, f.show_hidden)
     set_name(mut f.entries[ix], new)
+    f.index = .None
     if passes(f.entries[ix], q, f.show_hidden) == before {
         // The same rows: its row shows the new name.
         f.bump()

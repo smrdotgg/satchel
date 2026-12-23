@@ -1,0 +1,99 @@
+/// How long what runs on the window's thread takes in a folder of 100,000 items, and more. The names are
+/// like a camera's or a build's: mixed case, numbers, and long enough to be on the heap.
+namespace satchel.folder
+
+/// A folder of `n` items, one in ten a folder, in no order the names give away.
+@overflow(wrap)
+fn big(n: u64) -> Folder needs { satchel.Os, std.sys.Clock } {
+    let entries: Vec<satchel.fs.Entry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = (i * 7919) % n
+        let ext = ["txt", "JPG", "rs", "pdf", "o"][i % 5]
+        let e = satchel.fs.Entry.test(if i % 10 == 0 { "Folder number $k" } else if i % 3 == 0 { "IMG_$k.$ext" } else { "some-longer-file-name-$k.$ext" }, i % 10 == 0)
+        e.size = (i * 104_729) % 1_000_003
+        e.mtime_ms = 1_600_000_000_000 + ((i * 15_485_863) % 1_000_000_007).to_i64()
+        entries.push(e)
+    }
+    let f = Folder.new(1, 0, os("/x"), by_name(), true)
+    satchel.fs.sort_entries(mut entries, f.sort)
+    let t = std.sys.Clock.now()
+    f.index = Index.of(entries, f.sort)
+    satchel.fs.tell("what a read of $n does more, on its worker: ${ms(std.sys.Clock.now() - t)}")
+    f.entries = entries
+    f.refilter(.None)
+    f
+}
+
+fn ms(ns: u64) -> str {
+    let us = ns / 1000
+    let part = us % 1000
+    let pad = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$part ms"
+}
+
+@tag("bench")
+test "what a key costs in a folder of 100,000" {
+    provide { satchel.Live, std.Unsafe } {
+        let f = big(100_000)
+        let fx: Vec<satchel.app.Fx> = []
+        let out = "100,000 items:"
+        let time = std.sys.Clock.now()
+        for _ in 0..1000u64 { f.step(1, false, mut fx) }
+        out.push("\n  arrow ${(std.sys.Clock.now() - time) / 1000} ns")
+        time = std.sys.Clock.now()
+        for _ in 0..1000u64 { f.step(1, true, mut fx) }
+        out.push("\n  shift-arrow ${(std.sys.Clock.now() - time) / 1000} ns")
+        f.select(99_000)
+        fx.clear()
+        for (what, text) in [("a", "a"), ("ab", "b"), ("img_1", "img_1"), ("nothing found", "zzz")] {
+            f.filter = if what == "ab" { "a" } else { "" }
+            f.refilter(.None)
+            let least = std.u64.MAX
+            for _ in 0..5u64 {
+                let was = f.filter.clone()
+                let t = std.sys.Clock.now()
+                f.type_filter(text)
+                f.reveal(mut fx)
+                least = std.num.min(least, std.sys.Clock.now() - t)
+                f.filter = was
+                f.refilter(.None)
+            }
+            out.push("\n  typing $what: ${ms(least)}")
+        }
+        let all = [("Backspace to every row", 0u64), ("hiding hidden files", 1), ("the same with everything selected", 2), ("handing over everything selected", 3)]
+        for (what, act) in all {
+            let least = std.u64.MAX
+            for _ in 0..5u64 {
+                f.filter = if act == 0 { "a" } else { "" }
+                f.show_hidden = true
+                f.refilter(.None)
+                if act >= 2 { f.select_all() } else { f.select(500) }
+                let t = std.sys.Clock.now()
+                match act {
+                    0 => f.erase()
+                    1 | 2 => f.set_hidden(false)
+                    _ => { let k = f.kept(); assert k.ends.len() == 100_000 }
+                }
+                least = std.num.min(least, std.sys.Clock.now() - t)
+            }
+            out.push("\n  $what: ${ms(least)}")
+        }
+        for (what, key) in [("size", satchel.fs.SortKey.Size), ("modified", .Modified), ("kind", .Kind), ("name", .Name)] {
+            for all in [false, true] {
+                if all { f.select_all() } else { f.select(50_000) }
+                let least = std.u64.MAX
+                for _ in 0..5u64 {
+                    // From another sort, and turned the other way round.
+                    f.set_sort(if key is .Name { .Size } else { .Name })
+                    for _ in 0..2u64 {
+                        let t = std.sys.Clock.now()
+                        f.set_sort(key)
+                        least = std.num.min(least, std.sys.Clock.now() - t)
+                    }
+                }
+                out.push("\n  sort by $what${if all { ", everything selected" } else { "" }}: ${ms(least)}")
+            }
+        }
+        satchel.fs.tell(out)
+    }
+}

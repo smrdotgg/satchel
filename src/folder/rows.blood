@@ -70,19 +70,17 @@ pub fn Folder.refilter_carried(mut f: Folder, at: Option<u64>) -> bool {
     let hidden = f.show_hidden
     // A search's list holds only the results it has taken in so far.
     let n = if f.search is .Some(s) { std.num.min(s.upto, f.entries.len()) } else { f.entries.len() }
-    let entries: [satchel.fs.Entry] = f.entries
-    f.visible = satchel.marked.Rows.of(0, n) { i =>
-        let none: Option<satchel.marked.Weight> = .None
-        if passes(entries[i], q, hidden) { .Some(satchel.marked.Weight { size: entries[i].size, is_dir: entries[i].is_dir }) } else { none }
-    }
+    if f.search is .Some(_) { f.index = .None; f.order = [] }
+    f.visible = rows_of(f.entries, f.index, f.order, n, q, hidden)
     f.selection.marked.clear()
     let carried = f.carry.count()
     f.restore_marks()
     // Items deselected because they aren't shown any more: the selection changed, so a reload asked for
     // before (with the old selection) doesn't bring them back.
     if f.selection.marked.len() < carried { f.selection.picks += 1 }
-    let here: Option<u64> = if at is .Some(i) { row_at(f.visible, i) } else { .None }
-    let by_prefix: Option<u64> = if here is .None && !q.is_empty() { first_named(f.entries, f.visible, q) } else { .None }
+    let here: Option<u64> = if at is .Some(i) { row_at(f.visible, i, f.order.is_empty()) } else { .None }
+    let by_prefix: Option<u64> = .None
+    if here is .None && !q.is_empty() { by_prefix = if f.index is .Some(ix) { ix.first_named(f.visible, q) } else { first_named(f.entries, f.visible, q) } }
     f.selection.sel = here ?? by_prefix ?? 0
     // The cursor's item alone is the cursor alone selected; what was selected and is all gone leaves
     // nothing selected (never a row put in its place); with nothing carried the caller says (a listing
@@ -100,9 +98,37 @@ pub fn Folder.refilter_carried(mut f: Folder, at: Option<u64>) -> bool {
     survived
 }
 
-/// The row showing entry `at` (rows are in the entries' order).
-priv fn row_at(rows: satchel.marked.Rows, at: u64) -> Option<u64> {
+/// The rows for the first `n` of `entries` that have `q` in their names (hidden ones only when `hidden`), in
+/// `order` when they aren't in it themselves.
+pub fn rows_of(entries: [satchel.fs.Entry], index: Option<Index>, order: [u32], n: u64, q: str, hidden: bool) -> satchel.marked.Rows {
+    if index is .Some(ix) { return ix.rows(q, hidden, order) }
+    let rows = satchel.marked.Rows.new()
+    for p in 0..n {
+        let i = if order.len == 0 { p } else { order[p].to_u64() }
+        if passes(entries[i], q, hidden) { rows.push(i, satchel.marked.Weight { size: entries[i].size, is_dir: entries[i].is_dir }) }
+    }
+    rows
+}
+
+/// Sorts a listing by `sort`, everything that goes by its entries' places (`bits`, a selection, and `at`) with it:
+/// with an index only their order changes, else the entries move.
+pub fn sort_listed(mut entries: Vec<satchel.fs.Entry>, index: Option<Index>, mut order: Vec<u32>, mut bits: satchel.marked.Bits, at: Option<u64>, sort: satchel.fs.Sort) -> Option<u64> {
+    if index is .Some(ix) {
+        order = ix.order(entries, sort)
+        return at
+    }
+    order = []
+    let perm = satchel.fs.sort_perm(entries, sort)
+    if bits.last() is .Some(_) { bits = bits.permuted(perm) }
+    let to: Option<u64> = if at is .Some(i) { std.slice.find_index(perm, { p => p.to_u64() == i }) } else { .None }
+    arrange(mut entries, move perm)
+    to
+}
+
+/// The row showing entry `at`; `ordered` when the rows are in the entries' own order.
+pub fn row_at(rows: satchel.marked.Rows, at: u64, ordered: bool) -> Option<u64> {
     let all = rows.entries()
+    if !ordered { return std.slice.find_index(all, { i => i.to_u64() == at }) }
     let r = std.slice.partition_point(all, { i => i.to_u64() < at })
     if r < all.len && all[r].to_u64() == at { .Some(r) } else { .None }
 }
@@ -173,10 +199,8 @@ pub fn Folder.resort(mut f: Folder) {
     let at = f.cursor_entry()
     // The selection moves with its entries through the sort.
     f.carry_marks()
-    let perm = satchel.fs.sort_perm(f.entries, f.sort)
-    f.carry = f.carry.permuted(perm)
-    let to: Option<u64> = if at is .Some(i) { std.slice.find_index(perm, { p => p.to_u64() == i }) } else { .None }
-    arrange(mut f.entries, move perm)
+    if f.search is .Some(_) { f.index = .None }
+    let to = sort_listed(mut f.entries, f.index, mut f.order, mut f.carry, at, f.sort)
     // A search shows only the results it has taken in so far: whatever is selected (and the cursor's
     // item) is taken in too, wherever the sort put it, so nothing selected is lost past the end and no
     // other row takes its place.

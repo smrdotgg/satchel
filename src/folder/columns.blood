@@ -183,9 +183,7 @@ priv fn Folder.fill_columns(mut f: Folder, mut cols: satchel.columns.Columns) ->
         } else if c.load is .Off {
             c.start(sort, hidden, mut f.spent)
         } else if c.load is .Ready && c.sort != sort {
-            c.sort = sort
-            satchel.fs.sort_entries(mut c.entries, sort)
-            c.refilter(hidden, mut f.numbers)
+            c.resort(sort, hidden, mut f.numbers)
         } else if c.load is .Ready && c.hidden != hidden {
             c.refilter(hidden, mut f.numbers)
         } else if !(c.load is .Ready) && c.sort != sort {
@@ -234,12 +232,25 @@ pub fn Folder.land_column(mut f: Folder, move a: Answer, mut fx: Vec<satchel.app
     landed
 }
 
-/// The folder just left, for the columns to reuse if one shows it: `entries` as it had them, drawn as
+/// A listing in hand: its entries, and what goes with them ([`Folder.index`], [`Folder.order`]).
+pub struct Listed {
+    pub entries: Vec<satchel.fs.Entry> = []
+    pub index: Option<Index> = .None
+    pub order: Vec<u32> = []
+}
+
+/// Puts `list` in place of the folder's listing, which it gives back. The rows are the caller's to make.
+pub fn Folder.put(mut f: Folder, move list: Listed) -> Listed {
+    let Listed { entries, index, order } = move list
+    Listed { entries: std.mem.replace(mut f.entries, move entries), index: std.mem.replace(mut f.index, move index), order: std.mem.replace(mut f.order, move order) }
+}
+
+/// The folder just left, for the columns to reuse if one shows it: its listing `list` as it had it, drawn as
 /// element `uid`, its `rows` when they're the whole listing's.
-pub fn Folder.leave_column(mut f: Folder, move path: std.path.OsPath, move entries: Vec<satchel.fs.Entry>, dir_id: Option<satchel.noclobber.DirId>, uid: Option<u64>, move rows: Option<(satchel.marked.Rows, u64)>) {
+pub fn Folder.leave_column(mut f: Folder, move path: std.path.OsPath, move list: Listed, dir_id: Option<satchel.noclobber.DirId>, uid: Option<u64>, move rows: Option<(satchel.marked.Rows, u64)>) {
     let .Some(took) = std.mem.take(mut f.cols) else { return }
     let cols = move took
-    let c = satchel.columns.Column.ready(move path, move entries, dir_id, f.sort, f.show_hidden, uid, move rows, mut f.numbers)
+    let c = satchel.columns.Column.ready(move path, move list, dir_id, f.sort, f.show_hidden, uid, move rows, mut f.numbers)
     // Its element keeps its scroll; so does the folder, drawn as the column's.
     c.scroll = f.scroll
     cols.spare.push(move c)
@@ -282,7 +293,8 @@ pub fn Folder.adopt_column(mut f: Folder, req: u64, path: std.path.OsPath, nav: 
         let left = f.enter_unread(req, path.clone(), nav, move select, col.dir_id)
         // The folder takes the column's element; the folder left, its own.
         f.col_uid = .Some(col.uid)
-        if !left.entries.is_empty() { f.leave_column(left.path.clone(), left.entries, left.dir_id, drawn, .None) }
+        let Left { path: was, list, dir_id } = move left
+        if !list.entries.is_empty() { f.leave_column(move was, move list, dir_id, drawn, .None) }
         // The folder is drawn as the column's element now, scrolled as that was.
         f.scroll = col.scroll
         return .Unread
@@ -292,13 +304,16 @@ pub fn Folder.adopt_column(mut f: Folder, req: u64, path: std.path.OsPath, nav: 
     if col.sort == f.sort && col.hidden == f.show_hidden { rows = .Some((std.mem.take(mut col.visible), col.version)) }
     f.adopted = .Some(Adopted { req, uid: col.uid, rows })
     let listing = satchel.fs.Listing { path: path.clone(), result: .Ok(std.mem.take(mut col.entries)), dir_id: col.dir_id, missing: false }
-    .Ready(Answer.new(req, col.sort, move listing))
+    let a = Answer.new(req, col.sort, move listing)
+    a.index = std.mem.take(mut col.index)
+    a.order = std.mem.take(mut col.order)
+    .Ready(move a)
 }
 
 /// The folder left behind ([`Folder.enter_unread`]).
 pub struct Left {
     pub path: std.path.OsPath
-    pub entries: Vec<satchel.fs.Entry>
+    pub list: Listed
     pub dir_id: Option<satchel.noclobber.DirId>
 }
 
@@ -308,7 +323,7 @@ pub struct Left {
 pub fn Folder.enter_unread(mut f: Folder, req: u64, move path: std.path.OsPath, nav: Nav, move select: Vec<std.path.OsPath>, dir_id: Option<satchel.noclobber.DirId>) -> Left needs { satchel.Os } {
     let old = std.mem.replace(mut f.cwd, path.clone())
     if nav is .New | .Back | .Forward { went(mut f.back, mut f.fwd, nav, old) }
-    let entries = std.mem.take(mut f.entries)
+    let list = f.put(Listed {})
     let old_id = std.mem.replace(mut f.dir_id, dir_id)
     f.clear()
     f.labels.clear()
@@ -317,7 +332,7 @@ pub fn Folder.enter_unread(mut f: Folder, req: u64, move path: std.path.OsPath, 
     f.drop_target = .None
     f.now = now()
     f.request(req, move path, .Reload, move select, false)
-    Left { path: old, entries, dir_id: old_id }
+    Left { path: old, list, dir_id: old_id }
 }
 
 /// The folder is about to show `path`'s listing from a column: a request like any read's, but with nothing
