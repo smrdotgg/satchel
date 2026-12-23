@@ -47,6 +47,18 @@ pub fn on_down<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg) {
     } })
 }
 
+/// [`on_down`] for a row of a list that `wheel` scrolls: only what's topmost under the pointer hears a wheel,
+/// so the row passes it on.
+fn on_down_or<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, wheel: |f32| -> Option<Msg>) {
+    let press = l.press
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Left, .. } => if press { .Send(msg.clone()) } else { .Pass }
+        .Up { .. } => if press { .Take } else { .Pass }
+        .Wheel { dy, .. } => match wheel(dy) { .Some(m) => .Send(move m), .None => .Pass }
+        _ => .Pass
+    } })
+}
+
 /// A line across, and one down.
 pub fn hr<Msg>(mut v: ui.View<Msg>, key: str, l: Look) {
     let s = v.style(filled(ui.Style {}, l, l.t.separator))
@@ -330,11 +342,14 @@ pub fn palette_shade(on: bool, able: bool, l: Look) -> PickShade {
 /// One of a list of things to pick: its name, and at its right edge a `hint` (its shortcut, or none when
 /// empty). `on` says to a reader that it's the one picked.
 pub fn pick_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg) {
-    told_row(mut v, key, name, hint, hint, on, how, c, l, move msg)
+    told_row(mut v, key, name, hint, hint, on, how, c, l, move msg, { _ => .None })
 }
 
-/// A [`pick_row`] whose reader hears `says` after its name, rather than the hint alone.
-pub fn told_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: str, says: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg) {
+/// A [`pick_row`] whose reader hears `says` after its name, rather than the hint alone, in a list that
+/// `wheel` scrolls.
+pub fn told_row<Msg: std.Clone>(
+    mut v: ui.View<Msg>, key: str, name: str, hint: str, says: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg, wheel: |f32| -> Option<Msg>,
+) {
     let hint_w = if hint.len > 0 { std.f32.ceil(v.measure_text(hint, l.font(how.hint, .Left))) } else { 0.0 }
     let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(how.h) })
     let right = if hint_w > 0.0 { how.x + hint_w + 12.0 } else { how.x }
@@ -343,7 +358,7 @@ pub fn told_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: 
     let again = msg.clone()
     v.button_box("press", name, .Fill, .Fill, s, move msg)
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, says)
-    on_down(mut v, l, again)
+    on_down_or(mut v, l, again, wheel)
     if hint_w > 0.0 {
         let marks = open_marks(mut v)
         print(mut v, l.over(c.fill), hint, ui.PaintText { at: ui.Rect.new(0.0 - how.x, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
