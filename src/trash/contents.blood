@@ -1,0 +1,437 @@
+/// What's in the Trash: which trashes there are, what's in them, and how much. Emptying it can't be
+/// undone (NORTHSTAR Safety #2), so it asks first, in Satchel's one dialog (`trash/words.blood`).
+///
+/// - **Which trashes.** Linux: the home trash (`$XDG_DATA_HOME/Trash`) and, on every local disk
+///   mounted now (`satchel.mounts.local_points`), the two the freedesktop.org spec names and
+///   Satchel's own trash uses: `$top/.Trash/$uid` (only if `.Trash` is a sticky folder, not a link)
+///   and `$top/.Trash-$uid`, each a real folder of this user's. macOS: `~/.Trash`, and
+///   `.Trashes/$uid` on each local volume under `/Volumes`. Windows: the shell's Recycle Bin on
+///   every drive (`SHQueryRecycleBinW`, `SHEmptyRecycleBinW`): Windows keeps no folder of it
+///   Satchel could list.
+/// - **Counting** ([`count`]): when the dialog opens, a job of its own lists the items
+///   (each with its identity), then adds up their sizes; the dialog shows at once and says the
+///   count when it lands. Closing the dialog stops it. Nothing is kept.
+/// - **Safe folders** ([`open`], Unix): each trash folder is opened from the one above it
+///   without following a link, and must be this user's (a disk's shared `.Trash` must be
+///   sticky); so must its `files/` and `info/`. A trash that isn't is never read or emptied.
+///   The count pins each folder's identity ([`Pin`]).
+/// - **Emptying** runs on the operation worker (`ops/trashed.blood`): each trash's folders are
+///   opened again and must be the ones counted; then each item is deleted only while it's
+///   still the item that was counted (its identity, and on Linux its file handle), relative to
+///   the open `files/` with the same no-follow, never-cross-a-mount delete as Delete
+///   Permanently (`delete.blood`), then its `.trashinfo` relative to the open `info/`. An item
+///   with no identity, or put in the Trash after the count, stays. Esc stops it between entries.
+/// - **macOS privacy.** `~/.Trash` can't be read without Full Disk Access on recent macOS
+///   (`EPERM`); the dialog and the result say how to grant it ([`NEEDS_ACCESS`]).
+namespace satchel.trash
+
+/// One trash folder: `items` holds what's in it (freedesktop's `files/`, macOS's `.Trash`), and
+/// `info` the freedesktop.org `.trashinfo` records (none on macOS). Both paths are for showing
+/// and for the mount table: nothing is ever reached through them. Each folder is opened
+/// as [`Reach`] says, never following a link, and checked ([`open`]).
+@derive(Eq)
+pub struct Bin {
+    pub items: std.path.OsPath
+    pub info: Option<std.path.OsPath>
+    pub reach: Reach
+}
+
+/// How a trash's folders are reached: `anchor` as the user reaches it (links followed: the
+/// home folder, a disk's top folder), then each of `steps` opened relative to the one before
+/// without following a link, and checked; the last is the trash itself. A freedesktop.org
+/// trash (`split`) keeps its items in `files/` and their records in `info/` inside it, each
+/// opened the same way and this user's; a macOS one keeps its items in itself.
+@derive(Eq)
+pub struct Reach {
+    pub anchor: std.path.OsPath
+    pub steps: Vec<(std.path.OsPath, Need)>
+    pub split: bool
+    pub uid: u32
+}
+
+/// What a step of a trash's path must be (besides a real folder, not a link to one).
+@derive(Copy, Eq, Show)
+pub enum Need {
+    /// Any folder (macOS's `.Trashes`, which root owns).
+    Folder
+    /// This user's.
+    Owned
+    /// Sticky (a disk's shared `.Trash`, as the freedesktop.org spec requires).
+    Sticky
+}
+
+/// A freedesktop.org trash folder `root` of `uid`'s, with `files/` and `info/` inside: the
+/// home trash, or a disk's `.Trash-$uid` (`root`'s folder reached as the user reaches it).
+pub fn Bin.freedesktop(root: std.path.OsPath, uid: u32) -> Bin {
+    Bin.split(root, Reach {
+        anchor: satchel.fs.parent(root) ?? std.path.OsPath.from_str("/"), steps: [(satchel.fs.file_name(root) ?? std.path.OsPath.new(), .Owned)]
+        split: true, uid
+    })
+}
+
+/// A disk's `$top/.Trash/$uid`, under a sticky shared `.Trash`.
+pub fn Bin.shared(top: std.path.OsPath, uid: u32) -> Bin {
+    Bin.split(top.join_str(".Trash/$uid"), Reach {
+        anchor: top.clone(), steps: [(std.path.OsPath.from_str(".Trash"), .Sticky), (std.path.OsPath.from_str("$uid"), .Owned)], split: true, uid
+    })
+}
+
+priv fn Bin.split(root: std.path.OsPath, move reach: Reach) -> Bin { Bin { items: root.join_str("files"), info: .Some(root.join_str("info")), reach: move reach } }
+
+/// A macOS trash: `anchor` then `steps`, its items in the last one itself.
+pub fn Bin.mac(anchor: std.path.OsPath, move steps: Vec<(std.path.OsPath, Need)>, uid: u32) -> Bin {
+    let items = anchor.clone()
+    for (name, _) in steps { items = items.join_path(name) }
+    Bin { items, info: .None, reach: Reach { anchor: anchor.clone(), steps: move steps, split: false, uid } }
+}
+
+/// A trash as it was counted: the identities (device and inode) of each folder on its way, its
+/// `files` and its `info`, which must be the same when it's emptied.
+@derive(Eq)
+pub struct Pin {
+    pub bin: Bin
+    priv folders: Vec<(u64, u64)>
+    priv info: Option<(u64, u64)>
+}
+
+/// One thing in a Trash, as it was counted: its path, its identity (an item replaced since is
+/// never deleted for it), and its trash.
+@derive(Eq)
+pub struct Item {
+    pub path: std.path.OsPath
+    pub id: Option<satchel.fs.Ident>
+    /// Linux: the file system's handle for it (inode and generation), when it gives one: a new
+    /// item that got its inode back has another.
+    pub handle: Option<Vec<u8>>
+    pub pin: Pin
+}
+
+/// Where its record is, in a trash that keeps them: a path, for showing.
+pub fn Item.record(it: Item) -> Option<std.path.OsPath> {
+    let info = it.pin.bin.info?
+    let name = satchel.fs.file_name(it.path)?
+    .Some(info.join_path(record_name(name)))
+}
+
+/// Why the Trash couldn't all be read.
+@derive(Eq)
+pub enum Problem {
+    /// macOS refused (`EPERM`) to read this trash folder: Satchel needs Full Disk Access.
+    NeedsAccess(std.path.OsPath)
+    /// Anything else, in words.
+    Unreadable(str)
+}
+
+pub fn Problem.say(p: Problem) -> str { match p { .NeedsAccess(_) => NEEDS_ACCESS, .Unreadable(why) => why.clone() } }
+
+/// What macOS needs before Satchel can read `~/.Trash`.
+pub const NEEDS_ACCESS: str = "Satchel needs Full Disk Access to see what's in the Trash: open System Settings → Privacy & Security → Full Disk Access, turn on Satchel (or the app you started it from), then quit and reopen Satchel"
+
+/// The trash folder the sidebar's "Trash" opens: Linux's home trash `files/`, macOS's
+/// `~/.Trash`; Windows has none (the Recycle Bin is a shell folder). A path only, no disk I/O.
+pub fn place() -> Option<std.path.OsPath> needs { satchel.Os } {
+    match std.os.target() {
+        .Windows => .None
+        .MacOs => .Some(satchel.fs.home().join_str(".Trash"))
+        _ => .Some(home_trash().join_str("files"))
+    }
+}
+
+/// Emptying uses the shell's Recycle Bin (Windows) rather than listing folders.
+pub const SHELL: bool = std.os.target() is .Windows
+
+/// Which trashes to count or empty. Whoever asks says, so that a test never gets the user's own by
+/// leaving it out.
+@derive(Eq)
+pub enum Trashes {
+    /// The user's own: the home trash and every local disk's.
+    System
+    /// These.
+    Only(Vec<Bin>)
+}
+
+/// The trash folders meant (on a worker: for the system's, it looks at each disk's top folder).
+pub fn Trashes.bins(t: Trashes) -> Vec<Bin> needs { satchel.Os } {
+    match t {
+        .Only(bins) => bins.clone()
+        .System => match std.os.target() {
+            .Windows => []
+            .MacOs => mac_bins(satchel.fs.home(), satchel.mounts.local_points(), me())
+            _ => bins_in(home_trash(), satchel.mounts.local_points(), me())
+        }
+    }
+}
+
+/// macOS's trashes: `home`'s, and one on each volume under `/Volumes` that has one for `uid`.
+fn mac_bins(home: std.path.OsPath, tops: [std.path.OsPath], uid: u32) -> Vec<Bin> needs { satchel.Os } {
+    let out: Vec<Bin> = [Bin.mac(home, [(std.path.OsPath.from_str(".Trash"), Need.Owned)], uid)]
+    for top in tops {
+        if !satchel.fs.is_under(top, std.path.OsPath.from_str("/Volumes")) { continue }
+        let b = Bin.mac(top, [(std.path.OsPath.from_str(".Trashes"), Need.Folder), (std.path.OsPath.from_str("$uid"), Need.Owned)], uid)
+        if real_dir(b.items, .Some(uid)) { out.push(move b) }
+    }
+    out
+}
+
+/// Whether `p` is a folder itself (not a link to one), and this user's when `uid` is given.
+priv fn real_dir(p: std.path.OsPath, uid: Option<u32>) -> bool needs { satchel.Os } {
+    let .Ok(m) = (try satchel.fs.symlink_metadata(p)) else { return false }
+    m.is_dir() && (uid is .None || uid == .Some(m.uid))
+}
+
+/// The freedesktop.org trashes: `home` (the home trash) and, on each disk mounted at one of
+/// `tops`, `$top/.Trash/$uid` (only under a sticky `.Trash` that isn't a link) and
+/// `$top/.Trash-$uid`, each a real folder owned by `uid` with a real `files` folder. A trash
+/// reached twice (a bind mount) is listed once. (Each is checked again, without following
+/// links, whenever it's read or emptied: [`open`].)
+pub fn bins_in(home: std.path.OsPath, tops: [std.path.OsPath], uid: u32) -> Vec<Bin> needs { satchel.Os } {
+    let out: Vec<Bin> = [Bin.freedesktop(home, uid)]
+    let seen: Vec<satchel.fs.Ident> = []
+    if satchel.fs.ident_at(home.join_str("files")) is .Some(id) { seen.push(id) }
+    for top in tops {
+        let here: Vec<Bin> = []
+        if (try satchel.fs.symlink_metadata(top.join_str(".Trash"))) is .Ok(m) && m.is_dir() && m.mode & STICKY != 0 { here.push(Bin.shared(top, uid)) }
+        here.push(Bin.freedesktop(top.join_str(".Trash-$uid"), uid))
+        for bin in here {
+            let root = satchel.fs.parent(bin.items) ?? bin.items.clone()
+            if !real_dir(root, .Some(uid)) || !real_dir(bin.items, .None) { continue }
+            let .Some(id) = satchel.fs.ident_at(bin.items) else { continue }
+            if seen.contains(id) { continue }
+            seen.push(id)
+            out.push(bin.clone())
+        }
+    }
+    out
+}
+
+/// A trash's folders, opened ([`open`]). Close it.
+pub linear struct Opened { pub files: satchel.fs.File, pub info: Option<satchel.fs.File>, pub pin: Pin }
+
+pub fn Opened.close(move o: Opened) needs { satchel.Os } {
+    let Opened { files, info, pin: _ } = move o
+    files.close()
+    match move info { .Some(f) => f.close(), .None => {} }
+}
+
+/// One folder on the way, open and checked, and what it is on the disk.
+priv linear struct Folder { file: satchel.fs.File, node: (u64, u64) }
+
+/// Opens `bin`'s folders as its [`Reach`] says: each step without following a link and checked
+/// (this user's, or sticky), then `files/` and `info/`, each a real folder of this user's.
+/// `None`: there's no such trash (nothing to empty). A step that's a link, someone else's,
+/// or not sticky when it must be is a problem, and nothing in that trash is read or deleted.
+pub fn open(bin: Bin) -> Option<Opened> needs { satchel.Os } fails { Problem } {
+    if std.os.target() is .Windows { fail Problem.Unreadable("Satchel can't read the $BIN as a folder") }
+    let top = try { satchel.dirfd.open_dir(satchel.dirfd.CWD, bin.reach.anchor, true)? } catch { e => {
+        if e.kind == .NotFound { return .None }
+        fail problem_of(bin.reach.anchor, e, std.os.target() is .MacOs)
+    } }
+    defer satchel.fs.File.close(move top)
+    let nodes: Vec<(u64, u64)> = []
+    go_in(top, bin.reach.anchor, bin, 0, mut nodes)?
+}
+
+/// From the open folder `dir`, which is at `at`, through `bin`'s steps from the `i`th on. Every
+/// folder on the way stays open until the last one is.
+priv fn go_in(dir: satchel.fs.File, at: std.path.OsPath, bin: Bin, i: u64, mut nodes: Vec<(u64, u64)>) -> Option<Opened> needs { satchel.Os } fails { Problem } {
+    if i == bin.reach.steps.len() { return inside(dir, at, bin, mut nodes)? }
+    let at = at.join_path(bin.reach.steps[i].0)
+    let .Some(Folder { file, node }) = step(dir, bin.reach.steps[i].0, bin.reach.steps[i].1, bin.reach.uid, at)? else { return .None }
+    defer satchel.fs.File.close(move file)
+    nodes.push(node)
+    go_in(file, at, bin, i + 1, mut nodes)?
+}
+
+/// The items' folder and the records' in the open trash `dir`.
+priv fn inside(dir: satchel.fs.File, at: std.path.OsPath, bin: Bin, mut nodes: Vec<(u64, u64)>) -> Option<Opened> needs { satchel.Os } fails { Problem } {
+    if !bin.reach.split {
+        let files = try { satchel.dirfd.open_dir(dir.fd(), std.path.OsPath.from_str("."), false)? } catch { e => fail problem_of(at, e, std.os.target() is .MacOs) }
+        return .Some(Opened { files: move files, info: .None, pin: Pin { bin: bin.clone(), folders: nodes.clone(), info: .None } })
+    }
+    let .Some(Folder { file, node }) = step(dir, std.path.OsPath.from_str("files"), .Owned, bin.reach.uid, at.join_str("files"))? else { return .None }
+    nodes.push(node)
+    let folders = nodes.clone()
+    match move (try step(dir, std.path.OsPath.from_str("info"), .Owned, bin.reach.uid, at.join_str("info"))) {
+        .Ok(.Some(Folder { file: info, node })) => .Some(Opened { files: move file, info: .Some(move info), pin: Pin { bin: bin.clone(), folders, info: .Some(node) } })
+        .Ok(.None) => .Some(Opened { files: move file, info: .None, pin: Pin { bin: bin.clone(), folders, info: .None } })
+        .Err(p) => {
+            file.close()
+            fail p
+        }
+    }
+}
+
+/// Opens `name`, which is at `at`, in the open folder `dir`: not a link (`O_NOFOLLOW`,
+/// `O_DIRECTORY`), and what it must be. `None` when there's nothing there.
+priv fn step(dir: satchel.fs.File, name: std.path.OsPath, need: Need, uid: u32, at: std.path.OsPath) -> Option<Folder> needs { satchel.Os } fails { Problem } {
+    let mac = std.os.target() is .MacOs
+    let file = try { satchel.dirfd.open_dir(dir.fd(), name, false)? } catch { e => {
+        if e.kind == .NotFound { return .None }
+        if e.kind == .FilesystemLoop || e.kind == .NotADirectory { fail not_real(at) }
+        fail problem_of(at, e, mac)
+    } }
+    match (try satchel.dirfd.fstat(file)) {
+        .Ok(m) => {
+            let fits = match need { .Folder => true, .Owned => m.uid == uid, .Sticky => m.mode & STICKY != 0 }
+            if fits { return .Some(Folder { file: move file, node: satchel.dirfd.node(m) }) }
+            file.close()
+            fail not_real(at)
+        }
+        .Err(e) => {
+            file.close()
+            fail problem_of(at, e, mac)
+        }
+    }
+}
+
+priv fn not_real(at: std.path.OsPath) -> Problem needs { satchel.Os } {
+    .Unreadable("“${satchel.fs.pretty(at)}” isn't a folder of yours (a link, or someone else's), so Satchel won't empty that Trash")
+}
+
+/// Opens the trash `pin` was counted in again, only if each of its folders is still the one
+/// counted (a folder moved away and another, or a link, put in its place is refused).
+pub fn reopen(pin: Pin) -> Opened needs { satchel.Os } fails { satchel.Refused } {
+    match move (try open(pin.bin)) {
+        .Ok(.Some(o)) => {
+            if o.pin.folders == pin.folders && (pin.info is .None || o.pin.info == pin.info) { return move o }
+            o.close()
+        }
+        .Ok(.None) => {}
+        .Err(p) => fail satchel.Refused { say: p.say() }
+    }
+    fail satchel.Refused { say: "it was moved or replaced since it was counted" }
+}
+
+/// Why folder `dir` couldn't be read: on macOS a refusal (`EPERM`, `EACCES`) means Satchel
+/// needs Full Disk Access.
+pub fn problem_of(dir: std.path.OsPath, e: satchel.fs.IoError, mac: bool) -> Problem needs { satchel.Os } {
+    if mac && e.kind == .PermissionDenied { return .NeedsAccess(dir.clone()) }
+    .Unreadable("Satchel couldn't read “${satchel.fs.pretty(dir)}” (${e.say})")
+}
+
+/// What's in `bins`: each entry of each one's folder, with its identity (macOS's
+/// `.DS_Store`, Finder's own, isn't an item). A missing folder is an empty trash; the first
+/// folder that can't be read (or isn't safe to: [`open`]) is the problem. A folder whose
+/// listing fails partway is left out whole: what it had listed isn't emptied either, so "what's
+/// in it stays" is true of all of it. `None` when `stop` says so. Each trash is read
+/// through its opened folders, never by path.
+pub fn list(bins: [Bin], stop: satchel.Stop) -> Option<(Vec<Item>, Option<Problem>)> needs { satchel.Os } { list_with(bins, stop, { _, _ => false }) }
+
+/// [`list`], where the listing of a folder fails once `broken` says so of it and how many entries
+/// it gave (tests), as a dying disk or a network share might partway through.
+fn list_with(bins: [Bin], stop: satchel.Stop, broken: (std.path.OsPath, u64) -> bool) -> Option<(Vec<Item>, Option<Problem>)> needs { satchel.Os } {
+    let items: Vec<Item> = []
+    let problem: Option<Problem> = .None
+    for b in bins {
+        match move (try open(b)) {
+            .Ok(.None) => {}
+            .Err(p) => if problem is .None { problem = .Some(p) }
+            .Ok(.Some(o)) => {
+                let here = try entries(o, stop, broken)
+                o.close()
+                match move here {
+                    .Ok(.Some(v)) => for it in move v { items.push(move it) }
+                    .Ok(.None) => return .None
+                    .Err(e) => if problem is .None { problem = .Some(problem_of(b.items, e, std.os.target() is .MacOs)) }
+                }
+            }
+        }
+    }
+    .Some((items, problem))
+}
+
+/// Everything in one open trash; `None` when stopped.
+priv fn entries(o: Opened, stop: satchel.Stop, broken: (std.path.OsPath, u64) -> bool) -> Option<Vec<Item>> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let out: Vec<Item> = []
+    let names = satchel.dirfd.Names.open(o.files)?
+    let bin = o.pin.bin.clone()
+    loop {
+        if stop.now() { return .None }
+        if broken(bin.items, out.len()) { fail satchel.fs.IoError.of(.Other, "the disk went away") }
+        let .Some(name) = names.next(o.files)? else { break }
+        if !bin.reach.split && name.eq_bytes(".DS_Store") { continue }
+        out.push(Item {
+            path: bin.items.join_path(name), id: (try satchel.dirfd.ident_at(o.files, name)).ok(), handle: satchel.dirfd.handle_at(o.files, name)
+            pin: o.pin.clone()
+        })
+    }
+    .Some(out)
+}
+
+/// The bytes in the files of the items at `paths`, not following links or entering another disk,
+/// and whether all of it could be read. `None` when `stop` says so.
+pub fn bytes(paths: [std.path.OsPath], stop: satchel.Stop) -> Option<(u64, bool)> needs { satchel.Os } {
+    let mounts = satchel.mounts.Mounts.read()
+    let (n, whole) = (0u64, true)
+    for p in paths { if !add_up(p, satchel.mounts.Fence.new(p, mounts), stop, mut n, mut whole) { return .None } }
+    .Some((n, whole))
+}
+
+/// Adds what's at `p` to `n`; false when stopped.
+priv fn add_up(p: std.path.OsPath, fence: satchel.mounts.Fence, stop: satchel.Stop, mut n: u64, mut whole: bool) -> bool needs { satchel.Os } {
+    if stop.now() { return false }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(p)) else {
+        whole = false
+        return true
+    }
+    if m.is_file() { n = n.saturating_add(m.len) }
+    if !m.is_dir() || fence.crosses(p, m) { return true }
+    let .Ok(names) = (try satchel.fs.names_in(p)) else {
+        whole = false
+        return true
+    }
+    for name in names { if !add_up(p.join_path(name), fence, stop, mut n, mut whole) { return false } }
+    true
+}
+
+/// What the count found so far.
+@derive(Eq)
+pub struct Summary {
+    /// The items, once listed (not on Windows, where the shell counts).
+    pub items: Option<Vec<Item>> = .None
+    /// How many, once known.
+    pub count: Option<u64> = .None
+    /// Their size, once added up, and whether all of it could be read.
+    pub bytes: Option<(u64, bool)> = .None
+    pub problem: Option<Problem> = .None
+}
+
+/// One thing the count found ([`count`]).
+@derive(Eq)
+pub enum Counted {
+    Listed { items: Vec<Item>, problem: Option<Problem> }
+    Bytes { n: u64, whole: bool }
+    /// Windows: the shell gives both at once.
+    Totals { items: u64, bytes: u64 }
+}
+
+/// Takes in what the count found next.
+pub fn Summary.add(mut s: Summary, move c: Counted) {
+    match move c {
+        .Listed { items, problem } => {
+            s.count = .Some(items.len())
+            s.items = .Some(move items)
+            s.problem = move problem
+        }
+        .Bytes { n, whole } => s.bytes = .Some((n, whole))
+        .Totals { items, bytes } => {
+            s.count = .Some(items)
+            s.bytes = .Some((bytes, true))
+        }
+    }
+}
+
+/// The count behind Empty Trash's dialog: lists what's in the trashes meant and tells it, then adds
+/// up the sizes and tells that (Windows' shell gives both in one). `stop` (the dialog closed) ends
+/// it at the next entry, and nothing more is told.
+pub fn count(which: Trashes, stop: satchel.Stop, tell: (move Counted) -> ()) needs { satchel.Os } {
+    if SHELL && which is .System {
+        if shell_totals() is .Some((items, bytes)) { tell(.Totals { items, bytes }) }
+        return
+    }
+    let .Some((items, problem)) = list(which.bins(), stop) else { return }
+    let paths = items.map({ it => it.path.clone() })
+    if stop.now() { return }
+    tell(.Listed { items: move items, problem })
+    if bytes(paths, stop) is .Some((n, whole)) { tell(.Bytes { n, whole }) }
+}
