@@ -85,7 +85,6 @@ pub struct Folder {
     /// Changes whenever `visible` changes, so what was drawn from one can tell it's out of date. Never
     /// the same for two listings in one window, whichever pane or column they're in.
     pub version: u64
-    priv bumps: u64 = 0
     /// What the dates are told against: when the listing landed.
     pub now: satchel.fs.LocalTime
     /// Folder row a file drag is hovering.
@@ -122,10 +121,13 @@ pub struct Folder {
     /// The width the columns have, as last laid out.
     pub cols_w: f32 = 0.0
     /// Showing as columns: the number of the column element this folder is drawn as
-    /// ([`Folder.next_uid`]). It moves with the listing when a column becomes the active one and back,
+    /// ([`Column.uid`]). It moves with the listing when a column becomes the active one and back,
     /// so a column keeps its element, its scroll and any gesture in it.
     pub col_uid: Option<u64> = .None
-    priv uids: u64 = 0
+    /// Where versions and column numbers come from.
+    pub numbers: Numbers
+    /// Lanes its columns have done with, to give back ([`Folder.done_lanes`]).
+    pub spent: Vec<u64> = []
     /// A column made the active folder, landing: for its request only.
     pub adopted: Option<Adopted> = .None
     /// The free space last read for a folder (shown while it's the one on screen: [`Folder.free`]),
@@ -134,6 +136,16 @@ pub struct Folder {
     pub free_inbox: satchel.volinfo.Inbox
     /// Drives view state while this folder is showing This PC / Drives (`drives.blood`).
     pub drives: Option<satchel.drives.Drives> = .None
+}
+
+/// Numbers nothing else in a window has: they start with the pane's.
+pub struct Numbers { priv last: u64 }
+
+pub fn Numbers.of(pane: u64) -> Numbers { Numbers { last: pane << 32 } }
+
+pub fn Numbers.next(mut n: Numbers) -> u64 {
+    n.last += 1
+    n.last
 }
 
 /// What a column made the active folder brings besides its listing.
@@ -159,6 +171,7 @@ pub fn Folder.new(id: u64, lane: u64, move cwd: std.path.OsPath, sort: satchel.f
         show_hidden
         sort
         version: id << 32
+        numbers: Numbers.of(id)
         now: satchel.fs.LocalTime.at_offset(0, 0)
         free_inbox: satchel.volinfo.Inbox.new()
     }
@@ -179,16 +192,19 @@ pub fn Folder.searching(f: Folder) -> bool { f.search is .Some(_) }
 /// The list's element key: the pane's, or as columns the column element's it's drawn as.
 pub fn Folder.list_key(f: Folder) -> str { if f.col_uid is .Some(u) { satchel.columns.key_of(u) } else { "list-${f.id}" } }
 
-/// A new column element's number: no other in the window has it.
-pub fn Folder.next_uid(mut f: Folder) -> u64 {
-    f.uids += 1
-    (f.id << 32) + f.uids
-}
-
 /// `visible` changed: whatever was drawn from it is out of date.
-pub fn Folder.bump(mut f: Folder) {
-    f.bumps += 1
-    f.version = (f.id << 32) + f.bumps
+pub fn Folder.bump(mut f: Folder) { f.version = f.numbers.next() }
+
+/// The lanes its columns have done with, once: for whoever lent them.
+pub fn Folder.done_lanes(mut f: Folder) -> Vec<u64> { std.mem.take(mut f.spent) }
+
+/// Shows no columns any more: their listings go and their reads stop.
+pub fn Folder.drop_columns(mut f: Folder) {
+    if std.mem.take(mut f.cols) is .Some(took) {
+        let c = move took
+        c.stop(mut f.spent)
+    }
+    f.col_uid = .None
 }
 
 // ---- what's selected ----------------------------------------------------------------------------
@@ -342,10 +358,18 @@ pub fn Folder.land_free(mut f: Folder, a: satchel.volinfo.Answer) -> bool {
 pub fn Folder.free(f: Folder) -> Option<u64> { if f.free_read is .Some((p, n)) && p == f.cwd { n } else { .None } }
 
 /// The folder goes away (its pane or window closes), or another takes its place: no answer about its
-/// volume or its drives is wanted. Its lane is the caller's to give back.
+/// volume or its drives is wanted. Its lane, and its columns', are the caller's to give back.
 pub fn Folder.leave(mut f: Folder, mut q: satchel.volinfo.Queue) {
     f.free_inbox.forget(mut q)
-    if std.mem.take(mut f.drives) is .Some(d) { d.leave(mut q) }
+    f.leave_drives(mut q)
+}
+
+/// Shows no drives any more: nothing about their space is wanted.
+pub fn Folder.leave_drives(mut f: Folder, mut q: satchel.volinfo.Queue) {
+    if std.mem.take(mut f.drives) is .Some(took) {
+        let d = move took
+        d.leave(mut q)
+    }
 }
 
 /// A tab's label: the folder's name, or the whole path for a root.
@@ -353,3 +377,35 @@ pub fn tab_label(p: std.path.OsPath) -> str { satchel.app.title(p) }
 
 /// The time now, as the dates in a listing are told against it.
 pub fn now() -> satchel.fs.LocalTime needs { satchel.Os } { satchel.fs.LocalTime.at(std.sys.Clock.wall().ns / 1_000_000) }
+
+// ---- for the operations -------------------------------------------------------------------------
+
+/// Where a drop on this folder's background goes: the folder, as its listing knew it.
+pub fn Folder.dest(f: Folder) -> satchel.ops.Dest { satchel.ops.Dest { path: f.cwd.clone(), id: if f.dir_id is .Some(d) { .Some(.Folder(d)) } else { .None } } }
+
+/// Where a drop on folder row `e` goes: into it, as this listing read it.
+pub fn Folder.row_dest(f: Folder, e: satchel.fs.Entry) -> satchel.ops.Dest {
+    satchel.ops.Dest { path: f.cwd.join_path(e.os), id: if e.id is .Some(i) { .Some(.Item(i)) } else { .None } }
+}
+
+/// The targets as items to delete permanently, each with the identity its listing (or the search's walk)
+/// read, so the delete leaves alone anything put at its path since.
+pub fn Folder.doomed(f: Folder) -> Vec<satchel.ops.Doomed> {
+    [satchel.ops.Doomed { path: f.cwd.join_path(f.entries[i].os), id: f.entries[i].id, dir: f.entries[i].is_dir && !f.entries[i].is_link } for i in f.targets()]
+}
+
+/// Each selected item's path and the identity its listing (or the search walk) read there, for an action to
+/// check first: an item replaced since is left alone, and one whose identity couldn't be read is never moved
+/// or removed.
+pub fn Folder.target_checks(f: Folder) -> satchel.ops.Checks {
+    satchel.ops.Checks.new(f.chosen(), [(f.cwd.join_path(f.entries[i].os), f.entries[i].id) for i in f.targets()])
+}
+
+/// [`Folder.target_checks`] for what a drag from row `i` carries.
+pub fn Folder.drag_checks(f: Folder, i: u64) -> satchel.ops.Checks {
+    if f.is_selected(i) { return f.target_checks() }
+    satchel.ops.Checks.new(f.chosen(), if f.entry(i) is .Some(e) { [(f.cwd.join_path(e.os), e.id)] } else { [] })
+}
+
+/// Where this folder's rows come from, for what a refusal says.
+pub fn Folder.chosen(f: Folder) -> satchel.ops.Chosen { if f.searching() { .Search } else { .Listing } }
