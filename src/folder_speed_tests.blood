@@ -37,6 +37,7 @@ test "what a key costs in a folder of 100,000" {
         let f = big(100_000)
         let fx: Vec<satchel.app.Fx> = []
         let out = "100,000 items:"
+        let slowest: u64 = 0
         let time = std.sys.Clock.now()
         for _ in 0..1000u64 { f.step(1, false, mut fx) }
         out.push("\n  arrow ${(std.sys.Clock.now() - time) / 1000} ns")
@@ -59,6 +60,7 @@ test "what a key costs in a folder of 100,000" {
                 f.refilter(.None)
             }
             out.push("\n  typing $what: ${ms(least)}")
+            slowest = std.num.max(slowest, least)
         }
         let all = [("Backspace to every row", 0u64), ("hiding hidden files", 1), ("the same with everything selected", 2), ("handing over everything selected", 3)]
         for (what, act) in all {
@@ -77,6 +79,7 @@ test "what a key costs in a folder of 100,000" {
                 least = std.num.min(least, std.sys.Clock.now() - t)
             }
             out.push("\n  $what: ${ms(least)}")
+            if act < 3 { slowest = std.num.max(slowest, least) }
         }
         for (what, key) in [("size", satchel.fs.SortKey.Size), ("modified", .Modified), ("kind", .Kind), ("name", .Name)] {
             for all in [false, true] {
@@ -92,9 +95,12 @@ test "what a key costs in a folder of 100,000" {
                     }
                 }
                 out.push("\n  sort by $what${if all { ", everything selected" } else { "" }}: ${ms(least)}")
+                slowest = std.num.max(slowest, least)
             }
         }
         satchel.fs.tell(out)
+        // From the key to the pixels is 8 ms, and drawing has its share of them.
+        assert slowest < 8_000_000
     }
 }
 
