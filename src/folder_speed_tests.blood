@@ -97,3 +97,73 @@ test "what a key costs in a folder of 100,000" {
         satchel.fs.tell(out)
     }
 }
+
+/// A folder of `n` numbered files, by name.
+fn numbered(n: u64) -> Folder needs { satchel.Os } {
+    let entries: Vec<satchel.fs.Entry> = [satchel.fs.Entry.test("${"${100_000_000 + i}"[1..]}.txt", false) for i in 0..n]
+    let f = Folder.new(1, 0, os("/x"), by_name(), true)
+    f.index = Index.of(entries, f.sort)
+    f.entries = move entries
+    f.refilter(.None)
+    f
+}
+
+/// The last item of a big folder renamed inline, back and forth: found by its row, named in the listing itself, and
+/// waiting for the read when the listing is too big to look for a stale entry of that name.
+@tag("speed")
+test "a rename lands in a big listing within a frame" {
+    provide { satchel.Live, std.Unsafe } {
+        for n in [500_000u64, SCAN_MAX] {
+            let f = numbered(n)
+            f.select(n - 1)
+            let names = ["${"${100_000_000 + n - 1}"[1..]}.txt", "renamed.txt"]
+            let (shown, landed) = (std.u64.MAX, std.u64.MAX)
+            for k in 0..6u64 {
+                let (old, new) = (names[k % 2].clone(), names[(k + 1) % 2].clone())
+                let t = std.sys.Clock.now()
+                f.rename_pending(os(old), new, .Some(n - 1))
+                shown = std.num.min(shown, std.sys.Clock.now() - t)
+                assert f.updating()
+                let moved: Vec<(std.path.OsPath, std.path.OsPath)> = [(os("/x/$old"), os("/x/$new"))]
+                let t = std.sys.Clock.now()
+                let done = f.land_pending(moved)
+                landed = std.num.min(landed, std.sys.Clock.now() - t)
+                assert done == moved && f.cursor_name() == .Some(os(new)) && f.updating() == (n > SCAN_MAX)
+                // The read lands.
+                f.listing_replaced(false)
+            }
+            satchel.fs.tell("$n items: a rename shown $shown ns, landed $landed ns")
+            assert shown < 1_000_000 && landed < 1_000_000
+        }
+    }
+}
+
+/// What landing a listing costs the window's thread: the rows made, the selection its worker marked, put on them.
+@tag("speed")
+test "a big listing lands within a frame" {
+    provide { satchel.Live, std.Unsafe } {
+        for n in [100_000u64, 300_000] {
+            let q = satchel.volinfo.Queue.new()
+            let fx: Vec<satchel.app.Fx> = []
+            let f = numbered(n)
+            f.select_all()
+            let least = std.u64.MAX
+            for k in 0..5u64 {
+                let kept = f.kept()
+                let a = Answer.new(k + 1, f.sort, satchel.fs.Listing { path: os("/x"), result: .Ok(f.entries.clone()), dir_id: .None, missing: false })
+                a.index = f.index.clone()
+                a.pick(.Kept(move kept))
+                f.request(k + 1, os("/x"), .Reload, [], false)
+                let _ = f.read(mut q, "")
+                let t = std.sys.Clock.now()
+                let landed = f.land(move a, 100, mut q, mut fx)
+                least = std.num.min(least, std.sys.Clock.now() - t)
+                assert landed is .Shown(_) && f.targets().len() == n
+                // The listing before goes to a worker, which frees it.
+                assert f.read(mut q, "") is .Some(.Gone { req, list }) && req == 100 && list.entries.len() == n
+            }
+            satchel.fs.tell("$n items, all selected: landed ${ms(least)}")
+            assert least < (if n > 100_000 { 24_000_000 } else { 8_000_000 })
+        }
+    }
+}
