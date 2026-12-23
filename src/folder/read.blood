@@ -70,14 +70,17 @@ priv fn pick_of(p: Pending) -> Pick {
         let cursor: Option<Named> = if p.cursor is .Some(c) { .Some(Named { os: c.clone(), id: p.ids.cursor }) } else { .None }
         return .Chosen { select, cursor }
     }
-    if p.marks() { .Names(p.select.clone()) } else { .Nothing }
+    if p.marks() { return .Names { select: p.select.clone(), cursor: p.cursor_name() } }
+    if p.cursor_name() is .Some(n) { .One(n) } else { .Nothing }
 }
 
 /// What a read is to select once it lands, worked out on its worker.
 pub enum Pick {
     Nothing
-    /// These names (to mark: two or more, or one the cursor isn't on).
-    Names(Vec<std.path.OsPath>)
+    /// This name alone, the cursor's.
+    One(std.path.OsPath)
+    /// These names (to mark: two or more, or one the cursor isn't on), and the cursor's.
+    Names { select: Vec<std.path.OsPath>, cursor: Option<std.path.OsPath> }
     /// The selection on screen when it was asked for, as it was.
     Kept(Kept)
     /// These items (and the cursor's), by name and identity (a hidden tab shown again).
@@ -101,10 +104,16 @@ pub enum Ask {
     Read { req: u64, path: std.path.OsPath, sort: satchel.fs.Sort, pick: Pick, user: str }
     /// A listing that's been read, for a selection made since it was asked for: found in it.
     Find { answer: Answer, kept: Kept }
+    /// A big listing that isn't shown any more, to be let go of: freeing the names of a few hundred thousand items
+    /// takes longer than a frame. Nobody waits for the answer.
+    Gone { req: u64, list: Listed }
 }
 
+/// The fewest entries whose listing is let go of on a worker: freeing fewer takes no time worth the trip.
+pub const BIG: u64 = 10_000
+
 /// Which request it is.
-pub fn Ask.req(a: Ask) -> u64 { match a { .Read { req, .. } => req, .Find { answer, .. } => answer.req } }
+pub fn Ask.req(a: Ask) -> u64 { match a { .Read { req, .. } => req, .Find { answer, .. } => answer.req, .Gone { req, .. } => req } }
 
 /// A finished read, tagged with the request that asked for it and the sort it was sorted by.
 pub struct Answer {
@@ -117,6 +126,10 @@ pub struct Answer {
     /// The selection it was asked to keep ([`Pick.Kept`], [`Pick.Chosen`]), found on the worker by name
     /// and identity: the names, and the cursor's ([`Pending.select`], [`Pending.cursor`]).
     pub chosen: Option<Chosen> = .None
+    /// The item the worker looked for to put the cursor on, and its place in the listing: another one may have
+    /// been asked for since ([`Folder.press`]).
+    pub sought: Option<std.path.OsPath> = .None
+    pub at: Option<u64> = .None
     /// What the listing is filtered and sorted by ([`Index`]), and the order it's sorted in when that isn't the one
     /// it's in.
     pub index: Option<Index> = .None
@@ -128,13 +141,18 @@ pub struct Answer {
 /// The items a selection was found as.
 @derive(Eq, Show)
 pub struct Chosen {
+    /// None when the entries are marked ([`Answer.marks`]): a hundred thousand names nobody needs.
     pub select: Vec<std.path.OsPath>
     pub cursor: Option<std.path.OsPath>
 }
 
 /// Does `ask`, on a worker. One that's stopped comes back empty: nobody waits for it.
 pub fn run(move ask: Ask, task: satchel.Task) -> Answer needs { satchel.Os } {
-    let (req, path, sort) = match ask { .Read { req, path, sort, .. } => (req, path.clone(), sort), .Find { answer, .. } => (answer.req, answer.listing.path.clone(), answer.sort) }
+    let (req, path, sort) = match ask {
+        .Read { req, path, sort, .. } => (req, path.clone(), sort)
+        .Find { answer, .. } => (answer.req, answer.listing.path.clone(), answer.sort)
+        .Gone { req, .. } => (req, std.path.OsPath.new(), satchel.fs.Sort.new(.Name, false))
+    }
     if read_until(move ask, task.stop) is .Some(a) { return a }
     Answer.new(req, sort, satchel.fs.Listing { path: move path, result: .Ok([]), dir_id: .None, missing: false })
 }
@@ -163,6 +181,7 @@ pub fn read_until(move ask: Ask, stop: satchel.Stop) -> Option<Answer> needs { s
             a.pick(.Kept(move kept))
             .Some(a)
         }
+        .Gone { .. } => .None
     }
 }
 
@@ -177,7 +196,11 @@ pub fn Answer.pick(mut a: Answer, move pick: Pick) needs { satchel.Os } {
     let .Ok(entries) = a.listing.result else { return }
     match move pick {
         .Nothing => {}
-        .Names(v) => { a.marks = .Some(mark_named(entries, v)) }
+        .One(n) => a.seek(.Some(n))
+        .Names { select, cursor } => {
+            a.marks = .Some(mark_named(entries, select))
+            a.seek(cursor)
+        }
         .Kept(k) => a.choose(k.named(), k.cursor)
         .Chosen { select, cursor } => a.choose(select, cursor)
     }
@@ -188,8 +211,20 @@ pub fn Answer.pick(mut a: Answer, move pick: Pick) needs { satchel.Os } {
 priv fn Answer.choose(mut a: Answer, select: Vec<Named>, cursor: Option<Named>) needs { satchel.Os } {
     let .Ok(entries) = a.listing.result else { return }
     let found = find_named(entries, select, cursor)
-    if marks_for(found.select, found.cursor) { a.marks = .Some(mark_named(entries, found.select)) }
+    let to = found.cursor.clone()
+    if to is .None && !found.select.is_empty() { to = .Some(found.select[0].clone()) }
+    if marks_for(found.select, found.cursor) {
+        a.marks = .Some(mark_named(entries, found.select))
+        found.select = []
+    }
     a.chosen = .Some(move found)
+    a.seek(to)
+}
+
+/// Finds where the item called `name`, the cursor's, is in this listing. On a worker.
+priv fn Answer.seek(mut a: Answer, name: Option<std.path.OsPath>) {
+    a.at = if a.listing.result is .Ok(entries) && name is .Some(n) { entries.find_index({ e => e.os == n }) } else { .None }
+    a.sought = name.clone()
 }
 
 /// Its names, each with its identity.
@@ -242,8 +277,8 @@ priv fn Folder.request_pick(mut f: Folder, move p: Pending, move pick: Pick) {
     f.pending = .Some(move p)
 }
 
-/// The read to send, once, in the folder's lane, for `user` (whose drives the Drives view shows). It
-/// takes the place of the one on its way there.
+/// What to send, once, in the folder's lane, for `user` (whose drives the Drives view shows): the read asked for,
+/// or a listing to let go of. It takes the place of whatever is on its way there.
 pub fn Folder.read(mut f: Folder, mut q: satchel.volinfo.Queue, user: str) -> Option<Ask> {
     let .Some(ask) = std.mem.take(mut f.ask) else { return .None }
     match move ask {
@@ -254,6 +289,7 @@ pub fn Folder.read(mut f: Folder, mut q: satchel.volinfo.Queue, user: str) -> Op
             .Some(.Read { req, path, sort, pick, user: user.clone() })
         }
         .Find { answer, kept } => .Some(.Find { answer, kept })
+        .Gone { req, list } => .Some(.Gone { req, list })
     }
 }
 
