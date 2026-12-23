@@ -1,0 +1,249 @@
+/// Where trashed items came from, for Put Back (Linux): an item's `.trashinfo` says ([`parse_info`]);
+/// it goes back there, or beside it under a free name when that's taken (`ops/trashed.blood`).
+/// Only from a trash that passes the same checks as emptying ([`original`]); from a disk's trash
+/// only to a place on that disk, reached through real folders on it, never a link out of it. macOS
+/// has no public API for Finder's Put Back (Finder keeps the original location to itself), and
+/// Windows doesn't let Satchel list the Recycle Bin, so neither offers it.
+namespace satchel.trash
+
+/// A freedesktop.org trash, from its `files` folder: the trash's own folder (with `info/`) and,
+/// for a trash on another disk, that disk's top folder, which relative paths in its records
+/// start from.
+@derive(Eq)
+pub struct TrashDir { pub root: std.path.OsPath, pub top: Option<std.path.OsPath> }
+
+/// Which trash `files` (a folder's path) is the `files/` folder of: the home trash `home`, or a
+/// disk's `$top/.Trash-$uid` or `$top/.Trash/$uid`. By its path alone, no disk I/O.
+pub fn trash_of(files: std.path.OsPath, home: Option<std.path.OsPath>) -> Option<TrashDir> {
+    if !satchel.fs.file_name(files)?.eq_bytes("files") { return .None }
+    let root = satchel.fs.parent(files)?
+    if home is .Some(h) && h == root { return .Some(TrashDir { root, top: .None }) }
+    let name = satchel.fs.file_name(root)?
+    let up = satchel.fs.parent(root)?
+    let own = ".Trash-"
+    if name.starts_with_bytes(own) && is_number(name.view_of()[own.len()..]) { return .Some(TrashDir { root, top: .Some(up) }) }
+    if satchel.fs.file_name(up)?.eq_bytes(".Trash") && is_number(name.view_of()) { return .Some(TrashDir { root, top: .Some(satchel.fs.parent(up)?) }) }
+    .None
+}
+
+priv fn is_number(b: [u8]) -> bool {
+    for c in b { if c < '0' || c > '9' { return false } }
+    b.len() > 0
+}
+
+/// Whether folder `dir` holds trashed items Put Back can restore (Linux only).
+pub fn can_put_back_in(dir: std.path.OsPath) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return false }
+    trash_of(dir, .Some(home_trash())) is .Some(_)
+}
+
+/// Where an item came from, from its `.trashinfo` text: the `Path=` key of its `[Trash Info]`
+/// group, URL-decoded; a relative one is from `top` (a trash on another disk). A path with `..`
+/// in it, or none, or two `Path=` lines, is refused rather than guessed.
+pub fn parse_info(text: str, top: Option<std.path.OsPath>) -> std.path.OsPath fails { satchel.Refused } {
+    let raw = path_line(text)?
+    let untrusted = satchel.Refused { say: "its record in the Trash names a path Satchel won't trust" }
+    let .Some(bytes) = url_decode(raw) else { fail untrusted }
+    let .Some(path) = tidy(bytes) else { fail untrusted }
+    if path.is_absolute() { return path }
+    match top {
+        .Some(t) => t.join_path(path)
+        .None => fail satchel.Refused { say: "its record in the Trash names a relative path" }
+    }
+}
+
+/// What the one `Path=` line of the `[Trash Info]` group says.
+priv fn path_line(text: str) -> str fails { satchel.Refused } {
+    let (in_group, from) = (false, 0u64)
+    let found: Option<str> = .None
+    while from < text.len() {
+        let rest = text[from..]
+        let n = (try rest.find("\n")).ok() ?? rest.len()
+        from += n + 1
+        let end = n
+        while end > 0 && rest[..end].ends_with("\r") { end -= 1 }
+        let line = rest[..end]
+        if line.starts_with("[") {
+            in_group = line == "[Trash Info]"
+            continue
+        }
+        if !in_group || !line.starts_with("Path=") { continue }
+        // Two places: the spec allows one, and other tools may read the other.
+        if found is .Some(_) { fail satchel.Refused { say: "its record in the Trash names two places" } }
+        found = .Some(line[5..].clone())
+    }
+    match move found { .Some(v) => v, .None => fail satchel.Refused { say: "its record in the Trash doesn't say where it came from" } }
+}
+
+/// `b` as a path, one name after another: what says nothing in it (`//`, `.`) left out, so that
+/// its last name and its folder are what they seem. `None` when it's empty or has `..` in it.
+priv fn tidy(b: [u8]) -> Option<std.path.OsPath> {
+    if b.len() == 0 { return .None }
+    let out: Vec<u8> = []
+    if is_slash(b[0]) { out.push('/') }
+    let from: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i < b.len() && !is_slash(b[i]) { continue }
+        let name = b[from..i]
+        from = i + 1
+        if name.len() == 0 || (name.len() == 1 && name[0] == '.') { continue }
+        if name.len() == 2 && name[0] == '.' && name[1] == '.' { return .None }
+        if out.len() > 0 && !is_slash(out[out.len() - 1]) { out.push('/') }
+        for c in name { out.push(c) }
+    }
+    .Some(std.path.OsPath.from_bytes(out))
+}
+
+priv fn is_slash(c: u8) -> bool { c == '/' || (std.os.target() is .Windows && c == '\\') }
+
+/// `%XX` escapes back to their bytes; `None` for an escaped NUL (no path holds one) or `/` (a
+/// separator inside a name, which no name holds either), as GLib refuses them. A NUL written as it
+/// is (not escaped) is no better.
+priv fn url_decode(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0 { return .None }
+        if b[i] == '%' && i + 2 < b.len() && hex_of(b[i + 1]) is .Some(h) && hex_of(b[i + 2]) is .Some(l) {
+            let c = h * 16 + l
+            if c == 0 || c == '/' { return .None }
+            out.push(c)
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn hex_of(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+/// Where a trashed item came from, checked, and its record: its trash's `info/`, opened and
+/// checked, and its name there. [`Origin.forget`] it once the item is back; close it either way.
+pub linear struct Origin { pub wanted: std.path.OsPath, priv info: satchel.fs.File, priv record: std.path.OsPath }
+
+/// Removes the record, now that the item is out of the Trash.
+pub fn Origin.forget(o: Origin) needs { satchel.Os } fails { satchel.fs.IoError } {
+    try { satchel.dirfd.unlink_at(o.info, o.record)? } catch { e => if e.kind != .NotFound { fail e } }
+}
+
+pub fn Origin.close(move o: Origin) needs { satchel.Os } {
+    let Origin { wanted: _, info, record: _ } = move o
+    info.close()
+}
+
+/// Where the trashed item at `trashed` (in a trash's `files/`) came from. Only a trash that
+/// passes the freedesktop.org checks counts ([`open`]: this user's `.Trash-$uid`, or `$uid`
+/// under a sticky `.Trash`, no links), and its record is read through its opened `info/`. For
+/// a disk's trash the place must be on that disk: a relative record starts from its top
+/// folder, an absolute one must be inside it, and the folders on the way must be real folders
+/// on the same disk, not links out of it (each opened without following one).
+pub fn original(trashed: std.path.OsPath, home: Option<std.path.OsPath>) -> Origin needs { satchel.Os } fails { satchel.Refused } {
+    let unknown = satchel.Refused { say: "it isn't in a Trash Satchel knows" }
+    let .Some(files) = satchel.fs.parent(trashed) else { fail unknown }
+    let .Some(t) = trash_of(files, home) else { fail unknown }
+    let .Some(name) = satchel.fs.file_name(trashed) else { fail satchel.Refused { say: "it has no name" } }
+    let bin = bin_of(t, me())?
+    match move (try open(bin)) {
+        .Ok(.Some(o)) => {
+            let wanted = try came_from(o, trashed, name, t)
+            let Opened { files, info, pin: _ } = move o
+            files.close()
+            match (move wanted, move info) {
+                (.Ok(w), .Some(i)) => return Origin { wanted: move w, info: move i, record: record_name(name) }
+                (.Err(e), .Some(i)) => {
+                    i.close()
+                    fail e
+                }
+                (.Err(e), .None) => fail e
+                (.Ok(_), .None) => fail satchel.Refused { say: NO_RECORD }
+            }
+        }
+        .Ok(.None) => fail unknown
+        .Err(p) => fail satchel.Refused { say: p.say() }
+    }
+}
+
+priv const NO_RECORD: str = "it has no record in the Trash saying where it came from"
+
+/// The trash `t` is, if it's this user's.
+priv fn bin_of(t: TrashDir, uid: u32) -> Bin fails { satchel.Refused } {
+    let .Some(top) = t.top else { return Bin.freedesktop(t.root, uid) }
+    if t.root == top.join_str(".Trash/$uid") { return Bin.shared(top, uid) }
+    if t.root == top.join_str(".Trash-$uid") { return Bin.freedesktop(t.root, uid) }
+    fail satchel.Refused { say: "it's in another user's Trash" }
+}
+
+/// The place in the record of `name` in the open trash `o`, checked.
+priv fn came_from(o: Opened, trashed: std.path.OsPath, name: std.path.OsPath, t: TrashDir) -> std.path.OsPath needs { satchel.Os } fails { satchel.Refused } {
+    // The item really is in the folder that was checked.
+    let item = try { satchel.dirfd.ident_at(o.files, name)? } catch { e => fail satchel.Refused { say: "it couldn't be read (${e.say})" } }
+    if satchel.fs.ident_at(trashed) != .Some(item) { fail satchel.Refused { say: "it isn't in the Trash folder Satchel checked" } }
+    let text = match o.info { .Some(info) => read_info_at(info, record_name(name))?, .None => fail satchel.Refused { say: NO_RECORD } }
+    let wanted = parse_info(text, t.top)?
+    if t.top is .Some(top) { on_its_disk(wanted, top)? }
+    wanted
+}
+
+/// Checks that `wanted` is inside the disk whose top folder is `top`, and that the folders on the
+/// way to it are real ones on it.
+priv fn on_its_disk(wanted: std.path.OsPath, top: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    let outside = satchel.Refused { say: "its record names a place outside the disk its Trash is on" }
+    let .Some(rel) = satchel.fs.strip_prefix(wanted, top) else { fail outside }
+    // The top folder itself isn't on it either: whatever's called that is in the folder above.
+    if rel.is_empty() { fail outside }
+    let dir = try { satchel.dirfd.open_dir(satchel.dirfd.CWD, top, true)? } catch { e => fail satchel.Refused { say: e.say } }
+    defer satchel.fs.File.close(move dir)
+    let dev = try { satchel.dirfd.fstat(dir)?.dev } catch { e => fail satchel.Refused { say: e.say } }
+    let way: Vec<std.path.OsPath> = []
+    let up = satchel.fs.parent(rel)
+    while up is .Some(u) && !u.is_empty() {
+        if satchel.fs.file_name(u) is .Some(n) { way.push(n) }
+        up = satchel.fs.parent(u)
+    }
+    way.reverse()
+    walk_way(dir, top, way, dev)?
+}
+
+/// Goes down `way` from the open folder `dir`, which is at `at`, on the disk `dev`.
+priv fn walk_way(dir: satchel.fs.File, at: std.path.OsPath, way: [std.path.OsPath], dev: u64) needs { satchel.Os } fails { satchel.Refused } {
+    if way.len() == 0 { return }
+    let at = at.join_path(way[0])
+    let shown = satchel.fs.pretty(at)
+    let next = try { satchel.dirfd.open_dir(dir.fd(), way[0], false)? } catch { e => fail satchel.Refused { say: match e.kind {
+        .NotFound => "the folder it came from, “$shown”, isn't there any more"
+        .FilesystemLoop | .NotADirectory => "the way back goes through “$shown”, which is a link or not a folder"
+        _ => "“$shown” couldn't be opened (${e.say})"
+    } } }
+    defer satchel.fs.File.close(move next)
+    let m = try { satchel.dirfd.fstat(next)? } catch { e => fail satchel.Refused { say: e.say } }
+    if m.dev != dev { fail satchel.Refused { say: "the way back goes into “$shown”, another disk" } }
+    walk_way(next, at, way[1..], dev)?
+}
+
+/// As much of a record as is read.
+priv const MOST: u64 = 64 * 1024
+
+/// A `.trashinfo` file's text, read through its open `info/` folder: a regular file (not a
+/// link: `O_NOFOLLOW`; nothing that could block: `O_NONBLOCK`) of at most 64 KB.
+priv fn read_info_at(info: satchel.fs.File, record: std.path.OsPath) -> str needs { satchel.Os } fails { satchel.Refused } {
+    let unread = "its record in the Trash couldn't be read"
+    let no_file = satchel.Refused { say: "its record in the Trash isn't a file" }
+    let f = try {
+        let c = satchel.ffi.cstr(record)?
+        satchel.fs.File.open_at(info.fd(), c.view_of(), std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
+    } catch { e => {
+        if e.kind == .NotFound { fail satchel.Refused { say: NO_RECORD } }
+        if e.kind == .FilesystemLoop { fail no_file }
+        fail satchel.Refused { say: "$unread (${e.say})" }
+    } }
+    defer satchel.fs.File.close(move f)
+    if !((try f.metadata()) is .Ok(m) && m.is_file()) { fail no_file }
+    let got = try { f.read_to_end(MOST)? } catch { e => fail satchel.Refused { say: "$unread (${e.say})" } }
+    try { std.text.from_utf8_slice(got.view_of())? } catch { std.Malformed { .. } => fail satchel.Refused { say: "$unread (it isn't text)" } }
+}

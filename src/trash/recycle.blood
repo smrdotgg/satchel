@@ -1,0 +1,205 @@
+/// What decides whether Windows would really keep an item in its Recycle Bin (see `trash.blood`).
+/// Nothing here asks Windows; `trash/win.blood` does.
+namespace satchel.trash
+
+// `GetDriveTypeW`'s answers.
+const REMOVABLE: u32 = 2
+const FIXED: u32 = 3
+const REMOTE: u32 = 4
+const DISC: u32 = 5
+const RAM_DISK: u32 = 6
+
+/// Before anything else: only a local disk can have a Recycle Bin. Windows keeps none on
+/// network shares (mapped drives and `\\server\share` paths), optical discs and RAM disks, and
+/// deletes from them for good. A removable drive goes on to the registry's settings
+/// ([`bin_verdict`]): most have no Recycle Bin, but one Windows keeps a bin for may be used.
+/// `root` is the volume's root as `GetVolumePathNameW` gives it (`E:\`, `\\server\share\`),
+/// `kind` its `GetDriveTypeW`. Returns why it can't be recycled, or `None` to go on.
+pub fn precheck(root: str, kind: u32) -> Option<str> {
+    let place = place_of(root)
+    let local = !root.starts_with(r"\\") || (root.starts_with(r"\\?\") && !root.starts_with(r"\\?\UNC\"))
+    if (kind == FIXED || kind == REMOVABLE) && local { return .None }
+    .Some(match kind {
+        FIXED | REMOVABLE | REMOTE => "$place is a network location, which has no $BIN"
+        DISC => "$place is a disc, which has no $BIN"
+        RAM_DISK => "$place is a RAM disk, which has no $BIN"
+        _ => "Satchel can't tell whether $place has a $BIN"
+    })
+}
+
+/// `drive C:` or `“\\server\share”`, from a volume root.
+fn place_of(root: str) -> str {
+    let name = without_end(root, r"\")
+    if name.len() == 2 && name.ends_with(":") { "drive $name" } else { "“$name”" }
+}
+
+/// What Windows' registry says about the Recycle Bin of one volume: the per-volume key
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{GUID}`
+/// (`NukeOnDelete`, and `MaxCapacity` in MB), the parent `BitBucket` key's `NukeOnDelete` for a
+/// volume without its own, and the Explorer policies in HKCU and HKLM (`NoRecycleFiles`, and
+/// `RecycleBinSize`, a percentage of each drive).
+@derive(Eq)
+pub struct BinSettings {
+    policy_off: bool = false
+    /// The `RecycleBinSize` policy: the most each drive's bin may hold, as a percentage of the
+    /// drive (Microsoft's policy reference), not megabytes.
+    policy_percent: Option<u64> = .None
+    /// The volume's size in bytes, which the percentage is of (read only when it's set).
+    volume_bytes: Option<u64> = .None
+    /// The volume has a key of its own.
+    volume_key: bool = false
+    nuke: Option<u32> = .None
+    global_nuke: Option<u32> = .None
+    max_mb: Option<u64> = .None
+}
+
+/// Whether an item of `size` bytes (`None`: it couldn't all be read) would go to the Recycle Bin
+/// on `place`, as far as the registry says; the reason when it wouldn't, or when anything is
+/// unknown. A bin that's full makes room by dropping its oldest items, so only its size limit
+/// matters, not what's in it. The shell's own answer is still checked per item (`trash/win.blood`).
+pub fn bin_verdict(s: BinSettings, size: Option<u64>, place: str, removable: bool) fails { satchel.Refused } {
+    if s.policy_off { fail satchel.Refused { say: "the $BIN is turned off by a policy on this computer" } }
+    if !s.volume_key {
+        fail satchel.Refused { say: if removable { "$place is a removable drive, and Windows keeps no $BIN on it" } else {
+            "Windows has no $BIN settings for $place, so Satchel can't be sure it would keep it"
+        } }
+    }
+    match (if s.nuke is .Some(_) { s.nuke } else { s.global_nuke }) {
+        .Some(0) => {}
+        .Some(_) => fail satchel.Refused { say: "the $BIN on $place is set to remove files immediately" }
+        .None => fail satchel.Refused { say: "Windows doesn't say whether the $BIN on $place keeps files" }
+    }
+    let policy: Option<u64> = .None
+    if s.policy_percent is .Some(asked) {
+        let .Some(volume) = s.volume_bytes else { fail satchel.Refused { say: "Windows doesn't say how big $place is, and a policy sizes its $BIN as a share of it" } }
+        // In two parts, which can't overflow.
+        let share = std.num.min<u64>(asked, 100)
+        policy = .Some(volume / 100 * share + volume % 100 * share / 100)
+    }
+    let own: Option<u64> = .None
+    if s.max_mb is .Some(mb) { own = .Some(if mb >= 1 << 44 { std.u64.MAX } else { mb << 20 }) }
+    let max = match (own, policy) {
+        (.Some(a), .Some(b)) => std.num.min<u64>(a, b)
+        (.Some(m), .None) | (.None, .Some(m)) => m
+        (.None, .None) => fail satchel.Refused { say: "Windows doesn't say how big the $BIN on $place is" }
+    }
+    let .Some(size) = size else { fail satchel.Refused { say: "Satchel couldn't read all of it to check that it fits in the $BIN" } }
+    if size > max { fail satchel.Refused { say: "it's bigger (${satchel.fs.fmt_size(size)}) than the $BIN on $place can hold (${satchel.fs.fmt_size(max)})" } }
+}
+
+/// What the shell's per-item answers add up to: `refused` when Satchel stopped the delete before
+/// it began because the shell wasn't going to recycle the item; `performed` what
+/// `PerformOperations` returned; `deleted` what `PostDeleteItem` reported (its HRESULT, and
+/// whether the item landed in the Recycle Bin), `None` if it never came.
+pub fn verdict(refused: bool, performed: i32, deleted: Option<(i32, bool)>, place: str) fails { TrashError } {
+    if refused { fail TrashError.NoTrash("Windows won't put it in the $BIN of $place (it may be too big for it, or the $BIN is turned off there)") }
+    if deleted is .Some((hr, landed)) {
+        if hr < 0 { fail TrashError.Failed("the $BIN refused it (code ${hex_code(hr)})") }
+        if !landed { fail TrashError.DeletedForGood }
+        if performed >= 0 { return }
+    }
+    if performed < 0 { fail TrashError.Failed("the $BIN refused it (code ${hex_code(performed)})") }
+    fail TrashError.Failed("Windows didn't say whether it went to the $BIN")
+}
+
+/// An `HRESULT` as Windows writes them: `0x80004005`.
+fn hex_code(hr: i32) -> str {
+    let s = "0x"
+    std.text.push_hex_u64(mut s, hr.to_u32().to_u64(), 8)
+    s
+}
+
+/// Whether the shell, about to delete an item with these `flags`, is going to recycle it
+/// (`TSF_DELETE_RECYCLE_IF_POSSIBLE`).
+fn will_recycle(flags: u32) -> bool { flags & 0x80 != 0 }
+
+@derive(Copy, Eq, Show)
+enum Size { Known(u64), Unreadable, Stopped }
+
+/// The bytes in `p`'s files, not following links, junctions or volumes mounted in folders
+/// (they aren't recycled with it), checking `stop` before each entry.
+fn tree_size(p: std.path.OsPath, stop: satchel.Stop) -> Size needs { satchel.Os } {
+    if stop.now() { return .Stopped }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(p)) else { return .Unreadable }
+    if m.is_file() { return .Known(m.len) }
+    if !m.is_dir() { return .Known(0) }
+    let .Ok(names) = (try satchel.fs.names_in(p)) else { return .Unreadable }
+    let sum: u64 = 0
+    for name in names {
+        match tree_size(p.join_path(name), stop) {
+            .Known(n) => sum = sum.saturating_add(n)
+            other => return other
+        }
+    }
+    .Known(sum)
+}
+
+/// A name COM knows a class or an interface by, as `{8-4-4-4-12}` says it.
+@derive(Copy, Eq)
+struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+/// `IUnknown`, `IFileOperation`, `IFileOperationProgressSink`, `IShellItem`, and the class of the
+/// shell's file operations.
+const IUNKNOWN: Guid = Guid { a: 0, b: 0, c: 0, d: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] }
+const IFILE_OPERATION: Guid = Guid { a: 0x947aab5f, b: 0x0a5c, c: 0x4c13, d: [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8] }
+const ISINK: Guid = Guid { a: 0x04b0f1a7, b: 0x9490, c: 0x44bc, d: [0x96, 0xe1, 0x42, 0x96, 0xa3, 0x12, 0x52, 0xe2] }
+const ISHELL_ITEM: Guid = Guid { a: 0x43826d1e, b: 0xe718, c: 0x42ee, d: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe] }
+const FILE_OPERATION: Guid = Guid { a: 0x3ad05575, b: 0x8857, c: 0x4850, d: [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09] }
+
+/// Its 16 bytes in memory.
+fn Guid.bytes(g: Guid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..4 { out[i] = (g.a >> (i.to_u32() * 8)).to_u8() }
+    for i in 0u64..2 { out[4 + i] = (g.b.to_u32() >> (i.to_u32() * 8)).to_u8() }
+    for i in 0u64..2 { out[6 + i] = (g.c.to_u32() >> (i.to_u32() * 8)).to_u8() }
+    for i in 0u64..8 { out[8 + i] = g.d[i] }
+    out
+}
+
+/// The same, as the two numbers they make.
+fn Guid.words(g: Guid) -> [u64; 2] {
+    let b = g.bytes()
+    let out: [u64; 2] = [0, 0]
+    for i in 0u64..16 { out[i / 8] |= b[i].to_u64() << (i % 8 * 8) }
+    out
+}
+
+/// Whether our sink answers to the interface `asked` for.
+fn is_sink(asked: [u64; 2]) -> bool { asked == IUNKNOWN.words() || asked == ISINK.words() }
+
+/// `FOF_SILENT`, `FOF_NOCONFIRMATION`, `FOF_NOERRORUI` and `FOF_NOCONFIRMMKDIR` (together
+/// `FOF_NO_UI`), `FOF_ALLOWUNDO` and `FOFX_RECYCLEONDELETE`.
+const RECYCLE_FLAGS: u32 = 0x4 | 0x10 | 0x400 | 0x200 | 0x40 | 0x8_0000
+
+/// `E_NOINTERFACE` and `E_ABORT`.
+const NO_INTERFACE: i32 = -2147467262
+const ABORT: i32 = -2147467260
+
+/// The addresses of a sink's own functions.
+@derive(Copy)
+struct SinkCalls { ask: u64, hold: u64, drop: u64, fine: u64, before: u64, after: u64 }
+
+/// The sink's table: `IUnknown`'s three, then `IFileOperationProgressSink`'s sixteen, in order.
+fn sink_table(c: SinkCalls) -> Vec<u64> {
+    let t: Vec<u64> = Vec.filled(19, c.fine)
+    t[0] = c.ask
+    t[1] = c.hold
+    t[2] = c.drop
+    t[11] = c.before
+    t[12] = c.after
+    t
+}
+
+/// The `{…}` in a volume's name.
+fn guid_in(name: str) -> Option<str> {
+    let from = (try name.find("{")).ok()?
+    let to = (try name.find("}")).ok()?
+    if to < from { return .None }
+    .Some(name[from..to + 1].clone())
+}
+
+/// The number a registry value of this `kind` holds; `None` when it isn't a `REG_DWORD`.
+fn dword_of(kind: u32, data: [u8]) -> Option<u32> {
+    if kind != 4 || data.len() != 4 { return .None }
+    .Some(data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24))
+}

@@ -1,0 +1,179 @@
+/// Moving files to the platform's trash. Returns where the item went when the platform says,
+/// so a trash can be undone by moving it back.
+///
+/// **A trash never silently becomes a permanent delete** (NORTHSTAR Safety #2). When an item's
+/// disk has no trash that will take it, [`trash`] leaves it alone and says so
+/// ([`TrashError.NoTrash`]); the UI then asks, in Satchel's one dialog, whether to delete it
+/// permanently (`confirm`).
+///
+/// - **macOS:** `NSFileManager.trashItemAtURL`, which fails rather than deleting on a volume
+///   with no trash; that failure becomes [`TrashError.NoTrash`] ([`classify_mac`]).
+/// - **Linux:** the freedesktop.org trash spec: the home trash for items on its disk, else the
+///   disk's own `$topdir/.Trash/$uid` (only if `.Trash` is a sticky folder, not a link) or
+///   `$topdir/.Trash-$uid` (made if missing). An item is only ever renamed into a trash on its
+///   own disk, never copied across (`trash/linux.blood`).
+/// - **Windows:** the Recycle Bin through `IFileOperation`, refusing each item before the shell
+///   touches it unless the shell is about to recycle it (`trash/win.blood`); a drive that isn't a
+///   fixed local disk is refused before the shell is asked at all ([`precheck`]).
+///
+/// What's in the trash, emptying it and putting items back: `trash/contents.blood`,
+/// `trash/words.blood` and `trash/put_back.blood`.
+namespace satchel.trash
+
+/// What the platform calls its trash.
+pub const BIN: str = if std.os.target() is .Windows { "Recycle Bin" } else { "Trash" }
+
+/// Why an item didn't go to the trash.
+@derive(Eq)
+pub enum TrashError {
+    /// Its disk has no trash that will take it. The item is untouched; only a permanent
+    /// delete, confirmed, would remove it. The words finish "can't go to the Trash: …".
+    NoTrash(str)
+    /// Anything else. The item is untouched.
+    Failed(str)
+    /// Windows deleted it for good though it said it would recycle it (the item didn't land in
+    /// the Recycle Bin). Never expected; reported plainly if it happens.
+    DeletedForGood
+    /// The operation was cancelled before anything happened to it (Windows: while its size was
+    /// being added up). The item is untouched.
+    Cancelled
+}
+
+pub fn TrashError.say(e: TrashError) -> str {
+    match e {
+        .NoTrash(why) => "can't go to the $BIN: $why"
+        .Failed(why) => why.clone()
+        .DeletedForGood => "Windows deleted it permanently instead of putting it in the $BIN"
+        .Cancelled => "cancelled"
+    }
+}
+
+impl Show for TrashError { fn show(e: Self, mut s: str) { s.push(e.say()) } }
+
+/// The calls that are only made here. Each `[u8]` ends with a NUL.
+pub shareable extern service Calls {
+    @target(os: "linux", os: "macos") fn getuid() -> u32 = "getuid";
+
+    @target(os: "macos") @objc("fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:") fn url(class: satchel.openwith.MacObj, @ptr path: [u8], dir: bool, base: Option<satchel.openwith.MacObj>) -> Option<satchel.openwith.MacObj>;
+    @target(os: "macos") @objc("trashItemAtURL:resultingItemURL:error:") fn trash_item(files: satchel.openwith.MacObj, url: satchel.openwith.MacObj, mut at: Option<satchel.openwith.MacObj>, mut why: Option<satchel.openwith.MacObj>) -> bool;
+    @target(os: "macos") @objc("fileSystemRepresentation") fn raw_path(url: satchel.openwith.MacObj) -> Option<std.ffi.Ptr<u8>>;
+    @target(os: "macos") @objc("domain") fn domain(error: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @target(os: "macos") @objc("code") fn code(error: satchel.openwith.MacObj) -> i64;
+    @target(os: "macos") @objc("localizedDescription") fn words(error: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @target(os: "macos") @objc("localizedFailureReason") fn reason(error: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+
+    /// For every drive when `root` is 0. Both answer less than 0 for "no".
+    @target(os: "windows") fn bin_totals(root: u64, mut into: BinTotals) -> i32 = "SHQueryRecycleBinW";
+    @target(os: "windows") fn empty_bin(window: u64, root: u64, flags: u32) -> i32 = "SHEmptyRecycleBinW";
+    /// The one delete `operation` does, of the shell's `item`, with `sink` watching: fills in `said`
+    /// and answers less than 0 for the step that failed (`trash/win.blood`).
+    @target(os: "windows") fn recycle(operation: u64, item: u64, sink: u64, mut step: u32) -> i32 = "satchel_bin_recycle";
+    // Their addresses, for the shell, and so that they stay in the program.
+    @target(os: "windows") @c_symbol("satchel_bin_recycle") fn recycle_at() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("satchel_bin_ask") fn ask_at() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("satchel_bin_hold") fn hold_at() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("satchel_bin_drop") fn drop_at() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("satchel_bin_fine") fn fine_at() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("satchel_bin_before") fn before_at() -> std.ffi.CFn<u64>;
+    @target(os: "windows") @c_symbol("satchel_bin_after") fn after_at() -> std.ffi.CFn<u64>;
+}
+
+/// This user's id: who trash folders must belong to. 0 on Windows, which has none.
+pub fn me() -> u32 needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs { return Calls.getuid() }
+    0
+}
+
+/// Moves `path` to the trash: where it went, `None` on Windows, which doesn't say. `stop` is asked
+/// during any long work before it.
+pub fn trash(path: std.path.OsPath, stop: satchel.Stop) -> Option<std.path.OsPath> needs { satchel.Os } fails { TrashError } {
+    match std.os.target() {
+        .MacOs => mac_trash(path)?
+        .Windows => win_trash(path, stop)?
+        _ => .Some(xdg_trash(path)?)
+    }
+}
+
+/// After an item at `trashed` (`Trash/files/NAME`) was put back: removes its
+/// `Trash/info/NAME.trashinfo`, which would otherwise list it in the trash still. (macOS keeps no
+/// record beside the item, and Windows trash can't be undone from Satchel.)
+pub fn forget(trashed: std.path.OsPath) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let .Some(files) = satchel.fs.parent(trashed) else { return }
+    let .Some(name) = satchel.fs.file_name(trashed) else { return }
+    if !(files.file_name() is .Some(f) && f.eq("files")) { return }
+    let .Some(root) = satchel.fs.parent(files) else { return }
+    let _ = try satchel.fs.remove_file(root.join_str("info").join_path(record_name(name)))
+}
+
+/// What an item called `name` in a trash's `files/` has its record in `info/` called.
+fn record_name(name: std.path.OsPath) -> std.path.OsPath { with_end(name, ".trashinfo") }
+
+/// `name` with `end` right after it.
+priv fn with_end(name: std.path.OsPath, end: str) -> std.path.OsPath {
+    let b = name.view_of().to_vec()
+    b.push_str(end)
+    std.path.OsPath.from_bytes(b)
+}
+
+/// `text` with every `end` taken off its end.
+fn without_end(text: str, end: str) -> str {
+    let n = text.len()
+    while text[..n].ends_with(end) { n -= end.len() }
+    text[..n].clone()
+}
+
+/// Whether this process may add and remove entries in folder `dir` (a read-only disk isn't).
+fn writable(dir: std.path.OsPath) -> bool needs { satchel.Os } {
+    let .Ok(c) = (try satchel.ffi.cstr(dir)) else { return false }
+    // W_OK | X_OK
+    if std.os.target() is .Linux | .MacOs { return (try satchel.ffi.Unix.faccessat(std.os.AT_FDCWD, c.view_of(), 3, 0)) is .Ok(_) }
+    false
+}
+
+/// What a failed `trashItemAtURL` means. `NSFeatureUnsupportedError` (3328) is its answer on a
+/// volume with no trash (many SMB and NFS shares, some FAT, exFAT and NTFS disks). A write
+/// error (512, 513) often comes from a volume whose `.Trashes` can't be made, but it's a generic
+/// write or permission failure, not proof the disk has no Trash, so the words keep macOS's own
+/// reason. Either way the item stays and the permanent-delete question is offered, but only when
+/// the item's own folder can be changed: otherwise a permanent delete couldn't remove it either,
+/// and offering one would only fail.
+pub fn classify_mac(domain: str, code: i64, folder_writable: bool, message: str, reason: Option<str>) -> TrashError {
+    if domain != "NSCocoaErrorDomain" || !folder_writable { return .Failed(message.clone()) }
+    match code {
+        3328 => .NoTrash("the disk it's on has no Trash")
+        512 | 513 => {
+            let said = if reason is .Some(r) && !satchel.words.trim(r).is_empty() { r.clone() } else { message.clone() }
+            .NoTrash("macOS couldn't move it there (${without_end(satchel.words.trim(said), ".")})")
+        }
+        _ => .Failed(message.clone())
+    }
+}
+
+priv fn mac_trash(path: std.path.OsPath) -> Option<std.path.OsPath> needs { satchel.Os } fails { TrashError } {
+    if !(std.os.target() is .MacOs) { fail TrashError.Failed("not a Mac") }
+    let .Ok(raw) = (try satchel.ffi.cstr(path)) else { fail TrashError.Failed("bad path") }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let none = TrashError.Failed("the Trash isn't available")
+    let .Some(urls) = satchel.openwith.Mac.class(b"NSURL\0") else { fail none }
+    let .Some(managers) = satchel.openwith.Mac.class(b"NSFileManager\0") else { fail none }
+    let .Some(files) = satchel.openwith.Mac.files(managers) else { fail none }
+    let .Some(url) = Calls.url(urls, raw.view_of(), false, .None) else { fail TrashError.Failed("bad path") }
+    let at: Option<satchel.openwith.MacObj> = .None
+    let why: Option<satchel.openwith.MacObj> = .None
+    if Calls.trash_item(files, url, mut at, mut why) { return if at is .Some(u) { path_of_url(u) } else { .None } }
+    let .Some(e) = why else { fail TrashError.Failed("macOS didn't say why") }
+    let deletable = satchel.fs.parent(path) is .Some(dir) && writable(dir)
+    let text = satchel.openwith.mac_text(Calls.words(e)) ?? ""
+    fail classify_mac(satchel.openwith.mac_text(Calls.domain(e)) ?? "", Calls.code(e), deletable, text, satchel.openwith.mac_text(Calls.reason(e)))
+}
+
+/// The path of a file's `NSURL`, byte for byte.
+priv fn path_of_url(url: satchel.openwith.MacObj) -> Option<std.path.OsPath> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let from = Calls.raw_path(url)?
+    let out: Vec<u8> = []
+    while from.read_at(out.len()) != 0 { out.push(from.read_at(out.len())) }
+    .Some(std.path.OsPath.from_bytes(out))
+}
