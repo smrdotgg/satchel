@@ -10,6 +10,7 @@ pub struct Gate { priv fd: i32 = -1, priv at: u64 = 0 }
 pub fn Gate.new() -> Gate needs { satchel.Os } {
     if std.os.target() is .Linux { return Gate { fd: Posix.eventfd(0, SEMAPHORE) ?? -1 } }
     if std.os.target() is .MacOs { return Gate { at: Dispatch.semaphore(0) } }
+    if std.os.target() is .Windows { return Gate { at: Win32.semaphore(0, 0i32, 0x7fff_ffffi32, 0) } }
     Gate {}
 }
 
@@ -19,6 +20,7 @@ pub fn Gate.open_one(g: Gate) needs { satchel.Os } {
         let _ = Posix.write(g.fd, one) ?? 0
     }
     if std.os.target() is .MacOs { let _ = Dispatch.signal(g.at) }
+    if std.os.target() is .Windows { let _ = Win32.count_up(g.at, 1i32, 0) }
 }
 
 pub fn Gate.wait(g: Gate) needs { satchel.Os } {
@@ -27,4 +29,5 @@ pub fn Gate.wait(g: Gate) needs { satchel.Os } {
         let _ = Posix.read(g.fd, mut into) ?? 0
     }
     if std.os.target() is .MacOs { let _ = Dispatch.wait(g.at, EVER) }
+    if std.os.target() is .Windows { let _ = Win32.wait_one(g.at, FOREVER) }
 }

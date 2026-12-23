@@ -1,0 +1,163 @@
+/// Files dragged out of Satchel on Windows, and on the clipboard.
+namespace satchel.host
+
+/// `CLSID_DragDropHelper`, `IID_IDragSourceHelper`, `IID_IDataObject`.
+const HELPER: [u8; 16] = b"\x8a\x27\x57\x46\x1b\x41\xd2\x11\x83\x9a\x00\xc0\x4f\xd9\x18\xd0"
+const SOURCE_HELPER: [u8; 16] = b"\x86\xf7\x5b\xde\x7a\x47\xd2\x11\x83\x9d\x00\xc0\x4f\xd9\x18\xd0"
+const DATA_OBJECT: [u8; 16] = b"\x0e\x01\x00\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+
+const PREFERRED: str = "Preferred DropEffect"
+const LOGICAL: str = "Logical Performed DropEffect"
+const PERFORMED: str = "Performed DropEffect"
+
+/// Drags `files` out of `win`. Windows runs the drag from inside this call, and it's over when the
+/// call is.
+pub fn Win.drag(mut w: Win, win: u64, files: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || w.post == 0 || files.len() == 0 { return false }
+    let .Some(seen) = post_seen(w.post, win) else { return false }
+    // With the button up already the files would drop at once, on whatever is there.
+    if Win32.key(1) >= 0 { return false }
+    w.use_ole()
+    let data = drag_data(files)
+    let source = drag_source()
+    if data == 0 || source == 0 { com_release(data); com_release(source); return false }
+    picture_of(data)
+    std.hot.with_box_mut<Post, ()>(w.post) { mut p => p.from = .Some(seen) }
+    let effect: u32 = 0
+    let end = Win32.drag(data, source, EFFECT_COPY | EFFECT_MOVE, mut effect)
+    // Of a move it made itself, Explorer answers that nothing is left to do.
+    if end == DRAG_DROP && effect == 0u32 { effect = performed(data) }
+    com_release(source)
+    com_release(data)
+    post_ended(w.post, if end == DRAG_DROP { effect_done(effect) } else { .None })
+    true
+}
+
+pub fn Win.dragging(w: Win) -> bool { w.post != 0 && std.hot.with_box<Post, bool>(w.post, { p => p.from is .Some(_) }) }
+
+/// The shell's data object for `files`: their folder's items, as Explorer drags them, when they
+/// share one; else the list alone.
+priv fn drag_data(files: [std.path.OsPath]) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let data = folder_items(files)
+    if data == 0 {
+        if Win32.data_object(0, 0u32, [0u64], 0, DATA_OBJECT, mut data) != 0 { return 0 }
+        put_data(data, CF_FILES, global(drop_files(files)))
+    }
+    put_data(data, CF_TEXT, global(wide_lines(files)))
+    data
+}
+
+priv fn folder_items(files: [std.path.OsPath]) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let all = [Win32.item(shell_path(f)) for f in files]
+    let data: u64 = 0
+    if !all.contains(0) {
+        let parent = Win32.item_copy(all[0])
+        if parent != 0 {
+            let together = Win32.item_parent(parent) != 0
+            for i in all { if together && Win32.item_in(parent, i, 1) == 0 { together = false } }
+            let names = [Win32.item_last(i) for i in all]
+            if together && Win32.data_object(parent, names.len().to_u32(), names, 0, DATA_OBJECT, mut data) != 0 { data = 0 }
+            Win32.item_free(parent)
+        }
+    }
+    for i in all { if i != 0 { Win32.item_free(i) } }
+    data
+}
+
+/// Gives `data` one more form, which it owns from then on.
+priv fn put_data(data: u64, kind: u32, h: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || h == 0 { return }
+    if Com.set(data, kind, h) != 0 { let _ = Win32.free(h) }
+}
+
+/// The shell's own picture of the files, under the pointer.
+priv fn picture_of(data: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    let helper: u64 = 0
+    if Win32.create(HELPER, 0, 1u32, SOURCE_HELPER, mut helper) != 0 || helper == 0 { return }
+    let _ = Com.picture(helper, data)
+    com_release(helper)
+}
+
+/// What the program that took the files says it did: what it came to, or else what it did itself.
+priv fn performed(data: u64) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    for name in [LOGICAL, PERFORMED] {
+        let medium = taken_from(data, Win32.board_kind(wide(name)))
+        let did = word_in(held_by(medium))
+        give_back(medium)
+        if did != 0u32 { return did }
+    }
+    0
+}
+
+/// The number a `HGLOBAL` holds.
+priv fn word_in(h: u64) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || h == 0 || Win32.size(h) < 4 { return 0 }
+    let at = Win32.lock(h)
+    if at == 0 { return 0 }
+    let n = std.ffi.Ptr.from_raw<u32>(at).read()
+    let _ = Win32.unlock(h)
+    n
+}
+
+/// Opens the clipboard for one of the windows. Another program may be at it for a moment.
+priv fn Win.open_board(w: Win) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || w.post == 0 { return false }
+    let win = std.hot.with_box<Post, u64>(w.post) { p => if p.wins.len() > 0 { p.wins[0].win } else { 0u64 } }
+    for _ in 0..10 {
+        if Win32.open_board(win) != 0 { return true }
+        Win32.sleep(5u32)
+    }
+    false
+}
+
+priv fn set_board(kind: u32, bytes: [u8]) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    let h = global(bytes)
+    // The clipboard owns it, once it has taken it.
+    if h != 0 && Win32.set_board(kind, h) == 0 { let _ = Win32.free(h) }
+}
+
+pub fn Win.put(w: Win, move clip: Clip) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || !w.open_board() { return }
+    let _ = Win32.empty_board()
+    if clip.files.len() > 0 {
+        set_board(CF_FILES, drop_files(clip.files))
+        let effect = if clip.cut { EFFECT_MOVE } else { EFFECT_COPY | EFFECT_LINK }
+        set_board(Win32.board_kind(wide(PREFERRED)), [effect.to_u8(), 0u8, 0u8, 0u8])
+        set_board(CF_TEXT, wide_lines(clip.files))
+    } else if clip.text.len() > 0 { set_board(CF_TEXT, wide_text(clip.text)) }
+    let _ = Win32.close_board()
+}
+
+/// Reads the clipboard. The answer comes out of [`Win.next`] like everything else.
+pub fn Win.ask(w: Win, id: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || w.post == 0 { return }
+    let clip = Clip {}
+    if w.open_board() {
+        clip.files = listed(Win32.board(CF_FILES))
+        if clip.files.len() > 0 { clip.cut = is_cut(word_in(Win32.board(Win32.board_kind(wide(PREFERRED))))) } else { clip.text = text_in(Win32.board(CF_TEXT)) }
+        let _ = Win32.close_board()
+    }
+    post_put(w.post, .Clip { id, clip: move clip })
+}
+
+/// The text a `HGLOBAL` holds, up to its NUL.
+priv fn text_in(h: u64) -> str needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || h == 0 { return "" }
+    let most = Win32.size(h) / 2
+    let at = Win32.lock(h)
+    if at == 0 { return "" }
+    let from = std.ffi.Ptr.from_raw<u16>(at)
+    let units: Vec<u16> = []
+    for i in 0..most {
+        let u = from.read_at(i)
+        if u == 0 { break }
+        units.push(u)
+    }
+    let _ = Win32.unlock(h)
+    std.utf16.utf16_to_utf8_lossy(units)
+}

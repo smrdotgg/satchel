@@ -11,11 +11,12 @@ priv struct Known { win: u64, ui: u64, fd: i32 }
 pub linear struct Host {
     priv x: X11
     priv mac: Mac
+    priv win: Win
     priv known: Vec<Known> = []
     priv before: Vec<i32> = []
 }
 
-pub fn Host.open() -> Host needs { satchel.Os } { Host { x: X11.open(), mac: Mac.open() } }
+pub fn Host.open() -> Host needs { satchel.Os } { Host { x: X11.open(), mac: Mac.open(), win: Win.open() } }
 
 /// A window is about to open.
 pub fn Host.expect(mut h: Host) needs { satchel.Os } { h.before = sockets() }
@@ -24,6 +25,7 @@ pub fn Host.expect(mut h: Host) needs { satchel.Os } { h.before = sockets() }
 /// calls it, which is how [`Host.next`] names it.
 pub fn Host.adopt(mut h: Host, ui: u64) -> u64 needs { satchel.Os } {
     if std.os.target() is .MacOs { return h.mac.adopt(ui) }
+    if std.os.target() is .Windows { return h.win.adopt(ui) }
     let fd = connection(h.before)
     let win = h.x.adopt().to_u64()
     h.known.push(Known { win, ui, fd })
@@ -31,14 +33,16 @@ pub fn Host.adopt(mut h: Host, ui: u64) -> u64 needs { satchel.Os } {
 }
 
 /// `ui`'s window `ui` is closing.
-pub fn Host.forget(mut h: Host, ui: u64) {
+pub fn Host.forget(mut h: Host, ui: u64) needs { satchel.Os } {
     if std.os.target() is .MacOs { h.mac.forget(ui); return }
+    if std.os.target() is .Windows { h.win.forget(ui); return }
     h.known.retain { k => k.ui != ui }
 }
 
 /// The next thing that happened, if any. Never blocks.
 pub fn Host.next(mut h: Host) -> Option<Happening> needs { satchel.Os } {
     if std.os.target() is .MacOs { return h.mac.next() }
+    if std.os.target() is .Windows { return h.win.next() }
     h.x.next()
 }
 
@@ -46,6 +50,7 @@ pub fn Host.next(mut h: Host) -> Option<Happening> needs { satchel.Os } {
 /// forever).
 pub fn Host.wait(mut h: Host, bell: Bell, limit_ms: i32) needs { satchel.Os } {
     if std.os.target() is .MacOs { h.mac.wait(bell, limit_ms); return }
+    if std.os.target() is .Windows { h.win.wait(bell, limit_ms); return }
     if h.x.pending() { return }
     let fds: Vec<i32> = [k.fd for k in h.known]
     fds.push(h.x.fd())
@@ -55,12 +60,14 @@ pub fn Host.wait(mut h: Host, bell: Bell, limit_ms: i32) needs { satchel.Os } {
 /// The modifier keys held now, in `ui`'s bits: `ui`'s clicks don't carry them on Linux.
 pub fn Host.mods(h: Host) -> u32 needs { satchel.Os } {
     if std.os.target() is .MacOs { return h.mac.mods() }
+    if std.os.target() is .Windows { return h.win.mods() }
     h.x.mods()
 }
 
 /// What dropping the files that are over a window would do there; `None` turns them away.
 pub fn Host.hover(mut h: Host, would: Option<Act>) needs { satchel.Os } {
     if std.os.target() is .MacOs { h.mac.hover(would); return }
+    if std.os.target() is .Windows { h.win.hover(would); return }
     h.x.hover(would)
 }
 
@@ -71,33 +78,41 @@ pub fn Host.hover(mut h: Host, would: Option<Act>) needs { satchel.Os } {
 /// it hears those first, and the calls do little or nothing.)
 pub fn Host.drag(mut h: Host, win: u64, files: [std.path.OsPath]) -> bool needs { satchel.Os } {
     if std.os.target() is .MacOs { return h.mac.drag(win, files) }
+    if std.os.target() is .Windows { return h.win.drag(win, files) }
     h.x.drag(win.to_u32(), files)
 }
 
 /// Whether a drag of Satchel's own is on and the button still down.
-pub fn Host.dragging(h: Host) -> bool { if std.os.target() is .MacOs { h.mac.dragging() } else { h.x.dragging() } }
+pub fn Host.dragging(h: Host) -> bool {
+    if std.os.target() is .MacOs { return h.mac.dragging() }
+    if std.os.target() is .Windows { return h.win.dragging() }
+    h.x.dragging()
+}
 pub fn Host.drag_moved(mut h: Host) needs { satchel.Os } { if std.os.target() is .Linux { h.x.drag_moved() } }
 pub fn Host.drag_let_go(mut h: Host) needs { satchel.Os } {
     // The window heard the release, so AppKit's session didn't.
     if std.os.target() is .MacOs { h.mac.give_release(); return }
-    h.x.drag_let_go()
+    if std.os.target() is .Linux { h.x.drag_let_go() }
 }
 pub fn Host.drag_cancel(mut h: Host) needs { satchel.Os } { if std.os.target() is .Linux { h.x.drag_cancel() } }
 
 /// Puts files or text on the clipboard.
 pub fn Host.put(mut h: Host, move clip: Clip) needs { satchel.Os } {
     if std.os.target() is .MacOs { h.mac.put(move clip); return }
+    if std.os.target() is .Windows { h.win.put(move clip); return }
     h.x.put(move clip)
 }
 
 /// Asks what's on the clipboard; [`Happening.Clip`] with this `id` answers.
 pub fn Host.ask(mut h: Host, id: u64) needs { satchel.Os } {
     if std.os.target() is .MacOs { h.mac.ask(id); return }
+    if std.os.target() is .Windows { h.win.ask(id); return }
     h.x.ask(id)
 }
 
 pub fn Host.close(move h: Host) needs { satchel.Os } {
-    let Host { x, mac, known: _, before: _ } = move h
+    let Host { x, mac, win, known: _, before: _ } = move h
     (move mac).close()
+    (move win).close()
     (move x).close()
 }

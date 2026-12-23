@@ -17,6 +17,7 @@ pub fn Bell.new() -> Bell needs { satchel.Os } {
         return Bell { fd: Posix.eventfd(0, EVENTFD_FLAGS) ?? -1 }
     }
     if std.os.target() is .MacOs { return Bell { at: Dispatch.semaphore(0) } }
+    if std.os.target() is .Windows { return Bell { at: Win32.event(0, 0i32, 0i32, 0) } }
     Bell {}
 }
 
@@ -31,6 +32,7 @@ pub fn Bell.ring(b: Bell, host: u64) needs { satchel.Os } {
         let _ = Dispatch.signal(b.at)
         nudge()
     }
+    if std.os.target() is .Windows { let _ = Win32.set_event(b.at) }
 }
 
 /// Takes back every ring so far; `false` if there were none.
@@ -41,6 +43,8 @@ fn Bell.hush(b: Bell) -> bool needs { satchel.Os } {
     }
     let rang = false
     if std.os.target() is .MacOs { while b.at != 0 && Dispatch.wait(b.at, NOW) == 0 { rang = true } }
+    // The event resets itself for whoever it let through.
+    if std.os.target() is .Windows { rang = b.at != 0 && Win32.wait_one(b.at, 0u32) == 0u32 }
     rang
 }
 
@@ -77,4 +81,5 @@ pub fn wait(bell: Bell, fds: Vec<i32>, limit_ms: i32) needs { satchel.Os } {
         let until = if limit_ms < 0 { EVER } else { Dispatch.time(NOW, limit_ms.to_i64() * 1_000_000) }
         if Dispatch.wait(bell.at, until) == 0 { let _ = bell.hush() }
     }
+    if std.os.target() is .Windows { let _ = Win32.wait_one(bell.at, if limit_ms < 0 { FOREVER } else { limit_ms.to_u32() }) }
 }
