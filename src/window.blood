@@ -15,6 +15,8 @@ namespace satchel.window
 /// A window's size when nothing says otherwise, and the least it can have.
 priv const SIZE: [f32; 2] = [980.0, 620.0]
 priv const MIN_SIZE: [f32; 2] = [520.0, 320.0]
+/// How long the first window waits to hear whether it's to be dark.
+priv const TONE_WAIT: i32 = 100
 /// How many of a window's events are taken at once.
 priv const BATCH: u64 = 32
 
@@ -33,17 +35,20 @@ struct Win {
     focus: Option<Option<str>> = .None
     /// The window's own field that has the keys.
     typing_in: Option<str> = .None
-    /// The pointer's shape over it.
-    cursor: ui.PointerCursor = .Default
+    /// The pointer moved over it since what's under it was last looked at.
+    moved: bool = false
+    /// The control the pointer has come to rest on.
+    rest: Option<Rest> = .None
     /// What its last frame took, with the speed log on (`window/timed.blood`).
     ticks: Option<Ticks> = .None
+    /// What was built between two keys and isn't on screen yet.
+    owed: ui.engine.FrameKind = .Idle
     /// What a screen reader was told last.
     heard: satchel.view.Heard = satchel.view.Heard.new()
 }
 
-/// Draws what changed. `false` when nothing had.
-priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
-    w.begins()
+/// Builds what changed.
+priv fn Win.build(mut w: Win, mut app: satchel.app.App) -> ui.engine.FrameKind needs { ui.WindowHost, satchel.Os } {
     let vp = w.scene.vp()
     w.state.fit([vp.w, vp.h], w.sh.ui_scale())
     // The cells on screen are known now: their thumbnails are asked for, and no others.
@@ -52,6 +57,19 @@ priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.Window
     w.state.pictures.settle(mut w.sh)
     let kind = w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })
     if w.follow_focus(app) { kind = kind.join(w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })) }
+    kind
+}
+
+/// Another key comes before what the last one did was drawn, as with fast typing. A field knows its text from
+/// what was built last: without this it would put the letter in the text as it was, and one of them is lost.
+fn Win.catch_up(mut w: Win, mut app: satchel.app.App) needs { ui.WindowHost, satchel.Os } {
+    if w.scene.wants_frame() { w.owed = w.owed.join(w.build(mut app)) }
+}
+
+/// Draws what changed. `false` when nothing had.
+priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
+    w.begins()
+    let kind = std.mem.replace(mut w.owed, .Idle).join(w.build(mut app))
     let active = w.scene.wants_frame()
     if kind is .Idle && !w.sh.has_pending_submit() { return false }
     w.built()
@@ -81,8 +99,14 @@ linear struct Shell {
     watch: Option<satchel.volumes.Watch> = .None
     /// Which window asked what's on the clipboard, by request.
     pastes: Vec<(u64, u64)> = []
-    /// The window files are being dragged out of.
+    /// The window files are being dragged out of, and whether the pointer or a key moved that drag on.
     dragging: Option<u64> = .None
+    carried: bool = false
+    /// Whether the system wants windows dark.
+    tone: satchel.host.Tone
+    dark: bool = true
+    /// What Satchel was started with, for its first window to come up by.
+    token: str = ""
     /// Satchel is to end.
     ending: bool = false
     /// The speed log, when it's on (`window/timed.blood`).
@@ -92,6 +116,8 @@ linear struct Shell {
 /// Opens the first window and runs until the last one closes. `false` when there's no opening one. `log` is the
 /// speed log, when it's on.
 pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHost, satchel.Os } {
+    // Before there are threads that might read the environment.
+    let token = satchel.host.startup_token()
     // The first folder's read overlaps the making of the window.
     let boot = satchel.app.Boot.read()
     let time = follow(move log)
@@ -102,6 +128,7 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
     let first = app.first_window(move boot)
     let host = satchel.host.Host.open()
     let quit = satchel.signals.forward(app.desk.bell)
+    let tone = satchel.host.Tone.open(env.bus, app.desk.bell)
     let inbox = satchel.incoming.Inbox.new(app.desk.bell)
     // macOS hands a launch's folders over as it finishes launching, which making a window does; on
     // Linux the listener's own connection must not be taken for the window's.
@@ -109,13 +136,15 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
     let recheck: Option<satchel.incoming.Recheck> = .None
     let alone = driven(time)
     if early && !alone { recheck = .Some(satchel.incoming.listen(inbox, env)) }
-    let sh = open(mut host, SIZE)
+    let sh = open(mut host, SIZE, true)
     let opened = sh.is_open()
     if !early && opened && !alone { recheck = .Some(satchel.incoming.listen(inbox, env)) }
-    let s = Shell { app: move app, host: move host, inbox: move inbox, recheck, quit: move quit, time: move time }
+    let s = Shell { app: move app, host: move host, inbox: move inbox, recheck, quit: move quit, time: move time, tone: move tone, token: move token }
     if opened {
         s.init_starts()
         let state = s.app.boot(first, satchel.app.FIRST_PAINT_WAIT)
+        s.dark = s.tone.first(TONE_WAIT)
+        if !s.dark { let _ = sh.set_theme(.Light) }
         s.add(move sh, move state, SIZE)
         s.init_done()
         let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
@@ -126,14 +155,15 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
 }
 
 /// A window of the system's.
-priv fn open(mut host: satchel.host.Host, size: [f32; 2]) -> ui.Window needs { ui.WindowHost, satchel.Os } {
+priv fn open(mut host: satchel.host.Host, size: [f32; 2], dark: bool) -> ui.Window needs { ui.WindowHost, satchel.Os } {
     host.expect()
-    ui.Window.open(size[0], size[1], "Satchel", .Dark, ui.SurfaceMode.Standard { min_w_pt: MIN_SIZE[0], min_h_pt: MIN_SIZE[1] })
+    ui.Window.open(size[0], size[1], "Satchel", if dark { .Dark } else { .Light }, ui.SurfaceMode.Standard { min_w_pt: MIN_SIZE[0], min_h_pt: MIN_SIZE[1] })
 }
 
 /// `state`'s window is `sh`.
 priv fn Shell.add(mut s: Shell, move sh: ui.Window, move state: satchel.app.State, size: [f32; 2]) needs { ui.WindowHost, satchel.Os } {
     let native = s.host.adopt(sh.host_handle())
+    state.dark = s.dark
     state.faces = satchel.view.Faces.load(mut sh, (try satchel.update.current_exe()).ok())
     let scene = ui.Scene.new<satchel.app.Msg>(size[0], size[1])
     satchel.view.calm(mut scene)
@@ -147,14 +177,16 @@ fn Shell.turn(mut s: Shell, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.Wi
     if s.outside() { busy = true }
     if s.settle() { busy = true }
     if s.turn_lands() { busy = true }
+    if s.tips_due() { busy = true }
     if s.ending || s.wins.is_empty() { return false }
     for i in 0..s.wins.len() { s.show(i) }
     if s.frames_drawn() { busy = true }
     if s.happenings() { busy = true }
     for i in 0..s.wins.len() { if s.pump(i, mut ev) { busy = true } }
+    if s.carried { s.carried = false; s.host.drag_moved() }
     // Whoever waited for an answer may have taken the bell's ring for something else.
     if !busy && !s.app.heard {
-        let ms = s.nap()
+        let ms = s.rests(s.nap())
         s.host.wait(s.app.desk.bell, ms)
     }
     s.app.heard = false
@@ -184,7 +216,19 @@ priv fn Shell.outside(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } 
     if s.quit.asked() is .Some(_) { s.ending = true }
     while s.inbox.take() is .Some(ask) {
         any = true
+        let token = ask.token.clone() ?? ""
         s.app.tell_recent(.Show(move ask))
+        let recent = s.app.recent()
+        for w in s.wins { if recent is .Some(r) && r == w.state.win { s.host.raise(w.native, token) } }
+    }
+    if s.tone.changed() is .Some(dark) {
+        any = true
+        s.dark = dark
+        for w in mut s.wins {
+            let _ = w.sh.set_theme(if dark { .Dark } else { .Light })
+            w.state.dark = dark
+            w.scene.invalidate()
+        }
     }
     if s.watch is .Some(w) && w.take() {
         any = true
@@ -250,7 +294,7 @@ priv fn Shell.open_window(mut s: Shell, from: u64, move path: std.path.OsPath) n
     // The read starts here and overlaps the making of the window.
     let state = s.wins[i].state.new_window(mut s.app, path)
     s.window_opens(state)
-    let sh = open(mut s.host, size)
+    let sh = open(mut s.host, size, s.dark)
     if !sh.is_open() {
         let _ = state.leave(mut s.app)
         s.wins[i].state.note = .Some("Couldn't open another window")
@@ -277,7 +321,8 @@ priv fn Shell.end(move s: Shell) needs { ui.WindowHost, satchel.Os } {
     while !s.wins.is_empty() { s.close(s.wins.len() - 1) }
     if s.time is .Some(t) { t.log.launch_marks() }
     s.app.drain()
-    let Shell { app, host, inbox, quit, watch, .. } = move s
+    let Shell { app, host, inbox, quit, watch, tone, .. } = move s
+    tone.release()
     if move watch is .Some(w) { w.release() }
     host.close()
     quit.release()
@@ -287,8 +332,12 @@ priv fn Shell.end(move s: Shell) needs { ui.WindowHost, satchel.Os } {
 
 /// Draws window `i` if anything changed.
 priv fn Shell.show(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
-    if !s.wins[i].draw(mut s.app) || s.wins[i].shown { return }
+    let drew = s.wins[i].draw(mut s.app)
+    if drew || s.wins[i].moved { s.wins[i].moved = false; s.wins[i].look_under(s.app) }
+    if !drew || s.wins[i].shown { return }
     s.wins[i].shown = true
+    let token = std.mem.replace(mut s.token, "")
+    s.host.arrived(s.wins[i].native, token)
     if s.watch is .None {
         let before = std.mem.replace(mut s.watch, .Some(satchel.volumes.watch(s.app.desk.bell, s.wins[i].native)))
         if move before is .Some(w) { w.release() }
@@ -313,6 +362,8 @@ priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool 
             s.tell(i, .Focus(true))
         }
         if ev[k].kind == ui.engine.EV_BLUR { s.tell(i, .Focus(false)) }
+        if s.carries(i, ev[k]) { continue }
+        if ev[k].kind == ui.engine.EV_DOWN || ev[k].kind == ui.engine.EV_SCROLL || ev[k].kind == ui.engine.EV_KEY { s.wins[i].put_off() }
         if s.key(i, ev[k]) { continue }
         let said: Vec<satchel.app.Msg> = []
         let seen = s.seen(i, ev[k])
@@ -335,6 +386,7 @@ priv fn Shell.happenings(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os
                 if p.knob is .Back | .Forward { if p.down { s.tell(i, .Knob(p.knob)) } }
                 else { let _ = p.feed(s.wins[i].sh.host_handle(), s.wins[i].sh.ui_scale()) }
             }
+            .Away(win) => if s.at(win) is .Some(i) { satchel.host.went_away(s.wins[i].sh.host_handle()) }
             .Hover(h) => if s.at(h.win) is .Some(i) { s.tell(i, .Hover(h)) }
             .Left(win) => if s.at(win) is .Some(i) { s.tell(i, .HoverLeft) }
             .Drop(d) => if s.at(d.win) is .Some(i) { s.tell(i, .Drop(move d)) }

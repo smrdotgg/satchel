@@ -11,6 +11,8 @@ priv struct PApp {
     text: str = ""
     evs: Vec<ListEv> = []
     said: Vec<str> = []
+    /// The picture its cells have, once there is one.
+    pic: ui.ImageId = ui.ImageId.none()
 }
 
 priv fn p_on(mut a: PApp, move m: PMsg, move c: ui.Cmds<PMsg>) -> ui.Cmds<PMsg> {
@@ -48,7 +50,10 @@ priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
         }, { mut v => band_mark(mut v, ui.Rect.new(5.0, 5.0, 20.0, 20.0), l) }, { e => .Some(PMsg.Ev(e)) })
         "grid" => grid_view(mut v, "grid", "Files in here", p_cells(a), { mut v, i =>
             let c = p_cells(a).rect(i)
-            icon_cell(mut v, i, FileCell { name: "file-$i.txt", mark: Mark { selected: i == 1 } }, satchel.fs.Entry.test("file-$i.txt", false), .Icon, 64.0, "file-$i.txt, Text", c.w, c.h, names, l)
+            icon_cell(mut v, i, FileCell { name: "file-$i.txt", mark: Mark { selected: i == 1 } }, satchel.fs.Entry.test("file-$i.txt", false), if a.pic.is_none() { .Icon } else { .Image { id: a.pic, w: 40.0, h: 30.0 } }, 64.0, "file-$i.txt, Text", c.w, c.h, names, l)
+        }, { _ => () }, { e => .Some(PMsg.Ev(e)) })
+        "tiles" => grid_view(mut v, "grid", "Files in here", p_cells(a), { mut v, i =>
+            tile_cell(mut v, i, FileCell { name: "file-$i.txt", mark: Mark {} }, satchel.fs.Entry.test("file-$i.txt", false), .Image { id: a.pic, w: 40.0, h: 30.0 }, 48.0, "2 KB", "file-$i.txt, Text", p_cells(a).rect(i).w, p_cells(a).rect(i).h, names, l)
         }, { _ => () }, { e => .Some(PMsg.Ev(e)) })
         "groups" => {
             let list = p_group()
@@ -69,8 +74,8 @@ priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
             switch_row(mut v, "hidden", "Show hidden files", "Names that start with a dot", true, false, 300.0, l, .Button("hidden"))
             checkbox(mut v, "all", "Do this for all", true, l, .Button("all"))
             pick_row(mut v, "place", "Projects", "Ctrl+1", true, PLACE_ROW, place_shade(true, false, l), l, .Button("place"))
-            column_head(mut v, "size", "Size", .Some(false), .Fixed(80.0), true, l, .Some(PMsg.Button("size")), { _, _ => PMsg.Button("menu") })
-            column_head(mut v, "folder", "Folder", .None, .Fixed(80.0), false, l, .None, { _, _ => PMsg.Button("menu") })
+            column_head(mut v, "size", "Size", .Some(false), .Fixed(80.0), true, l, .Some(PMsg.Button("size")), { _, _ => .Button("menu") })
+            column_head(mut v, "folder", "Folder", .None, .Fixed(80.0), false, l, .None, { _, _ => .Button("menu") })
             v.end(move g)
         }
         "field" => {
@@ -219,6 +224,21 @@ test "a grid says which item was pressed, and none between two" {
         let cell = ui.key("root").child("grid").child("rows").index(1).index(4)
         assert s.w.rect_of(cell) == .Some(b)
         assert s.w.a11y.speak(ui.key("root").child("grid").child("rows").index(0).index(1)) == "group, file-1.txt, Text, selected"
+    }
+}
+
+/// `ui` takes no text for a part that holds another one already, as a cell holds its picture.
+test "a cell with a picture keeps its words" {
+    provide { std.Unsafe, ui.WindowHost } {
+        for (page, words) in [("grid", 1u64), ("tiles", 3)] {
+            let s = stage(PApp { page: page.clone() })
+            // A window that isn't there takes no pictures: any number will do.
+            if ui.ExternalSlot.new(1) is .Some(slot) { s.a.pic = ui.ImageId.external(slot) }
+            s.w.invalidate()
+            s.show()
+            let decl = s.w.slab.v.decl
+            assert decl.images.len() >= 6 && decl.paint_texts.len() == decl.images.len() * words
+        }
     }
 }
 
