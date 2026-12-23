@@ -1,0 +1,107 @@
+/// The startup read: started by `main` before any window is made, it reads the settings, the sidebar's
+/// favorites and the first folder on a worker, so they overlap the making of the window. The first
+/// window waits at most [`FIRST_PAINT_WAIT`] for them; what isn't in by then lands like anything else.
+namespace satchel.app
+
+/// What the startup read is to do. The environment is read before it, on the main thread: another
+/// can't.
+pub struct Boot {
+    pub dirs: satchel.config.Dirs
+    pub user: str
+    /// What was on the command line, after the program's name.
+    pub args: Vec<std.path.OsPath> = []
+    /// The current folder, when there is one.
+    pub cwd: Option<std.path.OsPath> = .None
+    /// Reads the first folder this many milliseconds late, to check that a slow disk doesn't hold the
+    /// window up.
+    pub slow_ms: u64 = 0
+}
+
+/// The settings and the folder to open.
+pub struct Start {
+    pub config: satchel.config.Config
+    pub start: std.path.OsPath
+    pub places: Vec<(str, std.path.OsPath)>
+    /// A problem with the start folder, or with the sidebar's or the columns' file.
+    pub note: Option<str> = .None
+    /// `places` are the user's own list, from `sidebar.toml`.
+    pub custom: bool = false
+    /// The list's columns (`columns.toml`, or the defaults).
+    pub cols: satchel.listcols.ListCols
+}
+
+/// What the startup read says: the settings, and then the folder.
+pub enum Booted {
+    Start(Start)
+    /// The first folder, sorted by this.
+    Listing(satchel.fs.Sort, satchel.fs.Listing)
+    /// The Drives / This PC view (the default on Windows, or `start_folder = "drives"`).
+    Drives(Vec<satchel.drives.Drive>)
+}
+
+/// Reads the environment for the startup read. On the main thread.
+pub fn Boot.read() -> Boot needs { satchel.Os } {
+    let dirs = satchel.config.Dirs.read()
+    let args: Vec<std.path.OsPath> = []
+    let given = std.os.args_bytes()
+    for i in 1..given.len() { args.push(std.path.OsPath.from_bytes(given[i])) }
+    Boot { user: satchel.volumes.user_name(std.sys.Env.var("USER"), dirs.home), dirs, args, cwd: current_folder() }
+}
+
+priv fn current_folder() -> Option<std.path.OsPath> needs { satchel.Os } {
+    if (try satchel.fs.canonicalize(std.path.OsPath.from_str("."))).ok() is .Some(p) { .Some(p) } else { .None }
+}
+
+/// Does the startup read: on a worker.
+pub fn run_boot(move ask: Boot, task: satchel.Task) -> Booted needs { satchel.Os } {
+    let start = read_start(ask)
+    let dir = start.start.clone()
+    let sort = start.config.settings.sort
+    task.tell(.Boot(.Start(move start)))
+    if ask.slow_ms > 0 { std.time.sleep(std.time.millis(ask.slow_ms.to_i64())) }
+    if satchel.drives.is_drives(dir) { return .Drives(satchel.drives.list(ask.user)) }
+    .Listing(sort, satchel.fs.list(dir, sort))
+}
+
+/// The settings, and which folder to open.
+pub fn read_start(ask: Boot) -> Start needs { satchel.Os } {
+    let config = satchel.config.Config.load(ask.dirs)
+    let (start, note) = start_dir(config.settings, ask)
+    let home = ask.dirs.home.clone()
+    // The user's favorites (sidebar.toml), or the defaults.
+    let file: Option<std.path.OsPath> = if satchel.config.path(ask.dirs) is .Some(p) { .Some(satchel.sidebar.file_path(p)) } else { .None }
+    let fav = satchel.sidebar.load(file, home)
+    let custom = fav.list is .Some(_)
+    let places = if fav.list is .Some(list) { satchel.sidebar.named(list, home) } else { places_for(config.settings, home) }
+    let cols = satchel.listcols.load(satchel.listcols.file_path(ask.dirs), home)
+    let said: Vec<str> = []
+    if note is .Some(n) { said.push(n) }
+    if fav.error is .Some(n) { said.push(n) }
+    if cols.error is .Some(n) { said.push(n) }
+    Start { config, start, places, custom, cols: cols.cols, note: if said.is_empty() { .None } else { .Some(std.text.join(said, " · ")) } }
+}
+
+/// The sidebar: the settings file's places, or the ones found on this machine.
+pub fn places_for(s: satchel.config.Settings, home: std.path.OsPath) -> Vec<(str, std.path.OsPath)> needs { satchel.Os } {
+    if s.places is .Some(list) { satchel.sidebar.named(list, home) } else { satchel.fs.places_in(home) }
+}
+
+/// The folder named on the command line, else the settings' start folder, else This PC (drives) on
+/// Windows or the current folder (home when launched from `/`) on macOS and Linux. Also a note when
+/// the start folder isn't there.
+pub fn start_dir(s: satchel.config.Settings, ask: Boot) -> (std.path.OsPath, Option<str>) needs { satchel.Os } {
+    for p in ask.args { if satchel.fs.is_dir(p) { return (p.clone(), .None) } }
+    let note: Option<str> = .None
+    if s.start_folder is .Some(p) {
+        if satchel.drives.is_drives(p) || satchel.fs.is_dir(p) { return (p.clone(), .None) }
+        note = .Some("Settings: start_folder ${satchel.fs.pretty_in(p, ask.dirs.home)} isn't a folder")
+    }
+    (default_start_dir(std.os.target() is .Windows, ask.cwd, ask.dirs.home), note)
+}
+
+/// Where Satchel opens when neither the command line nor `start_folder` says: Drives ("This PC") on
+/// Windows, the current folder elsewhere (or home when launched from `/`).
+pub fn default_start_dir(windows: bool, cwd: Option<std.path.OsPath>, home: std.path.OsPath) -> std.path.OsPath {
+    if windows { return satchel.drives.path() }
+    if cwd is .Some(p) && !p.eq_bytes("/") { p.clone() } else { home.clone() }
+}

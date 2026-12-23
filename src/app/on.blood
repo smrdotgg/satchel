@@ -1,0 +1,68 @@
+/// What reaches a window: input ([`State.on`]), answers from the desk ([`State.land`]) and what the
+/// other windows and the app tell it ([`State.read_mail`]).
+namespace satchel.app
+
+/// The first window's state, or another's, with the settings, keys and favorites it starts with.
+fn State.assemble(mut app: App, win: u64, move config: satchel.config.Config, move places: Vec<(str, std.path.OsPath)>, move side: satchel.sidebar.Side) -> State {
+    app.join(win)
+    let satchel.config.Config { settings, keymap, .. } = move config
+    State {
+        win
+        lanes: Lanes.lend(mut app, win)
+        show_hidden: settings.show_hidden
+        folders_first: settings.sort.dirs_first
+        places: move places
+        keymap: move keymap
+        icon_size: settings.icon_size
+        settings: move settings
+        side: move side
+        clicks: satchel.click.Clicks.new()
+    }
+}
+
+/// Something happened in the window. What it wants done about it is left in [`State.fx`] and
+/// [`App.fx`].
+pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } {
+    match move msg {
+        .Run(cmd) => s.run(mut app, cmd)
+        .Key { key, mods } => { let _ = s.on_key(mut app, key, mods) }
+        .Knob(_) => ()
+        .Focus(on) => if on { app.focused(s.win) }
+        .Shown => s.side.shown = true
+        .Clip { .. } => ()
+        .Hover(_) => ()
+        .HoverLeft => ()
+        .Drop(_) => ()
+        .DragEnded(_) => ()
+        .Close => s.fx.push(.Close)
+    }
+}
+
+/// An answer to something this window asked for in `lane`, as request `req`.
+pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: satchel.Answer) needs { satchel.Os } {
+    let _ = (lane, req, app.lanes())
+    match move answer {
+        .Looked { slot, gone } => { let _ = s.side.looked(slot, gone) }
+        .Volumes(list) => s.volumes = move list
+        _ => ()
+    }
+}
+
+/// Reads what the other windows and the app left for this one. True when there was anything.
+pub fn State.read_mail(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let mail = app.mail(s.win)
+    let any = !mail.is_empty()
+    for m in move mail { s.read(mut app, move m) }
+    any
+}
+
+priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os } {
+    let _ = app.lanes()
+    match move m {
+        .Say { note, failed } => {
+            s.note = .Some(note.clone())
+            if failed { s.alert = .Some(note) }
+        }
+        _ => ()
+    }
+}
