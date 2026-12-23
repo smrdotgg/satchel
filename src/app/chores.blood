@@ -31,6 +31,7 @@ pub fn App.land(mut app: App, move answer: satchel.Answer) {
             app.settings_saver.done()
             if note is .Some(n) { app.tell_recent(.Say { note: n.say.clone(), failed: n.failed }) }
         }
+        .Op(told) => app.land_op(move told)
         .Space { slot, space } => for a in app.spaces.done(slot, space) { app.tell_others(NO_WINDOW, .Space(a.clone())) }
         _ => ()
     }
@@ -39,17 +40,56 @@ pub fn App.land(mut app: App, move answer: satchel.Answer) {
 /// Whether all user data is in its files.
 pub fn App.saved(app: App) -> bool { app.history.idle() && app.favorites.idle() && app.cols_saver.idle() && app.settings_saver.idle() }
 
-/// Gives what's still to be written its last moment, once no window is on screen: at most
-/// [`satchel.persist.DRAIN_WAIT`]. What isn't written by then is lost.
+/// How the record of a stopped operation is coming along ([`App.drain`]).
+priv struct Recording {
+    file: std.path.OsPath
+    /// What was written before the cleanup ended.
+    first: Option<satchel.leftovers.Change>
+    /// A write is on its way.
+    busy: bool = false
+    /// The exact record is on its way, or in its file.
+    last: bool = false
+}
+
+/// Gives what's still to be done its last moment, once no window is on screen. User data has
+/// [`satchel.persist.DRAIN_WAIT`] to be written; an operation that was stopped has [`App.quit_wait`] to
+/// clean up after itself, and what it couldn't is recorded for the next launch, in
+/// [`satchel.leftovers.WRITE_MARGIN`] more. What isn't written by then is lost.
 pub fn App.drain(mut app: App) needs { satchel.Os } {
-    let deadline = std.sys.Clock.now() + satchel.persist.DRAIN_WAIT
+    let start = std.sys.Clock.now()
+    let saved_by = start + satchel.persist.DRAIN_WAIT
+    let clean_by = start + app.quit_wait * 1_000_000
+    let give_up = clean_by + satchel.leftovers.WRITE_MARGIN * 1_000_000
+    let rec: Option<Recording> = .None
+    if app.job is .Some(_) && app.record is .Some(file) {
+        // At once, what would be left if the cleanup never got anywhere.
+        let first = app.desk.behind().first(file)
+        rec = .Some(Recording { file: file.clone(), busy: first is .Some(_), first: first.clone() })
+        if move first is .Some(c) { let _ = app.ask(app.own.record, .Leftovers(.Write(move c))) }
+    }
     loop {
         app.errands()
-        while app.take() is .Some(got) { if app.owner(got.lane) == .Some(NO_WINDOW) { let satchel.Done { answer, .. } = move got; app.land(move answer) } }
-        app.errands()
-        if app.saved() { return }
         let now = std.sys.Clock.now()
-        if now >= deadline { return }
-        satchel.host.wait(app.desk.bell, [], ((deadline - now) / 1_000_000 + 1).to_i32())
+        let ended = app.job is .Some(j) && j.done is .Some(_)
+        if std.mem.take(mut rec) is .Some(took) {
+            let r = move took
+            if !r.busy && !r.last && (ended || now >= clean_by) {
+                let c = app.desk.behind().last(r.file, r.first, ended)
+                r.last = true
+                r.busy = !(c.add.is_empty() && c.drop.is_empty())
+                if r.busy { let _ = app.ask(app.own.record, .Leftovers(.Write(move c))) }
+            }
+            rec = .Some(move r)
+        }
+        let saving = !app.saved() && now < saved_by
+        let recording = rec is .Some(r) && !(r.last && !r.busy) && now < give_up
+        if !saving && !recording { return }
+        let until = if recording { if now < clean_by { clean_by } else { give_up } } else { saved_by }
+        if saving && saved_by < until { until = saved_by }
+        let .Some(got) = app.take_within((until - now) / 1_000_000 + 1) else { continue }
+        let satchel.Done { lane, req: _, last: _, answer } = move got
+        if lane == app.own.record {
+            if std.mem.take(mut rec) is .Some(took) { let r = move took; r.busy = false; rec = .Some(move r) }
+        } else if app.owner(lane) == .Some(NO_WINDOW) { app.land(move answer) }
     }
 }
