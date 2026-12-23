@@ -43,7 +43,7 @@ priv fn CardRows.shown(r: CardRows) -> ui.ListAt {
 }
 
 /// A list on a card that's open: which rows show, and what [`close_rows`] ends.
-pub struct CardList { pub first: u64, pub end: u64, priv over: ui.Group, priv list: ui.Group, priv r: CardRows }
+struct CardList { pub first: u64, pub end: u64, priv key: str, priv over: ui.Group, priv list: ui.Group, priv r: CardRows }
 
 /// Opens the rows of a card: draw `first..end`, each `h` points tall, then [`close_rows`]. `name` is what a
 /// reader calls the list, and `x` the room at each side of its rows.
@@ -53,15 +53,15 @@ fn open_rows(mut v: ui.View<satchel.app.Msg>, key: str, name: str, r: CardRows, 
     v.describe(0, name)
     let at = r.shown()
     let list = v.open_list("rows", ui.Box { w: .Fill, h: .Fill }, at)
-    CardList { first: at.first, end: at.end, over: move over, list: move list, r }
+    CardList { first: at.first, end: at.end, key: key.clone(), over: move over, list: move list, r }
 }
 
 fn close_rows(mut v: ui.View<satchel.app.Msg>, move c: CardList) {
-    let CardList { over, list, r, .. } = move c
+    let CardList { key, over, list, r, .. } = move c
     v.end(move list)
     v.end(move over)
     v.on_input({ move e => match e.kind {
-        .Wheel { dy, .. } => .Send(.Box(.ListTo(r.to(r.at + dy.to_f64()).at)))
+        .Wheel { dy, .. } => .Send(.Box(.ListTo { list: key.clone(), at: r.to(r.at + dy.to_f64()).at }))
         .Down { .. } | .Up { .. } => .Take
         _ => .Pass
     } })
@@ -148,7 +148,7 @@ pub fn jump_view(mut v: ui.View<satchel.app.Msg>, text: str, j: JumpRows, keymap
             else { "No folders match" }
         card_says(mut v, "jump-list", says, w, l)
     } else {
-        let names = JumpFonts { plain: advances(mut v, l, BODY), bold: advances(mut v, l, BOLD) }
+        let names = advances(mut v, l, BODY)
         let g = open_rows(mut v, "jump-list", "Folders", palette_rows(j.hits.len(), at), 6.0)
         for i in g.first..g.end { jump_row(mut v, i, j.hits[i], j.words, i == j.sel, j.path_mode && i == 0, w, names, l) }
         close_rows(mut v, move g)
@@ -159,12 +159,10 @@ pub fn jump_view(mut v: ui.View<satchel.app.Msg>, text: str, j: JumpRows, keymap
 /// What a query matched in a name.
 priv const BOLD: TextStyle = TextStyle { size: 13.0, face: .SemiBold }
 
-priv struct JumpFonts { plain: Advances, bold: Advances }
-
 /// One of Jump's rows: the folder as `~/…`, the letters that matched bold. Its start is cut when it's long,
 /// as the folder's own name matters most. `typed`: it's the path typed, there to go to. `w`: how wide the
 /// card is inside.
-priv fn jump_row(mut v: ui.View<satchel.app.Msg>, i: u64, h: satchel.jump.Hit, words: Vec<Vec<std.text.Char>>, on: bool, typed: bool, w: f32, names: JumpFonts, l: Look) {
+priv fn jump_row(mut v: ui.View<satchel.app.Msg>, i: u64, h: satchel.jump.Hit, words: Vec<Vec<std.text.Char>>, on: bool, typed: bool, w: f32, names: Advances, l: Look) {
     let (ink, dim, mark) = if on { (l.sel_text, l.sel_text.with_alpha(0.75), l.sel_text) } else { (l.t.text, l.t.text_secondary, l.accent) }
     let room = w - 12.0 - 20.0
     let box = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(PALETTE_ROW_H) })
@@ -185,20 +183,40 @@ priv fn jump_row(mut v: ui.View<satchel.app.Msg>, i: u64, h: satchel.jump.Hit, w
         x += go + 10.0
         room -= go + 10.0
     }
-    let (shown, cut) = names.plain.fit_path(h.shown, room)
+    let (shown, marks_at) = cut_path(h.shown, h.marks(words), room, names)
     let from: u64 = 0
-    for (a, b) in shift_marks(h.marks(words), cut) {
-        x = piece(mut v, shown[from..a], x, room + 10.0, BODY, names.plain, ink, l)
-        x = piece(mut v, shown[a..b], x, room + 10.0, BOLD, names.bold, mark, l)
+    for (a, b) in marks_at {
+        x = piece(mut v, shown[from..a], x, BODY, ink, l)
+        x = piece(mut v, shown[a..b], x, BOLD, mark, l)
         from = b
     }
-    let _ = piece(mut v, shown[from..], x, room + 10.0, BODY, names.plain, ink, l)
+    let _ = piece(mut v, shown[from..], x, BODY, ink, l)
     v.end(move marks)
     v.end(move box)
 }
 
+/// `path` cut at its start to fit `room` points, to whole folders if it can be, and where `marks` are in what's
+/// left.
+priv fn cut_path(path: str, marks: Vec<(u64, u64)>, room: f32, names: Advances) -> (str, Vec<(u64, u64)>) {
+    let (shown, cut) = names.fit_path(path, room)
+    if names.width(shown) <= room + 0.5 { return (shown, shift_marks(marks, cut)) }
+    // The last folder alone is too long.
+    let from = path.len
+    let w = names.width("…")
+    while from > 0 {
+        let before = std.text.char_start_before(path, from)
+        w += names.width(path[before..from])
+        if w > room { break }
+        from = before
+    }
+    let dots: u64 = "…".len
+    let kept: Vec<(u64, u64)> = []
+    for (a, b) in marks { if b > from { kept.push((std.num.max(a, from) - from + dots, b - from + dots)) } }
+    ("…${path[from..]}", kept)
+}
+
 /// Prints `text` at `x` and gives where the next piece goes.
-priv fn piece(mut v: ui.View<satchel.app.Msg>, text: str, x: f32, right: f32, t: TextStyle, a: Advances, color: ui.Color, l: Look) -> f32 {
+priv fn piece(mut v: ui.View<satchel.app.Msg>, text: str, x: f32, t: TextStyle, color: ui.Color, l: Look) -> f32 {
     if text.len == 0 { return x }
     let w = v.measure_text(text, l.font(t, .Left))
     print(mut v, l, text, row_text(x, w + 2.0, l, t, color))
