@@ -23,10 +23,25 @@ priv fn two_windows(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoErr
     let made = try { rig.fill([".config/", ".config/satchel/", "x/", "w/", "y/", "f.txt"])? }
     if made is .Err(e) { rig.close(); fail e }
     rig.s.places = satchel.sidebar.named([rig.path("x"), rig.path("w")], rig.home)
-    rig.go(rig.home.clone())
+    // It's on screen already: what was made since shows once it's read again.
+    rig.run(.Reload)
+    rig.settle()
     rig.run(.NewWindow)
     rig.settle()
     rig
+}
+
+/// The first favorite is dragged `dy` points down, and still held.
+priv fn drag_first(mut r: Rig, dy: f32) needs { satchel.Os } {
+    // Down on it is not yet a click: letting go is, when it wasn't dragged.
+    r.s.settings.click_on_press = false
+    r.on(.Side(.Place { i: 0, t: .Down { x: 20.0, y: 100.0, button: .Left, mods: ui.Mods {}, now: 1 } }))
+    r.on(.Side(.Place { i: 0, t: .Move { x: 20.0, y: 100.0 + dy } }))
+}
+
+/// It's let go there.
+priv fn let_go(mut r: Rig, dy: f32) needs { satchel.Os } {
+    r.on(.Side(.Place { i: 0, t: .Up { x: 20.0, y: 100.0 + dy, button: .Left, inside: false, mods: ui.Mods {}, now: 2 } }))
 }
 
 test "favorites added, removed and moved are saved and shown in every window" {
@@ -38,10 +53,10 @@ test "favorites added, removed and moved are saved and shown in every window" {
         assert favorites(rig.s) == " x w y"
         rig.settle()
         assert in_file(rig) == " x w y" && favorites(rig.more[0]) == " x w y"
-        rig.on(.Side(.Drag { i: 0, stage: .Moving, dy: satchel.sidebar.ROW_STEP * 2.0 }))
-        rig.on(.Side(.Drag { i: 0, stage: .Dropped, dy: satchel.sidebar.ROW_STEP * 2.0 }))
+        drag_first(mut rig, satchel.sidebar.ROW_STEP * 2.0)
+        let_go(mut rig, satchel.sidebar.ROW_STEP * 2.0)
         assert favorites(rig.s) == " w y x"
-        rig.on(.Side(.Remove(1)))
+        rig.s.remove_favorite(mut rig.app, 1)
         rig.settle()
         assert favorites(rig.s) == " w x" && in_file(rig) == " w x" && favorites(rig.more[0]) == " w x"
         // The folders stay where they are.
@@ -65,7 +80,7 @@ test "a drag in one window keeps a favorite another window added" {
         defer rig.close()
         let (a, b) = (rig.s.win, rig.more[0].win)
         let step = satchel.sidebar.ROW_STEP
-        rig.on(.Side(.Drag { i: 0, stage: .Moving, dy: step }))
+        drag_first(mut rig, step)
         rig.turn_to(b)
         rig.pick("y")
         rig.run(.SidebarAdd)
@@ -74,7 +89,7 @@ test "a drag in one window keeps a favorite another window added" {
         rig.turn_to(a)
         // It waits while the drag goes on; letting go moves in the list with the new one.
         assert favorites(rig.s) == " x w"
-        rig.on(.Side(.Drag { i: 0, stage: .Dropped, dy: step }))
+        let_go(mut rig, step)
         assert favorites(rig.s) == " w y x"
         rig.settle()
         assert in_file(rig) == " w y x" && favorites(rig.more[0]) == " w y x"
@@ -90,7 +105,7 @@ test "folders dropped on the sidebar are added" {
         rig.settle()
         assert favorites(rig.s) == " x w y" && in_file(rig) == " x w y"
         // From its own list: only a folder, and only while the list is as it was drawn.
-        rig.on(.Side(.Remove(2)))
+        rig.s.remove_favorite(mut rig.app, 2)
         let f = rig.s.panes[0].f
         let (id, version) = (f.id, f.version)
         rig.pick("f.txt")
@@ -105,12 +120,34 @@ test "folders dropped on the sidebar are added" {
         rig.settle()
         assert favorites(rig.s) == " x w y"
         // Another folder has the name now: it isn't the one the list shows.
-        rig.on(.Side(.Remove(2)))
+        rig.s.remove_favorite(mut rig.app, 2)
         satchel.fs.rename(rig.path("y"), rig.path("z"))?
         satchel.fs.create_dir(rig.path("y"))?
         rig.s.drop_rows_on_sidebar(mut rig.app, id, row, version)
         rig.settle()
         assert favorites(rig.s) == " x w" && rig.s.note is .Some(n) && n.contains("changed since it was dragged")
+    }
+}
+
+/// A row that shows the name it was renamed to isn't one its folder was read with: another may have it by now.
+test "a folder just renamed isn't dropped on the sidebar" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-side-label")?
+        defer rig.close()
+        rig.fill(["d/", "d/old/"])?
+        rig.go(rig.path("d"))
+        rig.run(.Split)
+        rig.settle()
+        rig.pick("old")
+        rig.relabel("renamed")
+        satchel.fs.create_dir(rig.path("d/old"))?
+        let before = favorites(rig.s)
+        let f = rig.s.panes[rig.s.active].f
+        let (id, row, version) = (f.id, f.selection.sel, f.version)
+        rig.s.drop_rows_on_sidebar(mut rig.app, id, row, version)
+        assert rig.s.note == .Some(UPDATING)
+        rig.settle()
+        assert favorites(rig.s) == before
     }
 }
 

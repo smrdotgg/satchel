@@ -78,20 +78,15 @@ pub fn State.grid_on_screen(s: State, ix: u64) -> bool {
 /// Whether the preview or Get Info is in pane `ix`'s place.
 pub fn State.covered(s: State, ix: u64) -> bool { s.split() && ix != s.active && s.panel_docked() }
 
-/// Rows `rows` of pane `pane`'s grid, `cols` cells wide, are on screen: whoever draws it says so whenever that
-/// changes. Thumbnails are asked for in their cells, and everything for cells that left is dropped. True when
-/// what's on screen changed.
-pub fn State.tiles_visible(mut s: State, mut app: App, pane: u64, rows: satchel.band.Range, cols: u64) -> bool needs { satchel.Os } {
-    let .Some(ix) = s.pane_ix(pane) else { return false }
-    if !s.grid_on_screen(ix) { return s.drop_tiles(app, pane) }
-    let fit = s.tile_fit(ix)
-    s.panes[ix].f.grid_cols = std.num.max(cols, 1)
-    s.panes[ix].f.grid_rows = .Some(rows)
-    s.panes[ix].f.tiles_for = .Some((s.panes[ix].f.version, fit))
+/// Pane `ix`'s grid shows what `seen` says. Thumbnails are asked for in its cells, and everything for cells
+/// that left is dropped. True when what's on screen changed.
+priv fn State.ask_tiles(mut s: State, mut app: App, ix: u64, seen: satchel.tiles.Seen) -> bool needs { satchel.Os } {
+    s.panes[ix].f.tiles_for = .Some(seen)
+    let pane = s.panes[ix].f.id
     let grid = s.thumbs.take_grid(pane)
     let before = pics(grid)
     let f = s.panes[ix].f
-    let work = satchel.tiles.tiles_visible(mut grid, satchel.tiles.items_in(rows, cols, f.visible.len()), f.version, fit, mut s.thumbs.grids) { i =>
+    let work = satchel.tiles.tiles_visible(mut grid, satchel.tiles.items_in(seen.rows, seen.cols, f.visible.len()), f.version, seen.fit, mut s.thumbs.grids) { i =>
         let e = f.entries[f.visible.at(i)]
         let ext = satchel.fs.ext(e.lower)
         if satchel.tiles.wants(e.is_dir, e.size, ext, satchel.preview.platform_kind(ext) is .Some(_)) is .Some(os) {
@@ -157,11 +152,12 @@ fn State.land_thumb(mut s: State, mut app: App, lane: u64, req: u64, move got: O
     changed
 }
 
-/// Keeps thumbnails to the grids on screen, after everything that can change that: a pane that shows none
-/// (another tab, the list, a filter that leaves nothing, the preview over it, a folder on its way in) drops
-/// them all, and a grid whose listing or icon size changed since is asked for again, for the rows last seen: a
-/// reload or a new size can leave every row as it was, and then nobody says so. True when anything changed.
-fn State.sync_tiles(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+/// Keeps thumbnails to the cells on screen, after everything that can change what those are and once more when
+/// the window has been laid out: a pane that shows no grid (another tab, the list, a filter that leaves nothing,
+/// the preview over it, a folder on its way in) drops them all, and one that shows other rows, another listing or
+/// another size of icon asks for those. With nothing changed it compares a few numbers. True when anything
+/// changed.
+pub fn State.sync_tiles(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     let changed = false
     // A pane that closed.
     let gone = [p.0 for p in s.thumbs.panes if s.pane_ix(p.0) is .None]
@@ -174,10 +170,12 @@ fn State.sync_tiles(mut s: State, mut app: App) -> bool needs { satchel.Os } {
             s.panes[ix].f.tiles_for = .None
             continue
         }
-        if !satchel.tiles.stale(s.panes[ix].f.tiles_for, s.panes[ix].f.version, s.tile_fit(ix)) { continue }
-        if s.panes[ix].f.grid_rows is .Some(rows) {
-            if s.tiles_visible(mut app, id, rows, s.panes[ix].f.grid_cols) { changed = true }
-        } else if s.drop_tiles(app, id) { changed = true }
+        let .Some(rows) = s.panes[ix].f.grid_rows else {
+            if s.drop_tiles(app, id) { changed = true }
+            continue
+        }
+        let seen = satchel.tiles.Seen { rows, cols: std.num.max(s.panes[ix].f.grid_cols, 1), version: s.panes[ix].f.version, fit: s.tile_fit(ix) }
+        if s.panes[ix].f.tiles_for != .Some(seen) && s.ask_tiles(mut app, ix, seen) { changed = true }
     }
     changed
 }

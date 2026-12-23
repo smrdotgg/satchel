@@ -1,0 +1,57 @@
+/// The grid views: an icon (or a thumbnail, once there is one) over each item's name (As Icons), or a
+/// larger one beside its name, kind and size (As Tiles). Only the rows on screen are built. What the
+/// pointer does in them is the list's to say, by item.
+namespace satchel.view
+
+/// `f`'s icons or tiles, laid out as `c`.
+fn grid_cells_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel.folder.Folder, c: Cells, focused: bool, l: Look) {
+    let (id, version) = (f.id, f.version)
+    let tiles = f.view is .Tiles
+    let size = f.view.icon(s.icon_size)
+    let names = advances(mut v, l, if tiles { BODY } else { SMALL })
+    let named: Option<u64> = if focused { rename_cell(s, f, c) } else { .None }
+    grid_view(mut v, f.list_key(), "Files in ${satchel.folder.tab_label(f.cwd)}", c, { mut v, i =>
+        let e = f.entries[f.visible.at(i)]
+        let r = c.rect(i)
+        let cell = FileCell { name: f.label(e), link: e.is_link, hidden: e.hidden, renaming: named == .Some(i), mark: mark_of(s, f, i, e, focused) }
+        let pic = picture_of(s, id, i)
+        if tiles {
+            let more = tile_line(e, date_of(s, id, i, .Modified), f.now)
+            tile_cell(mut v, i, cell, e, pic, size, more, "${e.name}, ${tile_kind(e)}, $more", r.w, r.h, names, l)
+        } else { icon_cell(mut v, i, cell, e, pic, size, e.name, r.w, r.h, names, l) }
+    }, { mut v =>
+        if named is .Some(i) && s.rename is .Some(r) {
+            let at = c.rect(i)
+            if tiles {
+                let (x, y) = tile_name(size, at.h)
+                rename_field(mut v, r, at.x + x, at.y + y, std.f32.max(at.w - x - 6.0, 40.0), RENAME_CELL, l)
+            } else {
+                rename_field(mut v, r, at.x, at.y + icon_name_top(size), at.w, RENAME_CELL, l)
+            }
+        }
+    }, { ev => .Some(satchel.app.Msg.List(.Ev { pane: id, version, grab: ev is .Down { .. }, ev })) })
+    if f.visible.is_empty() { empty_note(mut v, empty_says(f), BODY, l) }
+}
+
+/// What a tile says under its kind: a folder's date, a file's size and date.
+fn tile_line(e: satchel.fs.Entry, at: Option<satchel.fs.LocalTime>, now: satchel.fs.LocalTime) -> str {
+    let date = satchel.listcols.Field.Modified.cell_at(e, at, now)
+    if e.is_dir { date } else { "${satchel.fs.fmt_size(e.size)} · $date" }
+}
+
+/// The picture of item `i` of pane `id`: its thumbnail, at the device pixels it was decoded for, or its
+/// drawn icon until there is one.
+priv fn picture_of(s: satchel.app.State, id: u64, i: u64) -> Picture {
+    let .Some(p) = s.thumbs.shown(id, i) else { return .Icon }
+    let image = s.pictures.id(p)
+    if image.is_none() { return .Icon }
+    .Image { id: image, w: p.w.to_f32() / s.ui_scale, h: p.h.to_f32() / s.ui_scale }
+}
+
+/// The item whose name is being changed, while it's on screen.
+priv fn rename_cell(s: satchel.app.State, f: satchel.folder.Folder, c: Cells) -> Option<u64> {
+    let .Some(r) = s.rename else { return .None }
+    let (from, to) = c.shown()
+    for i in from..to { if f.entries[f.visible.at(i)].os == r.os { return .Some(i) } }
+    .None
+}

@@ -104,6 +104,34 @@ pub fn Placed.pane_over(p: Placed, x: f32, y: f32) -> Option<PaneAt> {
 
 pub fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.right() && y >= r.y && y < r.bottom() }
 
+/// Where one of `f`'s columns is: the `k`th of them all, counting the ones scrolled off to the left.
+@derive(Copy, Eq)
+pub struct ColumnAt { pub k: u64, pub r: ui.Rect }
+
+/// Where `f`'s columns are in `body`, `col_w` points wide each, with a divider after every one but a
+/// file's preview, which has the rest of the width. None before there are any.
+pub fn columns_at(f: satchel.folder.Folder, col_w: f32, body: ui.Rect) -> Vec<ColumnAt> {
+    let at: Vec<ColumnAt> = []
+    let .Some(c) = f.cols else { return at }
+    if !has_columns(f) { return at }
+    let x = body.x
+    let on = c.shown()
+    for k in on.start..on.end {
+        let last = k > c.active() && c.right is .None
+        let w = if last { std.f32.max(body.right() - x, col_w) } else { col_w }
+        at.push(ColumnAt { k, r: ui.Rect.new(x, body.y, w, body.h) })
+        x += w + satchel.columns.DIVIDER
+    }
+    at
+}
+
+/// Where `f`'s own list is in `body`: all of it, or the active one of its columns.
+pub fn list_at(f: satchel.folder.Folder, col_w: f32, body: ui.Rect) -> ui.Rect {
+    let .Some(c) = f.cols else { return body }
+    for at in columns_at(f, col_w, body) { if at.k == c.active() { return at.r } }
+    body
+}
+
 /// `f`'s rows in a view `h` points tall.
 pub fn list_rows(f: satchel.folder.Folder, h: f32) -> Rows { Rows.new(f.visible.len(), ROW_H, h, f.scroll.to_f64()) }
 
