@@ -175,3 +175,43 @@ test "quitting with nothing running records nothing" {
         assert rig.app.record is .Some(p) && !satchel.fs.exists(p)
     }
 }
+
+/// Quit from any window stops the operation whichever window owns it: it isn't handed to one that's closing
+/// too. The windows that close after it do nothing more.
+test "a quit stops another window's operation" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-quit-other", ["d/", "d/a/", "d/a/1", "d/a/2", "into/"])?
+        defer rig.close()
+        let owner = rig.more[0].win
+        rig.app.focused(rig.s.win)
+        assert rig.app.start_op(owner, asked(.Copy { sources: [rig.path("d/a")], dest: rig.path("into") }), .None)
+        rig.app.stop_op_for_quit()
+        rig.shut(owner)
+        assert rig.s.leave(mut rig.app) && rig.app.windows() == 0 && rig.app.desk.wanted(rig.app.own.halt) == 0
+        rig.app.drain()
+        assert rig.inside("into") == ""
+        assert rig.app.record is .Some(p) && !satchel.fs.exists(p)
+    }
+}
+
+/// Closing the last window never waits for the operation, and quitting ends on time even when the disks under
+/// it and under the record never answer.
+test "quitting ends on time when nothing answers" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-quit-stuck", ["d/", "d/a", "into/"])?
+        defer rig.close()
+        rig.shut(rig.more[0].win)
+        assert rig.app.start_op(rig.s.win, asked(.Copy { sources: [rig.path("d/a")], dest: rig.path("into") }), .None)
+        rig.app.desk.half_made(rig.path("into"), satchel.ops.mark_of(rig.path("into")) ?? "")
+        rig.app.desk.hold(true)
+        rig.app.quit_wait = 300
+        let began = std.sys.Clock.now()
+        assert rig.s.leave(mut rig.app)
+        let left = std.sys.Clock.now()
+        rig.app.drain()
+        let ended = std.sys.Clock.now()
+        assert left - began < 200_000_000
+        assert ended - left >= 300_000_000 && ended - left < (300 + satchel.leftovers.WRITE_MARGIN + 700) * 1_000_000
+        rig.app.desk.hold(false)
+    }
+}
