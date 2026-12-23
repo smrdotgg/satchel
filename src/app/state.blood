@@ -30,12 +30,16 @@ pub struct Rename {
     /// Its index in the listing when the rename started (checked before it's used): found without
     /// looking through a big folder.
     pub at: Option<u64> = .None
+    /// How much of the name is selected as the field opens, in bytes from its start: what comes before the
+    /// extension.
+    pub stem: u64 = 0
 }
 
-/// What ⌘C or ⌘X put aside, so a paste knows a cut means move.
+/// What ⌘C or ⌘X put aside, so a paste knows a cut means move, and each item as its listing knew it.
 pub struct Clip {
     pub paths: Vec<std.path.OsPath>
     pub cut: bool
+    pub expect: satchel.ops.Checks = satchel.ops.Checks {}
 }
 
 /// ⌘V or ⌥⌘V, waiting for the clipboard: the folder that was on screen in the active pane when it was
@@ -61,12 +65,21 @@ pub struct Lanes {
     pub default: u64
     /// The favorites, by slot.
     pub looks: Vec<u64>
+    /// What's in the Trash, being counted for Empty Trash's dialog.
+    pub count: u64
+    /// The apps Open With lists.
+    pub apps: u64
+    pub eject: u64
+    /// Batch Rename's folders, and its plans.
+    pub batch: u64
+    pub plan: u64
 }
 
 fn Lanes.lend(mut app: App, win: u64) -> Lanes {
     Lanes {
         boot: NO_LANE, default: app.lane(win), path: app.lane(win), settings: app.lane(win), volumes: app.lane(win)
         looks: [app.lane(win) for _ in 0..satchel.sidebar.LOOKERS]
+        count: app.lane(win), apps: app.lane(win), eject: app.lane(win), batch: app.lane(win), plan: app.lane(win)
     }
 }
 
@@ -125,6 +138,27 @@ pub struct State {
     /// The item New File or New Folder just made, and its identity when it could be read: its rename
     /// starts once a reload lists it selected, and only on it.
     pub made: Option<(std.path.OsPath, Option<satchel.fs.Ident>)> = .None
+    /// The confirmation dialog, while it's open: it has every key.
+    pub asking: Option<satchel.confirm.Ask> = .None
+    /// A question an operation's outcome raised, asked as soon as it has landed.
+    pub ask_next: Option<satchel.confirm.Ask> = .None
+    /// What Empty Trash's dialog has found so far.
+    pub trash_count: Option<satchel.trash.Summary> = .None
+    /// The menu, while one is open.
+    pub menu: Option<satchel.menu.Menu> = .None
+    /// The files and the apps an open menu's Open With rows are about.
+    pub menu_apps: Option<(Vec<satchel.openwith.Chosen>, Vec<satchel.openwith.Handler>)> = .None
+    /// Batch Rename's dialog, while it's open, the rule it had last, and how many plans were made.
+    pub batch: Option<satchel.batch.BatchBox> = .None
+    pub batch_rule: satchel.rename.Rule = satchel.rename.Rule {}
+    pub batch_plans: u64 = 0
+    /// Open With's list, while it's open.
+    pub open_with: Option<satchel.openwith.OpenWithBox> = .None
+    /// How far the lists on cards and the text preview are scrolled.
+    pub scrolls: Scrolls = Scrolls {}
+    pub preview_lands: u64 = 0
+    /// What files dragged over the window are over.
+    pub drop_spot: Option<Spot> = .None
     /// Pastes asked for whose clipboard reads haven't come back yet, oldest first.
     pub paste_reqs: Vec<PasteReq> = []
     /// Which keys run which command (defaults plus the settings file).
