@@ -1,0 +1,132 @@
+/// Get Info's panel and the Updates card, in the window.
+namespace satchel.app
+
+/// ⌘I: opens Get Info on the selection (closing the preview, whose place it takes), or closes it.
+pub fn State.toggle_info(mut s: State, mut app: App) needs { satchel.Os } {
+    if s.info is .Some(_) { s.close_info(app); return }
+    s.close_preview(app)
+    s.aim_info(mut app)
+}
+
+/// Closes it: the walk stops.
+pub fn State.close_info(mut s: State, app: App) {
+    if s.info is .None { return }
+    s.info = .None
+    app.cancel(s.lanes.info)
+    app.cancel(s.lanes.total)
+}
+
+priv fn State.info_key(s: State) -> satchel.info.Key {
+    let f = s.panes[s.active].f
+    satchel.info.Key { folder: f.id, version: f.version, picks: f.selection.picks, row: f.selection.sel, marked: f.selection.marked.len() }
+}
+
+/// Keeps the panel on the active pane's selection, after everything that can move it. Open, it's a comparison
+/// of five numbers. True when it changed.
+fn State.sync_info(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    if s.info is .Some(i) && !s.panes[s.active].f.is_drives() && i.shows(s.info_key(), s.panes[s.active].f.cwd) { return false }
+    if s.info is .None { return false }
+    if s.panes[s.active].f.is_drives() { s.close_info(app) } else { s.aim_info(mut app) }
+    true
+}
+
+/// Points the panel at the selection (the folder on screen when nothing is selected), stopping the last walk
+/// and starting what this one needs.
+priv fn State.aim_info(mut s: State, mut app: App) needs { satchel.Os } {
+    let key = s.info_key()
+    let f = s.panes[s.active].f
+    // An item showing a label isn't read until the folder is read again: the folder is shown meanwhile.
+    let picked: Vec<u32> = if f.updating() { [] } else { [i.to_u32() for i in f.targets()] }
+    let (i, asks) = satchel.info.Info.of(key, f.cwd, f.dir_id, satchel.sidebar.name_for(f.cwd, app.dirs.home), f.entries, picked)
+    let satchel.info.Asks { meta, total } = move asks
+    if move meta is .Some(ask) { i.meta_req = app.ask(s.lanes.info, .Info(move ask)) } else { app.cancel(s.lanes.info) }
+    if move total is .Some(ask) { i.total_req = app.ask(s.lanes.total, .Info(move ask)) } else { app.cancel(s.lanes.total) }
+    s.info = .Some(move i)
+}
+
+fn State.land_info(mut s: State, req: u64, move got: satchel.info.Got) -> bool {
+    let .Some(took) = std.mem.take(mut s.info) else { return false }
+    let i = move took
+    let changed = i.land(req, move got)
+    s.info = .Some(move i)
+    changed
+}
+
+/// "Copy" beside the path: the item's full path as text (each on its line, for several).
+pub fn State.copy_info_path(mut s: State) {
+    let .Some(i) = s.info else { return }
+    let text = i.paths_text()
+    s.note = .Some("Copied $text")
+    s.fx.push(.Clipboard(text))
+}
+
+// ---- updates ------------------------------------------------------------------------------------
+
+/// Check for Updates…: opens the card and looks.
+pub fn State.open_updates(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(app)
+    s.check_updates(mut app)
+}
+
+/// Looks for a newer Satchel, in the card that's open.
+pub fn State.check_updates(mut s: State, mut app: App) needs { satchel.Os } {
+    s.updates = .Some(satchel.update.UpdateBox.new())
+    let _ = app.ask(s.lanes.updates, .Update(.Check { include_prereleases: s.settings.updates_include_prereleases }))
+}
+
+/// The card goes, and the check or download with it.
+pub fn State.close_updates(mut s: State, app: App) {
+    if s.updates is .None { return }
+    s.updates = .None
+    app.cancel(s.lanes.updates)
+}
+
+fn State.land_update(mut s: State, move got: satchel.update.Got) -> bool {
+    let .Some(took) = std.mem.take(mut s.updates) else { return false }
+    let u = move took
+    let changed = u.land(move got)
+    s.updates = .Some(move u)
+    changed
+}
+
+/// The card has every key: Enter does what its main button does, Esc closes.
+fn State.update_key(mut s: State, mut app: App, key: ui.KeyIn) needs { satchel.Os } {
+    if key is .Escape { s.close_updates(app) }
+    if key is .Enter && s.updates is .Some(u) { s.update_does(mut app, u.enter()) }
+}
+
+/// Does what a button of the card (or Enter) says.
+fn State.update_does(mut s: State, mut app: App, act: satchel.update.Act) needs { satchel.Os } {
+    match act {
+        .Nothing => ()
+        .Install => s.install_update(mut app)
+        .OpenPage(url) => s.open_page(mut app, url)
+        .Restart(target) => s.restart(mut app, target)
+        .Close => s.close_updates(app)
+        .CheckAgain => s.check_updates(mut app)
+    }
+}
+
+priv fn State.install_update(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.updates) else { return }
+    let u = move took
+    let ask = u.install()
+    s.updates = .Some(move u)
+    if move ask is .Some(a) { let _ = app.ask(s.lanes.updates, .Update(move a)) }
+}
+
+/// Opens a page in the browser.
+fn State.open_page(mut s: State, mut app: App, url: str) needs { satchel.Os } {
+    if app.opens(std.path.OsPath.from_str(url)) { return }
+    match (try satchel.update.open_page(url)) { .Ok(pid) => satchel.host.reap(pid), .Err(e) => s.note = .Some("Couldn't open: ${e.say}") }
+}
+
+/// Starts the Satchel just installed, and quits this one.
+priv fn State.restart(mut s: State, mut app: App, target: std.path.OsPath) needs { satchel.Os } {
+    if app.busy() { s.note = .Some(satchel.update.BUSY); return }
+    if app.opens(target) { app.fx.push(.Quit); return }
+    match (try satchel.update.relaunch(target)) {
+        .Ok(_) => app.fx.push(.Quit)
+        .Err(e) => if std.mem.take(mut s.updates) is .Some(took) { let u = move took; u.not_restarted(e.say); s.updates = .Some(move u) }
+    }
+}
