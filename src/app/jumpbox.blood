@@ -11,7 +11,7 @@ priv const JUMP_PAGE: i64 = 8
 
 pub struct JumpBox {
     /// What's in the field.
-    pub text: str = ""
+    pub edit: ui.TextField = ui.TextField {}
     /// The rows for `hits_for`.
     pub hits: Vec<satchel.jump.Hit> = []
     priv hits_for: Option<str> = .None
@@ -31,16 +31,16 @@ pub struct JumpBox {
 priv struct Matched { query: str, generation: u64, folders: Vec<u64> }
 
 /// Whether what's typed is a path to go to, rather than words to match.
-pub fn JumpBox.path_mode(j: JumpBox) -> bool { is_path_like(j.text.trim_start()) }
+pub fn JumpBox.path_mode(j: JumpBox) -> bool { is_path_like(j.edit.value.trim_start()) }
 
 /// The cursor's row.
-pub fn JumpBox.sel(j: JumpBox) -> u64 { if j.at_for == j.text && !j.hits.is_empty() { std.num.min(j.at, j.hits.len() - 1) } else { 0 } }
+pub fn JumpBox.sel(j: JumpBox) -> u64 { if j.at_for == j.edit.value && !j.hits.is_empty() { std.num.min(j.at, j.hits.len() - 1) } else { 0 } }
 
 /// Ranks again if what's typed changed, or the history landed, since.
 priv fn JumpBox.refresh(mut j: JumpBox, history: satchel.jump.History, home: std.path.OsPath) needs { satchel.Os } {
     j.loading = history.agg is .None
-    if j.hits_for == .Some(j.text.clone()) { return }
-    let q = j.text.trim()
+    if j.hits_for == .Some(j.edit.value.clone()) { return }
+    let q = j.edit.value.trim()
     let now = satchel.jump.now()
     j.words = satchel.jump.words(q)
     let old = std.mem.take(mut j.matched)
@@ -56,7 +56,7 @@ priv fn JumpBox.refresh(mut j: JumpBox, history: satchel.jump.History, home: std
         j.hits = move hits
         j.matched = .Some(Matched { query: q.clone(), generation: a.generation(), folders: move folders })
     }
-    j.hits_for = .Some(j.text.clone())
+    j.hits_for = .Some(j.edit.value.clone())
 }
 
 pub fn State.open_jump(mut s: State, mut app: App) needs { satchel.Os } {
@@ -97,14 +97,14 @@ fn State.history_landed(mut s: State, mut app: App) needs { satchel.Os } {
     s.rank_jump(app)
 }
 
-/// What's in the field changed: ranks again, and shows the top row.
-fn State.jump_text(mut s: State, app: App, text: str) needs { satchel.Os } {
+/// Something happened in the field: ranks again if it says something else now, and shows the top row.
+fn State.jump_text(mut s: State, app: App, change: ui.FieldChange) needs { satchel.Os } {
     let .Some(took) = std.mem.take(mut s.jump) else { return }
     let j = move took
-    j.text = text.clone()
-    let any = false
+    let _ = j.edit.apply_change(change)
+    let other = j.hits_for != .Some(j.edit.value.clone())
     j.refresh(app.history, app.dirs.home)
-    any = !j.hits.is_empty()
+    let any = other && !j.hits.is_empty()
     s.jump = .Some(move j)
     if any { s.fx.push(.Reveal { list: JUMP_LIST, row: 0 }) }
 }
@@ -136,7 +136,7 @@ priv fn State.step_jump(mut s: State, by: i64) {
     let j = move took
     if !j.hits.is_empty() {
         j.at = std.num.clamp(j.sel().to_i64() + by, 0, j.hits.len().to_i64() - 1).to_u64()
-        j.at_for = j.text.clone()
+        j.at_for = j.edit.value.clone()
         s.fx.push(.Reveal { list: JUMP_LIST, row: j.at })
     }
     s.jump = .Some(move j)

@@ -55,7 +55,7 @@ test "the palette is a dialog with a named field over a list of commands, each w
         assert d.says(row).starts_with("${hits[0].title}, button") && d.says(row).ends_with("selected")
         // One that can't run says so, and still says why when it's chosen.
         d.type("go back")
-        assert d.rig.s.palette is .Some(p) && p.text == "go back"
+        assert d.rig.s.palette is .Some(p) && p.edit.value == "go back"
         assert d.says("$PALETTE/palette-field") == "Command, text field, go back"
         assert d.says(fn_row(.Back)).contains("can't run now")
         d.key("enter")
@@ -158,7 +158,7 @@ test "a press outside a card closes it, and does nothing else" {
         d.click(d.mid("$PICK/pick-foot/pick-count"))
         assert d.rig.s.pick is .Some(_) && !d.focused("$PICK/pick-field")
         d.type("xt")
-        assert d.rig.s.pick is .Some(p) && p.edit == "*.txt" && d.focused("$PICK/pick-field")
+        assert d.rig.s.pick is .Some(p) && p.edit.value == "*.txt" && d.focused("$PICK/pick-field")
     }
 }
 
@@ -169,11 +169,11 @@ test "what a field says once its card has closed is nothing" {
         for (cmd, field) in [(satchel.commands.Cmd.Palette, CardField.Palette), (.Jump, .Jump), (.SelectPattern, .Pattern)] {
             d.run(cmd)
             d.key("escape")
-            d.rig.on(.Box(.Typed { field, text: "late" }))
+            d.rig.on(.Box(.Typed { field, change: satchel.app.says("late") }))
             d.show()
             assert !d.rig.s.card_open()
             d.run(cmd)
-            let empty = match field { .Palette => d.rig.s.palette is .Some(p) && p.text == "", .Jump => d.rig.s.jump is .Some(j) && j.text == "", .Pattern => d.rig.s.pick is .Some(p) && p.edit == "" }
+            let empty = match field { .Palette => d.rig.s.palette is .Some(p) && p.edit.value == "", .Jump => d.rig.s.jump is .Some(j) && j.edit.value == "", .Pattern => d.rig.s.pick is .Some(p) && p.edit.value == "" }
             assert empty
             d.key("escape")
         }
@@ -187,13 +187,13 @@ test "a card's field edits: a word, a selection, the ends" {
         d.run(.SelectPattern)
         d.type("one two three")
         d.key(if std.os.target() is .MacOs { "alt+backspace" } else { "ctrl+backspace" })
-        assert d.rig.s.pick is .Some(p) && p.edit == "one two "
+        assert d.rig.s.pick is .Some(p) && p.edit.value == "one two "
         d.key("home")
         d.type("x")
-        assert d.rig.s.pick is .Some(p) && p.edit == "xone two "
+        assert d.rig.s.pick is .Some(p) && p.edit.value == "xone two "
         d.key("mod+a")
         d.type("y")
-        assert d.rig.s.pick is .Some(p) && p.edit == "y"
+        assert d.rig.s.pick is .Some(p) && p.edit.value == "y"
     }
 }
 
@@ -364,7 +364,7 @@ test "Batch Rename's fields, switches and choices are named, and Rename waits wh
         // What it would do is said as it's typed, and every new name is in the list.
         d.type("todo")
         d.settle()
-        assert d.rig.s.batch is .Some(b) && b.find == "todo" && d.hears("batch-find") == "Find, text field, todo"
+        assert d.rig.s.batch is .Some(b) && b.text(.Find) == "todo" && d.hears("batch-find") == "Find, text field, todo"
         // Tab goes round the fields and nothing else, and Shift the other way.
         for next in ["batch-replace", "batch-start", "batch-step", "batch-find", "batch-replace"] {
             d.key("tab")

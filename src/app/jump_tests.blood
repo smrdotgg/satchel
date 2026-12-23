@@ -75,14 +75,14 @@ test "a path typed in Jump goes there" {
         defer rig.close()
         rig.fill(["x/", "x/y/"])?
         rig.run(.Jump)
-        rig.on(.Box(.Typed { field: .Jump, text: rig.path("x").join_str("y").to_str_lossy() }))
+        rig.on(.Box(.Typed { field: .Jump, change: says(rig.path("x").join_str("y").to_str_lossy()) }))
         assert rig.s.jump is .Some(j) && j.path_mode() && j.hits.len() == 1
         let _ = rig.key("enter")
         rig.settle()
         assert rig.s.jump is .None && rig.at() == rig.path("x").join_str("y")
         // `~` is the home folder here too.
         rig.run(.Jump)
-        rig.on(.Box(.Typed { field: .Jump, text: "~/x" }))
+        rig.on(.Box(.Typed { field: .Jump, change: says("~/x") }))
         let _ = rig.key("enter")
         rig.settle()
         assert rig.at() == rig.path("x")
@@ -107,16 +107,20 @@ test "typing on, moving, and the box's keys" {
         assert rig.s.jump is .Some(j) && j.sel() == 2
         let _ = rig.key("up")
         assert rig.s.jump is .Some(j) && j.sel() == 1
+        // The field's cursor moves without the list's.
+        rig.fx.clear()
+        rig.on(.Box(.Typed { field: .Jump, change: ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: 1 } } }))
+        assert rig.fx.is_empty() && rig.s.jump is .Some(j) && j.sel() == 1 && j.edit.selected() == "a"
         // Another query starts over at the best match.
         rig.type("r")
         assert rows(rig) == " april" && rig.s.jump is .Some(j) && j.sel() == 0
         // Taking a letter back looks through everything again.
-        rig.on(.Box(.Typed { field: .Jump, text: "ap" }))
+        rig.on(.Box(.Typed { field: .Jump, change: says("ap") }))
         assert rows(rig) == two
         // What's typed while the field hasn't the keyboard goes in it, and it gets the keyboard back.
         rig.fx.clear()
         rig.type("p")
-        assert rig.s.jump is .Some(j) && j.text == "app" && rig.fx.contains(.Focus(JUMP_FIELD))
+        assert rig.s.jump is .Some(j) && j.edit.value == "app" && rig.fx.contains(.Focus(JUMP_FIELD))
         // No key reaches the folder behind it.
         let _ = rig.key("mod+a")
         let _ = rig.key("backspace")
@@ -142,16 +146,16 @@ test "pasting in a card's field" {
         let _ = rig.key("mod+v")
         let id: u64 = 0
         for a in rig.asked { if a is .AskClip { id: n, .. } { id = n } }
-        assert id != 0 && rig.s.jump is .Some(j) && j.text == "a"
+        assert id != 0 && rig.s.jump is .Some(j) && j.edit.value == "a"
         rig.on(.Clip { id: id, clip: satchel.host.Clip { text: "b\r\nc\nd" } })
-        assert rig.s.jump is .Some(j) && j.text == "ab c d"
+        assert rig.s.jump is .Some(j) && j.edit.value == "ab c d"
         let _ = rig.key("mod+v")
         let next: u64 = 0
         for a in rig.asked { if a is .AskClip { id: n, .. } { next = n } }
         let _ = rig.key("escape")
         rig.run(.Palette)
         rig.on(.Clip { id: next, clip: satchel.host.Clip { text: "late" } })
-        assert next != id && rig.s.palette is .Some(p) && p.text == ""
+        assert next != id && rig.s.palette is .Some(p) && p.edit.value == ""
     }
 }
 
@@ -188,7 +192,7 @@ test "a slow history doesn't hold up the box" {
         rig.app.desk.hold(false)
         rig.settle()
         assert rig.s.jump is .Some(j) && !j.loading && rows(rig) == " a"
-        rig.on(.Box(.Typed { field: .Jump, text: "" }))
+        rig.on(.Box(.Typed { field: .Jump, change: says("") }))
         assert rig.s.jump is .Some(j) && j.hits.len() == 2 && rig.app.history.loads == 1
     }
 }

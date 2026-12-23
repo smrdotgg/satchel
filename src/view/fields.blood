@@ -1,5 +1,8 @@
-/// Text fields. The window's own text editing (`ui`) keeps the caret, the selection, undo, the
-/// clipboard and what an input method is composing; the state keeps the text.
+/// Text fields. The state keeps each one's text, cursor, selection and undo, in a `ui.TextField`, and `ui` turns
+/// keys and the pointer into changes to it. The clipboard and what an input method is composing are `ui`'s.
+///
+/// The state's, because a field `ui` keeps by itself is built once more with the text from before each key: its
+/// cursor would go to the end and its undo would be gone.
 namespace satchel.view
 
 /// How a field looks. The focus is `ui`'s to know: it colours the border itself.
@@ -26,6 +29,8 @@ pub enum FieldLook {
 
 /// A palette's field, across its card.
 pub const PROMPT_FIELD: Field = Field { t: PROMPT, h: 44.0, x: 14.0, radius: 0.0, look: .Bare }
+/// A search's, over what it found.
+pub const SEARCH_FIELD: Field = Field { h: BODY.line() + 4.0, x: 0.0, radius: 0.0, look: .Bare }
 /// The one a file's name turns into in a list.
 pub const RENAME_FIELD: Field = Field { h: 20.0, x: 4.0, radius: 3.0, look: .Inline }
 /// And under an icon, or beside a tile's.
@@ -48,31 +53,60 @@ priv fn field_style(how: Field, empty: bool, l: Look) -> ui.Style {
 /// `hint`.
 priv fn field_name(label: str, hint: str, empty: bool) -> view str { if empty { hint } else { label } }
 
-/// A field holding `value`. `label` says what it's for to who can't see what's around it, and `hint`
-/// shows while it's empty. `send` gets the text after each change.
-pub fn field<Msg>(mut v: ui.View<Msg>, key: str, label: str, hint: str, value: str, how: Field, l: Look, send: |move str| -> Msg) {
-    let empty = value.len == 0
-    let style = v.style(field_style(how, empty, l))
-    v.field(key, field_name(label, hint, empty), value, ui.FieldSpec { w: how.w, h: .Fixed(how.h), style }, send)
-}
-
-/// The same over a `ui.TextField` the state keeps, for a field that opens with part of its text
-/// selected (a name without its extension).
-pub fn edit_field<Msg>(mut v: ui.View<Msg>, key: str, label: str, hint: str, text: ui.TextField, how: Field, l: Look, send: |move ui.FieldChange| -> Msg) {
+/// A field over the `ui.TextField` the state keeps for it. `label` says what it's for to who can't see what's
+/// around it, and `hint` shows while it's empty. `send` gets each change to its text and its cursor, which the
+/// state does to its own ([`ui.TextField.apply_change`]).
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, label: str, hint: str, text: ui.TextField, how: Field, l: Look, send: |move ui.FieldChange| -> Msg) {
     let empty = text.value.len == 0
     let style = v.style(field_style(how, empty, l))
     v.text_field(key, field_name(label, hint, empty), text, ui.FieldSpec { w: how.w, h: .Fixed(how.h), style }, send)
 }
 
+/// Measures what's in the fields that are open, those whose text changed since: without it `ui` takes every
+/// letter to be as wide as the next, and draws the cursor through them. Before each frame.
+pub fn measure_fields(mut s: satchel.app.State, sh: ui.Window) needs { ui.WindowHost } {
+    let (host, faces) = (sh.host_handle(), s.faces)
+    if std.mem.take(mut s.rename) is .Some(took) {
+        let r = move took
+        measure(mut r.edit, if s.panes[s.active].f.view.is_grid() { RENAME_CELL } else { RENAME_FIELD }, host, faces)
+        s.rename = .Some(move r)
+    }
+    for p in mut s.panes {
+        if std.mem.take(mut p.f.search) is .Some(took) {
+            let q = move took
+            measure(mut q.edit, SEARCH_FIELD, host, faces)
+            p.f.search = .Some(move q)
+        }
+    }
+    if std.mem.take(mut s.palette) is .Some(took) {
+        let p = move took
+        measure(mut p.edit, PROMPT_FIELD, host, faces)
+        s.palette = .Some(move p)
+    }
+    if std.mem.take(mut s.jump) is .Some(took) {
+        let j = move took
+        measure(mut j.edit, PROMPT_FIELD, host, faces)
+        s.jump = .Some(move j)
+    }
+    if std.mem.take(mut s.pick) is .Some(took) {
+        let p = move took
+        measure(mut p.edit, PROMPT_FIELD, host, faces)
+        s.pick = .Some(move p)
+    }
+    if std.mem.take(mut s.batch) is .Some(took) {
+        let b = move took
+        measure(mut b.find, Field {}, host, faces)
+        measure(mut b.replace, Field {}, host, faces)
+        measure(mut b.start, Field {}, host, faces)
+        measure(mut b.step, Field {}, host, faces)
+        s.batch = .Some(move b)
+    }
+}
+
+/// As wide as it gets: `ui` scrolls it.
+priv fn measure(mut f: ui.TextField, how: Field, host: u64, faces: Faces) needs { ui.WindowHost } {
+    f.layout(host, ui.FieldFont { size: how.t.size, face: faces.slot(how.t.face) }, std.f32.MAX)
+}
+
 /// The width of the names before the fields of Batch Rename ("Find", "Replace", "Number").
 pub const BATCH_LABEL_W: f32 = 58.0
-
-/// A field with its name before it, `label_w` points wide. The name isn't read out: the field says it.
-pub fn labelled<Msg>(mut v: ui.View<Msg>, key: str, name: str, label_w: f32, l: Look, body: |mut ui.View<Msg>| -> ()) {
-    let g = v.open_row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
-    let s = v.style(inked(l, SMALL, l.t.text_secondary))
-    v.text_box("name", name, .Fixed(label_w), .Fixed(SMALL.line()), s)
-    v.decorative()
-    body(mut v)
-    v.end(move g)
-}
