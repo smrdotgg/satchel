@@ -52,6 +52,18 @@ pub fn on_down<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg) {
     } })
 }
 
+/// [`on_down`] for a row of a list that `wheel` scrolls: only what's topmost under the pointer hears a wheel,
+/// so the row passes it on.
+fn on_down_or<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, wheel: |f32| -> Option<Msg>) {
+    let press = l.press
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Left, .. } => if press { .Send(msg.clone()) } else { .Pass }
+        .Up { .. } => if press { .Take } else { .Pass }
+        .Wheel { dy, .. } => match wheel(dy) { .Some(m) => .Send(move m), .None => .Pass }
+        _ => .Pass
+    } })
+}
+
 /// The same for a control on top of something with a menu: a press is heard by what's topmost alone, so the
 /// other button's is passed on here, as `menu`, with where it was in the window.
 pub fn on_down_over<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, menu: |f32, f32| -> Msg) {
@@ -61,18 +73,6 @@ pub fn on_down_over<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, menu
         .Up { button: .Right } => .Take
         .Down { button: .Left, .. } => if press { .Send(msg.clone()) } else { .Pass }
         .Up { button: .Left } => if press { .Take } else { .Pass }
-        _ => .Pass
-    } })
-}
-
-/// [`on_down`] for a row of a list that `wheel` scrolls: only what's topmost under the pointer hears a wheel,
-/// so the row passes it on.
-fn on_down_or<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, wheel: |f32| -> Option<Msg>) {
-    let press = l.press
-    v.on_input({ move e => match e.kind {
-        .Down { button: .Left, .. } => if press { .Send(msg.clone()) } else { .Pass }
-        .Up { .. } => if press { .Take } else { .Pass }
-        .Wheel { dy, .. } => match wheel(dy) { .Some(m) => .Send(move m), .None => .Pass }
         _ => .Pass
     } })
 }
