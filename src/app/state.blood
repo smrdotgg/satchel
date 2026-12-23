@@ -57,13 +57,15 @@ pub struct Lanes {
     pub path: u64
     pub settings: u64
     pub volumes: u64
+    /// Making Satchel the default for folders, or not.
+    pub default: u64
     /// The favorites, by slot.
     pub looks: Vec<u64>
 }
 
 fn Lanes.lend(mut app: App, win: u64) -> Lanes {
     Lanes {
-        boot: app.lane(win), path: app.lane(win), settings: app.lane(win), volumes: app.lane(win)
+        boot: NO_LANE, default: app.lane(win), path: app.lane(win), settings: app.lane(win), volumes: app.lane(win)
         looks: [app.lane(win) for _ in 0..satchel.sidebar.LOOKERS]
     }
 }
@@ -74,6 +76,13 @@ pub struct State {
     /// What the main loop is to do to the window once this is handled.
     pub fx: Vec<Fx> = []
     pub lanes: Lanes
+    /// One pane, or two side by side (left first).
+    pub panes: Vec<Pane>
+    /// The pane that gets keys, commands and the status bar.
+    pub active: u64 = 0
+    /// Closed tabs, newest last, for "Reopen Closed Tab". Lightweight state only.
+    pub closed: Vec<satchel.folder.TabMemo> = []
+    pub next_pane: u64 = 1
     /// How long showing a hidden tab, a go-to and the startup read are waited for before drawing
     /// without them, in milliseconds.
     pub show_wait: u64 = FIRST_PAINT_WAIT
@@ -117,7 +126,7 @@ pub struct State {
     pub pick: Option<satchel.select.PickBox> = .None
     /// The Settings page, while it's open: which setting has the keys.
     pub prefs: Option<u64> = .None
-    /// The startup read, while the settings or the first listing haven't landed yet.
+    /// The startup read's request, while the settings or the first listing haven't landed yet.
     pub boot: Option<u64> = .None
     /// The first folder's read request, while it's the one its pane waits for: the startup listing
     /// lands only for it, and late settings retarget only it.
@@ -126,15 +135,14 @@ pub struct State {
     pub jump_req: Option<u64> = .None
     /// Which go-to is waited for.
     pub going_to: Option<u64> = .None
-    /// The settings file is being read again.
-    pub settings_req: Option<u64> = .None
+    /// "Make Satchel the Default for Folders" or its restore, running on a worker.
+    pub default_req: Option<u64> = .None
     /// Requests from other apps shown so far.
     pub external_shows: u64 = 0
     /// The sidebar's favorites' state beyond `places`.
     pub side: satchel.sidebar.Side
     /// The sidebar's Locations, read on a worker after the first frame.
     pub volumes: Vec<satchel.volumes.Volume> = []
-    pub volumes_req: Option<u64> = .None
     /// Whether the first read of the volumes was asked for.
     pub volumes_asked: bool = false
     /// The volume being ejected.
@@ -143,6 +151,8 @@ pub struct State {
     pub menu_volume: Option<(u64, satchel.volumes.Volume)> = .None
     /// The drive a context menu was opened on in the Drives view.
     pub menu_drive: Option<satchel.drives.Drive> = .None
+    /// The sidebar's Trash: the folder it opens (`None` on Windows). A path only.
+    pub trash_place: Option<std.path.OsPath> = .None
     /// A tab being dragged: its pane, from where, and where it would land in its own strip.
     pub tab_drag: Option<(u64, u64, u64)> = .None
     /// A drag-select rectangle being dragged out.
