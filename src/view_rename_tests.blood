@@ -1,0 +1,58 @@
+/// The rename's field in the window: what's selected in it as it opens, and what typing then does.
+namespace satchel.view
+
+/// What's in the rename's field.
+priv fn edited(d: Deck) -> str { if d.rig.s.rename is .Some(r) { r.edit.value.clone() } else { "no rename" } }
+
+/// The name before the extension is selected, so typing replaces that and keeps the extension; a folder's
+/// whole name is. What's typed once the name was changed goes where the cursor is.
+test "typing in a rename replaces the name before its extension" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for (name, typed, want) in [("notes.txt", "x", "x.txt"), ("café.tar.gz", "x", "x.gz"), ("Photos.d", "x", "x"), ("plain", "x", "x"), (".hidden", "x", "x")] {
+            let rig = satchel.app.Rig.new("satchel-view-rename")?
+            let _ = rig.fill(["d/", "d/notes.txt", "d/café.tar.gz", "d/Photos.d/", "d/plain", "d/.hidden"]) ?? ()
+            rig.start(rig.path("d"), 10_000)
+            rig.settle()
+            rig.run(.Hidden)
+            let d = window(move rig)
+            defer d.close()
+            d.rig.pick(name)
+            d.settle()
+            d.key("f2")
+            assert d.rig.s.rename is .Some(r) && r.edit.value == name
+            d.type(typed)
+            assert edited(d) == want
+            d.type("y")
+            let then = if want == "x" { "xy" } else { "xy${want[1..]}" }
+            assert edited(d) == then
+            d.key("enter")
+            d.settle()
+            assert d.has("d/$then") && !d.has("d/$name")
+        }
+    }
+}
+
+/// Letters go in where the cursor is, one after another. What the field undoes is its own text.
+test "typing in the middle of a name stays there" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let rig = satchel.app.Rig.new("satchel-view-rename-middle")?
+        let _ = rig.fill(["d/", "d/notes.txt"]) ?? ()
+        rig.start(rig.path("d"), 10_000)
+        rig.settle()
+        let d = window(move rig)
+        defer d.close()
+        d.rig.pick("notes.txt")
+        d.settle()
+        d.key("f2")
+        d.key("home")
+        for c in ["a", "b", "c"] { d.type(c) }
+        assert edited(d) == "abcnotes.txt"
+        d.key("right")
+        d.type("d")
+        assert edited(d) == "abcndotes.txt"
+        for _ in 0..8 { d.key("mod+z") }
+        assert edited(d) == "notes.txt" && d.has("d/notes.txt")
+        d.key("escape")
+        assert d.rig.s.rename is .None && d.has("d/notes.txt")
+    }
+}

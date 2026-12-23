@@ -14,3 +14,10 @@
 - **No stand-in for a disk that stalls halfway through a file.** What quitting does to such a copy is tested
   with a desk that never answers (`src/app/job_tests.blood`) and, in the worker, with steps told and refused
   (`src/leftovers_tests.blood`). Nothing to notice.
+- **A field that `ui` keeps itself (`View.field`) loses its place.** After a key, `ui` builds the window once
+  more before Satchel can act on what the field said. The field gets its old text back and then the new one, and
+  each time its cursor goes to the end and its undo history is dropped. So in the search's field, the cards'
+  and Batch Rename's, a second letter typed in the middle of the text lands at its end, and Ctrl+Z does
+  nothing. The rename's field is kept in the state instead (`edit_field`, `Rename.edit`), and has neither
+  problem; it also opens with the name before the extension selected, which `View.field` can't do. The others
+  need the same.
