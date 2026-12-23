@@ -1,0 +1,45 @@
+/// New File and Make Symbolic Link: what they make, never over anything (`File.create_new`, and link
+/// calls that fail on a taken name), and undoing and redoing the links.
+///
+/// A link points at the item's absolute path as its folder was listed (not resolved): it keeps
+/// working when the link alone is moved (to the Desktop, into another folder), which is what a
+/// link made beside its item is for, as Finder's aliases do. A relative target would survive
+/// moving the pair together instead. See DECISIONS.md.
+///
+/// On Windows a symbolic link needs Developer Mode or an administrator (`satchel.fs.symlink` asks
+/// `CreateSymbolicLinkW` with `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE`); without either, or
+/// on a drive with no links (FAT), Satchel makes a shell shortcut (`.lnk`) instead and says so
+/// ([`shortcut_fallback`]).
+namespace satchel.ops
+
+/// Making a new file, as the status bar says it.
+pub const NEW_FILE: str = "Making a New File"
+
+/// Making links, as the status bar says it.
+pub const MAKING_LINKS: str = "Making Links"
+
+/// New File's name, before a free variant ("untitled 2.txt").
+pub const UNTITLED_FILE: str = "untitled.txt"
+
+/// A link Satchel made: what undo checks before removing it, and what redo makes again.
+@derive(Eq)
+pub struct Link {
+    /// What it points at: the item's absolute path.
+    pub target: std.path.OsPath
+    /// The item was a folder (Windows makes and removes links to folders as folders).
+    pub dir: bool
+    /// A Windows shortcut (`.lnk`), not a symbolic link.
+    pub shortcut: bool
+}
+
+/// Where a link's removal is, for tests to change the disk at that instant (Windows holds the
+/// link open instead of moving it aside: only `BeforeUnlink` there).
+@derive(Copy, Eq, Show)
+pub enum Removal {
+    /// Checked at its own name; not moved aside yet.
+    BeforeAside,
+    /// Moved aside to its temporary name; not checked there yet.
+    Aside,
+    /// Checked; about to be removed.
+    BeforeUnlink,
+}

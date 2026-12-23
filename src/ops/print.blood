@@ -1,0 +1,140 @@
+/// Fingerprints: what an item looked like, so undo, redo and batch rename can refuse when the
+/// disk changed since ([`Print`], [`Seen`]), and say how it changed ([`Diff`]).
+namespace satchel.ops
+
+/// An item's fingerprint, taken when the batch rename's preview read its folder, so applying
+/// refuses an item that changed since.
+@derive(Eq)
+pub struct Seen { pub print: Print }
+
+/// `path` as it is now (not following a link); `None` when it isn't there.
+pub fn Seen.of(path: std.path.OsPath) -> Option<Seen> needs { satchel.Os } {
+    match (try satchel.fs.symlink_metadata(path)) { .Ok(m) => .Some(Seen.with(m)), .Err(_) => .None }
+}
+
+/// From metadata just read for the item (not following a link).
+pub fn Seen.with(m: satchel.fs.Meta) -> Seen { Seen { print: Print.of(m) } }
+
+/// A cheap fingerprint of what an operation left on disk, taken when it finished. Undo compares
+/// it with the disk and refuses on any difference, so a wrong undo can't happen silently.
+///
+/// - Identity: device and inode on Unix, volume serial number and file index on Windows
+///   (`noclobber.file_id`), so a file deleted and recreated under the same name reads as
+///   replaced.
+/// - Type, size (files and links) and modified time. A folder's own mtime changes when an
+///   entry directly inside it is added, removed or renamed.
+/// - `tree`: for folders whose undo trashes them (copies, duplicates, new folders), a sum over
+///   everything inside. A folder's mtime doesn't see an edit deeper down, and trashing a copy the
+///   user has since worked in is exactly the wrong undo this exists to stop. Moves and renames
+///   don't walk: moving a folder back carries whatever is inside with it and loses nothing, so a
+///   walk would cost O(tree) to protect nothing.
+///
+/// Known limits (contents are never hashed: far too slow for big files):
+///
+/// - An edit that keeps the size and leaves the mtime where it was isn't seen. That includes an
+///   edit made within the disk's timestamp granularity of the fingerprint: 2 s on FAT, 1 s on
+///   HFS+ and ext3, 100 ns on NTFS, 1 ns on APFS and ext4 (but ext4 and NTFS stamp from a clock
+///   that ticks every few ms, so two writes in the same tick look alike). Pinned by the test
+///   "a same-size edit within the clock's granularity isn't seen".
+/// - The instant between the last check and the act. Each step is checked right before it runs,
+///   and moves can't overwrite whatever appears in that instant.
+@derive(Eq)
+pub struct Print {
+    pub kind: Kind
+    pub size: u64
+    pub mtime: Option<satchel.fs.Time>
+    pub id: Option<(u64, u64)>
+    pub tree: Option<Tree>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { File, Folder, Link }
+
+pub fn Kind.of(m: satchel.fs.Meta) -> Kind { match m.file_type { .Link => .Link, .Folder => .Folder, _ => .File } }
+
+pub fn Kind.name(k: Kind) -> str { match k { .File => "a file", .Folder => "a folder", .Link => "a link" } }
+
+pub fn Print.of(m: satchel.fs.Meta) -> Print { Print.with_id(m, satchel.noclobber.file_id(m)) }
+
+/// From metadata and an identity read off a handle (`noclobber.Made`), not by name.
+pub fn Print.with_id(m: satchel.fs.Meta, id: Option<(u64, u64)>) -> Print {
+    let kind = Kind.of(m)
+    Print { kind, size: if kind == .Folder { 0 } else { m.len }, mtime: m.modified, id, tree: .None }
+}
+
+/// A fingerprint nothing on disk matches.
+pub fn unmatchable() -> Print { Print { kind: .Link, size: std.u64.MAX, mtime: .None, id: .None, tree: .None } }
+
+/// What identifies an item as the one a copy made, as text for the leftovers record, taken the
+/// moment it was created (before any of its bytes): its kind, its file id and its birth time
+/// where the file system keeps one. Not its size or time of change, which a copy cut short
+/// mid-file leaves anywhere. `None` without a file id: then it can't be told from another later.
+pub fn creation_mark(m: satchel.fs.Meta, id: Option<(u64, u64)>) -> Option<str> {
+    let .Some(id) = id else { return .None }
+    let kind = match Kind.of(m) { .File => "f", .Folder => "d", .Link => "l" }
+    let born = match m.created { .Some(t) => if t.secs < 0 { "-" } else { t.ns_text() }, .None => "-" }
+    .Some("$kind:${id.0}:${id.1}:$born")
+}
+
+/// How an item differs from its fingerprint.
+pub enum Diff {
+    Gone,
+    Kind(Kind),
+    Replaced,
+    Edited,
+    /// Something in the folder: more items than there were, fewer, or others.
+    Inside(Ordering),
+    Unreadable,
+    /// It can't be looked at (its folder can't be read): not known to be gone.
+    Unreachable(satchel.fs.IoError),
+}
+
+/// "“name” was edited", for an item that was `was`.
+pub fn Diff.say(d: Diff, name: str, was: Kind) -> str {
+    match d {
+        .Gone => "$name was moved or deleted",
+        .Kind(k) => "$name was replaced by ${k.name()}",
+        .Replaced => "$name was replaced by another item with the same name",
+        .Edited => if was == .Folder { "items were added, removed or renamed in $name" } else { "$name was edited" },
+        .Inside(.Greater) => "items were added inside $name",
+        .Inside(.Less) => "items were removed from inside $name",
+        .Inside(.Equal) => "something inside $name was edited",
+        .Unreadable => "something inside $name can't be read any more",
+        .Unreachable(e) => "$name can't be checked (${e.say})",
+    }
+}
+
+/// Everything inside a folder, in one order-independent sum: each entry's path below the folder,
+/// type, size, mtime and identity, hashed and added up. Counts are kept to say what changed and
+/// to stop a re-check early once it has seen more than there were.
+@derive(Copy, Eq, Show)
+pub struct Tree {
+    pub items: u64 = 0
+    pub bytes: u64 = 0
+    pub sum: u64 = 0
+}
+
+/// No limit, for [`Worker.walk`].
+pub const NO_LIMIT: u64 = std.u64.MAX
+
+/// Adds the entry at `rel` (its path from the folder), whose fingerprint is `p`.
+@overflow(wrap)
+pub fn Tree.add(mut t: Tree, rel: std.path.OsPath, p: Print) {
+    let b: Vec<u8> = []
+    for x in rel.view_of() { b.push(x) }
+    // No name holds a NUL, so where the path ends is known.
+    b.push(0)
+    b.push(match p.kind { .File => 0, .Folder => 1, .Link => 2 })
+    b.push_u64_le(p.size)
+    match p.mtime {
+        .Some(m) => { b.push(1); b.push_u64_le(m.secs.to_u64()); b.push_u32_le(m.nanos) },
+        .None => b.push(0),
+    }
+    match p.id {
+        .Some(id) => { b.push(1); b.push_u64_le(id.0); b.push_u64_le(id.1) },
+        .None => b.push(0),
+    }
+    t.items += 1
+    t.bytes += p.size
+    t.sum += std.crypto.siphash13(0, 0, b.view_of())
+}
