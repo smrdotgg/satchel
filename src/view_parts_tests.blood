@@ -129,15 +129,17 @@ test "a list of 100,000 rows builds only those on screen, and a reader hears eac
     provide { std.Unsafe, ui.WindowHost } {
         let s = stage(PApp { page: "list" })
         let rows = ui.key("root").child("list").child("rows")
+        // On Windows each row has its words in it once more, for a reader to find (`worded`).
+        let row: u64 = if std.os.windows() { 2 } else { 1 }
         // The root, the list, its rows' box, ten rows and the selection rectangle.
-        assert s.w.node_count() == 14
+        assert s.w.node_count() == 4 + 10 * row
         assert s.says(["list"]) == "group, Files in here"
         assert s.w.a11y.speak(rows.index(0)) == "list item, file-0.txt, Text, 2 KB, 1 of 100000"
         assert s.w.a11y.speak(rows.index(1)) == "list item, file-1.txt, Text, 2 KB, selected, 2 of 100000"
         s.a.at = 1_200_012.0
         s.w.invalidate()
         s.show()
-        assert s.w.node_count() == 15
+        assert s.w.node_count() == 4 + 11 * row
         assert s.w.a11y.speak(rows.index(50_005)) == "list item, file-50005.txt, Text, 2 KB, 50006 of 100000"
         assert s.w.rect_of(rows.index(50_000)) == .Some(ui.Rect.new(0.0, -12.0, 400.0, 24.0))
     }
@@ -282,10 +284,10 @@ test "what a reader hears of the controls" {
         assert s.says(["col", "plain"]) == "Cancel, button"
         assert s.says(["col", "off"]) == "Undo, button, dimmed"
         assert s.says(["col", "up", "press"]) == "Enclosing folder, button"
-        assert s.says(["col", "icons", "press"]) == "As icons, button, selected"
+        assert s.says(["col", "icons", "press"]) == chosen_says("As icons, button")
         assert s.says(["col", "hidden", "press"]) == "Show hidden files, switch, Names that start with a dot, checked"
         assert s.says(["col", "all", "press"]) == "Do this for all, switch, checked"
-        assert s.says(["col", "place", "press"]) == "Projects, button, Ctrl+1, selected"
+        assert s.says(["col", "place", "press"]) == chosen_says("Projects, button, Ctrl+1")
         // The marks drawn over a control aren't read out as well.
         assert s.says(["col", "up", "marks"]) == ""
         assert s.says(["col", "folder"]) == "Folder, text"
