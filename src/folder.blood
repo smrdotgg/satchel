@@ -16,6 +16,8 @@
 ///
 /// A worker does it ([`run`]), and [`Folder.land`] takes the [`Answer`], if it's still the one the
 /// folder waits for. A folder that goes away gives its lane back, which stops a read on its way.
+/// What it has finished with it hands over the same way: lanes ([`Folder.done_lanes`]) and searches
+/// ([`Folder.ended_searches`]).
 ///
 /// The files: this one what a folder is and what's selected in it, `folder/read.blood` asking and
 /// reading, `folder/land.blood` a listing landing, `folder/rows.blood` the filter and the sort,
@@ -98,6 +100,11 @@ pub struct Folder {
     /// A search of this folder, while it's on screen: `entries` are its results, each `os` a path
     /// relative to `cwd`.
     pub search: Option<satchel.search.Search> = .None
+    /// While it's searched: the plain listing's state, restored when the search ends.
+    pub plain: Option<TabMemo> = .None
+    /// Searches it has left, whose walks are still to be stopped and whose lanes given back
+    /// ([`Folder.ended_searches`]).
+    pub ended: Vec<satchel.search.Search> = []
     /// List, icons, columns or tiles (this tab's; [`TabMemo.view`] while it's hidden).
     pub view: satchel.grid.ViewMode = .List
     /// The icon view's columns as last laid out, for the arrows' 2-D moves and for revealing the
@@ -197,6 +204,16 @@ pub fn Folder.bump(mut f: Folder) { f.version = f.numbers.next() }
 
 /// The lanes its columns have done with, once: for whoever lent them.
 pub fn Folder.done_lanes(mut f: Folder) -> Vec<u64> { std.mem.take(mut f.spent) }
+
+/// Shows no search any more.
+pub fn Folder.end_search(mut f: Folder) {
+    if std.mem.take(mut f.search) is .Some(s) { f.ended.push(move s) }
+    f.plain = .None
+}
+
+/// The searches it has left, once: for whoever has the desk to stop ([`satchel.search.Search.stop_all`]) and
+/// to take back the lanes of.
+pub fn Folder.ended_searches(mut f: Folder) -> Vec<satchel.search.Search> { std.mem.take(mut f.ended) }
 
 /// Shows no columns any more: their listings go and their reads stop.
 pub fn Folder.drop_columns(mut f: Folder) {
@@ -358,7 +375,7 @@ pub fn Folder.land_free(mut f: Folder, a: satchel.volinfo.Answer) -> bool {
 pub fn Folder.free(f: Folder) -> Option<u64> { if f.free_read is .Some((p, n)) && p == f.cwd { n } else { .None } }
 
 /// The folder goes away (its pane or window closes), or another takes its place: no answer about its
-/// volume or its drives is wanted. Its lane, and its columns', are the caller's to give back.
+/// volume or its drives is wanted. Its lane is the caller's to give back.
 pub fn Folder.leave(mut f: Folder, mut q: satchel.volinfo.Queue) {
     f.free_inbox.forget(mut q)
     f.leave_drives(mut q)
