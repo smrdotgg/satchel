@@ -247,8 +247,7 @@ fn Shell.settle(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
         let more = false
         for i in 0..s.wins.len() {
             if s.wins[i].state.read_mail(mut s.app) { more = true; s.wins[i].scene.invalidate() }
-            let asked = std.mem.take(mut s.wins[i].state.fx)
-            for fx in move asked { more = true; s.window_does(i, move fx) }
+            if s.window_asks(i) { more = true }
         }
         let asked = std.mem.take(mut s.app.fx)
         for fx in move asked { more = true; s.does(move fx) }
@@ -258,6 +257,14 @@ fn Shell.settle(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
         if !more { return any }
         any = true
     }
+}
+
+/// Does all that window `i`'s state asked for. True when there was anything.
+fn Shell.window_asks(mut s: Shell, i: u64) -> bool needs { ui.WindowHost, satchel.Os } {
+    let asked = std.mem.take(mut s.wins[i].state.fx)
+    let any = !asked.is_empty()
+    for fx in move asked { s.window_does(i, move fx) }
+    any
 }
 
 /// Does what window `i` wants done to itself.
