@@ -1,0 +1,46 @@
+namespace satchel.settings
+
+/// Every setting on the page reads back from the file as it was set, whatever it was.
+test "what the page sets the file says" {
+    let home = std.path.OsPath.from_str("/home/t")
+    for p in Pref.ALL {
+        let s = satchel.config.Settings {}
+        for _ in 0..std.num.max(p.choices().len(), 2) {
+            let v = p.next(s)
+            let .Some(c) = p.set(mut s, v) else { assert false; return }
+            let text = satchel.json.set("{}", c.section, c.name, c.value)?
+            let read = satchel.config.Config.parse(text, .Linux, home)
+            assert read.errors == [] && p.get(read.settings) == v && read.settings == s
+        }
+        // Once round.
+        assert s == satchel.config.Settings {}
+    }
+}
+
+test "a value a setting can't have changes nothing" {
+    let s = satchel.config.Settings {}
+    assert Pref.View.set(mut s, .On(true)) is .None && Pref.View.set(mut s, .Choice(4)) is .None
+    assert Pref.IconSize.set(mut s, .Choice(3)) is .None && Pref.Jump.set(mut s, .Choice(0)) is .None
+    assert s == satchel.config.Settings {}
+    // Titles for each of the choices.
+    assert Pref.View.choices().len() == VIEWS.len() && Pref.IconSize.choices().len() == SIZES.len()
+}
+
+test "the page's keys" {
+    let km = satchel.commands.Keymap.defaults()
+    let s = satchel.config.Settings {}
+    let none = ui.Mods {}
+    assert act(0, .Up, none, km, s) == .Move(0) && act(0, .Down, none, km, s) == .Move(1) && act(7, .Down, none, km, s) == .Move(7)
+    // Tab goes round.
+    assert act(7, .Tab, none, km, s) == .Move(0) && act(0, .Tab, ui.Mods { shift: true }, km, s) == .Move(7)
+    // Off is on the left, on on the right, and Space, Enter and a second one flip it.
+    assert act(0, .Left, none, km, s) == .Set(.ClickOnPress, .On(false)) && act(0, .Right, none, km, s) == .Set(.ClickOnPress, .On(true))
+    assert act(1, .Space, none, km, s) == .Set(.ShowHidden, .On(true)) && act(0, .Enter, none, km, s) == .Set(.ClickOnPress, .On(false))
+    // Choices stop at their ends with the arrows, and go round with Space.
+    assert act(3, .Left, none, km, s) == .Set(.View, .Choice(0)) && act(3, .Right, none, km, s) == .Set(.View, .Choice(1))
+    let last = satchel.config.Settings { view_default: .Tiles }
+    assert act(3, .Right, none, km, last) == .Set(.View, .Choice(3)) && act(3, .Space, none, km, last) == .Set(.View, .Choice(0))
+    // What opened it closes it, and so does Esc; other keys do nothing.
+    assert act(0, .Escape, none, km, s) is .Close && act(0, .Char(','), ui.Mods { cmd: true }, km, s) is .Close
+    assert act(0, .Char('x'), none, km, s) is .Nothing
+}

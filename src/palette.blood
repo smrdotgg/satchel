@@ -1,0 +1,148 @@
+/// The command palette (⌘K, or ⇧⌘P): a field over the top of the window and every command ranked
+/// against what's typed (the titles, and the ids once the query has a `.`), each with its shortcut. It
+/// costs nothing until opened: the ranking runs only while it's open (about a hundred short strings,
+/// microseconds), straight from the command table, so there's nothing to keep in sync. Only the rows
+/// in view are built.
+///
+/// Commands that can't run right now (Rename with nothing selected) are shown dimmed rather than
+/// hidden: people use the palette to find out what Satchel can do and which key does it, and a command
+/// that vanishes reads as one that doesn't exist. Choosing one says why it can't run. The cursor starts
+/// on the best match that can run.
+namespace satchel.palette
+
+/// Rows ↑↓ skip with Page Up / Page Down.
+pub const PAGE: i64 = 8
+
+@derive(Eq, Show)
+pub struct Palette {
+    /// What's in the field.
+    pub text: str = ""
+    /// The cursor row, valid while the query is still `sel_for`; a new query starts it over.
+    priv sel: u64 = 0
+    priv sel_for: str = ""
+    /// Why the chosen command can't run, shown under the list while the query is `sel_for`.
+    priv why_not: Option<str> = .None
+    /// The query the list was last scrolled for ([`Palette.follow`]).
+    priv shown_for: str = ""
+}
+
+/// One row: a command that matches the query.
+@derive(Eq, Show)
+pub struct Hit { pub cmd: satchel.commands.Cmd, pub title: str, pub keys: str, pub enabled: bool }
+
+/// The commands matching `query`, best first (in table order with no query). The palette itself and
+/// sidebar places that don't exist (there are `places`) are left out. `title` is what a command is
+/// called right now, and `unavailable` why it can't run, if it can't.
+pub fn hits(query: str, places: u64, keymap: satchel.commands.Keymap, title: (satchel.commands.Cmd) -> str, unavailable: (satchel.commands.Cmd) -> Option<str>) -> Vec<Hit> {
+    let q = satchel.words.trim(query)
+    // Ids ("file.trash", from the settings file) match once the query looks like one.
+    let by_id = q.contains(".") || q.contains("_")
+    let ranked: Vec<(i32, Hit)> = []
+    for cmd in satchel.commands.Cmd.ALL {
+        if cmd is .Palette || (cmd.place() is .Some(i) && i >= places) { continue }
+        let name = title(cmd)
+        let best = satchel.commands.score(q, name)
+        if by_id && satchel.commands.score(q, cmd.id()) is .Some(n) { best = .Some(if best is .Some(m) { std.num.max(m, n) } else { n }) }
+        let .Some(s) = best else { continue }
+        ranked.push((s, Hit { cmd, title: move name, keys: keymap.label(cmd), enabled: unavailable(cmd) is .None }))
+    }
+    // Equal ones stay in table order.
+    if !q.is_empty() { ranked.sort_by { a, b => b.0.cmp(a.0) } }
+    let out: Vec<Hit> = []
+    for r in move ranked { out.push(move r.1) }
+    out
+}
+
+/// A row's key in the palette's list.
+pub fn row_key(cmd: satchel.commands.Cmd) -> str { "pc-${cmd.id()}" }
+
+/// The cursor row in `hits`, the ones for what's typed now.
+pub fn Palette.row(p: Palette, hits: Vec<Hit>) -> u64 {
+    if p.sel_for == p.text { return if hits.is_empty() { 0 } else { std.num.min(p.sel, hits.len() - 1) } }
+    for i in 0..hits.len() { if hits[i].enabled { break i } } else { 0 }
+}
+
+/// After the query changed: the cursor has started over on the best match, so its row is to be
+/// revealed. The list would otherwise keep its scroll from the last query, and Enter could run a row
+/// out of sight. Gives the row to reveal: none when the query is what was last revealed.
+pub fn Palette.follow(mut p: Palette, hits: Vec<Hit>) -> Option<satchel.commands.Cmd> {
+    if p.shown_for == p.text { return .None }
+    p.shown_for = p.text.clone()
+    let at = p.row(hits)
+    if at < hits.len() { .Some(hits[at].cmd) } else { .None }
+}
+
+/// Why the chosen command couldn't run, if that's still the latest news.
+pub fn Palette.why(p: Palette) -> Option<str> { if p.sel_for == p.text { p.why_not.clone() } else { .None } }
+
+/// Moves the cursor `by` rows, stopping at the ends. Gives the row to reveal.
+pub fn Palette.step(mut p: Palette, hits: Vec<Hit>, by: i64) -> Option<satchel.commands.Cmd> {
+    if hits.is_empty() { return .None }
+    let to = std.num.clamp(p.row(hits).to_i64() + by, 0, hits.len().to_i64() - 1).to_u64()
+    p.sel = to
+    p.sel_for = p.text.clone()
+    p.why_not = .None
+    .Some(hits[to].cmd)
+}
+
+/// `cmd` was chosen and can't run, because of `why`: the cursor goes to it and says so.
+pub fn Palette.refuse(mut p: Palette, hits: Vec<Hit>, cmd: satchel.commands.Cmd, why: str) {
+    p.sel = for i in 0..hits.len() { if hits[i].cmd == cmd { break i } } else { 0 }
+    p.sel_for = p.text.clone()
+    p.why_not = .Some(why.clone())
+}
+
+/// What a key does to the palette.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    /// Nothing here: the field may have it.
+    Pass,
+    /// It's the palette's, and there's nothing more to do.
+    Done,
+    Close,
+    /// The cursor moved to this command's row, which is to be scrolled into view.
+    Reveal(satchel.commands.Cmd),
+    /// Run it and close, or say why it can't run ([`Palette.refuse`]).
+    Pick(satchel.commands.Cmd),
+    /// Paste into the field.
+    Paste,
+    /// Type this into the field, and give it the keyboard back.
+    Type(u32),
+}
+
+/// The field's keys, before it edits: ↑↓ and Page Up/Down move, Enter runs, Esc closes.
+pub fn Palette.field_key(mut p: Palette, key: ui.KeyIn, mods: ui.Mods, hits: Vec<Hit>) -> Act {
+    if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    let by = match key {
+        .Up => -1
+        .Down => 1
+        .PageUp => -PAGE
+        .PageDown => PAGE
+        .Enter => {
+            let at = p.row(hits)
+            return if at < hits.len() { .Pick(hits[at].cmd) } else { .Done }
+        }
+        .Escape => return .Close
+        _ => return .Pass
+    }
+    if p.step(hits, by) is .Some(c) { .Reveal(c) } else { .Done }
+}
+
+/// The window's keys while the palette is open: what the field passed on, or every key if the field
+/// lost the keyboard (a click on the panel). The palette's own chord closes it; nothing else reaches
+/// the folder behind it.
+pub fn Palette.key(mut p: Palette, key: ui.KeyIn, mods: ui.Mods, keymap: satchel.commands.Keymap, hits: Vec<Hit>) -> Act {
+    match keymap.pressed(key, mods) {
+        .Some(.Palette) => return .Close
+        // Pastes into the field, which takes the clipboard when it has the keyboard.
+        .Some(.Paste) => return .Paste
+        _ => {}
+    }
+    let did = p.field_key(key, mods, hits)
+    if !(did is .Pass) { return did }
+    if !mods.cmd && !mods.ctrl {
+        if key is .Char(c) { return .Type(c) }
+        if key is .Space { return .Type(' ') }
+    }
+    .Done
+}
