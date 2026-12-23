@@ -35,6 +35,14 @@ pub fn CardRows.reveal(r: CardRows, i: u64) -> CardRows {
     if top < r.at { r.to(top) } else if end > r.at { r.to(end) } else { r }
 }
 
+/// The row `y` points down its list, as that's scrolled.
+pub fn CardRows.item(r: CardRows, y: f32) -> Option<u64> {
+    let at = y.to_f64() + r.at - r.room.to_f64()
+    if at < 0.0 || y < 0.0 || y >= r.view() { return .None }
+    let i = (at / r.h.to_f64()).to_u64()
+    if i < r.n { .Some(i) } else { .None }
+}
+
 priv fn CardRows.shown(r: CardRows) -> ui.ListAt {
     let (h, from) = (r.h.to_f64(), r.at - r.room.to_f64())
     let first = if from > 0.0 { (from / h).to_u64() } else { 0u64 }
@@ -56,13 +64,16 @@ fn open_rows(mut v: ui.View<satchel.app.Msg>, key: str, name: str, r: CardRows, 
     CardList { first: at.first, end: at.end, key: key.clone(), over: move over, list: move list, r }
 }
 
-fn close_rows(mut v: ui.View<satchel.app.Msg>, move c: CardList) {
+/// Ends them. A wheel anywhere over them scrolls them. With `press`, `pick` says what row `i` does as the
+/// button goes down on it: only what's topmost under the pointer hears it, so the rows leave both to the list.
+fn close_rows(mut v: ui.View<satchel.app.Msg>, move c: CardList, press: bool, pick: |u64| -> Option<satchel.app.Msg>) {
     let CardList { key, over, list, r, .. } = move c
     v.end(move list)
     v.end(move over)
     v.on_input({ move e => match e.kind {
         .Wheel { dy, .. } => .Send(.Box(.ListBy { list: key.clone(), by: dy.to_f64(), most: r.end() }))
-        .Down { .. } | .Up { .. } => .Take
+        .Down { button: .Left, .. } => if !press { .Pass } else if r.item(e.y) is .Some(i) && pick(i) is .Some(m) { .Send(move m) } else { .Take }
+        .Up { .. } => if press { .Take } else { .Pass }
         _ => .Pass
     } })
 }
@@ -108,13 +119,14 @@ pub fn palette_view(mut v: ui.View<satchel.app.Msg>, p: satchel.palette.Palette,
     } else {
         let sel = p.row(hits)
         let g = open_rows(mut v, "palette-list", "Commands", palette_rows(hits.len(), at), 6.0)
+        let rows = Look { press: false, ..l }
         for i in g.first..g.end {
             let h = hits[i]
             // Chosen, it says why it can't run: so it's no disabled button, and says that it is one.
             let says = if h.enabled { h.keys.clone() } else if h.keys.is_empty() { "can't run now" } else { "${h.keys}, can't run now" }
-            told_row(mut v, satchel.palette.row_key(h.cmd), h.title, h.keys, says, i == sel, PALETTE_ROW, palette_shade(i == sel, h.enabled, l), l, .Box(.Command(h.cmd)))
+            told_row(mut v, satchel.palette.row_key(h.cmd), h.title, h.keys, says, i == sel, PALETTE_ROW, palette_shade(i == sel, h.enabled, l), rows, .Box(.Command(h.cmd)))
         }
-        close_rows(mut v, move g)
+        close_rows(mut v, move g, l.press, { i => if i < hits.len() { .Some(.Box(.Command(hits[i].cmd))) } else { .None } })
     }
     if p.why() is .Some(why) {
         hr(mut v, "why-line", l)
@@ -139,8 +151,9 @@ pub fn jump_view(mut v: ui.View<satchel.app.Msg>, j: satchel.app.JumpBox, none_y
         let names = advances(mut v, l, BODY)
         let (sel, typed) = (j.sel(), j.path_mode())
         let g = open_rows(mut v, "jump-list", "Folders", palette_rows(j.hits.len(), at), 6.0)
-        for i in g.first..g.end { jump_row(mut v, i, j.hits[i], j.words, i == sel, typed && i == 0, w, names, l) }
-        close_rows(mut v, move g)
+        let rows = Look { press: false, ..l }
+        for i in g.first..g.end { jump_row(mut v, i, j.hits[i], j.words, i == sel, typed && i == 0, w, names, rows) }
+        close_rows(mut v, move g, l.press, { i => .Some(.Box(.Go(i))) })
     }
     close_card(mut v, move c, .Box(.Close(.Jump)))
 }
@@ -168,7 +181,6 @@ priv fn jump_row(mut v: ui.View<satchel.app.Msg>, i: u64, h: satchel.jump.Hit, w
     let s = v.style(if on { filled(base, l, l.accent) } else { hovers(base, l, CLEAR) })
     v.button_box("press", name, .Fill, .Fill, s, .Box(.Go(i)))
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-    on_down(mut v, l, .Box(.Go(i)))
     let marks = v.open_stack("marks", ui.Box { w: .Fill, h: .Fill })
     v.decorative()
     let l = if on { l.over(l.accent) } else { l }
