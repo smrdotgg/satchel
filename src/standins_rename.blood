@@ -1,0 +1,44 @@
+/// The two things archives need from batch rename, to build and test them alone. Delete this file
+/// once `rename.blood` is in.
+namespace satchel.rename
+
+/// Whose rules a name must follow.
+@derive(Copy, Eq, Show)
+pub enum Platform { Linux, Mac, Windows }
+
+pub fn Platform.current() -> Platform {
+    match std.os.target() { .Windows => .Windows, .MacOs => .Mac, _ => .Linux }
+}
+
+pub const MAX_NAME: u64 = 255
+
+priv const RESERVED: [str; 28] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1",
+    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+]
+
+/// Why `name` can't be a file name on `p`, or `None` when it can.
+pub fn invalid(name: str, p: Platform) -> Option<str> {
+    if name == "" { return .Some("Empty name") }
+    if name == "." || name == ".." { return .Some("“$name” can't be a name") }
+    if name.contains("/") { return .Some("Names can't contain “/”") }
+    if name.contains("\0") { return .Some("Names can't contain a NUL character") }
+    let len = name.len()
+    let unit = "bytes"
+    if p == .Windows {
+        for c in name.chars() {
+            if c == '<' || c == '>' || c == ':' || c == '"' || c == '\\' || c == '|' || c == '?' || c == '*' {
+                return .Some("Names can't contain “${std.text.from_scalar(c)}” on Windows")
+            }
+        }
+        for i in 0..name.len() { if name.byte(i) < 32 { return .Some("Names can't contain control characters on Windows") } }
+        if name.ends_with(".") || name.ends_with(" ") { return .Some("Names can't end with a dot or a space on Windows") }
+        let device = std.text.upper(std.text.trim_end(name.splitn(".", 2)[0]))
+        for r in RESERVED { if r == device { return .Some("“$device” is a reserved name on Windows") } }
+        len = 0
+        for c in name.chars() { len += if c > 0xffff { 2 } else { 1 } }
+        unit = "characters"
+    }
+    if len > MAX_NAME { return .Some("Too long: $len $unit (the limit is $MAX_NAME)") }
+    .None
+}

@@ -1,0 +1,136 @@
+namespace satchel.archive
+
+/// What `packed`, a file of that and nothing else, unpacks to, read `piece` bytes at a time.
+priv fn unpacked(packed: [u8], piece: u64) -> std.bytes.Bytes fails { Error } {
+    let z = Inflate.new()
+    let out = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.zeroed(PAD)
+    let (next, at, end): (u64, u64, u64) = (0, 0, 0)
+    loop {
+        let why = z.step(buf, mut at, end, next == packed.len())?
+        let v = z.view_of(std.u64.MAX)
+        out.push_bytes(v)
+        z.take(v.len())
+        match why {
+            .Hungry => {
+                buf.truncate(end)
+                buf.consume(at)
+                at = 0
+                let n = std.num.min<u64>(piece, packed.len() - next)
+                buf.push_bytes(packed[next..next + n])
+                next += n
+                end = buf.len()
+                buf.resize(end + PAD, 0)
+            }
+            .Full => ()
+            .Done => return out
+        }
+    }
+}
+
+priv fn why(packed: [u8]) -> str { try { let _ = unpacked(packed, 7)?; "" } catch { Error.Corrupt(s) => s, _ => "?" } }
+
+/// Data of several kinds: nothing, runs, text, noise, and a mix that goes past the window.
+priv fn kinds() -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = [[], b"a".to_vec(), std.compress.deflate.inflate_raw(satchel.archive.made.deflated(b"abcabcabcabc"), 100) catch { _ => [] }]
+    for period in [1u64, 2, 3, 5, 7, 8, 9, 15, 16, 31, 32, 33, 1000] {
+        let x: Vec<u8> = []
+        for i in 0..70_000u64 { x.push((i % period * 37 & 0xFF).to_u8()) }
+        v.push(x)
+    }
+    v.push(satchel.archive.made.noise(700_000))
+    let mix: Vec<u8> = []
+    let r = satchel.prop.Rng.new(5)
+    while mix.len() < 900_000 {
+        match r.below(4) {
+            0 => mix.push_bytes(satchel.archive.made.noise(r.below(5000)))
+            1 => for _ in 0..r.below(900) { mix.push_str("some words, ") }
+            2 => for i in 0..r.below(3000) { mix.push((i / 7 & 0xFF).to_u8()) }
+            _ => if mix.len() > 40_000 {
+                let from = mix.len() - 1 - r.below(33_000)
+                for i in 0..r.below(400) { let b = mix[from + i]; mix.push(b) }
+            }
+        }
+    }
+    v.push(mix)
+    v
+}
+
+test "what's packed unpacks to the same, however it's cut" {
+    for data in kinds() {
+        for level in [0u8, 1, 3, 6, 9] {
+            let packed = std.compress.deflate.deflate_level(data, level)
+            for piece in [1u64, 700, 262_144] {
+                if piece == 1 && packed.len() > 50_000 { continue }
+                assert std.bytes.eq(unpacked(packed, piece)?, data)
+            }
+        }
+    }
+}
+
+test "the fixed codes and stored blocks" {
+    // "a" alone with the fixed codes, then nothing in a stored block, then "abc" stored.
+    assert std.bytes.eq(unpacked(b"\x4b\x04\x00", 1)?, b"a")
+    assert std.bytes.eq(unpacked(b"\x01\x00\x00\xff\xff", 1)?, b"")
+    assert std.bytes.eq(unpacked(b"\x01\x03\x00\xfc\xffabc", 1)?, b"abc")
+    // What follows the stream isn't touched.
+    assert std.bytes.eq(unpacked(b"\x01\x03\x00\xfc\xffabcdef", 1)?, b"abc")
+}
+
+test "a stream cut short anywhere ends too soon" {
+    let data: Vec<u8> = []
+    for i in 0..400u64 { data.push_str("line $i of a text\n") }
+    for level in [0u8, 1, 6] {
+        let packed = std.compress.deflate.deflate_level(data, level)
+        for n in 0..packed.len() { assert why(packed.view_of()[0..n]) == "it ends too soon" }
+    }
+}
+
+test "broken streams are errors" {
+    // A block of a kind there isn't; a stored block whose lengths disagree; a distance past the
+    // start; distance 30 and length 286, which mean nothing; no code for the end of the block.
+    assert why(b"\xff\xff\xff\xff") == "corrupt deflate stream"
+    assert why(b"\x01\x03\x00\xfc\xfeabc") == "corrupt deflate stream"
+    assert why(b"\x03\x02\x00\x00") == "corrupt deflate stream"
+    assert why(b"\x4b\x04\x3e\x00\x00") == "corrupt deflate stream"
+    assert why(b"\x1b\x03\x00\x00\x00\x00\x00\x00\x00") == "corrupt deflate stream"
+    assert why(b"\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") == "corrupt deflate stream"
+}
+
+/// Changed at random, a stream unpacks to what the standard library's decoder says, or both say
+/// it's broken; never a trap.
+test "changed streams agree with the other decoder" {
+    let text: Vec<u8> = []
+    for i in 0..3000u64 { text.push_str("$i ") }
+    text.push_bytes(satchel.archive.made.noise(3000))
+    let streams = [std.compress.deflate.deflate_level(text, 1), std.compress.deflate.deflate_level(text, 6), std.compress.deflate.deflate_level(text.view_of()[0..300], 9)]
+    let same = satchel.prop.check("changed streams", 6000) { mut r =>
+        let s = r.pick(streams)
+        for _ in 0..1 + r.below(3) { let i = r.below(if r.one_in(2) { 120 } else { s.len() }); s[i % s.len()] = r.byte() }
+        let mine: Option<std.bytes.Bytes> = try { .Some(unpacked(s, 1 + r.below(5000))?) } catch { _ => .None }
+        let other: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate_raw(s, 1 << 24)?) } catch { _ => .None }
+        if mine is .Some(a) { if other is .Some(b) { std.bytes.eq(a, b) } else { false } } else { other is .None }
+    }
+    assert same == .None
+}
+
+test "pieces join into one stream" {
+    let d = Deflate.new(3)
+    let r = satchel.prop.Rng.new(9)
+    for data in kinds() {
+        for _ in 0..3 {
+            let all: Vec<u8> = []
+            let part: Vec<u8> = []
+            let at: u64 = 0
+            while at < data.len() {
+                let n = std.num.min<u64>(1 + r.below(if data.len() > 1000 { data.len() } else { 9 }), data.len() - at)
+                d.part(data.view_of()[at..at + n], mut part)?
+                all.push_bytes(part)
+                at += n
+            }
+            all.push_bytes(END_STREAM)
+            assert std.bytes.eq(unpacked(all, 262_144)?, data)
+            assert std.bytes.eq(std.compress.deflate.inflate_raw(all, 1 << 24)?, data)
+        }
+    }
+}

@@ -1,0 +1,486 @@
+namespace satchel.archive.zip
+
+/// The list of the archive in `fd`.
+priv fn read_list(fd: satchel.fs.File) -> Listing needs { satchel.Os } fails { satchel.archive.Error } {
+    let stop = satchel.Stop.new()
+    defer stop.release()
+    list(fd, size(fd)?, stop)?
+}
+
+priv fn size(fd: satchel.fs.File) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    (fd.metadata() catch { e => fail satchel.archive.Error.Io(e) }).len
+}
+
+priv fn read_entry(fd: satchel.fs.File, l: Listing, i: u64) -> std.bytes.Bytes needs { satchel.Os } fails { satchel.archive.Error } {
+    let stop = satchel.Stop.new()
+    defer stop.release()
+    let d = l.open(fd, i)?
+    let v = std.bytes.Bytes.new()
+    while d.read(fd, stop, mut v)? > 0 {}
+    d.finish(fd, stop)?
+    v
+}
+
+/// Why the archive of `bytes` can't be read, its list or an entry's data; empty when it can.
+priv fn wrong(t: std.r#test.TempDir, bytes: [u8]) -> str needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
+    let fd = satchel.archive.made.put(t, "wrong.zip", bytes)?
+    defer satchel.fs.File.close(move fd)
+    try {
+        let l = read_list(fd)?
+        for i in 0..l.items.len() { let _ = read_entry(fd, l, i)? }
+        ""
+    } catch { e => e.say() }
+}
+
+/// What the archive of `bytes` holds.
+priv fn unpack(t: std.r#test.TempDir, bytes: [u8]) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
+    let fd = satchel.archive.made.put(t, "right.zip", bytes)?
+    defer satchel.fs.File.close(move fd)
+    let l = read_list(fd)?
+    let v: Vec<(satchel.archive.Entry, std.bytes.Bytes)> = []
+    for i in 0..l.items.len() { v.push((l.entries[i].clone(), read_entry(fd, l, i)?)) }
+    v
+}
+
+/// Adds a file of `data` to an archive being written.
+priv fn add(t: std.r#test.TempDir, mut w: Writer, fd: satchel.fs.File, name: str, data: [u8], mtime: Option<i64>, perm: u32) needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
+    let src = satchel.archive.made.put(t, "src", data)?
+    defer satchel.fs.File.close(move src)
+    let heard: u64 = 0
+    w.file(fd, name, true, src, data.len(), mtime, perm, true) { n => heard += n; true }?
+    // Progress adds up to the whole file.
+    if heard != data.len() { fail satchel.archive.Error.Refused("heard $heard of ${data.len()}") }
+}
+
+/// An archive with everything in it: folders, small and big files, noise, a link.
+priv fn sample(t: std.r#test.TempDir, path: str) -> (Vec<u8>, Vec<u8>, Vec<u8>) needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
+    let text: Vec<u8> = []
+    for _ in 0..10_000 { text.push_str("hello ") }
+    // Past the in-memory size, and incompressible: stored after all.
+    let big = satchel.archive.made.noise(3 << 20)
+    // Streamed and deflated.
+    let packs: Vec<u8> = []
+    for i in 0..400_000u64 { packs.push_str("${i % 1000} abc ") }
+    let fd = satchel.archive.made.create(path)?
+    defer satchel.fs.File.close(move fd)
+    let w = Writer.new(6)
+    w.dir(fd, "dir/", true, .Some(1_600_000_000), 0o755)?
+    w.dir(fd, "dir/empty/", true, .None, 0o700)?
+    add(t, mut w, fd, "dir/ünïcödé ✓.txt", text, .Some(1_600_000_000), 0o640)?
+    add(t, mut w, fd, "dir/empty.txt", [], .None, 0o600)?
+    add(t, mut w, fd, "dir/big.bin", big, .None, 0o755)?
+    add(t, mut w, fd, "dir/c.txt", packs, .Some(-5), 0o644)?
+    w.link(fd, "dir/l", true, "c.txt", .None)?
+    add(t, mut w, fd, "dir/after.txt", "after", .None, 0o644)?
+    w.finish(fd)?
+    (text, big, packs)
+}
+
+test "a ZIP reads back as it was written" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.zip")?
+        let (text, big, packs) = sample(t, path)?
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        assert l.entries.map { e => e.name.clone() } == ["dir/", "dir/empty/", "dir/ünïcödé ✓.txt", "dir/empty.txt", "dir/big.bin", "dir/c.txt", "dir/l", "dir/after.txt"]
+        assert l.entries[0].kind == .Dir && l.entries[0].mtime == .Some(1_600_000_000)
+        assert l.entries[2].mode == .Some(0o640) && l.entries[4].mode == .Some(0o755)
+        assert l.entries[5].mtime == .Some(-5)
+        assert l.entries[6].kind == .Link("c.txt")
+        assert std.bytes.eq(read_entry(fd, l, 2)?, text)
+        assert read_entry(fd, l, 3)?.len() == 0
+        assert std.bytes.eq(read_entry(fd, l, 4)?, big)
+        assert std.bytes.eq(read_entry(fd, l, 5)?, packs)
+        assert std.bytes.eq(read_entry(fd, l, 7)?, "after")
+        // The noise was stored, the rest deflated.
+        assert fd.metadata()?.len < big.len() + 800_000
+    }
+}
+
+test "other tools read Satchel's ZIPs" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.zip")?
+        let _ = sample(t, path)?
+        if satchel.archive.made.has("unzip") { let _ = satchel.archive.made.run(["unzip", "-tq", path.clone()])? }
+        if satchel.archive.made.has("python3") {
+            let script = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nsys.stdout.buffer.write('\\n'.join(sorted(z.namelist())).encode())"
+            let listed = satchel.archive.made.run(["python3", "-I", "-c", script, path.clone()])?
+            assert listed == "dir/\ndir/after.txt\ndir/big.bin\ndir/c.txt\ndir/empty.txt\ndir/empty/\ndir/l\ndir/ünïcödé ✓.txt"
+        }
+    }
+}
+
+test "Satchel reads other tools' ZIPs" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
+        if !satchel.archive.made.has("python3") { return }
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("py.zip")?
+        let script = "import sys, zipfile, stat\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n    z.writestr('py/', '')\n    z.writestr('py/text.txt', 'hello ' * 1000)\n    z.writestr(zipfile.ZipInfo('py/stored.bin', date_time=(2020, 5, 17, 12, 30, 4)), bytes(range(256)) * 10, compress_type=zipfile.ZIP_STORED)\n    z.writestr('py/ünïcödé ✓/inner.txt', 'inner')\n    with z.open('py/streamed.txt', 'w') as f: f.write(b'data descriptor ' * 100)\n    with z.open('py/wide.txt', 'w', force_zip64=True) as f: f.write(b'wide ' * 100)\n    i = zipfile.ZipInfo('py/l'); i.create_system = 3; i.external_attr = (stat.S_IFLNK | 0o777) << 16\n    z.writestr(i, 'text.txt')\n    i = zipfile.ZipInfo('py/fifo'); i.create_system = 3; i.external_attr = (stat.S_IFIFO | 0o644) << 16\n    z.writestr(i, '')\n    z.comment = b'a comment'"
+        let _ = satchel.archive.made.run(["python3", "-I", "-c", script, path.clone()])?
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        assert l.entries.map { e => e.name.clone() } == ["py/", "py/text.txt", "py/stored.bin", "py/ünïcödé ✓/inner.txt", "py/streamed.txt", "py/wide.txt", "py/l", "py/fifo"]
+        assert std.bytes.eq(read_entry(fd, l, 1)?, "hello ".repeat(1000))
+        let bytes = read_entry(fd, l, 2)?
+        assert bytes.len() == 2560 && bytes.byte(2559) == 255
+        // The DOS time, read as local time, as zipfile wrote it.
+        assert l.entries[2].mtime == satchel.archive.from_dos(40 << 9 | 5 << 5 | 17, 12 << 11 | 30 << 5 | 2)
+        assert std.bytes.eq(read_entry(fd, l, 3)?, "inner")
+        assert std.bytes.eq(read_entry(fd, l, 4)?, "data descriptor ".repeat(100))
+        assert std.bytes.eq(read_entry(fd, l, 5)?, "wide ".repeat(100))
+        assert l.entries[6].kind == .Link("text.txt")
+        assert l.entries[7].kind == .Skip("devices, sockets and FIFOs aren't extracted")
+    }
+}
+
+test "more entries than 16 bits count" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("many.zip")?
+        let out = satchel.archive.made.create(path)?
+        let w = Writer.new(6)
+        try {
+            for i in 0..70_000u64 { w.dir(out, "d$i/", true, .None, 0o755)? }
+            w.finish(out)?
+        } catch { e => { satchel.fs.File.close(move out); fail e } }
+        satchel.fs.File.close(move out)
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        assert l.entries.len() == 70_000
+        assert l.entries[69_999].name == "d69999/"
+    }
+}
+
+test "damage is an error" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = satchel.archive.made.Raw.new()
+        r.stored("a.txt", "first")
+        r.stored("b.txt", "second")
+        let bytes = r.bytes()
+        assert wrong(t, bytes)? == ""
+        // Cut short: no directory to read.
+        assert wrong(t, bytes.view_of()[0..bytes.len() / 2])? == "it's damaged (it isn't a ZIP archive, or it was cut short)"
+        assert wrong(t, "")? == "it's damaged (it's too short to be a ZIP archive)"
+        // Not a ZIP at all.
+        assert wrong(t, "just text, nothing else in here at all")? == "it's damaged (it isn't a ZIP archive, or it was cut short)"
+        // A flipped byte: the CRC doesn't match. ("second" starts at 40 + 35.)
+        assert bytes.byte(75) == 's'
+        bytes.set(75, 'S')
+        assert wrong(t, bytes)? == "it's damaged (an entry's CRC doesn't match its contents)"
+        // Its header gone.
+        bytes.set(75, 's')
+        bytes.set(40, 0)
+        assert wrong(t, bytes)? == "it's damaged (an entry's header is missing)"
+        // A broken deflate stream.
+        let r = satchel.archive.made.Raw.new()
+        r.entry("x", satchel.archive.made.Says { method: 8, csize: 4, size: 100 }, b"\xff\xff\xff\xff")
+        assert wrong(t, r.bytes())? == "it's damaged (corrupt deflate stream)"
+        // A stored entry that isn't the size it was.
+        let r = satchel.archive.made.Raw.new()
+        r.entry("x", satchel.archive.made.Says { csize: 4, size: 100 }, "four")
+        assert wrong(t, r.bytes())? == "it's damaged (a stored entry's sizes don't match)"
+    }
+}
+
+test "features Satchel can't read are named" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = satchel.archive.made.Raw.new()
+        r.entry("secret.txt", satchel.archive.made.Says { flags: 1, csize: 3, size: 3 }, "abc")
+        assert wrong(t, r.bytes())? == "“secret.txt” is encrypted, and Satchel can't extract encrypted archives"
+        for (method, name) in [(12u16, "bzip2 compression"), (6u16, "an old compression method (shrink, reduce or implode)"), (99u16, "AES encryption"), (77u16, "compression method 77")] {
+            let r = satchel.archive.made.Raw.new()
+            r.entry("x.bz", satchel.archive.made.Says { method, csize: 3, size: 3 }, "abc")
+            assert wrong(t, r.bytes())? == "“x.bz” uses $name, which Satchel can't extract"
+        }
+        // Several disks.
+        let r = satchel.archive.made.Raw.new()
+        r.stored("a", "a")
+        let bytes = r.bytes()
+        bytes.set(bytes.len() - 18, 1)
+        assert wrong(t, bytes)? == "it's split across several files, which Satchel can't extract"
+    }
+}
+
+test "bombs are refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Overlapping entries: two names for one stream.
+        let zeros = Vec.zeroed_u8(100_000)
+        let body = satchel.archive.made.deflated(zeros)
+        let says = satchel.archive.made.Says { method: 8, crc: std.hash.crc32(zeros), csize: body.len().to_u32(), size: 100_000 }
+        let r = satchel.archive.made.Raw.new()
+        r.entry("a", says, body)
+        assert wrong(t, r.bytes())? == ""
+        says.offset = .Some(0)
+        r.entry("b", says, [])
+        assert wrong(t, r.bytes())? == "its entries overlap, as in a decompression bomb"
+        // The second entry starts inside the first's data once the first's name is counted (30 +
+        // 20 + 10 bytes, the second at 45).
+        let r = satchel.archive.made.Raw.new()
+        r.stored("n".repeat(20), b"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01")
+        r.entry("b", satchel.archive.made.Says { crc: std.hash.crc32(b"\x01\x01\x01\x01\x01"), csize: 5, size: 5, offset: .Some(45) }, [])
+        assert wrong(t, r.bytes())? == "its entries overlap, as in a decompression bomb"
+        // An entry that inflates past the size it declares: cut off there, and refused.
+        let big: Vec<u8> = Vec.filled(1 << 20, 7u8)
+        let body = satchel.archive.made.deflated(big)
+        let r = satchel.archive.made.Raw.new()
+        r.entry("liar", satchel.archive.made.Says { method: 8, crc: std.hash.crc32(big.view_of()[0..10]), csize: body.len().to_u32(), size: 10 }, body)
+        assert wrong(t, r.bytes())? == "an entry is bigger than it says, as in a decompression bomb"
+        // Or ends before it.
+        let small = satchel.archive.made.deflated("short")
+        let r = satchel.archive.made.Raw.new()
+        r.entry("short", satchel.archive.made.Says { method: 8, crc: std.hash.crc32("short"), csize: small.len().to_u32(), size: 1000 }, small)
+        assert wrong(t, r.bytes())? == "it's damaged (it ends too soon)"
+        // Declared sizes past the cap: refused by the plan before anything is written.
+        let r = satchel.archive.made.Raw.new()
+        for i in 0..300u64 { r.entry("z$i", satchel.archive.made.Says { method: 8, csize: 2, size: 0xFFFF_FFFE }, b"\x03\0") }
+        let fd = satchel.archive.made.put(t, "ratio.zip", r.bytes())?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        assert (try { let _ = satchel.archive.plan("ratio.zip", l.entries, .Linux)?; "" } catch { e => e.say() }).contains("too large")
+    }
+}
+
+/// A ZIP64 extra field of `values`.
+priv fn wide(values: [u64]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u16_le(1)
+    v.push_u16_le((values.len() * 8).to_u16())
+    for x in values { v.push_u64_le(x) }
+    v
+}
+
+test "sizes that lie never overflow" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ff: u32 = 0xFFFF_FFFF
+        let most = std.u64.MAX
+        // Sizes and offsets as large as 64 bits hold.
+        for (size, csize, offset) in [(most, most, most), (most, most, 0), (0, most, 0), (5, 5, most), (5, 5, most - 30), (most, 5, 0), (1 << 63, 1 << 63, 1 << 63)] {
+            for method in [0u16, 8u16] {
+                let r = satchel.archive.made.Raw.new()
+                r.stored("a", "first")
+                r.entry("b", satchel.archive.made.Says { method, csize: ff, size: ff, offset: .Some(ff), extra: wide([size, csize, offset]) }, [])
+                assert wrong(t, r.bytes())? != ""
+            }
+        }
+        // A link said to be huge.
+        let r = satchel.archive.made.Raw.new()
+        r.entry("l", satchel.archive.made.Says { method: 8, csize: 2, size: ff, mode: 0o120777, extra: wide([most]) }, b"\x03\0")
+        assert wrong(t, r.bytes())? == "the link “l” has a target too long to be real"
+        // The end record's own numbers: more entries than there's directory, a directory past the
+        // end, and a ZIP64 record anywhere at all.
+        let r = satchel.archive.made.Raw.new()
+        r.stored("a", "first")
+        let bytes = r.bytes()
+        let end = bytes.len() - 22
+        let more = bytes.clone()
+        more.put_u16_le(end + 10, 9)
+        assert wrong(t, more)? == "it's damaged (its directory is shorter than its entries)"
+        let past = bytes.clone()
+        past.put_u32_le(end + 16, 0xFFFF_FFFE)
+        assert wrong(t, past)? == "it's damaged (its directory is out of place)"
+        let none = bytes.clone()
+        none.put_u32_le(end + 16, ff)
+        assert wrong(t, none)? == "it's damaged (its ZIP64 end record is missing)"
+        for at in [0u64, 1, 60, most, most - 55, most - 56, 1 << 63] {
+            for (count, size, start) in [(most, most, most), (1, most, 1), (1 << 60, 46, 0), (1, 0, 0), (0, 0, most)] {
+                let v = satchel.archive.made.Raw.new().data
+                v.push_u32_le(0x06064b50)
+                for _ in 0..28 { v.push_byte(0) }
+                v.push_u64_le(count)
+                v.push_u64_le(size)
+                v.push_u64_le(start)
+                v.push_u32_le(0x07064b50)
+                v.push_u32_le(0)
+                v.push_u64_le(at)
+                v.push_u32_le(1)
+                v.push_bytes(bytes.view_of()[end..])
+                v.put_u32_le(v.len() - 6, ff)
+                assert wrong(t, v)? != "" || (count == 0 && start == 0)
+            }
+        }
+    }
+}
+
+/// Changed at random, an archive reads or is refused; it never stops Satchel.
+test "changed ZIPs never trap" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let text: Vec<u8> = []
+        for i in 0..300u64 { text.push_str("$i ") }
+        let r = satchel.archive.made.Raw.new()
+        let body = satchel.archive.made.deflated(text)
+        r.stored("a/b.txt", "stored")
+        r.entry("a/c.txt", satchel.archive.made.Says { method: 8, crc: std.hash.crc32(text), csize: body.len().to_u32(), size: text.len().to_u32() }, body)
+        r.entry("a/l", satchel.archive.made.Says { crc: std.hash.crc32("b.txt"), csize: 5, size: 5, mode: 0o120777, extra: wide([5, 5, 0]) }, "b.txt")
+        r.stored("caf\u{e9}", "é")
+        let good = r.bytes()
+        let cd = r.data.len()
+        assert wrong(t, good)? == ""
+        let bad = satchel.prop.check("changed zips", 4000) { mut r =>
+            let v = good.clone()
+            for _ in 0..1 + r.below(3) {
+                // Mostly in the directory, where the numbers are.
+                let i = if r.one_in(3) { r.below(v.len()) } else { cd + r.below(v.len() - cd) }
+                match r.below(4) {
+                    0 => if i + 4 <= v.len() { v.put_u32_le(i, 0xFFFF_FFFF) }
+                    1 => if i + 2 <= v.len() { v.put_u16_le(i, 0xFFFF) }
+                    2 => v.set(i, r.byte())
+                    _ => v.set(i, v.byte(i) ^ (1u64 << r.below(8)).to_u8())
+                }
+            }
+            if r.one_in(8) { v.truncate(r.below(v.len())) }
+            try { let _ = wrong(t, v)?; true } catch { _ => false }
+        }
+        assert bad == .None
+    }
+}
+
+test "data in front of the archive, comments and names said twice" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = satchel.archive.made.Raw.new()
+        r.stored("a.txt", "first")
+        // A UTF-8 name of its own, for the name in the directory.
+        let extra: Vec<u8> = []
+        extra.push_u16_le(0x7075)
+        extra.push_u16_le(5 + 6)
+        extra.push_byte(1)
+        extra.push_u32_le(std.hash.crc32("plain"))
+        extra.push_str("naïve")
+        r.entry("plain", satchel.archive.made.Says { crc: std.hash.crc32("x"), csize: 1, size: 1, extra }, "x")
+        let v = std.bytes.Bytes.new()
+        v.push_str("#!/bin/sh self-extracting\n")
+        v.push_bytes(r.bytes())
+        // A comment that holds an end record's mark.
+        v.put_u16_le(v.len() - 2, 30)
+        v.push_u32_le(0x06054b50)
+        for _ in 0..26 { v.push_byte('.') }
+        let got = unpack(t, v)?
+        assert got.len() == 2
+        assert got[0].0.name == "a.txt" && std.bytes.eq(got[0].1, "first")
+        assert got[1].0.name == "naïve" && std.bytes.eq(got[1].1, "x")
+    }
+}
+
+test "reading a list and an entry can be cancelled" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = satchel.archive.made.Raw.new()
+        r.stored("a.txt", satchel.archive.made.noise(700_000))
+        let fd = satchel.archive.made.put(t, "a.zip", r.bytes())?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        let d = l.open(fd, 0)?
+        let v = std.bytes.Bytes.new()
+        assert d.read(fd, stop, mut v)? > 0
+        stop.set()
+        assert (try { let _ = d.read(fd, stop, mut v)?; "" } catch { e => e.say() }) == "cancelled"
+        assert (try { let _ = list(fd, size(fd)?, stop)?; "" } catch { e => e.say() }) == "cancelled"
+    }
+}
+
+test "writing a big file asks whether to go on" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data: Vec<u8> = []
+        while data.len() < 3 << 20 { data.push_str("some text, ") }
+        let src = satchel.archive.made.put(t, "src", data)?
+        defer satchel.fs.File.close(move src)
+        let out = satchel.archive.made.create(t.join("a.zip")?)?
+        defer satchel.fs.File.close(move out)
+        let w = Writer.new(3)
+        let times: u64 = 0
+        let said = try { w.file(out, "a", true, src, data.len(), .None, 0o644, true) { _ => times += 1; times < 3 }?; "" } catch { e => e.say() }
+        assert said == "cancelled"
+        assert times == 3
+    }
+}
+
+test "a file that grew since it was listed goes in whole" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.zip")?
+        let out = satchel.archive.made.create(path)?
+        defer satchel.fs.File.close(move out)
+        let w = Writer.new(3)
+        // Listed as 3 bytes: once a little more, once past what's packed in memory.
+        let some = satchel.archive.made.noise(5000)
+        let lots = satchel.archive.made.noise(2 << 20)
+        let a = satchel.archive.made.put(t, "a", some)?
+        defer satchel.fs.File.close(move a)
+        let b = satchel.archive.made.put(t, "b", lots)?
+        defer satchel.fs.File.close(move b)
+        w.file(out, "a", true, a, 3, .None, 0o644, true) { _ => true }?
+        w.file(out, "b", true, b, 3, .None, 0o644, true) { _ => true }?
+        w.finish(out)?
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        assert std.bytes.eq(read_entry(fd, l, 0)?, some)
+        assert std.bytes.eq(read_entry(fd, l, 1)?, lots)
+        assert (try { w.dir(out, "n".repeat(65_536), true, .None, 0o755)?; "" } catch { e => e.say() }) == "a path is too long for a ZIP archive"
+    }
+}
+
+/// Its first part packs, so it's deflated, and then the rest only grows: nothing of that try may be
+/// left in the archive.
+test "a file deflate only makes bigger is stored after all" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.zip")?
+        let out = satchel.archive.made.create(path)?
+        defer satchel.fs.File.close(move out)
+        let w = Writer.new(3)
+        let src = satchel.fs.File.open_how(std.path.OsPath.from_str(t.join("src")?), satchel.fs.How { read: true, write: true, create_new: true })?
+        defer satchel.fs.File.close(move src)
+        // Deflate looks 32 KB back, so it can't see that the noise repeats. It adds some 93 bytes to
+        // each MB of it, and saves 8 KB on the start.
+        // A whole number of MB, so all of the try is on the disk when it's given up.
+        let noise = satchel.archive.made.noise(1 << 20)
+        src.write_all(Vec.filled(8300, 0u8))?
+        src.write_all(noise.view_of()[8300..])?
+        for _ in 0..100 { src.write_all(noise)? }
+        let size: u64 = 101 << 20
+        let heard: u64 = 0
+        w.file(out, "a", true, src, size, .None, 0o644, true) { n => heard += n; true }?
+        // Read twice: once to deflate it, once to store it.
+        assert heard == size * 2
+        w.finish(out)?
+        let len = out.metadata()?.len
+        assert len > size && len < size + 200
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        let d = l.open(fd, 0)?
+        let v = std.bytes.Bytes.new()
+        while d.read(fd, stop, mut v)? > 0 { v.clear() }
+        d.finish(fd, stop)?
+    }
+}
