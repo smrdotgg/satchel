@@ -1,0 +1,372 @@
+namespace satchel.jump
+
+/// `s` as a whole path on this system.
+pub fn p(s: str) -> std.path.OsPath {
+    if std.os.target() is .Windows { std.path.OsPath.from_str("C:${s.replace("/", "\\")}") } else { std.path.OsPath.from_str(s) }
+}
+
+/// As text.
+pub fn t(s: str) -> str { p(s).to_str_lossy() }
+
+pub fn root() -> str { if std.os.target() is .Windows { "C:\\" } else { "/" } }
+
+/// Nobody's home: every path is shown whole.
+pub fn nowhere() -> std.path.OsPath { p("/nobody") }
+
+pub fn no_visits() -> Frecency { Frecency.new(nowhere()) }
+
+pub fn visit(mut f: Frecency, s: str, at: u64, n: u64) { for _ in 0..n { f.apply(.Visit { path: p(s), at, rank: 1.0 }) } }
+
+priv fn rank(f: Frecency, q: str, now: u64, limit: u64) -> Vec<Hit> { f.rank_in(q, now, limit, .None).0 }
+
+priv fn top(f: Frecency, q: str, now: u64) -> Vec<std.path.OsPath> { [h.path.clone() for h in rank(f, q, now, 10)] }
+
+priv fn read(text: str) -> (Frecency, u64) { Frecency.from_log(text, nowhere()) }
+
+priv fn rank_of(f: Frecency, s: str) -> Option<f64> { if f.get(p(s)) is .Some(d) { .Some(d.rank) } else { .None } }
+
+priv fn paths(f: Frecency) -> Vec<str> { [d.path.to_str_lossy() for d in f.dirs] }
+
+test "frecency weighs recent visits more" {
+    let now = 10 * WEEK
+    let ages: Vec<(u64, f64)> = [(10, 8.0), (2 * HOUR, 4.0), (2 * DAY, 1.0), (2 * WEEK, 0.5)]
+    for (age, want) in ages { assert Dir.new(p("/x"), nowhere(), 2.0, now - age).frecency(now) == want }
+    // A clock that was set back.
+    assert Dir.new(p("/x"), nowhere(), 2.0, now + 10).frecency(now) == 8.0
+}
+
+test "words match in order, and the last one names the folder" {
+    let now = 10 * WEEK
+    let f = no_visits()
+    visit(mut f, "/home/u/projects/satchel", now - 100, 3)
+    visit(mut f, "/home/u/projects/satchel/src", now - 100, 10)
+    visit(mut f, "/home/u/archive/old-projects", now - 100, 5)
+    visit(mut f, "/home/u/projects/rune", now - 100, 1)
+    // "proj sat": satchel first, though src is visited more (its name doesn't match "sat").
+    assert top(f, "proj sat", now)[0] == p("/home/u/projects/satchel")
+    // Order matters: "sat proj" needs sat before proj in the path.
+    assert top(f, "sat proj", now).is_empty()
+    // A single word: the folder named that, then the deeper one that matches only a parent.
+    assert top(f, "satchel", now) == [p("/home/u/projects/satchel"), p("/home/u/projects/satchel/src")]
+    // Case doesn't matter.
+    assert top(f, "RUNE", now) == [p("/home/u/projects/rune")]
+    // Nothing typed: by frecency.
+    assert top(f, "", now)[0] == p("/home/u/projects/satchel/src")
+    // src's last word doesn't name "proj", however often it was visited: it loses to a folder whose
+    // own name has it.
+    assert top(f, "proj", now)[0] == p("/home/u/archive/old-projects")
+}
+
+test "a longer word or another word narrows a query" {
+    assert narrows("", "a") && narrows("pro", "proj") && narrows("proj", "proj sat") && narrows("proj s", "proj sat")
+    assert narrows("proj  sat", "proj sat ") && narrows("proj", "proj")
+    assert !narrows("proj", "pro") && !narrows("proj sat", "proj") && !narrows("proj sat", "proj xsat") && !narrows("ab", "ba")
+}
+
+/// Ranking among the last query's matches gives what ranking everything gives, key after key, and
+/// a history that changed in between says so.
+test "typing on ranks among the last matches and gets the same rows" {
+    let now = 10 * WEEK
+    let f = no_visits()
+    let words: Vec<str> = ["projects", "satchel", "src", "photos", "2024", "work"]
+    for i in 0..600u64 {
+        visit(mut f, "/h/${words[i % 6]}/${words[i / 6 % 6]}-$i/${words[i / 36 % 6]}", now - i * 600, 1 + i % 5)
+    }
+    let last = ""
+    let matched: Vec<u64> = [i for i in 0..f.len()]
+    let qs: Vec<str> = ["p", "pr", "pro", "proj", "proj s", "proj sa", "proj sat", "proj sat s"]
+    for q in qs {
+        assert narrows(last, q)
+        let (hits, m) = f.rank_in(q, now, LIMIT, .Some(matched))
+        assert !hits.is_empty() && hits == rank(f, q, now, LIMIT)
+        assert m.len() <= matched.len()
+        last = q.clone()
+        matched = move m
+    }
+    // A visit lands between two keys: another generation, so the next key ranks everything again.
+    let before = f.generation()
+    visit(mut f, "/h/projects/new-one/satchel", now, 50)
+    assert f.generation() != before
+    assert rank(f, "proj sat", now, 1)[0].path == p("/h/projects/new-one/satchel")
+}
+
+/// The rows are the best ones, however many matched, and in the same order whatever the limit.
+test "only the best rows are kept" {
+    let now = 10 * WEEK
+    let f = no_visits()
+    for i in 0..500u64 { visit(mut f, "/d/${i * 7919 % 500}", now - i * 3000, 1 + i % 3) }
+    let all = rank(f, "d", now, 1000)
+    assert all.len() == 500
+    for i in 1..all.len() { assert all[i - 1].score >= all[i].score }
+    let few = rank(f, "d", now, 20)
+    assert few.len() == 20
+    for i in 0..20u64 { assert few[i] == all[i] }
+}
+
+test "matched characters are marked in the shown path" {
+    let now: u64 = 1000
+    let f = no_visits()
+    visit(mut f, "/srv/Projects/Satchel", now, 1)
+    // Marks are bytes; folding İ (two bytes) gives i (one).
+    visit(mut f, "/srv/İÉ/Été", now, 1)
+    assert marked(f, "proj sat") == ["Proj", "Sat"]
+    assert marked(f, "ié té") == ["İÉ", "té"]
+    assert marked(f, "") == []
+}
+
+/// What the best row for `q` has marked.
+priv fn marked(f: Frecency, q: str) -> Vec<str> {
+    let h = rank(f, q, 1000, 1)[0].clone()
+    [h.shown[a..b].clone() for (a, b) in h.marks(words(q))]
+}
+
+test "the home folder is shown as ~" {
+    let f = Frecency.new(p("/home/ann"))
+    visit(mut f, "/home/ann", 1, 1)
+    visit(mut f, "/home/ann/work", 1, 1)
+    visit(mut f, "/home/anna", 1, 1)
+    let shown: Vec<str> = [d.shown.clone() for d in f.dirs]
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    assert shown == ["~", "~${sep}work", t("/home/anna")]
+    // Go-to takes the whole path, not what's shown.
+    let under: Vec<str> = [h.path.to_str_lossy() for h in f.under(p("/HOME/ann/"), 1, 10)]
+    assert under == [t("/home/ann/work")]
+    assert f.under(p("/home/ann"), 1, 10).len() == 3 && f.under(p("/home/ann"), 1, 2).len() == 2
+}
+
+test "the log aggregates and skips a cut-short last line" {
+    let (a, b) = (t("/a"), t("/b"))
+    let text = "100\t1\t$a\n200\t1\t$a\nnot a line\n150\t2.5\t$b\n300\t1\t$b"
+    let (f, lines) = read(text)
+    assert lines == 4
+    assert f.get(p("/a")) is .Some(d) && d.rank == 2.0 && d.last == 200
+    // The cut-short visit isn't counted.
+    assert f.get(p("/b")) is .Some(d) && d.rank == 2.5 && d.last == 150
+    // A drop removes it; a visit after brings it back.
+    assert read("$text\n400\t-\t$b\n").0.get(p("/b")) is .None
+    assert rank_of(read("$text\n400\t-\t$b\n500\t1\t$b\n").0, "/b") == .Some(1.0)
+    // Garbage, relative paths and bad ranks are skipped.
+    assert read("x\ty\tz\n1\t1\trelative\n1\tNaN\t/n\n1\t-3\t/n\n1\tinf\t/n\n1\t0\t/n\n-1\t1\t/n\n99999999999999999999\t1\t/n\n1\t1\t\n\n").0.is_empty()
+    // A tab belongs to the path.
+    assert paths(read("1\t1\t$a\tb\n").0) == ["$a\tb"]
+}
+
+/// Where the pieces are cut makes no difference.
+test "a log read in pieces is the same log" {
+    let text = "100\t1\t${t("/a")}\r\n150\t2.5\t${t("/é/b")}\n\n\0\n160\t-\t${t("/a")}\n170\t1\t${t("/c")}\n9\t1\t${t("/cut")}"
+    let whole = read(text)
+    for n in 1..=text.len() {
+        let r = LogReader.new(nowhere())
+        let bytes: [u8] = text
+        let i: u64 = 0
+        while i < bytes.len {
+            let end = std.num.min<u64>(i + n, bytes.len)
+            r.take(bytes[i..end])
+            i = end
+        }
+        assert r.lines == whole.1 && paths(r.agg) == paths(whole.0)
+    }
+    assert whole.1 == 6 && paths(whole.0) == [t("/é/b"), t("/c")]
+}
+
+/// One folder, however its path is written.
+test "a folder is one entry however it's written" {
+    let f = no_visits()
+    visit(mut f, "/a/b", 1, 1)
+    visit(mut f, "/a//b/", 2, 1)
+    visit(mut f, "/a/./b", 3, 1)
+    assert f.len() == 1 && rank_of(f, "/a/b") == .Some(3.0)
+    // The way it was first written stays.
+    assert paths(f) == [t("/a/b")]
+    visit(mut f, "/a/../b", 3, 1)
+    visit(mut f, "/a/.b", 3, 1)
+    visit(mut f, "/", 3, 1)
+    assert f.len() == 4
+    assert f.remove(p("/a/b/")) && !f.remove(p("/a/b"))
+    // The ones that moved are still found.
+    assert rank_of(f, "/a/../b") == .Some(1.0) && rank_of(f, "/a/.b") == .Some(1.0) && rank_of(f, "/") == .Some(1.0)
+}
+
+test "ranks age, so old habits fade" {
+    let f = no_visits()
+    visit(mut f, "/old", 1, 9_000)
+    visit(mut f, "/rare", 1, 1)
+    visit(mut f, "/new", 2, 1_500)
+    let total: f64 = 0.0
+    for d in f.dirs { total += d.rank }
+    assert total <= MAX_AGE
+    // Under rank 1 after aging.
+    assert f.get(p("/rare")) is .None
+    assert f.get(p("/old")) is .Some(_) && f.get(p("/new")) is .Some(_)
+}
+
+test "compaction keeps the top folders as one line each" {
+    let now = 10 * WEEK
+    let f = no_visits()
+    for i in 0..KEEP + 50 { visit(mut f, "/d/$i", now - i, 1) }
+    visit(mut f, "/d/7", now, 1)
+    let (g, lines) = read(f.compacted(now))
+    assert lines == KEEP && g.len() == KEEP
+    assert g.get(p("/d/7")) is .Some(d) && d.rank == 2.0 && d.last == now
+    // The oldest go.
+    assert g.get(p("/d/0")) is .Some(_) && g.get(p("/d/${KEEP + 49}")) is .None
+}
+
+test "lines are written as they always were" {
+    let a = t("/a b")
+    assert written(1.0) == "7\t1\t$a\n"
+    assert written(2.0) == "7\t2.000\t$a\n"
+    assert written(0.9995) == "7\t1.000\t$a\n"
+    assert written(1234.56789) == "7\t1234.568\t$a\n"
+    // Halfway goes to the even digit.
+    assert written(0.0625) == "7\t0.062\t$a\n" && written(0.1875) == "7\t0.188\t$a\n"
+    assert written(1e22) == "7\t10000000000000000000000.000\t$a\n"
+    assert (Event.Drop { path: p("/a b") }).line(9) == .Some("9\t-\t$a\n")
+}
+
+priv fn written(rank: f64) -> str { (Event.Visit { path: p("/a b"), at: 7, rank }).line(7) ?? "" }
+
+/// A path with a NUL was once written, and the reader (rightly) refused it, so the log and the
+/// session disagreed.
+test "a path that isn't one line of text is never written" {
+    let bad: Vec<std.path.OsPath> = [p("/a\0b"), p("/a\nb"), p("/a\rb"), std.path.OsPath.from_str(""), std.path.OsPath.from_bytes(b"/a\xffb")]
+    for path in bad { assert (Event.Visit { path: path.clone(), at: 1, rank: 1.0 }).line(1) is .None }
+    assert (Event.Visit { path: p("/ab"), at: 1, rank: 1.0 }).line(1) is .Some(_)
+}
+
+/// A damaged byte in a line was once read as U+FFFD, so Jump offered a folder nobody visited.
+test "a line that isn't UTF-8 is skipped, not guessed" {
+    let log = std.bytes.Bytes.new()
+    log.push_str("1\t1\t${root()}a")
+    log.push_bytes(b"\xff\n")
+    log.push_str("2\t1\t${root()}ok\n")
+    let r = LogReader.new(nowhere())
+    r.take(log.view_of())
+    assert r.lines == 2 && paths(r.agg) == ["${root()}ok"]
+}
+
+/// A huge line (a damaged log, or something else's file) was once held whole, however long it was.
+test "a huge line is skipped without holding it" {
+    let r = LogReader.new(nowhere())
+    let a: Vec<u8> = Vec.filled(50_000, 'a')
+    for _ in 0..320 {
+        r.take(a)
+        assert r.held() <= 2 * MAX_LINE
+    }
+    r.take("\n5\t1\t${root()}after\n")
+    assert r.lines == 2 && paths(r.agg) == ["${root()}after"]
+    // A line of exactly the limit is still read; one byte more isn't.
+    assert line_of(MAX_LINE).len() == MAX_LINE && read(line_of(MAX_LINE)).0.len() == 1
+    let (none, lines) = read(line_of(MAX_LINE + 1))
+    assert none.is_empty() && lines == 1
+}
+
+/// A record `n` bytes long.
+priv fn line_of(n: u64) -> str { "1\t1\t${root()}${"b".repeat(n - 5 - root().len())}\n" }
+
+/// A log bigger than any read limit is read whole, so compacting it keeps its newest visits.
+test "a huge log is read to its end" {
+    let line = "100\t1\t${t("/old/folder/with/a/longish/name")}\n"
+    let piece = line.repeat(1000)
+    let n = 70_000_000 / piece.len()
+    let r = LogReader.new(nowhere())
+    for _ in 0..n { r.take(piece) }
+    r.take("200\t1\t${t("/newest")}\n")
+    assert r.lines == n * 1000 + 1
+    assert r.agg.get(p("/newest")) is .Some(_)
+}
+
+/// Random path-like text for the log: separators, tabs, CR, NUL and non-ASCII among names.
+priv fn log_path_like(mut r: satchel.prop.Rng) -> str {
+    let s = root()
+    for _ in 0..r.len(6) {
+        s.push(r.joined(["a", "Proj", "é", "😀", " ", "\t", "\r", "%", "\u{301}", "-", "."], 6))
+        s.push(if std.os.target() is .Windows { "\\" } else { "/" })
+    }
+    s.push(r.string(8))
+    s
+}
+
+/// The complete lines of a log, as bytes without their line break and the CRs before it.
+priv fn whole_lines(b: [u8]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..b.len {
+        if b[i] != '\n' { continue }
+        let end = i
+        while end > from && b[end - 1] == '\r' { end -= 1 }
+        v.push(b[from..end].to_vec())
+        from = i + 1
+    }
+    v
+}
+
+/// The last field of a line.
+priv fn third(l: [u8]) -> Option<Vec<u8>> {
+    let tabs: u64 = 0
+    for i in 0..l.len {
+        if l[i] == '\t' { tabs += 1 }
+        if tabs == 2 { return .Some(l[i + 1..].to_vec()) }
+    }
+    .None
+}
+
+/// Any bytes (torn lines, NULs, CRLF, invalid UTF-8): loading never traps, and every folder it finds
+/// is a full path written exactly, byte for byte, as the last field of a whole line, never a guess.
+test "any log loads only paths written exactly" {
+    assert satchel.prop.check("history_any_bytes", 600) { mut r =>
+        let log = std.bytes.Bytes.new()
+        for _ in 0..r.len(12) {
+            match r.below(5) {
+                0 => log.push_bytes(r.bytes(40))
+                1 => {
+                    let ranks: Vec<str> = ["1", "-", "0.5", "nan", "inf", "-1", "1e308", ""]
+                    let l: Vec<u8> = []
+                    l.push_str("${r.below(1 << 20)}\t${r.pick(ranks)}\t${log_path_like(mut r)}")
+                    // A torn or damaged byte somewhere.
+                    if r.one_in(2) { l[r.below(l.len())] = r.byte() }
+                    log.push_bytes(l)
+                }
+                _ => log.push_str("${r.below(1000)}\t1\t${log_path_like(mut r)}")
+            }
+            let ends: Vec<str> = ["\n", "\r\n", "\n", "", "\0\n"]
+            log.push_str(r.pick(ends))
+        }
+        let got = LogReader.new(nowhere())
+        got.take(log.view_of())
+        let whole = whole_lines(log.view_of())
+        let ok = got.lines == whole.len()
+        for d in got.agg.dirs {
+            let path = d.path.view_of()
+            let there = for l in whole { if third(l) is .Some(f) && std.bytes.eq(f, path) { break true } } else { false }
+            ok = ok && there && d.path.is_valid_utf8() && d.rank > 0.0 && d.rank <= std.f64.MAX
+            for c in path { if c == 0 { ok = false } }
+        }
+        ok
+    } is .None
+}
+
+/// Every folder and its rank, in thousandths, by path.
+priv fn set(f: Frecency) -> Vec<(str, i64)> {
+    let v: Vec<(str, i64)> = [(d.path.to_str_lossy(), std.f64.round(d.rank * 1000.0).to_i64()) for d in f.dirs]
+    v.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    v
+}
+
+/// What the log writes reads back as the same folders; compacting keeps them.
+test "written events read back and survive compaction" {
+    assert satchel.prop.check("history_round_trip", 300) { mut r =>
+        let want = no_visits()
+        let log = ""
+        let paths: Vec<std.path.OsPath> = []
+        for _ in 0..1 + r.below(8) { paths.push(std.path.OsPath.from_str(log_path_like(mut r))) }
+        for _ in 0..r.len(40) {
+            let path = r.pick(paths)
+            let at = r.below(1 << 30)
+            let e = if r.one_in(6) { Event.Drop { path } } else { Event.Visit { path, at, rank: 1.0 } }
+            if e.line(at) is .Some(line) { log.push(line); want.apply(e) }
+        }
+        let got = read(log).0
+        set(got) == set(want) && set(read(got.compacted(1 << 31)).0) == set(want)
+    } is .None
+}
