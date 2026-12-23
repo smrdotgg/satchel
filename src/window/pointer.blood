@@ -1,0 +1,25 @@
+/// The pointer over a window: what `ui`'s own events leave out of it, and the shape it has there.
+namespace satchel.window
+
+/// How far a notch of the wheel scrolls, as `ui` says it on X11 and as every list here goes.
+priv const NOTCH: i32 = 5
+
+/// The lists of window `i` lie as they will be drawn.
+fn Shell.fit(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
+    let vp = s.wins[i].scene.vp()
+    s.wins[i].state.fit([vp.w, vp.h], s.wins[i].sh.ui_scale())
+}
+
+/// `ev` as `ui` is to have it: with the modifier keys held, which it doesn't say of the pointer's events on
+/// Linux, and a wheel's notch as far as the other programs there go. Where the pointer is, the state is told
+/// here.
+fn Shell.seen(mut s: Shell, i: u64, ev: ui.engine.HostEvent) -> ui.engine.HostEvent needs { ui.WindowHost, satchel.Os } {
+    let e = ev
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        s.wins[i].state.pointer = .Some([ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0])
+    }
+    if !(std.os.target() is .Linux) { return e }
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_SCROLL { e.mods = ev.mods | s.host.mods() }
+    if ev.kind == ui.engine.EV_SCROLL { e.a = ev.a * NOTCH; e.b = ev.b * NOTCH }
+    e
+}
