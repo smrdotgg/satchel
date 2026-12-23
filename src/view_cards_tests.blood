@@ -226,25 +226,35 @@ test "Jump and Select by Pattern say what they are, and how many match" {
     }
 }
 
-priv fn asking() -> satchel.confirm.Ask {
-    satchel.confirm.Ask { cmd: .Delete, title: "Delete “todo.md” Permanently?", body: "“todo.md” will be deleted permanently. This can't be undone.", action: .Some("Delete Permanently") }
-}
+priv const BUTTONS: str = "confirm/room/card/inner/buttons"
 
 test "the confirmation dialog is named by all it says, and a reader is on the button Enter presses" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = cards("satchel-cards-confirm")?
         defer d.close()
-        d.rig.s.asking = .Some(asking())
-        d.show()
-        assert d.says(CONFIRM) == "dialog, Delete “todo.md” Permanently? “todo.md” will be deleted permanently. This can't be undone."
-        assert d.focused("$CONFIRM/inner/buttons/confirm-cancel")
-        assert d.says("$CONFIRM/inner/buttons/confirm-cancel") == "Cancel, button"
-        assert d.says("$CONFIRM/inner/buttons/confirm-action") == "Delete Permanently, button"
+        d.rig.pick("todo.md")
+        d.run(.Delete)
+        let says = d.says(CONFIRM)
+        assert says.starts_with(plain("dialog, Delete “todo.md” Permanently? ")) && says.ends_with("This can't be undone.")
+        // Said at once: a question can't wait for the reader to be done.
+        let last = d.last()
+        assert last.starts_with("!Delete “todo.md” Permanently? ") && last.ends_with("This can't be undone.")
+        assert d.focused("$BUTTONS/confirm-cancel")
+        assert d.says("$BUTTONS/confirm-cancel") == "Cancel, button"
+        assert d.says("$BUTTONS/confirm-action") == "Delete Permanently, button"
         assert d.says("under") == ""
         assert d.idle()
-        if move std.mem.take(mut d.rig.s.asking) is .Some(took) { let a = move took; a.step(false); d.rig.s.asking = .Some(move a) }
-        d.show()
-        assert d.focused("$CONFIRM/inner/buttons/confirm-action")
+        d.key("tab")
+        assert d.focused("$BUTTONS/confirm-action")
+        d.key("tab")
+        assert d.focused("$BUTTONS/confirm-cancel")
+        d.key("escape")
+        assert d.rig.s.asking is .None && d.has("todo.md") && d.w.focused().is_none()
+        // Enter presses what it opened on, which harms nothing.
+        d.run(.Delete)
+        d.key("enter")
+        d.settle()
+        assert d.rig.s.asking is .None && d.has("todo.md")
     }
 }
 
@@ -252,14 +262,27 @@ test "the confirmation dialog's buttons wait for the release, so letting go else
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = cards("satchel-cards-release")?
         defer d.close()
-        d.rig.s.asking = .Some(asking())
-        d.show()
-        let (yes, no) = (d.mid("$CONFIRM/inner/buttons/confirm-action"), d.mid("$CONFIRM/inner/buttons/confirm-cancel"))
+        d.rig.pick("todo.md")
+        d.run(.Delete)
+        let (yes, no) = (d.mid("$BUTTONS/confirm-action"), d.mid("$BUTTONS/confirm-cancel"))
         d.down(yes)
         assert d.rig.s.asking is .Some(_)
         d.up((yes.0, yes.1 + 60.0))
-        assert d.rig.s.asking is .Some(_) && satchel.fs.exists(d.rig.path("todo.md"))
-        let _ = no
+        d.settle()
+        assert d.rig.s.asking is .Some(_) && d.has("todo.md")
+        d.down(no)
+        assert d.rig.s.asking is .Some(_)
+        d.up(no)
+        assert d.rig.s.asking is .None && d.has("todo.md")
+        // A click outside it is Cancel, and presses nothing there.
+        d.run(.Delete)
+        d.click((4.0, 4.0))
+        d.settle()
+        assert d.rig.s.asking is .None && d.has("todo.md")
+        d.run(.Delete)
+        d.click(yes)
+        d.settle()
+        assert d.rig.s.asking is .None && !d.has("todo.md")
     }
 }
 
@@ -283,6 +306,10 @@ test "the menu's rows carry their shortcuts, and one that can't run is dimmed" {
         let r = d.rect("menu/card")
         assert r.x == 300.0 && r.y == 200.0
         assert d.idle()
+        d.key("down")
+        assert d.focused("menu/card/row-3/press")
+        d.click((4.0, 4.0))
+        assert d.rig.s.menu is .None && d.says("under") == "Reload, button"
     }
 }
 
@@ -294,8 +321,8 @@ test "Open With names the apps, the default first" {
         d.rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: files.clone() })
         d.show()
         assert d.says(OPEN_WITH) == "dialog, Open With"
-        assert d.says("$OPEN_WITH/head/title") == "Open “notes.txt” with, text"
-        assert d.says("$OPEN_WITH/open-with-list/says/line-0") == "Looking for apps…, text"
+        assert d.says("$OPEN_WITH/head/title") == plain("Open “notes.txt” with, text")
+        assert d.says("$OPEN_WITH/open-with-list/says/line-0") == plain("Looking for apps…, text")
         let apps: Vec<satchel.openwith.Handler> = [satchel.openwith.Handler { name: "Editor", id: "editor", default: true }, satchel.openwith.Handler { name: "Viewer", id: "viewer", default: false }]
         d.rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: move files, apps: .Some(.Ok(move apps)) })
         d.show()
@@ -312,14 +339,35 @@ test "Batch Rename's fields, switches and choices are named, and Rename waits wh
         defer d.close()
         d.rig.s.panes[0].f.select_all()
         d.run(.BatchRename)
-        if d.rig.s.batch is .None { return }
         assert d.says(BATCH) == "dialog, Batch Rename"
         for (key, says) in [("batch-find", "Find"), ("batch-replace", "Replace with"), ("batch-start", "Number start"), ("batch-step", "Number step")] {
-            let id = d.control(key)
-            assert !id.is_none() && d.w.a11y.speak(id).contains("text field")
-            let _ = says
+            assert d.hears(key).starts_with("$says, text field")
         }
+        assert d.w.focused() == d.control("batch-find")
+        assert d.hears("batch-regex") == "Regular expression, switch" && d.hears("batch-case") == "Match capitals, switch"
+        assert d.saying("Include extension, switch") is .Some(_)
+        assert d.hears("batch-cases") == "group, Case"
+        let on: u64 = 0
+        for c in satchel.rename.ALL {
+            let says = d.hears("case-${c.label()}")
+            assert says.starts_with(plain("${c.label()}, button"))
+            if says.ends_with("selected") { on += 1 }
+        }
+        assert satchel.rename.ALL.len() == 4 && on == 1
+        assert d.hears("batch-apply") == "Rename, button, dimmed"
         assert d.idle()
+        // What it would do is said as it's typed, and every new name is in the list.
+        d.type("todo")
+        d.settle()
+        assert d.rig.s.batch is .Some(b) && b.find == "todo"
+        d.input(.Focus { id: d.control("batch-replace") })
+        d.type("done")
+        d.settle()
+        assert d.saying("list item, todo.md becomes done.md") is .Some(_)
+        assert d.hears("batch-apply") == "Rename 1, button"
+        assert d.rig.s.batch is .Some(b) && d.last() == batch_says(b)
+        d.key("escape")
+        assert d.rig.s.batch is .None && d.w.focused().is_none() && d.has("todo.md")
     }
 }
 
