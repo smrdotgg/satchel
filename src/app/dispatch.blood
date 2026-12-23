@@ -9,7 +9,8 @@ namespace satchel.app
 /// Ignored while renaming.
 pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) needs { satchel.Os } {
     let cmd: satchel.commands.Cmd = match knob { .Back => .Back, .Forward => .Forward, _ => return }
-    if s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
+    // Nothing behind a card is to be reached.
+    if s.carded() || s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
     s.forget_leftovers(mut app)
     s.run(mut app, cmd)
 }
@@ -17,6 +18,8 @@ pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) need
 /// A key no field took. True when it did something.
 pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
     s.clicks.clicks_done()
+    // Esc lets go of what's dragged, undone, before it does anything else.
+    if key is .Escape && s.held is .Some(_) { s.let_go(mut app); return true }
     s.forget_leftovers(mut app)
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
     if s.dialog_key(mut app, key, mods) { return true }

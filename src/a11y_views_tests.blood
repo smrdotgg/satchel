@@ -1,0 +1,370 @@
+/// Icons, tiles and drives in a whole window, what each tab and window keeps of its view, the inline rename in
+/// every one of them, and that a window at rest draws nothing.
+namespace satchel.view
+
+/// A window on `~/d` with `n` files in it, `f00.txt` and on.
+priv fn filled_with(name: str, n: u64) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let files: Vec<str> = ["d/"]
+    for i in 0..n { files.push("d/f${i / 10}${i % 10}.txt") }
+    let _ = rig.fill(files) ?? ()
+    rig.start(rig.path("d"), 10_000)
+    rig.settle()
+    window(move rig)
+}
+
+priv fn view_of(d: Deck) -> satchel.grid.ViewMode { d.rig.s.panes[d.rig.s.active].f.view }
+priv fn sel_of(d: Deck) -> u64 { d.rig.s.panes[d.rig.s.active].f.selection.sel }
+
+test "each icon is named by its item, with its place among them, and the keys go by rows and by icons" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-icons", 10)?
+        defer d.close()
+        d.run(.AsIcons)
+        assert d.hears("list-0") == "group, Files in d" && d.count("group, f0") == 10
+        assert d.tells("f02.txt") == "group, f02.txt, 3 of 10" && d.tells("f00.txt") == "group, f00.txt, 1 of 10, selected"
+        let cols = d.rig.s.panes[0].f.grid_cols
+        assert cols >= 4
+        d.key("down")
+        assert sel_of(d) == cols
+        d.key("right")
+        assert sel_of(d) == cols + 1 && d.last().ends_with(", ${cols + 2} of 10")
+        d.key("shift+left")
+        assert d.rig.s.panes[0].f.selection.marked.len() == 2
+        d.key("up")
+        assert sel_of(d) == 0
+        // Typing filters, F2 renames under the icon, and Esc leaves each.
+        d.type("f05")
+        assert d.rig.s.panes[0].f.visible.len() == 1
+        d.key("f2")
+        assert d.rig.s.rename is .Some(_) && !d.control(RENAME).is_none()
+        d.key("escape")
+        assert d.rig.s.rename is .None
+        d.key("escape")
+        assert d.rig.s.panes[0].f.visible.len() == 10
+        assert d.saying("As Icons, button, selected") is .Some(_) && d.saying("As List, button, selected") is .None
+        assert d.idle()
+    }
+}
+
+test "a tile says its item's kind and size, and every view keeps the selection" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-tiles", 10)?
+        defer d.close()
+        d.key("down")
+        d.key("down")
+        d.run(.AsTiles)
+        assert d.picked() == " f02.txt" && d.count("group, f0") == 10
+        let says = d.tells("f02.txt")
+        assert says.starts_with("group, f02.txt, Text ") && says.ends_with(", 3 of 10, selected")
+        let cols = d.rig.s.panes[0].f.grid_cols
+        assert cols >= 2 && cols <= 4
+        let tile = d.row("f02.txt")
+        assert tile.w > 200.0 && tile.h < 80.0
+        d.key("down")
+        assert sel_of(d) == 2 + cols
+        d.key("right")
+        assert sel_of(d) == 3 + cols
+        assert d.saying("As Tiles, button, selected") is .Some(_)
+        assert d.rig.s.unavailable(d.rig.app, .LargerIcons) is .Some(_)
+        let on = d.rig.cursor()
+        for cmd in [satchel.commands.Cmd.AsIcons, .AsColumns, .AsList, .AsTiles, .AsList] {
+            d.run(cmd)
+            assert d.rig.cursor() == on && d.rig.s.unavailable(d.rig.app, cmd) is .Some(why) && why.starts_with("Already showing as ")
+        }
+        // Nothing is kept of the views it left.
+        assert d.rig.s.panes[0].f.cols is .None
+        d.rig.s.settings.view_default = .Columns
+        d.run(.NewTab)
+        assert view_of(d) is .Columns && !d.control("columns").is_none()
+    }
+}
+
+test "each tab has its own view, and a new one the default" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-tab-views", 4)?
+        defer d.close()
+        assert d.rig.s.unavailable(d.rig.app, .LargerIcons) == .Some("Icon sizes are for the icon view (As Icons)")
+        d.run(.AsIcons)
+        d.run(.NewTab)
+        assert view_of(d) is .List
+        d.run(.PrevTab)
+        assert view_of(d) is .Icons
+        d.rig.s.settings.view_default = .Icons
+        d.run(.NewTab)
+        assert view_of(d) is .Icons
+        // Larger icons are fewer to a row, from the first frame on.
+        assert d.rig.s.icon_size is .Medium
+        let medium = d.rig.s.panes[0].f.grid_cols
+        d.run(.LargerIcons)
+        assert d.rig.s.icon_size is .Large && d.rig.s.panes[0].f.grid_cols < medium
+        assert d.rig.s.unavailable(d.rig.app, .LargerIcons) is .Some(_)
+        d.run(.SmallerIcons)
+        d.run(.SmallerIcons)
+        assert d.rig.s.icon_size is .Small
+    }
+}
+
+test "a rectangle among icons selects those it touches" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-icons-band", 20)?
+        defer d.close()
+        d.run(.AsIcons)
+        let cols = d.rig.s.panes[0].f.grid_cols
+        let (a, b) = (d.row("f01.txt"), d.row(name_of(d, cols + 2)))
+        let from = (a.x - 3.0, a.y + 10.0)
+        d.drag(from, [(from.0 + 4.0, from.1 + 8.0), middle_of(b)])
+        let want = ""
+        for i in [1u64, 2, cols + 1, cols + 2] { want.push(" "); want.push(name_of(d, i)) }
+        assert d.picked() == want
+    }
+}
+
+priv fn name_of(d: Deck, i: u64) -> str { let f = d.rig.s.panes[0].f; f.entries[f.visible.at(i)].name.clone() }
+
+test "the icons on screen are thumbnailed as they're laid out, and no others" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let rig = satchel.app.Rig.new("satchel-a11y-thumbs")?
+        let png = satchel.preview.a_png(8, 8, Vec.filled(256, 200u8))
+        let _ = rig.fill(["d/"]) ?? ()
+        for i in 0..200 { let _ = satchel.fs.write(rig.path("d/i${i / 100}${i / 10 % 10}${i % 10}.png"), png) ?? () }
+        rig.start(rig.path("d"), 10_000)
+        rig.settle()
+        let d = window(move rig)
+        defer d.close()
+        let id = d.rig.s.panes[0].f.id
+        assert d.rig.s.thumbs.counts(id) == (0, 0)
+        d.run(.AsIcons)
+        let (first, waits) = d.rig.s.thumbs.counts(id)
+        assert first > 6 && first < 60 && waits == 0 && d.count("group, i") == first
+        // Scrolled away they go, and the ones there now come.
+        let r = d.place("list-0")
+        d.glide((r.x + 100.0, r.y + 100.0))
+        d.wheel(0.0, 1500.0, false, false)
+        d.settle()
+        assert d.rig.s.thumbs.shown(id, 0) is .None && d.rig.s.thumbs.counts(id).1 == 0
+        assert d.rig.s.panes[0].f.grid_rows is .Some(rows) && d.rig.s.thumbs.shown(id, rows.start * d.rig.s.panes[0].f.grid_cols) is .Some(_)
+        // A new size, on the same rows, asks again.
+        d.run(.LargerIcons)
+        assert d.rig.s.thumbs.counts(id).0 > 0 && d.rig.s.thumbs.counts(id).1 == 0
+        d.run(.AsList)
+        assert d.rig.s.thumbs.counts(id) == (0, 0) && d.rig.s.pictures.len() == 0
+        assert d.idle()
+    }
+}
+
+test "an inline rename closes with one key or one click in every view, and renames nothing it shouldn't" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for view in [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles, .AsColumns] {
+            let rig = satchel.app.Rig.new("satchel-a11y-rename")?
+            let _ = rig.fill(["d/", "d/Photos/", "d/notes.txt", "d/todo.md"]) ?? ()
+            rig.start(rig.path("d"), 10_000)
+            rig.settle()
+            rig.s.places = [("Test", rig.path("d"))]
+            let d = window(move rig)
+            defer d.close()
+            if view != .AsList { d.run(view) }
+            for how in ["escape", "enter", "click"] {
+                d.rig.pick("notes.txt")
+                d.settle()
+                d.key("f2")
+                assert d.rig.s.rename is .Some(_) && d.w.focused() == d.control(RENAME)
+                if how == "click" { d.click(d.on_row("todo.md").0) } else { d.key(how) }
+                d.settle()
+                assert d.rig.s.rename is .None && d.control(RENAME).is_none() && d.w.focused().is_none()
+                if how == "click" { assert d.rig.cursor() == "todo.md" }
+                assert d.has("d/notes.txt")
+            }
+        }
+    }
+}
+
+test "a new file's name is edited on the new file, in every view" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for view in [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles, .AsColumns] {
+            let d = filled_with("satchel-a11y-new-file", 3)?
+            defer d.close()
+            d.rig.s.places = [("Test", d.rig.path("d"))]
+            if view != .AsList { d.run(view) }
+            d.key("mod+alt+n")
+            d.settle()
+            assert d.has("d/untitled.txt") && d.rig.s.rename is .Some(r) && r.os == std.path.OsPath.from_str("untitled.txt")
+            let (field, item) = (d.place(RENAME), d.row("untitled.txt"))
+            assert field.x >= item.x - 1.0 && field.y >= item.y - 1.0 && field.right() <= item.right() + 1.0
+            assert d.hears(RENAME).starts_with("New name, text field, untitled.txt") || d.hears(RENAME).starts_with("Name, text field, untitled.txt")
+            d.key("escape")
+        }
+    }
+}
+
+test "the drives say how full they are, and Enter opens one" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = drives_of("satchel-a11y-drives")?
+        defer d.close()
+        assert d.saying("${satchel.drives.TITLE}, button") is .Some(place) && d.w.a11y.speak(place).ends_with("selected")
+        assert d.hears("list-0") == "group, ${satchel.drives.TITLE}"
+        let first = if d.rig.s.panes[0].f.selected_drive() is .Some(x) { x.name.clone() } else { "none" }
+        let says = d.tells(plain(first))
+        assert says.contains(" free of ") && says.ends_with(", selected")
+        assert d.idle()
+        let to = if d.rig.s.panes[0].f.selected_drive() is .Some(x) { x.path.clone() } else { d.rig.home.clone() }
+        d.key("enter")
+        d.settle()
+        assert d.rig.at() == to
+        d.run(.Back)
+        assert d.rig.s.panes[0].f.is_drives()
+    }
+}
+
+/// A window on the machine's own drives.
+priv fn drives_of(name: str) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let d = filled_with(name, 1)?
+    d.run(.GoDrives)
+    d
+}
+
+test "a click in the empty space beside the drives selects none, and it stays so" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = drives_of("satchel-a11y-drives-none")?
+        defer d.close()
+        let .Some(first) = drive(d) else { assert "a drive" == "there"; return }
+        let card = d.placed_at(d.item(plain(drive_name(d))))
+        let list = d.place("list-0")
+        let below = (list.x + list.w / 2.0, list.bottom() - 6.0)
+        d.right(below)
+        d.key("escape")
+        assert is_on(d, first)
+        for at in [below, (card.x - 6.0, card.y + card.h / 2.0)] {
+            d.click(middle_of(card))
+            assert is_on(d, first) && cards_on(d) == 1
+            d.click(at)
+            assert drive(d) is .None && cards_on(d) == 0
+        }
+        assert d.idle()
+        // Nothing to act on, but the arrows still work.
+        assert d.rig.s.unavailable(d.rig.app, .Open) is .Some(_) && d.rig.s.unavailable(d.rig.app, .CopyPath) is .Some(_)
+        assert d.rig.s.unavailable(d.rig.app, .Down) is .None
+        d.key("enter")
+        assert d.rig.s.panes[0].f.is_drives() && !d.rig.s.is_loading()
+        // It stays so through a refresh, a tab switch and a split.
+        d.run(.Reload)
+        assert drive(d) is .None
+        d.run(.NewTab)
+        d.run(.PrevTab)
+        assert drive(d) is .None
+        d.run(.Split)
+        assert drive(d) is .None
+        d.run(.First)
+        assert is_on(d, first)
+        d.run(.Reload)
+        assert drive(d) is .Some(_)
+    }
+}
+
+priv fn drive(d: Deck) -> Option<std.path.OsPath> { if d.rig.s.panes[d.rig.s.active].f.selected_drive() is .Some(x) { .Some(x.path.clone()) } else { .None } }
+priv fn drive_name(d: Deck) -> str { if d.rig.s.panes[d.rig.s.active].f.selected_drive() is .Some(x) { x.name.clone() } else { "" } }
+
+priv fn is_on(d: Deck, path: std.path.OsPath) -> bool { drive(d) == .Some(path.clone()) }
+
+/// How many cards a reader hears are selected.
+priv fn cards_on(d: Deck) -> u64 {
+    let n: u64 = 0
+    for line in d.outline().split("\n") { if line.starts_with("group, ") && line.ends_with(", selected") { n += 1 } }
+    n
+}
+
+test "the mouse's Back and Forward go through the history, and stop at a rename and a card" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-knobs", 1)?
+        defer d.close()
+        let _ = d.rig.fill(["d/A/", "d/A/B/"]) ?? ()
+        let (top, a, b) = (d.rig.path("d"), d.rig.path("d/A"), d.rig.path("d/A/B"))
+        // Nowhere to go yet.
+        d.knob(.Back)
+        d.knob(.Forward)
+        assert d.rig.at() == top
+        d.rig.go(a)
+        d.rig.go(b)
+        d.knob(.Back)
+        assert d.rig.at() == a
+        d.run(.Rename)
+        assert d.rig.s.rename is .Some(_)
+        d.knob(.Back)
+        assert d.rig.s.rename is .Some(_) && d.rig.at() == a
+        d.key("escape")
+        d.run(.Palette)
+        d.knob(.Back)
+        assert d.rig.s.palette is .Some(_) && d.rig.at() == a
+        d.key("escape")
+        // Out of a search first, and no further.
+        d.run(.Search)
+        assert d.rig.s.panes[0].f.searching()
+        d.knob(.Back)
+        assert !d.rig.s.panes[0].f.searching() && d.rig.at() == a
+        d.knob(.Back)
+        assert d.rig.at() == top
+        d.knob(.Forward)
+        d.knob(.Forward)
+        assert d.rig.at() == b
+        // To the drives and back to the one opened there.
+        d.run(.GoDrives)
+        let .Some(to) = drive(d) else { assert "a drive" == "there"; return }
+        d.key("enter")
+        d.settle()
+        assert d.rig.at() == to
+        d.knob(.Back)
+        assert d.rig.s.panes[0].f.is_drives() && is_on(d, to)
+        d.knob(.Forward)
+        assert d.rig.at() == to
+    }
+}
+
+test "a window at rest draws nothing, in every view, resized and scrolled" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-idle", 80)?
+        defer d.close()
+        d.rig.s.places = [("Test", d.rig.path("d"))]
+        for cmd in [satchel.commands.Cmd.AsIcons, .AsList, .NewTab, .AsTiles, .AsColumns, .Parent, .Into] {
+            d.run(cmd)
+            assert d.idle()
+            for size in [[1100.0f32, 700.0f32], STAGE] {
+                d.resize(size)
+                assert d.idle()
+            }
+            d.glide((500.0, 300.0))
+            d.wheel(0.0, 120.0, false, false)
+            d.settle()
+            assert d.idle()
+        }
+        // A press on what isn't a control.
+        let r = d.place("status")
+        d.click(middle_of(r))
+        assert d.idle()
+    }
+}
+
+test "of two windows each has its own view, and one hears of the other only what changed on the disk" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = filled_with("satchel-a11y-two", 4)?
+        defer d.close()
+        d.rig.s.places = [("Test", d.rig.path("d"))]
+        d.run(.NewWindow)
+        assert d.rig.more.len() == 1
+        for cmd in [satchel.commands.Cmd.AsIcons, .AsTiles, .AsColumns, .AsList] {
+            let other = d.rig.more[0].panes[0].f.view
+            d.run(cmd)
+            assert d.rig.more[0].panes[0].f.view == other
+            // Keys in one say nothing to the other.
+            let before = d.rig.more[0].panes[0].f.version
+            d.key("down")
+            d.key("up")
+            d.settle()
+            assert d.rig.more[0].panes[0].f.version == before && d.idle()
+            let n = d.rig.more[0].panes[0].f.entries.len()
+            d.run(.NewFolder)
+            d.key("escape")
+            d.settle()
+            assert d.rig.more[0].panes[0].f.entries.len() == n + 1 && d.idle()
+        }
+    }
+}

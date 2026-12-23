@@ -47,6 +47,18 @@ pub fn on_down<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg) {
     } })
 }
 
+/// [`on_down`] for a row of a list that `wheel` scrolls: only what's topmost under the pointer hears a wheel,
+/// so the row passes it on.
+fn on_down_or<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, wheel: |f32| -> Option<Msg>) {
+    let press = l.press
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Left, .. } => if press { .Send(msg.clone()) } else { .Pass }
+        .Up { .. } => if press { .Take } else { .Pass }
+        .Wheel { dy, .. } => match wheel(dy) { .Some(m) => .Send(move m), .None => .Pass }
+        _ => .Pass
+    } })
+}
+
 /// The same for a control on top of something with a menu: a press is heard by what's topmost alone, so the
 /// other button's is passed on here, as `menu`, with where it was in the window.
 pub fn on_down_over<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, menu: |f32, f32| -> Msg) {
@@ -213,7 +225,14 @@ pub fn view_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, mode: satchel.
 }
 
 /// Tells a reader that the button just drawn is one of several, and whether it's the one chosen.
-priv fn chosen<Msg>(mut v: ui.View<Msg>, on: bool) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+fn chosen<Msg>(mut v: ui.View<Msg>, on: bool) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(on, "")) }
+
+/// What's said of a thing that's the chosen one when `on`, besides `says`: on Windows a reader isn't told
+/// that, so it's in the words.
+pub fn on_says(on: bool, says: str) -> str {
+    if !on || !(std.os.target() is .Windows) { return says.clone() }
+    if says.is_empty() { "selected" } else { "$says, selected" }
+}
 
 /// The track the choices of [`choice`] lie on, which `body` draws in the look it's given. `name` is what a
 /// reader calls them.
@@ -364,11 +383,14 @@ pub fn palette_shade(on: bool, able: bool, l: Look) -> PickShade {
 /// One of a list of things to pick: its name, and at its right edge a `hint` (its shortcut, or none when
 /// empty). `on` says to a reader that it's the one picked.
 pub fn pick_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg) {
-    told_row(mut v, key, name, hint, hint, on, how, c, l, move msg)
+    told_row(mut v, key, name, hint, hint, on, how, c, l, move msg, { _ => .None })
 }
 
-/// A [`pick_row`] whose reader hears `says` after its name, rather than the hint alone.
-pub fn told_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: str, says: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg) {
+/// A [`pick_row`] whose reader hears `says` after its name, rather than the hint alone, in a list that
+/// `wheel` scrolls.
+pub fn told_row<Msg: std.Clone>(
+    mut v: ui.View<Msg>, key: str, name: str, hint: str, says: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg, wheel: |f32| -> Option<Msg>,
+) {
     let hint_w = if hint.len > 0 { std.f32.ceil(v.measure_text(hint, l.font(how.hint, .Left))) } else { 0.0 }
     let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(how.h) })
     let right = if hint_w > 0.0 { how.x + hint_w + 12.0 } else { how.x }
@@ -376,8 +398,8 @@ pub fn told_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: 
     let s = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
     let again = msg.clone()
     v.button_box("press", name, .Fill, .Fill, s, move msg)
-    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, says)
-    on_down(mut v, l, again)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(on, says))
+    on_down_or(mut v, l, again, wheel)
     if hint_w > 0.0 {
         let marks = open_marks(mut v)
         print(mut v, l.over(c.fill), hint, ui.PaintText { at: ui.Rect.new(0.0 - how.x, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
