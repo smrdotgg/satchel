@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes assets/fonts/Inter-Tabular.ttf from Inter-Regular.ttf: the same font, with its equal-width
+"""Makes src/view/fonts/Inter-Tabular.ttf from Inter-Regular.ttf: the same font, with its equal-width
 figures as the ones a digit gets. `ui` can't ask a font for a feature ("tnum") on Linux or Windows,
 and columns of sizes and dates need digits that line up.
 
@@ -8,7 +8,7 @@ and columns of sizes and dates need digits that line up.
 import pathlib
 from fontTools.ttLib import TTFont
 
-here = pathlib.Path(__file__).resolve().parent.parent / "assets" / "fonts"
+here = pathlib.Path(__file__).resolve().parent.parent / "src" / "view" / "fonts"
 font = TTFont(here / "Inter-Regular.ttf", recalcTimestamp=False)
 gsub = font["GSUB"].table
 swap = {}

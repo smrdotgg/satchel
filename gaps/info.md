@@ -4,21 +4,11 @@ Nobody using Satchel notices any of these, unless it says so.
 
 ## The Linux package
 
-- **Where the binary looks for its libraries.** `ui` links with the run path `/usr/local/lib`, and
-  `blood build` has no option for another. `scripts/package-blood.sh` gives Blood a compiler of its own
-  that swaps it for the folder the binary is in, and `../lib/satchel`. It stops if anything else got in.
-- **The compiler's environment.** Blood clears it, so `CPATH` and `LIBRARY_PATH` don't reach Clang, and
-  optional libraries then go missing at the link. The same script writes them into that compiler.
-- **Old processors.** Blood builds for AVX2 unless `BLOOD_CPU` says otherwise. The script asks for any
-  64-bit PC.
+How it's built and what it needs is in `gaps/ship.md`.
+
 - **No Vulkan driver.** wgpu ends the program (`wgpuInstanceCreateSurface`: Validation Error, then
   abort) where it could say that no window can be drawn. **People notice:** on a machine without a
   Vulkan driver, not even a software one, Satchel doesn't start, and says why only in a terminal.
-- **Libraries that must be there.** Wayland, xcb, xkbcommon, HarfBuzz, FreeType and fontconfig are
-  linked, not looked for as it runs. **People notice:** without one of them, X11-only desktops
-  included, Satchel doesn't start.
-- **wgpu-native's licence** isn't in the archive it's downloaded as. It has to go into the package
-  before one is published.
 
 ## The logs
 

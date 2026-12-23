@@ -63,10 +63,10 @@ maps the modules, the threads, the patterns they share and where platform code l
 
 ## Install
 
-`scripts/package.sh` builds the package for the platform it runs on into `dist/`, and CI builds
-all three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
-`satchel-Windows`). Every push to `main`, merged pull requests included, is released once CI
-passes ([Releasing](#releasing)).
+`scripts/package.sh` builds the package for the platform it runs on into `dist/`, and CI builds all
+three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
+`satchel-Windows`). Each has the licences of what's inside the program in `licenses/`. Every push to
+`main`, merged pull requests included, is released once CI passes ([Releasing](#releasing)).
 
 - **macOS** (Apple silicon and Intel, macOS 11 or later): unzip
   `Satchel-<version>-macos-universal.zip` and move `Satchel.app` to Applications. One binary holds
@@ -85,21 +85,23 @@ passes ([Releasing](#releasing)).
   the installed Satchel, or the one beside the script if that's gone, or with neither, by putting
   back the D-Bus activation file and folder default the backup recorded itself (or removing
   Satchel's when there was none) and saying what it did; a damaged backup stops it before
-  anything changes, and the backup stays until everything is back. Running under X11 needs
-  `libxkbcommon-x11` (see [Platform notes](#platform-notes)).
+  anything changes, and the backup stays until everything is back. It needs glibc 2.35 (Ubuntu
+  22.04, Debian 12) or later and libraries every desktop has, though a minimal one may not (see
+  [Platform notes](#platform-notes)).
 
 Installing never makes Satchel the default for anything. That's a command:
 
 ### In-app updates
 
 Click the version footer at the bottom of the sidebar (`v0.1.0 · Updates`), or run **"Check for
-Updates…"** from the command palette, to check GitHub Releases for a newer build. Nothing checks
-in the background or at startup (no polling, no startup network calls). When a newer release is
+Updates…"** from the command palette, to check GitHub Releases for a newer build. Nothing checks in
+the background or at startup (no polling, no startup network calls). When a newer release is
 available, **"Download & Install"** downloads the platform package over HTTPS with progress,
 verifies and extracts it with Satchel's archive reader (or `ditto` on macOS for `.app` bundles),
-atomically replaces the binary or app bundle with rollback on failure (Windows renames the
-running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch), and offers
-**"Restart Satchel"**. `updates.include_prereleases` in the settings controls whether
+atomically replaces the binary or app bundle with rollback on failure (on Linux and Windows the
+binary is all there is to replace: the font and everything else it brings is inside it; Windows
+renames the running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch), and
+offers **"Restart Satchel"**. `updates.include_prereleases` in the settings controls whether
 alpha/beta releases are offered (on by default while Satchel is in `0.1.x`).
 
 ### Make Satchel the default for folders
@@ -164,41 +166,60 @@ opens its own window.
 ## Run
 
 ```sh
-cargo run --release                 # opens the current dir (or ~ when launched from /)
-cargo run --release -- ~/Downloads  # open a folder
-cargo build --profile dist          # stripped, LTO build: target/dist/satchel
+scripts/vendor.sh                        # once: Blood's packages, into pkg/
+blood run satchel.main                   # opens the current dir (or ~ when launched from /)
+blood run satchel.main -- ~/Downloads    # open a folder
+blood test src --skip-tag bench          # the tests
+scripts/package.sh                       # a release build and its package, into dist/
 ```
 
-Builds are fully offline. Dependencies are vendored in `vendor/` (see `.cargo/config.toml`).
-`vendor/` is gitignored because it's about 550 MB, so a fresh clone runs `scripts/vendor.sh` first.
-`scripts/package.sh` makes the package (see [Install](#install)); on a Mac it builds a
-universal `Satchel.app`: this Mac's slice as usual and the other with `--target` (once:
-`rustup target add x86_64-apple-darwin` on Apple silicon), joined with `lipo`, both built for
-macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, matching the Info.plist's `LSMinimumSystemVersion`);
-`ARCH=native` builds this Mac's slice alone, and `SLICE=native` or `SLICE=other` builds one slice
-and stops, which is how CI builds the two at the same time on separate runners before a third
-joins them (`NO_BUILD=1`). `satchel --version` prints the version without a
-window. CI checks both slices and their minimum version, and, best effort when its runner has
-(or can install) Rosetta, runs the Intel slice's `--version` under it; without Rosetta it
-warns and the slice is only checked, not run. The icon is drawn by
-`scripts/icon.py` (an original satchel glyph; pure Python) into `assets/icon/`, and
-`scripts/package.sh --icns` turns it into `Satchel.icns` on a Mac. On Windows, `build.rs` writes
-the icon and version information into a resource file the linker takes (no resource compiler,
-no extra crate). Release builds on Windows are windowed programs, so no console opens with them.
-`scripts/vendor.sh` refreshes them through a fast remote machine (default `smr@tabot-dev`) and
-syncs them back. When it runs on that machine itself (or with `HOST=local`) it skips ssh. Rune's
-commit is pinned in `RUNE_REV`; `REV=origin/dev scripts/vendor.sh` moves the pin. Rune builds
-a few crates with patches of its own (`vendor/rune/vendor/`: winit, wgpu-hal, parley_engine,
-accesskit_windows), and `Cargo.toml` patches crates.io with the same copies.
+A build needs [Blood](https://github.com/anomalyco/blood/releases) 0.0.19, which there is for Linux
+and Apple silicon Macs, and:
+
+- **macOS**: Xcode's command line tools.
+- **Linux**: Clang 19 or later and lld (`BLOOD_CC` says which Clang), wgpu-native
+  (`sudo scripts/wgpu.sh`, which downloads the pinned version and checks it), and
+  `libxcb1-dev libxcb-randr0-dev libwayland-dev libxkbcommon-dev libharfbuzz-dev libfreetype-dev
+  libfontconfig-dev`.
+- **Windows**: there's no Blood for it, so Satchel is built in two halves. Linux writes the program
+  out as LLVM IR (`scripts/package.sh --windows-ir`, into `build/windows-ir`); Windows, with LLVM and
+  Visual Studio's libraries, compiles and links it in Git Bash (`scripts/package.sh`).
+  `scripts/windows-exe.sh` is what both use.
+
+`pkg/` holds Blood's own packages (the UI library and what it needs), as they are at the commit in
+`BLOOD_REV`; it's gitignored, and `scripts/vendor.sh` gets them. With them there, builds are offline.
+
+`scripts/package.sh` makes the package (see [Install](#install)) from a release build in `build/`:
+
+- On a Mac it builds a universal `Satchel.app`: an Apple silicon and an Intel slice, joined with
+  `lipo`, both for macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, matching the Info.plist's
+  `LSMinimumSystemVersion`). `ARCH=native` builds this Mac's slice alone, and `SLICE=arm64` or
+  `SLICE=x86_64` builds one slice and stops, which is how CI builds the two at the same time before
+  another job joins them (`NO_BUILD=1`).
+- On Linux it links wgpu-native and libxcb-randr into the program, so the program is one file, and
+  refuses one that needs a library or a glibc that people who have Satchel may not have: an update
+  brings nothing but the program.
+- Programs run on any 64-bit PC, not only those from 2013 on that Blood builds for by itself.
+
+`satchel --version` prints the version without a window. The icon is drawn by `scripts/icon.py` (an
+original satchel glyph; pure Python) into `assets/icon/`, and `scripts/package.sh --icns` turns it
+into `Satchel.icns` on a Mac. On Windows the icon and version information are in
+`packaging/windows/satchel.rc`. Release builds there are windowed programs, so no console opens with
+them.
 
 CI (`.github/workflows/ci.yml`) runs on every push to a branch and on pull requests from forks, as
-jobs side by side: `test` runs `cargo test --release --locked` and `cargo clippy -D warnings` on
-macOS, Linux and Windows, plus `cargo fmt --check` on Linux; `package` builds, checks and uploads
-the Linux and Windows packages; `mac slice` builds the Mac's two slices on two runners and
-`package (macos-latest)` joins and checks them. A new push to a branch stops that branch's run in
-progress (never on `main`). It clones Rune at `RUNE_REV` and gets crates from crates.io instead of
-`vendor/`; only `main` saves the build caches, and a branch that moves Rune. On top of a full
-dependency cache, Rune's crates come from sccache, so Satchel's own build starts within seconds.
+jobs side by side. A new push to a branch stops that branch's run in progress (never on `main`), and
+nothing is cached between runs. What it checks:
+
+- **Linux and macOS**: the tests; that the package builds, holds what it should, and its program
+  prints its version; on a Mac also both slices' minimum version, and the Intel slice's `--version`
+  under Rosetta when the runner has (or can install) it. Without Rosetta it warns, and that slice is
+  only checked, not run.
+- **Windows**: `blood test` can't run there, so `scripts/tests-exe.py` makes one program of all the
+  tests, which is built in two halves like Satchel and run on Windows. The package is made and its
+  program prints its version.
+- **Nowhere**: that a window opens and draws. The runners have no real screen or GPU.
+
 The OS thumbnail timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.
 
 ## Releasing
@@ -207,55 +228,52 @@ Push to `main`, or merge a pull request into it. When that commit's CI run passe
 job tags the commit and publishes the three packages as a GitHub Release (a pre-release while the
 version has a suffix like `-alpha.11`). Nobody makes a tag or bumps a version for it.
 
-- **The version** is the one in `Cargo.toml` plus the number of commits on `main` since it was set
-  there (a merge is one): `0.1.0-alpha.10`, `0.1.0-alpha.11`, and so on. `scripts/version.sh`
-  prints it, and CI writes it into the packages it builds. A push of several commits is one
-  release, so numbers can skip.
-- **To start another series** (`0.1.0-beta.1`, `0.1.0`, `0.2.0`), set `version` in `Cargo.toml` and
-  `Cargo.lock` in the change you push: that commit is released as exactly that version.
+- **The version** is the one in `src/update/version.blood` plus the number of commits on `main`
+  since it was set there (a merge is one): `0.1.0-alpha.10`, `0.1.0-alpha.11`, and so on.
+  `scripts/version.sh` prints it, and CI writes it into the packages it builds. A push of several
+  commits is one release, so numbers can skip.
+- **To start another series** (`0.1.0-beta.1`, `0.1.0`, `0.2.0`), set `VERSION` in
+  `src/update/version.blood` in the change you push: that commit is released as exactly that
+  version.
 - **If CI fails**, nothing is released. Re-run the failed jobs, or push a fix.
 - `[skip ci]` in the commit message pushes without a release.
 
-A build made anywhere else has `Cargo.toml`'s version as it is.
+A build made anywhere else has that file's version as it is.
 
 ## Measuring speed
 
 `SATCHEL_TIMING=1 satchel` logs to stderr how long the first frame took from `main`, each key press
-to its frame, and each navigation to the frame showing the new listing (`src/timing.rs`). The
-window waits at most 8 ms for the first folder; when it's slower, the listing's own frame is
-logged as `first-listing`, and `SATCHEL_SLOW_FIRST_READ_MS=N` (timing only) slows that read to try
-it. All times end at frame submission, a proxy: pixels reach the screen at least a refresh later. Off,
-it costs nothing: `main` reads the variable once and Rune gets the plain callbacks and no frame
-hook. `SATCHEL_TIMING_FILE=<path>` appends the same lines to a file (Windows release builds have
-no console), plus `satchel <ms>`, from the process's creation to the first frame on Windows;
+to its frame, and each navigation to the frame showing the new listing (`src/timing.blood`). The
+window waits at most 8 ms for the first folder; when it's slower, the listing's own frame is logged
+as `first-listing`, and `SATCHEL_SLOW_FIRST_READ_MS=N` (timing only) slows that read to try it. All
+times end at frame submission, a proxy: pixels reach the screen at least a refresh later. Off, it
+costs nothing: the main loop reads the variable once, and then asks for nothing it would measure.
+`SATCHEL_TIMING_FILE=<path>` appends the same lines to a file (Windows release builds have no
+console), plus `satchel <ms>`, from the process's creation to the first frame on Windows;
 `SATCHEL_EXIT_AFTER_FIRST_FRAME=1` quits right after that frame (`SATCHEL_EXIT_AFTER_MS=N`: N ms
-after it), and the first-frame line says which renderer drew it (`drawn_by=cpu` on Windows,
-where Rune shows a CPU-drawn first frame before the GPU exists); on quitting, `launch-marks`
-lists Rune's launch steps (`rune::marks`). On Windows, the "Cold start (Windows)" workflow
-builds the probes (`coldstart-probes-3-windows`): `scripts/coldstart-ab.ps1` compares builds
-(main's against this one), a bare Rune window (`examples/rune_hello.rs`) and the bare Win32
-floor (`examples/win32_hello.rs`), and `examples/gpu_probe.rs` times Rune's GPU setup phase by
-phase. Showing a hidden tab is logged as `tab`, with `same_frame=1` when its fresh read landed
-in time for the key's own frame. `scripts/bench.sh` cold-starts Satchel on a 10,000-entry folder
-several times and reports median and p95 against each budget (`--tabs N` adds N runs timing a
-tab switch to that folder, and `--preview N` adds N runs timing the quick preview of a 256 KB
-text file and a 12 MP JPEG from Space to the frame showing it, and keys while it's open, and
-`--search N` adds N runs searching a 120,000-file tree: the key to the first results and to the
-end of the walk, and keys pressed while results stream in, and `--rename N` adds N runs typing
-in Batch Rename over 10,000 items: each key to the frame showing its preview, and `--grid N` adds
-N runs paging the icon view of the 10k folder and N in a folder of 1,000 photos: each key, and
-the time to the first thumbnail and to a screenful, and `--tiles N` the same paging in the
-tiles view, and `--columns N` adds N runs moving out of and back into the 10k folder in the
-column view (← and →), each key to its frame (`column_cost` times the same without a GPU),
-and `--window N` adds N runs opening a new window on the 10k folder: ⌘N to the new window's
-first frame showing it, and `--all-columns` shows every list column in every run, and every bench ends with `--idle N` (default 1, 0
-skips it): N starts left idle in each view (list, icons, tiles, columns), after switching to it,
-and N in the list with a second window open, each
-failing the bench if it uses more than 0.05 s of CPU in 5 s; `--pace MS` spaces
-the steps as a person types and `--gap MS` idles between cold starts, since a cooled CPU is
-several times slower than a busy one: report both). It opens and closes windows, so leave the machine alone
-while it runs. `cargo test --release -- --ignored --nocapture list_10k` times reading and
-sorting alone. Results are in [`BENCH.md`](BENCH.md).
+after it), and on quitting, `launch-marks` lists the launch's steps. On Windows, the "Cold start
+(Windows)" workflow makes a zip to take to a real PC (`coldstart-probes-4-windows`), in which
+`coldstart-ab.ps1` compares main's program with this commit's. Showing a hidden tab is logged as
+`tab`, with `same_frame=1` when its fresh read landed in time for the key's own frame.
+`scripts/bench.sh` cold-starts Satchel on a 10,000-entry folder several times and reports median and
+p95 against each budget (`--tabs N` adds N runs timing a tab switch to that folder, and `--preview
+N` adds N runs timing the quick preview of a 256 KB text file and a 12 MP JPEG from Space to the
+frame showing it, and keys while it's open, and `--search N` adds N runs searching a 120,000-file
+tree: the key to the first results and to the end of the walk, and keys pressed while results stream
+in, and `--rename N` adds N runs typing in Batch Rename over 10,000 items: each key to the frame
+showing its preview, and `--grid N` adds N runs paging the icon view of the 10k folder and N in a
+folder of 1,000 photos: each key, and the time to the first thumbnail and to a screenful, and
+`--tiles N` the same paging in the tiles view, and `--columns N` adds N runs moving out of and back
+into the 10k folder in the column view (← and →), each key to its frame, and `--window N` adds N
+runs opening a new window on the 10k folder: ⌘N to the new window's first frame showing it, and
+`--all-columns` shows every list column in every run, and every bench ends with `--idle N` (default
+1, 0 skips it): N starts left idle in each view (list, icons, tiles, columns), after switching to
+it, and N in the list with a second window open, each failing the bench if it uses more than 0.05 s
+of CPU in 5 s; `--pace MS` spaces the steps as a person types and `--gap MS` idles between cold
+starts, since a cooled CPU is several times slower than a busy one: report both). It opens and
+closes windows, so leave the machine alone while it runs. `scripts/bench.py` does the measuring, and
+says how. `blood test src/fs_tests.blood --release --tag bench -k '10,000 entries'` times reading
+and sorting alone. Results are in [`BENCH.md`](BENCH.md).
 
 ## Keys and the command palette
 
@@ -1309,24 +1327,27 @@ All three build, pass tests and pass clippy in CI. How much has been run for rea
 
 - **macOS** (main target, used daily): content sits under a transparent titlebar, with the
   traffic lights in the sidebar. The sidebar's Locations are what's mounted in `/Volumes`.
-- **Linux**: building needs `libxkbcommon-dev libwayland-dev`. Running under X11 also needs
-  `libxkbcommon-x11-0` (desktops have it; minimal installs may not). Opens files (and Show in folder, the settings file) with `xdg-open`, or `gio open` where there's no `xdg-open`;
-  with neither, it says so.
-  The sidebar's Locations are the mounts under `/media`, `/run/media` and `/mnt`. Checked at runtime only under Xvfb with Mesa's
-  software Vulkan (Ubuntu 24.04): the window opens and lists a folder, and synthetic X key
-  presses (XTest) filter, move the selection and drive the command palette and settings reload.
-  Under Xvfb too: the in-window context menu, Delete Permanently, and a trash on a disk with no
-  usable trash (a folder on `/`, which this user can't write, with the home trash on another
-  disk) asking before it deletes. Also under Xvfb, from the tarball installed into a fresh home:
-  the desktop file's `Exec` opens the folder, "Make Satchel the Default for Folders…" through the
-  palette and its dialog, a ShowItems call starting Satchel through D-Bus activation with the item
-  selected, a second call opening a tab in it, and `--restore-folder-default`. Milestone 12 under
-  Xvfb: the sidebar with a custom favorite, a missing one dimmed and a Locations entry
-  (`/mnt/local`), its context menus, dragging a favorite to reorder (and the file rewritten),
-  Open With's list for a text file (Mousepad, Vim), and Get Info for a file and for `/usr`,
-  whose total streamed in and matched `find /usr -xdev | wc -l` and `du -sb` exactly. Not
-  ejected (nothing removable there). Not yet checked: Wayland, a real GPU, a real keyboard and
-  input methods, drag and drop, clipboard, undoing a trash, `xdg-open`.
+- **Linux**: needs glibc 2.35 or later, a Vulkan driver (a software one will do), and `libxcb`,
+  `libwayland-client`, `libxkbcommon`, `libfontconfig`, `libfreetype` and `libharfbuzz`, on X11 and
+  Wayland both: every desktop has them, a minimal install may not (`apt install libxcb1
+  libwayland-client0 libxkbcommon0 libfontconfig1 libfreetype6 libharfbuzz0b mesa-vulkan-drivers`).
+  Without one of them it doesn't start, and only a terminal says why. Opens files (and Show in
+  folder, the settings file) with `xdg-open`, or `gio open` where there's no `xdg-open`; with
+  neither, it says so. The sidebar's Locations are the mounts under `/media`, `/run/media` and
+  `/mnt`. Checked at runtime only under Xvfb with Mesa's software Vulkan (Ubuntu 24.04): the window
+  opens and lists a folder, and synthetic X key presses (XTest) filter, move the selection and drive
+  the command palette and settings reload. Under Xvfb too: the in-window context menu, Delete
+  Permanently, and a trash on a disk with no usable trash (a folder on `/`, which this user can't
+  write, with the home trash on another disk) asking before it deletes. Also under Xvfb, from the
+  tarball installed into a fresh home: the desktop file's `Exec` opens the folder, "Make Satchel the
+  Default for Folders…" through the palette and its dialog, a ShowItems call starting Satchel
+  through D-Bus activation with the item selected, a second call opening a tab in it, and
+  `--restore-folder-default`. Milestone 12 under Xvfb: the sidebar with a custom favorite, a missing
+  one dimmed and a Locations entry (`/mnt/local`), its context menus, dragging a favorite to reorder
+  (and the file rewritten), Open With's list for a text file (Mousepad, Vim), and Get Info for a
+  file and for `/usr`, whose total streamed in and matched `find /usr -xdev | wc -l` and `du -sb`
+  exactly. Not ejected (nothing removable there). Not yet checked: Wayland, a real GPU, a real
+  keyboard and input methods, drag and drop, clipboard, undoing a trash, `xdg-open`.
 - **Windows**: drive letters, hidden attribute, Recycle Bin, `explorer /select,`. Compiles and
   passes tests in CI but **has never been run**: everything at runtime is unchecked.
 - **Milestone 14, not run for real:** emptying a real Trash on any platform (tests use fixture
