@@ -34,24 +34,25 @@ test "a new query reveals the cursor" {
     assert p.row(all) == 24
     // Moving reveals its own row.
     assert p.follow(all) is .None
-    p.text = "s"
+    p.edit.set("s")
     let hits = found("s")
     let best = hits[p.row(hits)].cmd
     assert p.follow(hits) == .Some(best) && p.follow(hits) is .None
-    p.text = "so"
+    p.edit.set("so")
     assert p.follow(found("so")) is .Some(_)
 }
 
 test "the cursor starts on the best match that can run" {
-    let p = Palette { text: "ren" }
+    let p = Palette.new()
+    p.edit.set("ren")
     let hits = found("ren")
     assert hits[0].cmd is .Rename && p.row(hits) == 1
     // Choosing one that can't run says why, until something else is typed.
     p.refuse(hits, .Rename, "Nothing is selected")
     assert p.row(hits) == 0 && p.why() == .Some("Nothing is selected")
-    p.text = "rena"
+    p.edit.set("rena")
     assert p.why() is .None
-    p.text = "ren"
+    p.edit.set("ren")
     assert p.step(hits, 1) == .Some(hits[1].cmd) && p.why() is .None
     // It stops at the ends, and with nothing found there's nowhere to go.
     assert p.step(hits, -40) == .Some(hits[0].cmd) && p.step(hits, 400) == .Some(hits[hits.len() - 1].cmd)

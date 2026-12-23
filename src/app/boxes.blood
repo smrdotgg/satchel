@@ -45,10 +45,10 @@ fn State.card_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> b
 /// nothing.
 fn State.on_box(mut s: State, mut app: App, move m: satchel.view.BoxMsg) needs { satchel.Os } {
     match move m {
-        .Typed { field, text } => match field {
-            .Palette => s.palette_text(app, text)
-            .Jump => s.jump_text(app, text)
-            .Pattern => s.pick_text(text)
+        .Typed { field, change } => match field {
+            .Palette => s.palette_text(app, change)
+            .Jump => s.jump_text(app, change)
+            .Pattern => s.pick_text(change)
         }
         .Close(over) => match over {
             .Palette => s.close_palette()
@@ -80,8 +80,7 @@ fn State.card_pasted(mut s: State, app: App, id: u64, text: Option<str>) -> bool
     if s.card_paste != .Some(id) { return false }
     s.card_paste = .None
     let .Some(t) = text else { return true }
-    // A field is one line.
-    s.type_in_card(app, t.replace("\r\n", " ").replace("\n", " ").replace("\r", " "))
+    s.type_in_card(app, t)
     true
 }
 
@@ -102,9 +101,9 @@ priv fn State.focus_card(mut s: State) {
 /// Text typed while the open card's field didn't have the keyboard: it goes at its end, and the field gets the
 /// keyboard back.
 fn State.type_in_card(mut s: State, app: App, text: str) needs { satchel.Os } {
-    if s.palette is .Some(p) { s.palette_text(app, "${p.text}$text") }
-    else if s.jump is .Some(j) { s.jump_text(app, "${j.text}$text") }
-    else if s.pick is .Some(p) { s.pick_text("${p.edit}$text") }
+    if s.palette is .Some(p) { s.palette_text(app, at_end(p.edit, text)) }
+    else if s.jump is .Some(j) { s.jump_text(app, at_end(j.edit, text)) }
+    else if s.pick is .Some(p) { s.pick_text(at_end(p.edit, text)) }
     s.focus_card()
 }
 
@@ -124,14 +123,15 @@ pub fn State.close_palette(mut s: State) {
 /// The commands matching what's typed, best first; none when it isn't open.
 pub fn State.palette_hits(s: State, app: App) -> Vec<satchel.palette.Hit> {
     let .Some(p) = s.palette else { return [] }
-    satchel.palette.hits(p.text, s.places.len(), s.keymap, { c => s.title(app, c) }, { c => s.unavailable(app, c) })
+    satchel.palette.hits(p.edit.value, s.places.len(), s.keymap, { c => s.title(app, c) }, { c => s.unavailable(app, c) })
 }
 
-/// What's typed changed: the cursor starts over on the best match, and its row shows.
-priv fn State.palette_text(mut s: State, app: App, text: str) {
+/// Something happened in the field: when it says something else now, the cursor starts over on the best match,
+/// and its row shows.
+priv fn State.palette_text(mut s: State, app: App, change: ui.FieldChange) {
     let .Some(took) = std.mem.take(mut s.palette) else { return }
     let p = move took
-    p.text = text.clone()
+    let _ = p.edit.apply_change(change)
     s.palette = .Some(move p)
     let hits = s.palette_hits(app)
     if std.mem.take(mut s.palette) is .Some(took) {
@@ -203,10 +203,10 @@ fn State.count_pick(mut s: State) -> bool {
     did
 }
 
-priv fn State.pick_text(mut s: State, text: str) {
+priv fn State.pick_text(mut s: State, change: ui.FieldChange) {
     let .Some(took) = std.mem.take(mut s.pick) else { return }
     let p = move took
-    p.edit = text.clone()
+    let _ = p.edit.apply_change(change)
     s.pick = .Some(move p)
     let _ = s.count_pick()
 }

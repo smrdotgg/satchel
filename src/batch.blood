@@ -55,10 +55,10 @@ pub fn Field.next(f: Field, back: bool) -> Field {
 pub enum Switch { Regex, MatchCase, IncludeExt }
 
 pub struct BatchBox {
-    pub find: str
-    pub replace: str
-    pub start: str
-    pub step: str
+    pub find: ui.TextField = ui.TextField {}
+    pub replace: ui.TextField = ui.TextField {}
+    pub start: ui.TextField = ui.TextField {}
+    pub step: ui.TextField = ui.TextField {}
     /// The field that had the keys last: what's typed while none has them goes there.
     pub field: Field = Field.Find
     pub regex: bool
@@ -86,13 +86,25 @@ pub struct BatchBox {
 /// The rule as the fields hold it.
 pub fn BatchBox.rule(b: BatchBox) -> satchel.rename.Rule {
     satchel.rename.Rule {
-        find: b.find.clone(), regex: b.regex, case_sensitive: b.case_sensitive, replace: b.replace.clone()
-        start: b.start.clone(), step: b.step.clone(), case: b.case, include_ext: b.include_ext
+        find: b.find.value.clone(), regex: b.regex, case_sensitive: b.case_sensitive, replace: b.replace.value.clone()
+        start: b.start.value.clone(), step: b.step.value.clone(), case: b.case, include_ext: b.include_ext
     }
 }
 
 /// What's in field `f`.
-pub fn BatchBox.text(b: BatchBox, f: Field) -> view str { match f { .Find => b.find, .Replace => b.replace, .Start => b.start, .Step => b.step } }
+pub fn BatchBox.text(b: BatchBox, f: Field) -> view str { b.field_of(f).value }
+
+pub fn BatchBox.field_of(b: BatchBox, f: Field) -> view ui.TextField { match f { .Find => b.find, .Replace => b.replace, .Start => b.start, .Step => b.step } }
+
+/// What happened in field `f` is done to it.
+pub fn BatchBox.edit(mut b: BatchBox, f: Field, change: ui.FieldChange) {
+    let _ = match f {
+        .Find => b.find.apply_change(change)
+        .Replace => b.replace.apply_change(change)
+        .Start => b.start.apply_change(change)
+        .Step => b.step.apply_change(change)
+    }
+}
 
 /// Whether the folders have been read.
 pub fn BatchBox.known(b: BatchBox) -> bool { b.seen is .Some(_) }
@@ -111,10 +123,9 @@ pub fn BatchBox.blocked(b: BatchBox) -> Option<str> {
 pub fn BatchBox.stale(b: BatchBox) -> bool { b.pending is .Some(_) }
 
 /// What happens in the dialog.
-@derive(Eq, Show)
 pub enum Msg {
-    /// A field holds this now.
-    Edit { field: Field, text: str }
+    /// Something was typed in a field, or its cursor moved.
+    Edit { field: Field, change: ui.FieldChange }
     /// A field took the keys.
     Into(Field)
     /// Tab in the field `from`, with Shift when `back`.

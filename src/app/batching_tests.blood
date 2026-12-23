@@ -8,9 +8,9 @@ priv fn blocked(r: Rig) -> Option<str> { if r.s.batch is .Some(b) { b.blocked() 
 
 /// Sets the fields to `find`, `replace` and `start`, and works the plan out.
 priv fn Rig.rule(mut r: Rig, find: str, replace: str, start: str) needs { satchel.Os } {
-    r.on(.Batch(.Edit { field: .Find, text: find.clone() }))
-    r.on(.Batch(.Edit { field: .Replace, text: replace.clone() }))
-    r.on(.Batch(.Edit { field: .Start, text: start.clone() }))
+    r.on(.Batch(.Edit { field: .Find, change: says(find.clone()) }))
+    r.on(.Batch(.Edit { field: .Replace, change: says(replace.clone()) }))
+    r.on(.Batch(.Edit { field: .Start, change: says(start.clone()) }))
     r.settle()
 }
 
@@ -39,12 +39,12 @@ test "Rename with several selected opens Batch Rename" {
         rig.settle()
         assert rig.s.batch is .Some(b) && b.known()
         rig.type("x")
-        assert rig.s.batch is .Some(b) && b.find == "x"
+        assert rig.s.batch is .Some(b) && b.text(.Find) == "x"
         assert rig.s.cur().filter == ""
         assert rig.key("escape") && rig.s.batch is .None && rig.s.batch_rule.find == "x"
         rig.pick("a.txt")
         rig.can(.BatchRename)
-        assert rig.s.batch is .Some(b) && b.find == "x" && b.items.len() == 1
+        assert rig.s.batch is .Some(b) && b.text(.Find) == "x" && b.items.len() == 1
     }
 }
 
@@ -84,7 +84,7 @@ test "a swap of names through the dialog" {
         assert plan_of(rig) == ["x2", "x2"] && blocked(rig) is .Some(_)
         rig.on(.Batch(.Apply))
         assert rig.s.batch is .Some(_) && !rig.app.busy()
-        rig.on(.Batch(.Edit { field: .Step, text: "-1" }))
+        rig.on(.Batch(.Edit { field: .Step, change: says("-1") }))
         rig.rule("^x(1|2)$", "x{n}", "2")
         assert plan_of(rig) == ["x2", "x1"] && blocked(rig) is .None
         rig.on(.Batch(.Apply))
@@ -149,10 +149,10 @@ test "a rule that doesn't compile stops the older plan" {
         rig.settle()
         rig.app.desk.hold(true)
         rig.on(.Batch(.Flip(.Regex)))
-        rig.on(.Batch(.Edit { field: .Find, text: "a" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("a") }))
         let before = rig.s.batch_plans
         assert rig.s.batch is .Some(b) && b.stale()
-        rig.on(.Batch(.Edit { field: .Find, text: "[ab" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("[ab") }))
         assert rig.s.batch is .Some(b) && b.error is .Some(_) && !b.stale()
         rig.app.desk.hold(false)
         rig.settle()
@@ -175,9 +175,9 @@ test "a big batch is planned on a worker, and Enter waits for it" {
         rig.run(.Rename)
         assert rig.s.batch is .Some(b) && !b.known()
         rig.settle()
-        rig.on(.Batch(.Edit { field: .Find, text: "f" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("f") }))
         rig.app.desk.hold(true)
-        rig.on(.Batch(.Edit { field: .Replace, text: "g" }))
+        rig.on(.Batch(.Edit { field: .Replace, change: says("g") }))
         assert rig.s.batch is .Some(b) && b.stale() && b.blocked() == .Some("Updating…")
         rig.on(.Batch(.Apply))
         assert rig.s.batch is .Some(_) && !rig.app.busy()
@@ -204,11 +204,11 @@ test "a hostile pattern never freezes the window" {
         rig.settle()
         rig.app.desk.hold(true)
         let began = std.sys.Clock.now()
-        rig.on(.Batch(.Edit { field: .Find, text: "(?:a?){10000}a{10000}" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("(?:a?){10000}a{10000}") }))
         assert rig.s.batch is .Some(b) && b.error is .Some(why) && why.contains("too big")
-        rig.on(.Batch(.Edit { field: .Find, text: "(?:a?){300}a{300}" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("(?:a?){300}a{300}") }))
         assert rig.s.batch is .Some(b) && b.stale()
-        rig.on(.Batch(.Edit { field: .Find, text: "(?:a?){299}a{299}" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("(?:a?){299}a{299}") }))
         // Only compiled here, never matched.
         assert std.sys.Clock.now() - began < 1_000_000_000
         rig.app.desk.hold(false)
