@@ -62,10 +62,19 @@ priv fn root_of(p: std.path.OsPath) -> std.path.OsPath {
     at
 }
 
-/// What's at window point (`x`, `y`) to take files let go there.
+/// What's at window point (`x`, `y`) to take files let go there: the sidebar, a folder's row or cell in a pane,
+/// one of its columns, or the pane's own folder.
 fn State.spot_at(s: State, x: f32, y: f32) -> Option<Spot> {
     if x < satchel.view.SIDEBAR_W { return .Some(.Sidebar) }
-    .Some(.List { pane: s.panes[s.active].f.id })
+    let at = satchel.view.placed(s).pane_over(x, y)?
+    if !satchel.view.holds(at.body, x, y) { return .None }
+    let f = s.panes[s.pane_ix(at.id)?].f
+    if satchel.view.has_columns(f) && f.cols is .Some(_) {
+        let (dest, name) = f.column_drop_at([x, y], satchel.view.ROW_H)?
+        return .Some(.Column { pane: at.id, dest, name })
+    }
+    if !f.is_drives() && s.item_at(at, x, y) is .Some(i) && f.entry(i) is .Some(e) && e.is_dir { return .Some(.Row { pane: at.id, os: e.os.clone() }) }
+    .Some(.List { pane: at.id })
 }
 
 /// Files dropped on a folder: every drop, from other apps or Satchel's own rows (each of those checked
