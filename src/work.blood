@@ -8,6 +8,8 @@ pub enum Work {
     /// A folder's listing, or a column's.
     Folder(satchel.folder.Ask)
     Search(satchel.search.Ask)
+    /// The names a Tab in the go-to field can complete to.
+    Complete(satchel.complete.Ask)
     /// What's at a path somebody typed.
     Path(satchel.app.PathAsk)
     /// The settings file, read again.
@@ -28,6 +30,7 @@ pub enum Answer {
     Boot(satchel.app.Booted)
     Folder(satchel.folder.Answer)
     Search(satchel.search.Got)
+    Complete(satchel.complete.Got)
     Path(satchel.app.PathGot)
     Settings(satchel.config.Config)
     Saved(satchel.app.Saved)
@@ -38,11 +41,16 @@ pub enum Answer {
     Volumes(Vec<satchel.volumes.Volume>)
 }
 
+/// Whether `work` runs below the window's priority, for processor and disk alike: on a busy machine it slows,
+/// not the keys. Only for work the window never waits a frame for.
+fn behind(work: Work) -> bool { work is .Search(.Walk(_)) | .Space(_) }
+
 fn run(move work: Work, task: Task) -> Answer needs { Os } {
     match move work {
         .Boot(ask) => .Boot(satchel.app.run_boot(move ask, task))
         .Folder(ask) => .Folder(satchel.folder.run(move ask, task))
         .Search(ask) => .Search(satchel.search.run(move ask, task))
+        .Complete(ask) => .Complete(satchel.complete.run(ask))
         .Path(ask) => .Path(satchel.app.run_path(ask))
         .Settings(ask) => .Settings(satchel.app.run_settings(ask))
         .Save(save) => .Saved(save.run())
