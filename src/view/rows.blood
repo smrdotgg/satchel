@@ -335,7 +335,6 @@ pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says:
     let lit = f.mark.selected && f.mark.focused
     let g = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW_H) })
     v.describe(ui.SELECTABLE | (if f.mark.selected { ui.SELECTED } else { 0 }), says)
-    worded(mut v, says, l)
     if c.fill.a > 0.0 || c.edge_w > 0.0 {
         mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: c.fill, radius: 4.0, border_w: c.edge_w, border_color: c.edge })
     }
@@ -360,6 +359,8 @@ pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says:
         })
         x -= COL_GAP
     }
+    // Last: `ui` drops what's painted on a row that holds something already.
+    worded(mut v, says, l)
     v.end(move g)
 }
 
@@ -435,7 +436,6 @@ priv fn picture<Msg>(mut v: ui.View<Msg>, e: satchel.fs.Entry, p: Picture, x: f3
 priv fn open_cell<Msg>(mut v: ui.View<Msg>, i: u64, m: Mark, says: str, w: f32, h: f32, c: Shade, l: Look) -> ui.Group {
     let g = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h) })
     v.describe(ui.SELECTABLE | (if m.selected { ui.SELECTED } else { 0 }), says)
-    worded(mut v, says, l)
     if c.fill.a > 0.0 || c.edge_w > 0.0 {
         mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: c.fill, radius: 6.0, border_w: c.edge_w, border_color: c.edge })
     }
@@ -467,8 +467,9 @@ pub fn icon_cell<Msg>(mut v: ui.View<Msg>, i: u64, f: FileCell, e: satchel.fs.En
             print(mut v, l.over(fill), lines[k], ui.PaintText { at: ui.Rect.new(0.0, top + 1.0 + lh * k.to_f32(), w, lh), color: tint, font: l.font(SMALL, .Center) })
         }
     }
-    // Last: `ui` takes no more text for the cell once it holds something.
+    // Last, as in [`file_row`].
     picture(mut v, e, p, (w - size) / 2.0, 0.0, size, l)
+    worded(mut v, says, l)
     v.end(move g)
 }
 
@@ -512,8 +513,9 @@ pub fn tile_cell<Msg>(
     let y = y + BODY.line() + 3.0
     print(mut v, l, tile_kind(e), ui.PaintText { at: ui.Rect.new(x + 4.0, y, room, SMALL.line()), color: c.dim, font: l.font(SMALL, .Left) })
     print(mut v, l, more, ui.PaintText { at: ui.Rect.new(x + 4.0, y + SMALL.line() + 1.0, room, NUM.line()), color: c.dim, font: l.font(NUM, .Left) })
-    // Last, as in [`icon_cell`].
+    // Last, as in [`file_row`].
     picture(mut v, e, p, 6.0, (h - size) / 2.0, size, l)
+    worded(mut v, says, l)
     v.end(move g)
 }
 
