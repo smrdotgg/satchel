@@ -1,12 +1,24 @@
 namespace satchel.sidebar
 
-priv fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+/// The path `s`. These tests write a full path as `/a`; on Windows that takes a drive, so there it's
+/// `C:\a`.
+priv fn os(s: str) -> std.path.OsPath {
+    if std.os.windows() && s.starts_with("/") { satchel.fs.native(std.path.OsPath.from_str("C:$s")) } else { std.path.OsPath.from_str(s) }
+}
+priv fn as_is(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
 priv fn all_of(paths: [str]) -> Vec<std.path.OsPath> { [os(p) for p in paths] }
-priv fn texts(paths: Vec<std.path.OsPath>) -> str { std.text.join([p.to_str_lossy() for p in paths], " ") }
+
+/// `paths` as these tests write them ([`os`]).
+priv fn texts(paths: Vec<std.path.OsPath>) -> str {
+    std.text.join([if std.os.windows() { p.to_str_lossy().replace("C:\\", "/").replace("\\", "/") } else { p.to_str_lossy() } for p in paths], " ")
+}
+
+/// The file's text `s`, its full paths ([`os`]) as Windows' users write them there: `C:/a`.
+priv fn file_text(s: str) -> str { if std.os.windows() { s.replace("\"/", "\"C:/").replace("'/", "'C:/") } else { s.clone() } }
 
 /// What `text` holds, or what's wrong with it.
 priv fn told(text: str, home: str) -> str {
-    match (try parse(text, os(home))) { .Ok(l) => texts(l), .Err(e) => "! ${e.say}" }
+    match (try parse(file_text(text), os(home))) { .Ok(l) => texts(l), .Err(e) => "! ${e.say}" }
 }
 
 /// A window: its sidebar and its favorites.
@@ -38,7 +50,9 @@ priv fn put_text(path: str, text: str) needs { satchel.Os } fails { std.sys.IoEr
 
 test "the file round-trips, with home as a tilde" {
     let home = os("/home/u")
-    let list = all_of(["/home/u", "/home/u/Projects", "/srv/a \"b\""])
+    // No name on Windows holds a quote, but every path has backslashes.
+    let (other, written) = if std.os.windows() { (r"D:\Data", r"D:\\Data") } else { ("/srv/a \"b\"", r#"/srv/a \"b\""#) }
+    let list = all_of(["/home/u", "/home/u/Projects", other])
     let text = serialize(list, home) ?? ""
     assert text == """
         # Satchel's sidebar favorites, in order. Satchel rewrites this file when you add, remove or move
@@ -46,14 +60,15 @@ test "the file round-trips, with home as a tilde" {
         favorites = [
             "~",
             "~/Projects",
-            "/srv/a \\"b\\"",
+            "$written",
         ]
 
         """
     assert parse(text, home)? == list
     // Without a home folder of its own, `~` is only the root.
     let bare = serialize(all_of(["/", "/a"]), os("/")) ?? ""
-    assert bare.contains("\"~\",\n    \"/a\"") && told(bare, "/") == "/ /a"
+    let a = if std.os.windows() { r"C:\\a" } else { "/a" }
+    assert bare.contains("\"~\",\n    \"$a\"") && told(bare, "/") == "/ /a"
     // A name the file can't hold.
     assert serialize([std.path.OsPath.from_bytes(b"/a/\xff")], home) is .None
 }
@@ -62,6 +77,8 @@ test "the file round-trips, with home as a tilde" {
 priv fn any_name(mut r: satchel.prop.Rng) -> str {
     loop {
         let n = r.string(10).replace("/", "").replace("\0", "")
+        // What no name on Windows holds.
+        if std.os.windows() { for c in ["\\", ":", "<", ">", "\"", "|", "?", "*"] { n = n.replace(c, "") } }
         if !n.is_empty() && n != "." && n != ".." { return n }
     }
 }
@@ -70,7 +87,7 @@ priv fn round_trips(mut r: satchel.prop.Rng) -> bool {
     let home = os("/home/u")
     let list: Vec<std.path.OsPath> = []
     for _ in 0..r.len(6) {
-        let p = if r.one_in(2) { home.clone() } else { os("/") }
+        let p = if r.one_in(2) { home.clone() } else { os(if std.os.windows() { r"D:\" } else { "/" }) }
         for _ in 0..1 + r.below(3) { p.push_str(any_name(mut r)) }
         if !has(list, p) { list.push(p) }
     }
@@ -98,6 +115,8 @@ test "any text is a list of full paths, each once, or an error" {
 }
 
 test "a backslash in a name in the home folder stays a backslash" {
+    // It's never part of a name on Windows.
+    if std.os.target() is .Windows { return }
     // On Linux and macOS it's part of a name: `~/a\b` once came back as the folder `~/a/b`.
     assert told(serialize([os("/home/u/a\\b")], os("/home/u")) ?? "", "/home/u") == "/home/u/a\\b"
 }
@@ -123,10 +142,11 @@ test "a bad file is an error, not a guess" {
 }
 
 test "names" {
-    let home = os("/home/u")
+    let home = as_is("/home/u")
     let cases = [("/home/u", "Home"), ("/home/u/", "Home"), ("/", "Root"), ("/a/b c", "b c"), ("/a/b/", "b"), ("/a/..", "/a/..")]
-    for (p, want) in cases { assert name_for(os(p), home) == want }
-    assert file_path(os("/c/satchel/settings.json")).eq_bytes("/c/satchel/sidebar.toml")
+    for (p, want) in cases { assert name_for(as_is(p), home) == want }
+    if std.os.windows() { assert name_for(as_is(r"D:\"), home) == "D:" }
+    assert file_path(as_is("/c/satchel/settings.json")) == as_is("/c/satchel").join_str("sidebar.toml")
 }
 
 test "a corrupt file means the defaults and a message" {
@@ -388,7 +408,7 @@ test "nothing is looked at before the first frame, then at most two at once" {
 test "a click on a vanished favorite marks it" {
     let w = window(["/gone"])
     assert w.side.go_place(w.places, [], 0, os("/"), os("/home/u")) == Go.To { path: os("/gone"), favorite: true }
-    assert w.side.place_missed(w.places, os("/gone"), os("/home/u")).starts_with("“gone” isn't there any more (/gone)")
+    assert w.side.place_missed(w.places, os("/gone"), os("/home/u")).starts_with("“gone” isn't there any more (${satchel.fs.lossy(os("/gone"))})")
     assert w.side.is_missing(os("/gone"))
     w.side.look_at_favorites(w.places)
     assert w.side.next_look() is .None
@@ -408,7 +428,7 @@ test "dropped folders are added" {
         assert did.note == .Some("Only folders can go in the sidebar") && w.places.is_empty()
         let id = satchel.fs.ident_at(row)
         let did = w.side.land_dropped(mut w.places, mut s, check_dropped([(sub.clone(), .None), (file.clone(), .None), (row.clone(), id)]))
-        assert did.note == .Some("Added 2 folders to the sidebar") && w.shows() == "${d.path()}/sub ${d.path()}/row"
+        assert did.note == .Some("Added 2 folders to the sidebar") && w.shows() == texts([sub.clone(), row.clone()])
         // They're known to be there.
         w.side.look_at_favorites(w.places)
         assert w.side.next_look() is .None
@@ -418,7 +438,7 @@ test "dropped folders are added" {
         let e = window([])
         let did = e.side.land_dropped(mut e.places, mut s, check_dropped([(row.clone(), id), (sub.clone(), .None)]))
         assert did.note == .Some("“row” changed since it was dragged, so it wasn't added: drag it again")
-        assert e.shows() == "${d.path()}/sub"
+        assert e.shows() == texts([sub.clone()])
         let none = window([])
         let did = none.side.land_dropped(mut none.places, mut s, check_dropped([(row.clone(), id)]))
         assert (did.note ?? "").starts_with("“row” changed") && none.places.is_empty()
@@ -446,7 +466,7 @@ test "a failed save is said once, and made again with the next change" {
         std.sys.Fs.remove(blocker)?
         // Another Satchel saved its own meanwhile.
         std.sys.Fs.make_dir_all(blocker)?
-        put_text(at, "favorites = ['/theirs', '/a']")?
+        put_text(at, file_text("favorites = ['/theirs', '/a']"))?
         let _ = w.side.move_favorite(mut w.places, mut s, 0, 2)
         settle(mut s, mut w)
         assert in_file(at) == "/theirs /b /c /a" && w.shows() == "/theirs /b /c /a"

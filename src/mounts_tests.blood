@@ -96,25 +96,25 @@ test "a fence stops at other disks and at mounts inside" {
     provide { satchel.Live, std.Unsafe } {
         std.r#test.with_temp_dir("satchel-fence") { d =>
             let real = satchel.fs.canonicalize(p(d))?
-            for f in ["tree", "tree/bind", "tree/bind/in", "tree/binder"] { satchel.fs.create_dir(real.join_str(f))? }
+            for f in ["tree", "tree/bind", "tree/bind/in", "tree/binder"] { satchel.fs.create_dir(satchel.fs.inside(real, f))? }
             satchel.fs.symlink(real, real.join_str("way"), true)?
-            let mounts = Mounts.of([p("/"), real.join_str("tree/bind")])
-            for root in [real.join_str("tree"), real.join_str("way/tree")] {
+            let mounts = Mounts.of([p("/"), satchel.fs.inside(real, "tree/bind")])
+            for root in [real.join_str("tree"), satchel.fs.inside(real, "way/tree")] {
                 let fence = Fence.new(root, mounts)
                 assert !fence.crosses(root, satchel.fs.symlink_metadata(root)?)
                 assert crossing(fence, root.join_str("bind"))?
-                assert crossing(fence, root.join_str("bind/in"))?
+                assert crossing(fence, satchel.fs.inside(root, "bind/in"))?
                 assert !crossing(fence, root.join_str("binder"))?
                 assert fence.crosses_dev(root.join_str("x"), .Some(1), false) != (std.os.target() is .Windows)
             }
             // The root itself mounted: a removal stops, a reading walk goes on.
-            let bind = real.join_str("tree/bind")
+            let bind = satchel.fs.inside(real, "tree/bind")
             assert Fence.new(bind, mounts).crosses(bind, satchel.fs.symlink_metadata(bind)?)
             assert !Fence.below(bind, mounts).crosses(bind, satchel.fs.symlink_metadata(bind)?)
 
             // The parent's links are followed, never its own.
-            assert canonical(real.join_str("way/way")) == real.join_str("way")
-            assert canonical(real.join_str("gone/x")) == real.join_str("gone/x")
+            assert canonical(satchel.fs.inside(real, "way/way")) == real.join_str("way")
+            assert canonical(satchel.fs.inside(real, "gone/x")) == satchel.fs.inside(real, "gone/x")
             assert canonical(p("/")) == p("/")
         }?
     }
