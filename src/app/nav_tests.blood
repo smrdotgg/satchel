@@ -350,6 +350,31 @@ test "backspace in an empty go-to field stays in the field" {
     }
 }
 
+/// The row under the cursor is a folder, whose own listing is the column to the right of it.
+test "Reload reads the column view's columns again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-reload-columns")?
+        defer rig.close()
+        rig.fill(["d/", "d/sub/", "d/sub/old.txt"])?
+        rig.start(rig.path("d"), LONG)
+        rig.can(.AsColumns)
+        rig.settle()
+        rig.pick("sub")
+        rig.settle()
+        assert right_names(rig) == " old.txt"
+        rig.write("d/sub/new.txt", "n")?
+        rig.can(.Reload)
+        rig.settle()
+        assert right_names(rig) == " new.txt old.txt"
+    }
+}
+
+priv fn right_names(rig: Rig) -> str {
+    let out = ""
+    if rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(r) { for i in r.visible.entries() { out.push(" ${r.entries[i.to_u64()].name}") } }
+    out
+}
+
 test "an open go-to field survives a reload and a tab switch, and a new tab has none" {
     provide { satchel.Live, std.Unsafe } {
         let rig = Rig.new("satchel-app-goto-keep")?
