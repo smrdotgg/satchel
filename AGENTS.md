@@ -13,9 +13,10 @@ A change is done only when:
 - it works on macOS, Windows and Linux
 - nothing destructive happens without undo or an explicit "can't be undone" confirmation
 
-**Use Rune as it is.** Never edit `vendor/rune` or patch Rune. If a feature has to be built in a
-limited way because Rune lacks something, build the best workaround inside Satchel and add an entry
-to [`RUNE-GAPS.md`](RUNE-GAPS.md).
+**Use Blood as it is.** Never edit `pkg/` (Blood's `ui` and the other packages, fetched by
+`scripts/vendor.sh` at the version in `BLOOD_REV`) or patch the compiler. If a feature has to be built
+in a limited way because Blood lacks something, build the best workaround inside Satchel and add an
+entry to [`BLOOD-GAPS.md`](BLOOD-GAPS.md).
 
 **On the owner's Mac over ssh:** builds and headless tests only. Never run `osascript`, System
 Events or any other GUI automation, and never trigger Accessibility, Automation or Screen
