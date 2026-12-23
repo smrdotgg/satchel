@@ -1,0 +1,437 @@
+/// A folder on screen: the live listing of a pane's visible tab, with its cursor, selection,
+/// filter, sort and history. And [`TabMemo`], all a hidden tab keeps.
+///
+/// NORTHSTAR bans saved listings, so a hidden tab keeps no entries: only its path, history,
+/// selected names, scroll offset, filter and sort. When it's shown again, its folder is read
+/// fresh, and the selection and scroll come back once the read lands.
+///
+/// # Reading
+///
+/// A folder never reads the disk itself. [`Folder.request`] and its kin say what to read, as a
+/// request with a number of its own; [`Folder.read`] then hands over the [`Ask`], once, for whoever
+/// has the desk to send in the folder's lane:
+///
+///     f.request(app.next_request(), path, .New, [], false)
+///     if f.read(mut app.spaces, app.user) is .Some(ask) { app.ask_as(f.lane, ask.req(), .Folder(ask)) }
+///
+/// A worker does it ([`run`]), and [`Folder.land`] takes the [`Answer`], if it's still the one the
+/// folder waits for. A folder that goes away gives its lane back, which stops a read on its way.
+/// What it has finished with it hands over the same way: lanes ([`Folder.done_lanes`]) and searches
+/// ([`Folder.ended_searches`]).
+///
+/// The files: this one what a folder is and what's selected in it, `folder/read.blood` asking and
+/// reading, `folder/land.blood` a listing landing, `folder/rows.blood` the filter and the sort,
+/// `folder/labels.blood` new names, `folder/memo.blood` hidden tabs.
+namespace satchel.folder
+
+/// How a folder is reached.
+@derive(Copy, Eq, Show)
+pub enum Nav {
+    New
+    Back
+    Forward
+    Reload
+    /// A hidden tab becoming visible: no history change, its filter kept, its scroll restored.
+    Show
+    /// Opened for another app (`incoming.blood`): like `New`, but the tab's history starts here.
+    Fresh
+}
+
+/// Whether it goes somewhere, rather than reading again what's there.
+pub fn Nav.goes(n: Nav) -> bool { n is .New | .Back | .Forward | .Fresh }
+
+pub struct Folder {
+    /// The pane this folder shows in; element keys carry it ("list-1") so two panes never share a
+    /// scroll viewport, and a pane keeps its scroll when the other one closes.
+    pub id: u64
+    /// Its lane at the desk, for its reads.
+    pub lane: u64
+    pub cwd: std.path.OsPath
+    /// `cwd`'s identity, from the read that listed it (links followed): two panes on one folder by
+    /// different paths compare equal by it ([`Folder.shows`]).
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
+    /// The whole folder, sorted as it was when it was read. What's on screen, and in what order, is
+    /// `visible`'s to say.
+    pub entries: Vec<satchel.fs.Entry> = []
+    /// What they're filtered and sorted by, side by side: `None` once one of them has changed in place, and for
+    /// a search's results. They're looked through one by one then.
+    pub index: Option<Index> = .None
+    /// The entries in the order they're sorted in, when that isn't the one they're in: a new sort moves numbers,
+    /// not entries. (A search's results are always in their own.)
+    pub order: Vec<u32> = []
+    /// The entries that pass the hidden-file and filter rules, in display order, with running sums
+    /// of their sizes.
+    pub visible: satchel.marked.Rows
+    /// The cursor and what's selected, as rows of `visible`. Its `none` says nothing is selected, not
+    /// even the cursor's row: what was selected went (hidden, filtered out, gone from the folder) and
+    /// no other row is chosen in its place. Its `picks` counts the times the user has picked a
+    /// selection (a click, an arrow, ⌘A, Select by Pattern…): a reload asked for before the latest
+    /// pick keeps it ([`Pending.picks`]).
+    pub selection: satchel.select.Selection
+    /// The selection carried by entry while the rows are made again: empty otherwise.
+    pub carry: satchel.marked.Bits
+    /// New names shown on rows (by their names in the listing) that can't take them yet: an inline
+    /// rename on its way, or one that landed in a listing too big to look through. Only shown: every
+    /// action on such a row is refused ([`Folder.updating`]) until the folder is read again.
+    pub labels: Map<std.path.OsPath, Label> = Map.new()
+    /// A read of the folder on screen (after a change to it) was replaced by a navigation elsewhere:
+    /// asked again if that navigation fails, so the folder isn't left as it was listed before the
+    /// change.
+    pub reread: bool = false
+    /// How many entries a rename landing looks through on the window's thread ([`SCAN_MAX`]; tests say less).
+    pub scan_max: u64 = SCAN_MAX
+    /// Typed filter. Starting with `/`, `~` (or a drive on Windows) it's a path to go to instead.
+    pub filter: str = ""
+    /// The go-to field is open (⌘L, or a path typed), even once Backspace has emptied it: then more
+    /// Backspaces stay in it rather than going to the parent folder. Esc, Enter on a path, typing a
+    /// filter or going anywhere closes it.
+    pub goto: bool = false
+    pub show_hidden: bool
+    pub sort: satchel.fs.Sort
+    /// The user chose the sort (a header click or a sort command), even if back to the default, so
+    /// settings that land late at startup leave it alone.
+    pub sort_set: bool = false
+    pub back: Vec<std.path.OsPath> = []
+    pub fwd: Vec<std.path.OsPath> = []
+    /// Changes whenever `visible` changes, so what was drawn from one can tell it's out of date. Never
+    /// the same for two listings in one window, whichever pane or column they're in.
+    pub version: u64
+    /// What the dates are told against: when the listing landed.
+    pub now: satchel.fs.LocalTime
+    /// Folder row a file drag is hovering.
+    pub drop_target: Option<std.path.OsPath> = .None
+    /// The read it waits for.
+    pub pending: Option<Pending> = .None
+    /// The read still to be handed over ([`Folder.read`]).
+    pub ask: Option<Ask> = .None
+    /// Where the list is scrolled to, as last drawn; read when the tab is hidden.
+    pub scroll: f32 = 0.0
+    /// A search of this folder, while it's on screen: `entries` are its results, each `os` a path
+    /// relative to `cwd`.
+    pub search: Option<satchel.search.Search> = .None
+    /// While it's searched: the plain listing's state, restored when the search ends.
+    pub plain: Option<TabMemo> = .None
+    /// Searches it has left, whose walks are still to be stopped and whose lanes given back
+    /// ([`Folder.ended_searches`]).
+    pub ended: Vec<satchel.search.Search> = []
+    /// List, icons, columns or tiles (this tab's; [`TabMemo.view`] while it's hidden).
+    pub view: satchel.grid.ViewMode = .List
+    /// The icon view's columns as last laid out, for the arrows' 2-D moves and for revealing the
+    /// cursor's row (geometry, not file data).
+    pub grid_cols: u64 = 1
+    /// The list's width as last laid out: how many columns a new icon size or a switch to the icon
+    /// view gives, before it's drawn.
+    pub list_w: f32 = 0.0
+    /// Where the list's top-left corner was last laid out (window points): where "Column Options…"
+    /// opens the header's menu, just under the header.
+    pub list_at: [f32; 2] = [0.0, 0.0]
+    /// The grid rows last on screen: where thumbnails are asked for again when the folder or the icon
+    /// size changes without other rows showing.
+    pub grid_rows: Option<satchel.band.Range> = .None
+    /// The listing's version and the icon's pixels thumbnails were last asked for at. `None`: whatever
+    /// thumbnails there are belong to something else, and go.
+    pub tiles_for: Option<(u64, u32)> = .None
+    /// The column view's other columns, while this tab shows as columns (`columns.blood`); this folder
+    /// is the active column.
+    pub cols: Option<satchel.columns.Columns> = .None
+    /// The width the columns have, as last laid out.
+    pub cols_w: f32 = 0.0
+    /// Showing as columns: the number of the column element this folder is drawn as
+    /// ([`Column.uid`]). It moves with the listing when a column becomes the active one and back,
+    /// so a column keeps its element, its scroll and any gesture in it.
+    pub col_uid: Option<u64> = .None
+    /// Where versions and column numbers come from.
+    pub numbers: Numbers
+    /// Lanes its columns have done with, to give back ([`Folder.done_lanes`]).
+    pub spent: Vec<u64> = []
+    /// A column made the active folder, landing: for its request only.
+    pub adopted: Option<Adopted> = .None
+    /// The free space last read for a folder (shown while it's the one on screen: [`Folder.free`]),
+    /// and where the answer to the newest query lands ([`Folder.ask_free`]).
+    pub free_read: Option<(std.path.OsPath, Option<u64>)> = .None
+    pub free_inbox: satchel.volinfo.Inbox
+    /// Drives view state while this folder is showing This PC / Drives (`drives.blood`).
+    pub drives: Option<satchel.drives.Drives> = .None
+}
+
+/// Numbers nothing else in a window has: they start with the pane's.
+pub struct Numbers { priv last: u64 }
+
+pub fn Numbers.of(pane: u64) -> Numbers { Numbers { last: pane << 32 } }
+
+pub fn Numbers.next(mut n: Numbers) -> u64 {
+    n.last += 1
+    n.last
+}
+
+/// What a column made the active folder brings besides its listing.
+pub struct Adopted {
+    /// The request its listing lands as.
+    pub req: u64
+    /// The column element it was drawn as, which the folder is drawn as from then on.
+    pub uid: u64
+    /// Its rows as the column showed them (and their version), when they're what the folder shows too
+    /// (same sort and hidden-file rule): kept rather than worked out again, under the same version.
+    pub rows: Option<(satchel.marked.Rows, u64)>
+}
+
+/// An empty folder at `cwd`, for pane `id`, that reads in `lane`. Nothing is asked for yet.
+pub fn Folder.new(id: u64, lane: u64, move cwd: std.path.OsPath, sort: satchel.fs.Sort, show_hidden: bool) -> Folder {
+    Folder {
+        id
+        lane
+        cwd: move cwd
+        visible: satchel.marked.Rows.new()
+        selection: satchel.select.Selection.new()
+        carry: satchel.marked.Bits.new()
+        show_hidden
+        sort
+        version: id << 32
+        numbers: Numbers.of(id)
+        now: satchel.fs.LocalTime.at_offset(0, 0)
+        free_inbox: satchel.volinfo.Inbox.new()
+    }
+}
+
+/// True when this tab is showing the Drives / This PC view.
+pub fn Folder.is_drives(f: Folder) -> bool { satchel.drives.is_drives(f.cwd) }
+
+/// The selected drive when showing the Drives view.
+pub fn Folder.selected_drive(f: Folder) -> Option<view satchel.drives.Drive> {
+    let .Some(d) = f.drives else { return .None }
+    let .Some(i) = d.selected() else { return .None }
+    d.items.get_view(i)
+}
+
+pub fn Folder.searching(f: Folder) -> bool { f.search is .Some(_) }
+
+/// The list's element key: the pane's, or as columns the column element's it's drawn as.
+pub fn Folder.list_key(f: Folder) -> str { if f.col_uid is .Some(u) { satchel.columns.key_of(u) } else { "list-${f.id}" } }
+
+/// `visible` changed: whatever was drawn from it is out of date.
+pub fn Folder.bump(mut f: Folder) { f.version = f.numbers.next() }
+
+/// The lanes its columns have done with, once: for whoever lent them.
+pub fn Folder.done_lanes(mut f: Folder) -> Vec<u64> { std.mem.take(mut f.spent) }
+
+/// Shows no search any more.
+pub fn Folder.end_search(mut f: Folder) {
+    if std.mem.take(mut f.search) is .Some(s) { f.ended.push(move s) }
+    f.plain = .None
+}
+
+/// The searches it has left, once: for whoever has the desk to stop ([`satchel.search.Search.stop_all`]) and
+/// to take back the lanes of.
+pub fn Folder.ended_searches(mut f: Folder) -> Vec<satchel.search.Search> { std.mem.take(mut f.ended) }
+
+/// Shows no columns any more: their listings go and their reads stop.
+pub fn Folder.drop_columns(mut f: Folder) {
+    if std.mem.take(mut f.cols) is .Some(took) {
+        let c = move took
+        c.stop(mut f.spent)
+    }
+    f.col_uid = .None
+}
+
+// ---- what's selected ----------------------------------------------------------------------------
+
+/// Row `row`'s entry.
+pub fn Folder.entry(f: Folder, row: u64) -> Option<view satchel.fs.Entry> {
+    if row < f.visible.len() { f.entries.get_view(f.visible.at(row)) } else { .None }
+}
+
+/// What a command on "the item" acts on: the cursor's item while it's selected, else the first
+/// selected item (the cursor may have been ⌘-clicked off); `None` with nothing selected. Never an
+/// item that isn't selected.
+pub fn Folder.selected(f: Folder) -> Option<view satchel.fs.Entry> {
+    let .Some(r) = f.selected_row() else { return .None }
+    f.entry(r)
+}
+
+/// [`Folder.selected`]'s row.
+pub fn Folder.selected_row(f: Folder) -> Option<u64> { f.selection.selected_row(f.visible) }
+
+/// The cursor's item, selected or not: where the cursor is.
+pub fn Folder.cursor(f: Folder) -> Option<view satchel.fs.Entry> { f.entry(f.selection.sel) }
+
+/// The cursor's item's name, selected or not.
+pub fn Folder.cursor_name(f: Folder) -> Option<std.path.OsPath> { if f.cursor() is .Some(e) { .Some(e.os.clone()) } else { .None } }
+
+/// The index in the listing of the item named `os`: `at` when that's it (no look through a big
+/// listing), else found.
+pub fn Folder.entry_at(f: Folder, os: std.path.OsPath, at: Option<u64>) -> Option<u64> {
+    if at is .Some(i) && i < f.entries.len() && f.entries[i].os == os { return .Some(i) }
+    f.entries.find_index { e => e.os == os }
+}
+
+/// The row of the item named `os`, if it's shown.
+pub fn Folder.row_of(f: Folder, os: std.path.OsPath) -> Option<u64> { row_named(f.entries, f.visible, os) }
+
+/// The row of `rows` whose entry is named `os`.
+pub fn row_named(entries: [satchel.fs.Entry], rows: satchel.marked.Rows, os: std.path.OsPath) -> Option<u64> {
+    for r in 0..rows.len() { if entries[rows.at(r)].os == os { return .Some(r) } }
+    .None
+}
+
+/// Whether row `i` is part of the selection.
+pub fn Folder.is_selected(f: Folder, i: u64) -> bool { f.selection.is_selected(i) }
+
+/// The selection in display order, as places in `entries`.
+pub fn Folder.targets(f: Folder) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(f.selection.count(f.visible))
+    f.selection.each(f.visible) { r => out.push(f.visible.at(r)) }
+    out
+}
+
+pub fn Folder.target_paths(f: Folder) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = Vec.with_capacity(f.selection.count(f.visible))
+    f.selection.each(f.visible) { r => out.push(f.cwd.join_path(f.entries[f.visible.at(r)].os)) }
+    out
+}
+
+/// Files a drag out of row `i` carries: the whole selection if the row is in it, else the row.
+pub fn Folder.drag_paths(f: Folder, i: u64) -> Vec<std.path.OsPath> {
+    if f.is_selected(i) { return f.target_paths() }
+    if f.entry(i) is .Some(e) { [f.cwd.join_path(e.os)] } else { [] }
+}
+
+/// What the selection holds, for the status bar, while two or more items are selected: how many, the
+/// files' total size, and how many folders (whose size isn't known: nothing walks them). Kept as the
+/// selection changes: no work here.
+pub fn Folder.picked_size(f: Folder) -> Option<satchel.marked.Picked> { f.selection.picked_size() }
+
+/// Whether this folder is the one at `path` (with identity `id`): the same identity when both are
+/// known (a symlink and its target are one folder), else the same path.
+pub fn Folder.shows(f: Folder, path: std.path.OsPath, id: Option<satchel.noclobber.DirId>) -> bool {
+    if f.dir_id is .Some(a) && id is .Some(b) { a == b } else { f.cwd == path }
+}
+
+/// What's typed is a path to go to, not a filter.
+pub fn Folder.path_mode(f: Folder) -> bool { satchel.app.is_path_like(f.filter) }
+
+pub fn Folder.is_loading(f: Folder) -> bool { f.pending is .Some(_) }
+
+// ---- choosing -----------------------------------------------------------------------------------
+
+/// A plain click: just this row.
+pub fn Folder.select(mut f: Folder, i: u64) { f.selection.select(i, f.visible) }
+
+/// ⌘-click: add or remove this row.
+pub fn Folder.toggle_mark(mut f: Folder, i: u64) { f.selection.toggle_mark(i, f.visible) }
+
+/// ⇧-click or ⇧-arrow: everything from the anchor to row `i`.
+pub fn Folder.extend_to(mut f: Folder, i: u64) { f.selection.extend_to(i, f.visible) }
+
+pub fn Folder.select_all(mut f: Folder) { f.selection.select_all(f.visible) }
+
+/// The cursor `by` rows on, `extend` taking the selection with it, and its row brought on screen.
+pub fn Folder.step(mut f: Folder, by: i64, extend: bool, mut fx: Vec<satchel.app.Fx>) {
+    if f.visible.is_empty() { return }
+    f.selection.step(by, extend, f.visible)
+    f.reveal(mut fx)
+}
+
+/// An arrow in a grid view: `dx` items along, or `dy` rows up or down.
+pub fn Folder.step_grid(mut f: Folder, dx: i64, dy: i64, extend: bool, mut fx: Vec<satchel.app.Fx>) {
+    if f.visible.is_empty() { return }
+    let to = satchel.grid.step(f.selection.sel, f.grid_cols, f.visible.len(), dx, dy)
+    if extend { f.extend_to(to) } else { f.select(to) }
+    f.reveal(mut fx)
+}
+
+/// Brings the cursor's row on screen: in a grid, the row of cells it's in.
+pub fn Folder.reveal(f: Folder, mut fx: Vec<satchel.app.Fx>) {
+    if f.selection.sel >= f.visible.len() { return }
+    let row = if f.view.is_grid() { f.selection.sel / std.num.max(f.grid_cols, 1) } else { f.selection.sel }
+    fx.push(.Reveal { list: f.list_key(), row })
+}
+
+/// A grid view (icons at `size`, or tiles) is about to show: its columns from the list's width, so
+/// the cursor's row can be revealed in this frame.
+pub fn Folder.regrid(mut f: Folder, size: satchel.grid.IconSize) {
+    if f.list_w > 0.0 && f.view.geom(size, f.list_w) is .Some(g) { f.grid_cols = g.cols }
+}
+
+// ---- free space ---------------------------------------------------------------------------------
+
+/// Asks for the free space of the volume the folder on screen is on: when its listing lands and
+/// after a file operation, never on a timer. A newer query supersedes this folder's older one; the
+/// answer lands with [`Folder.land_free`].
+pub fn Folder.ask_free(mut f: Folder, mut q: satchel.volinfo.Queue) {
+    let device: Option<u64> = if f.dir_id is .Some(d) { .Some(d.volume()) } else { .None }
+    // Every reader is stuck, or the volume isn't known: no free space shown (not a figure that may be
+    // out of date).
+    if satchel.volinfo.ask(mut q, mut f.free_inbox, device, f.cwd) != .Yes { f.free_read = .None }
+}
+
+/// An answer about a volume's space: taken if this folder (or its Drives view) asked for it. True
+/// when what's on screen changed.
+pub fn Folder.land_free(mut f: Folder, a: satchel.volinfo.Answer) -> bool {
+    let changed = false
+    if f.free_inbox.deliver(a) && f.free_inbox.take() is .Some((path, free)) {
+        changed = path == f.cwd && !f.is_loading() && f.free_read != .Some((path.clone(), free))
+        f.free_read = .Some((path, free))
+    }
+    if f.drives is .Some(_) {
+        let .Some(d) = std.mem.take(mut f.drives) else { return changed }
+        if d.inbox.deliver(a) && d.poll_spaces() { changed = true }
+        f.drives = .Some(move d)
+    }
+    changed
+}
+
+/// The free space read for the folder on screen, if it's in.
+pub fn Folder.free(f: Folder) -> Option<u64> { if f.free_read is .Some((p, n)) && p == f.cwd { n } else { .None } }
+
+/// The folder goes away (its pane or window closes), or another takes its place: no answer about its
+/// volume or its drives is wanted. Its lane is the caller's to give back.
+pub fn Folder.leave(mut f: Folder, mut q: satchel.volinfo.Queue) {
+    f.free_inbox.forget(mut q)
+    f.leave_drives(mut q)
+}
+
+/// Shows no drives any more: nothing about their space is wanted.
+pub fn Folder.leave_drives(mut f: Folder, mut q: satchel.volinfo.Queue) {
+    if std.mem.take(mut f.drives) is .Some(took) {
+        let d = move took
+        d.leave(mut q)
+    }
+}
+
+/// A tab's label: the folder's name, or the whole path for a root.
+pub fn tab_label(p: std.path.OsPath) -> str { satchel.app.title(p) }
+
+/// The time now, as the dates in a listing are told against it.
+pub fn now() -> satchel.fs.LocalTime needs { satchel.Os } { satchel.fs.LocalTime.at(std.sys.Clock.wall().ns / 1_000_000) }
+
+// ---- for the operations -------------------------------------------------------------------------
+
+/// Where a drop on this folder's background goes: the folder, as its listing knew it.
+pub fn Folder.dest(f: Folder) -> satchel.ops.Dest { satchel.ops.Dest { path: f.cwd.clone(), id: if f.dir_id is .Some(d) { .Some(.Folder(d)) } else { .None } } }
+
+/// Where a drop on folder row `e` goes: into it, as this listing read it.
+pub fn Folder.row_dest(f: Folder, e: satchel.fs.Entry) -> satchel.ops.Dest {
+    satchel.ops.Dest { path: f.cwd.join_path(e.os), id: if e.id is .Some(i) { .Some(.Item(i)) } else { .None } }
+}
+
+/// The targets as items to delete permanently, each with the identity its listing (or the search's walk)
+/// read, so the delete leaves alone anything put at its path since.
+pub fn Folder.doomed(f: Folder) -> Vec<satchel.ops.Doomed> {
+    [satchel.ops.Doomed { path: f.cwd.join_path(f.entries[i].os), id: f.entries[i].id, dir: f.entries[i].is_dir && !f.entries[i].is_link } for i in f.targets()]
+}
+
+/// Each selected item's path and the identity its listing (or the search walk) read there, for an action to
+/// check first: an item replaced since is left alone, and one whose identity couldn't be read is never moved
+/// or removed.
+pub fn Folder.target_checks(f: Folder) -> satchel.ops.Checks {
+    satchel.ops.Checks.new(f.chosen(), [(f.cwd.join_path(f.entries[i].os), f.entries[i].id) for i in f.targets()])
+}
+
+/// [`Folder.target_checks`] for what a drag from row `i` carries.
+pub fn Folder.drag_checks(f: Folder, i: u64) -> satchel.ops.Checks {
+    if f.is_selected(i) { return f.target_checks() }
+    satchel.ops.Checks.new(f.chosen(), if f.entry(i) is .Some(e) { [(f.cwd.join_path(e.os), e.id)] } else { [] })
+}
+
+/// Where this folder's rows come from, for what a refusal says.
+pub fn Folder.chosen(f: Folder) -> satchel.ops.Chosen { if f.searching() { .Search } else { .Listing } }

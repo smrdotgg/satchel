@@ -1,0 +1,397 @@
+/// The column view (As Columns): Finder's column browser. This file is what a column and a tab's
+/// columns are.
+namespace satchel.columns
+
+/// A column's width to start with, the narrowest and widest a divider drags it, in points.
+pub const COL_W: f32 = 220.0
+pub const COL_MIN: f32 = 140.0
+pub const COL_MAX: f32 = 520.0
+/// The divider after each column: a 1 pt line in the middle of a strip the pointer can grab.
+pub const DIVIDER: f32 = 5.0
+/// How many milliseconds a change waits for the columns it needs, at most (all of them, together),
+/// before drawing without them; a slower listing lands when it comes. Less than a frame: a key that
+/// moves the cursor onto a large folder still lands within one.
+pub const WAIT: u64 = 4
+
+/// Where a column's listing is.
+@derive(Eq, Show)
+pub enum Load {
+    /// Off screen (or not read yet): no entries.
+    Off
+    Loading
+    Ready
+    Failed(str)
+}
+
+/// Horizontal wheel travel that scrolls by one column, in points.
+const WHEEL_STEP: f32 = 48.0
+
+/// The element of the column numbered `uid`.
+pub fn key_of(uid: u64) -> str { "col-$uid" }
+
+/// One column other than the active one.
+pub struct Column {
+    pub path: std.path.OsPath
+    /// Its number, for its element's key: a column keeps it (and its element its scroll) for as long as
+    /// it shows the same folder.
+    pub uid: u64
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
+    /// The whole folder, sorted (empty unless [`Load.Ready`]), and what goes with it, as a folder's
+    /// ([`satchel.folder.Folder.index`], [`satchel.folder.Folder.order`]).
+    pub entries: Vec<satchel.fs.Entry> = []
+    pub index: Option<satchel.folder.Index> = .None
+    pub order: Vec<u32> = []
+    /// Which of `entries` the hidden-file rule shows.
+    pub visible: satchel.marked.Rows
+    /// The item highlighted: in a column left of the active one, the next folder on the way.
+    pub pick: Option<std.path.OsPath> = .None
+    pub load: Load = .Off
+    /// Changes whenever `visible` does.
+    pub version: u64
+    pub sort: satchel.fs.Sort
+    pub hidden: bool = false
+    /// The read it waits for, and the lane that read has: 0 and none until it's sent.
+    pub req: u64 = 0
+    pub lane: Option<u64> = .None
+    /// Where its rows are scrolled to, written by the view (geometry, for an in-window drop).
+    pub scroll: f32 = 0.0
+}
+
+/// A tab's columns while it shows as columns ([`satchel.folder.Folder.cols`]).
+pub struct Columns {
+    pub root: std.path.OsPath
+    /// From the root down to the active folder's parent.
+    pub left: Vec<Column> = []
+    /// The selected folder's contents, while the cursor is on one folder.
+    pub right: Option<Column> = .None
+    /// The selected file's preview takes the place on the right (the active pane only).
+    pub preview: bool = false
+    /// The first column on screen (counting the left ones, the active one, then the right one).
+    pub first: u64 = 0
+    /// How many fit, as last worked out.
+    pub fit: u64 = 1
+    /// The active folder and what's on its right the scroll was last set for: either changing shows the
+    /// deepest columns again.
+    pub shown_for: Option<ShownFor> = .None
+    /// The folder just left, as a column, for the next sync to reuse if it shows the same folder;
+    /// dropped by that sync otherwise. Never kept past it.
+    pub spare: Vec<Column> = []
+    /// Horizontal wheel travel not yet turned into a column.
+    pub wheel: f32 = 0.0
+    /// The folder a file drag hovers over in a column other than the active one.
+    pub drop_target: Option<std.path.OsPath> = .None
+    /// The folder an in-window drag in this pane would land in now (a row's or a column's).
+    pub drag_over: Option<std.path.OsPath> = .None
+    /// Where each column on screen is (window points), as last laid out: the view writes it, an
+    /// in-window drop reads it (geometry, not file data).
+    pub hits: Vec<Hit> = []
+}
+
+/// What the columns' scroll was set for ([`Columns.shown_for`]).
+@derive(Eq)
+pub struct ShownFor {
+    pub cwd: std.path.OsPath
+    pub right: Option<std.path.OsPath>
+    pub preview: bool
+}
+
+/// A column on screen as it was laid out: its rect, and which column it was then, by its element's
+/// number (which moves with its listing when a column becomes the active one or stops being it) and
+/// its folder's path and identity. A drop resolves against that column, wherever its listing is now,
+/// never against whichever folder is active by then.
+pub struct Hit {
+    pub rect: [f32; 4]
+    pub uid: u64
+    pub path: std.path.OsPath
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
+}
+
+// ---- a column -----------------------------------------------------------------------------------
+
+/// A column for `path`, off screen: nothing read yet.
+pub fn Column.new(move path: std.path.OsPath, mut n: satchel.folder.Numbers) -> Column {
+    Column { path: move path, uid: n.next(), visible: satchel.marked.Rows.new(), version: n.next(), sort: satchel.fs.Sort.new(.Name, false) }
+}
+
+/// A column of a listing on screen this frame (the folder just left), sorted by `sort`, with hidden files
+/// as `hidden` says, drawn as element `uid` (the one it was drawn as) when there was one, with its `rows`
+/// as they were shown when they're its whole listing.
+pub fn Column.ready(
+    move path: std.path.OsPath, move list: satchel.folder.Listed, dir_id: Option<satchel.noclobber.DirId>, sort: satchel.fs.Sort, hidden: bool,
+    uid: Option<u64>, move rows: Option<(satchel.marked.Rows, u64)>, mut n: satchel.folder.Numbers,
+) -> Column {
+    let c = Column.new(move path, mut n)
+    c.uid = uid ?? c.uid
+    c.put(move list)
+    c.dir_id = dir_id
+    c.sort = sort
+    c.load = .Ready
+    if rows is .Some(r) {
+        // The rows the folder showed (no filter): the same, under the same version.
+        c.hidden = hidden
+        c.visible = r.0
+        c.version = r.1
+    } else {
+        c.refilter(hidden, mut n)
+    }
+    c
+}
+
+pub fn Column.key(c: Column) -> str { key_of(c.uid) }
+
+/// The highlighted item's row.
+pub fn Column.picked(c: Column) -> Option<u64> {
+    let .Some(pick) = c.pick else { return .None }
+    satchel.folder.row_named(c.entries, c.visible, pick)
+}
+
+pub fn Column.entry(c: Column, row: u64) -> Option<view satchel.fs.Entry> { if row < c.visible.len() { c.entries.get_view(c.visible.at(row)) } else { .None } }
+
+pub fn Column.refilter(mut c: Column, hidden: bool, mut n: satchel.folder.Numbers) {
+    c.hidden = hidden
+    c.visible = satchel.folder.rows_of(c.entries, c.index, c.order, c.entries.len(), "", hidden)
+    c.version = n.next()
+}
+
+/// Sorted by `sort` now.
+pub fn Column.resort(mut c: Column, sort: satchel.fs.Sort, hidden: bool, mut n: satchel.folder.Numbers) {
+    c.sort = sort
+    let none = satchel.marked.Bits.new()
+    let _ = satchel.folder.sort_listed(mut c.entries, c.index, mut c.order, mut none, .None, sort)
+    c.refilter(hidden, mut n)
+}
+
+priv fn Column.put(mut c: Column, move list: satchel.folder.Listed) {
+    let satchel.folder.Listed { entries, index, order } = move list
+    c.entries = move entries
+    c.index = move index
+    c.order = move order
+}
+
+/// Where a drop on this column's background goes: its folder, as its read knew it.
+pub fn Column.dest(c: Column) -> satchel.ops.Dest { satchel.ops.Dest { path: c.path.clone(), id: if c.dir_id is .Some(d) { .Some(.Folder(d)) } else { .None } } }
+
+/// Where a drop on its folder row `e` goes: into it, as this column's read saw it.
+pub fn Column.row_dest(c: Column, e: satchel.fs.Entry) -> satchel.ops.Dest {
+    satchel.ops.Dest { path: c.path.join_path(e.os), id: if e.id is .Some(i) { .Some(.Item(i)) } else { .None } }
+}
+
+/// Whether it has a listing to show: read, or being read again with the last one still on screen (after a
+/// file operation changed it, or ⌘R).
+pub fn Column.listed(c: Column) -> bool { c.load is .Ready || (c.load is .Loading && !c.visible.is_empty()) }
+
+/// Any read on its way isn't wanted: its lane goes on `lanes`, to be given back.
+pub fn Column.stop(mut c: Column, mut lanes: Vec<u64>) {
+    if c.lane is .Some(l) { lanes.push(l) }
+    c.lane = .None
+    c.req = 0
+}
+
+/// Its folder changed (or ⌘R): read it again if it's on screen, its rows staying until the fresh listing
+/// lands.
+priv fn Column.reread(mut c: Column, mut lanes: Vec<u64>) {
+    c.stop(mut lanes)
+    c.load = .Off
+}
+
+/// Whether it shows one of `folders`: the same identity when both are known, else the same path.
+pub fn Column.is_one_of(c: Column, folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>) -> bool {
+    folders.any({ f => if c.dir_id is .Some(a) && f.1 is .Some(b) { a == b } else { c.path == f.0 } })
+}
+
+/// Scrolled off: its entries go, and any read stops.
+pub fn Column.drop_entries(mut c: Column, mut n: satchel.folder.Numbers, mut lanes: Vec<u64>) {
+    c.stop(mut lanes)
+    c.put(satchel.folder.Listed {})
+    c.visible = satchel.marked.Rows.new()
+    c.load = .Off
+    c.version = n.next()
+}
+
+/// It's to be read afresh: [`Column.ask`] says what to send.
+pub fn Column.start(mut c: Column, sort: satchel.fs.Sort, hidden: bool, mut lanes: Vec<u64>) {
+    c.stop(mut lanes)
+    c.sort = sort
+    c.hidden = hidden
+    c.load = .Loading
+}
+
+/// Whether it has a read to send.
+pub fn Column.unsent(c: Column) -> bool { c.load is .Loading && c.lane is .None }
+
+/// Its read, to send as request `req` in `lane`.
+pub fn Column.ask(mut c: Column, lane: u64, req: u64) -> satchel.folder.Ask {
+    c.lane = .Some(lane)
+    c.req = req
+    .Read { req, path: c.path.clone(), sort: c.sort, pick: .Nothing, user: "" }
+}
+
+/// A finished read, if it's the one this column waits for. True when it landed.
+pub fn Column.land(mut c: Column, mut a: satchel.folder.Answer, mut n: satchel.folder.Numbers, mut lanes: Vec<u64>) -> bool {
+    if a.req != c.req || a.listing.path != c.path || c.load != .Loading { return false }
+    c.stop(mut lanes)
+    match std.mem.replace(mut a.listing.result, .Ok([])) {
+        .Ok(entries) => {
+            c.put(satchel.folder.Listed { entries, index: std.mem.take(mut a.index), order: std.mem.take(mut a.order) })
+            c.dir_id = a.listing.dir_id
+            c.load = .Ready
+            let (sort, hidden) = (c.sort, c.hidden)
+            if a.sort != sort { c.resort(sort, hidden, mut n) } else { c.refilter(hidden, mut n) }
+        }
+        .Err(e) => {
+            // An error isn't a listing: nothing from before stays behind it.
+            c.put(satchel.folder.Listed {})
+            c.visible = satchel.marked.Rows.new()
+            c.load = .Failed(e.clone())
+            c.version = n.next()
+        }
+    }
+    true
+}
+
+/// Scrolls it to show its highlighted item.
+pub fn Column.reveal(c: Column, mut fx: Vec<satchel.app.Fx>) { if c.picked() is .Some(row) { fx.push(.Reveal { list: c.key(), row }) } }
+
+// ---- a tab's columns ----------------------------------------------------------------------------
+
+/// How many columns there are: the left ones, the active one, and the right one or the preview.
+pub fn Columns.slots(c: Columns) -> u64 { c.left.len() + 1 + (if c.right is .Some(_) || c.preview { 1 } else { 0 }) }
+
+/// The active column's place.
+pub fn Columns.active(c: Columns) -> u64 { c.left.len() }
+
+/// The columns on screen.
+pub fn Columns.shown(c: Columns) -> satchel.band.Range {
+    let n = c.slots()
+    satchel.band.Range { start: std.num.min(c.first, n), end: std.num.min(c.first + c.fit, n) }
+}
+
+/// The column showing `path` (not the active one).
+pub fn Columns.column(c: Columns, path: std.path.OsPath) -> Option<view Column> {
+    if c.left.find_index({ x => x.path == path }) is .Some(i) { return c.left.get_view(i) }
+    if c.right is .Some(r) && r.path == path { .Some(r) } else { .None }
+}
+
+/// The column numbered `uid` ([`Column.uid`]): what its rows look it up by, a number compared for each of a
+/// large folder's rows rather than a path.
+pub fn Columns.by_uid(c: Columns, uid: u64) -> Option<view Column> {
+    if c.left.find_index({ x => x.uid == uid }) is .Some(i) { return c.left.get_view(i) }
+    if c.right is .Some(r) && r.uid == uid { .Some(r) } else { .None }
+}
+
+/// Every column but the active one, left to right, to change.
+pub fn Columns.each(mut c: Columns, f: (u64, mut Column) -> ()) {
+    for i in 0..c.left.len() { f(i, mut c.left[i]) }
+    if std.mem.take(mut c.right) is .Some(took) {
+        let r = move took
+        f(c.left.len() + 1, mut r)
+        c.right = .Some(move r)
+    }
+}
+
+/// Every read on its way stops, those of the folder just left too.
+pub fn Columns.stop(mut c: Columns, mut lanes: Vec<u64>) {
+    c.each { _i, mut x => x.stop(mut lanes) }
+    for x in mut c.spare { x.stop(mut lanes) }
+}
+
+/// Where the first column may be: the active one always on screen.
+pub fn Columns.bounds(c: Columns) -> (u64, u64) {
+    let (active, n, fit) = (c.active(), c.slots(), std.num.max(c.fit, 1))
+    let lo = if active + 1 > fit { active + 1 - fit } else { 0 }
+    (lo, std.num.min(active, if n > fit { n - fit } else { 0 }))
+}
+
+/// Whether request `req` is one of its columns'.
+pub fn Columns.waits(c: Columns, req: u64) -> bool {
+    if req == 0 { return false }
+    if c.right is .Some(r) && r.req == req { return true }
+    c.left.any({ x => x.req == req })
+}
+
+/// The columns showing one of `folders` (by identity when both are known, else by path) are read again, as
+/// the active folder is; every column with `all`.
+pub fn Columns.reread(mut c: Columns, folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>, all: bool, mut lanes: Vec<u64>) {
+    c.each { _i, mut x =>
+        if x.load != .Off && (all || x.is_one_of(folders)) { x.reread(mut lanes) }
+    }
+}
+
+/// Whether a column's read is on its way.
+pub fn Columns.loading(c: Columns) -> bool { c.left.any({ x => x.load is .Loading }) || (c.right is .Some(r) && r.load is .Loading) }
+
+/// The folders of the columns holding entries (nothing off screen holds any).
+pub fn Columns.holding(c: Columns) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = [x.path.clone() for x in c.left if !x.entries.is_empty()]
+    if c.right is .Some(r) && !r.entries.is_empty() { out.push(r.path.clone()) }
+    out
+}
+
+/// The wheel turned by `by` points. True when the columns scrolled.
+pub fn Columns.turn(mut c: Columns, by: f32) -> bool {
+    let travel = c.wheel + by
+    let steps = (travel / WHEEL_STEP).trunc()
+    c.wheel = travel - steps * WHEEL_STEP
+    if steps == 0.0 { return false }
+    // Content moving right (a positive delta) shows the columns to the left.
+    let (lo, hi) = c.bounds()
+    let far = std.num.min(steps.abs(), 1_000_000.0f32).to_u64()
+    let to = if steps > 0.0 { if c.first > far { c.first - far } else { 0 } } else { c.first + far }
+    to = std.num.max(lo, std.num.min(to, hi))
+    if to == c.first { return false }
+    c.first = to
+    true
+}
+
+/// Whether the preview's column is on screen (scrolled back, it isn't: the preview closes, its decode
+/// stops, and it's read again when it shows).
+pub fn Columns.preview_shown(c: Columns) -> bool { c.preview && c.shown().end == c.slots() }
+
+/// Whether the folder at `path`, with identity `id`, is still the one laid out.
+pub fn Hit.is_still(h: Hit, path: std.path.OsPath, id: Option<satchel.noclobber.DirId>) -> bool {
+    path == h.path && (h.dir_id is .None || id is .None || id == h.dir_id)
+}
+
+// ---- where they start ---------------------------------------------------------------------------
+
+/// Where a folder's columns start: the deepest of `places` it's in (a sidebar favorite or volume, or the
+/// folder itself), else its volume's root.
+pub fn root_for(cwd: std.path.OsPath, places: Vec<std.path.OsPath>) -> std.path.OsPath {
+    let best: Option<std.path.OsPath> = .None
+    let deep: u64 = 0
+    for p in places {
+        if p.is_empty() || !satchel.fs.is_under(cwd, p) { continue }
+        let d = depth(p)
+        if best is .None || d >= deep {
+            best = .Some(p.clone())
+            deep = d
+        }
+    }
+    if best is .Some(b) { return b.clone() }
+    let at = cwd.clone()
+    while satchel.fs.parent(at) is .Some(up) { at = up }
+    at
+}
+
+/// How many folders `p` is inside.
+priv fn depth(p: std.path.OsPath) -> u64 {
+    let n: u64 = 0
+    let at = p.clone()
+    while satchel.fs.parent(at) is .Some(up) {
+        n += 1
+        at = up
+    }
+    n
+}
+
+/// The folders from `root` down to `cwd`'s parent, root first (none when `cwd` is the root).
+pub fn ancestors(root: std.path.OsPath, cwd: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let v: Vec<std.path.OsPath> = []
+    let at = satchel.fs.parent(cwd)
+    while at is .Some(up) && satchel.fs.is_under(up, root) {
+        v.push(up.clone())
+        at = satchel.fs.parent(up)
+    }
+    v.reverse()
+    v
+}

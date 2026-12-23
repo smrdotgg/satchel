@@ -1,0 +1,206 @@
+/// What reaches a window: input ([`State.on`]), answers from the desk ([`State.land`]) and what the
+/// other windows and the app tell it ([`State.read_mail`]).
+namespace satchel.app
+
+/// A window's state around its first folder (not read yet), with the settings, keys and favorites it
+/// starts with.
+fn State.assemble(mut app: App, win: u64, config: satchel.config.Config, cwd: std.path.OsPath, places: Vec<(str, std.path.OsPath)>, move side: satchel.sidebar.Side) -> State {
+    app.join(win)
+    let s = config.settings.clone()
+    let first = satchel.folder.Folder.new(0, app.lane(win), cwd.clone(), s.sort, s.show_hidden)
+    first.view = s.view_default
+    State {
+        win
+        lanes: Lanes.lend(mut app, win)
+        panes: [Pane { f: move first }]
+        show_hidden: s.show_hidden
+        folders_first: s.sort.dirs_first
+        places: places.clone()
+        keymap: config.keymap.clone()
+        icon_size: s.icon_size
+        settings: s
+        side: move side
+        clicks: satchel.click.Clicks.new()
+    }
+}
+
+/// Another window's state, sharing this one's [`App`], on `path` with one tab: this window's settings,
+/// keys, favorites and volumes, and nothing read from the disk but the folder. Its read starts here and
+/// isn't waited for: making the window takes longer than a frame anyway, so the listing is usually in
+/// before its first frame. Hidden files and the icon size follow this window; the view starts as the
+/// settings say, as a new tab's does.
+pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State needs { satchel.Os } {
+    let win = app.next_window()
+    let like = satchel.config.Config { settings: s.settings.clone(), keymap: s.keymap.clone(), errors: [] }
+    let n = State.assemble(mut app, win, like, path, s.places, s.side.for_new_window())
+    n.show_hidden = s.show_hidden
+    n.hidden_set = s.hidden_set
+    n.set_folders_first(s.folders_first)
+    n.folders_set = s.folders_set
+    n.icon_size = s.icon_size
+    n.view_chosen = s.view_chosen
+    n.volumes = s.volumes.clone()
+    n.volumes_asked = true
+    n.show_wait = s.show_wait
+    n.trash_place = s.trash_place.clone()
+    n.panes[0].f.set_hidden(s.show_hidden)
+    n.panes[0].f.request(app.next_request(), path.clone(), .Fresh, [], false)
+    n.send(mut app, 0)
+    n.fx.push(.Title(title(path)))
+    n
+}
+
+/// The window closes: nothing it asked for is wanted any more, and it leaves the others, making one of them
+/// (the one focused last) the owner of its running file operation, which shows and lands it from then on.
+/// When it was the last, the operation stops as for a quit. True when it was the last.
+pub fn State.leave(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    if app.owns_op(s.win) {
+        if app.recent_but(s.win) is .Some(to) { app.own_op(to) } else { app.stop_op_for_quit() }
+    }
+    for ix in 0..s.panes.len() { s.leave_folder(mut app, ix) }
+    app.part(s.win)
+    app.windows() == 0
+}
+
+/// Something happened in the window. What it wants done about it is left in [`State.fx`] and
+/// [`App.fx`].
+pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } {
+    match move msg {
+        .Run(cmd) => s.run(mut app, cmd)
+        .Key { key, mods } => { let _ = s.key(mut app, key, mods) }
+        .Knob(k) => s.mouse_nav(mut app, k)
+        .Focus(on) => if on { app.focused(s.win) }
+        .Shown => {
+            s.side.shown = true
+            s.forget_leftovers(mut app)
+            // The sidebar's volumes, from the first frame on: never before it.
+            if !s.volumes_asked { s.refresh_volumes(mut app) }
+        }
+        .Clip { .. } => ()
+        .Hover(_) => ()
+        .HoverLeft => ()
+        .Drop(_) => ()
+        .DragEnded(_) => ()
+        .Close => s.fx.push(.Close)
+    }
+    let _ = s.look(mut app)
+}
+
+/// A key that no field in the window took. False when it isn't Satchel's either.
+pub fn State.key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    let took = s.on_key(mut app, key, mods)
+    let _ = s.look(mut app)
+    took
+}
+
+/// What follows from anything that happened: the columns are kept to the folder, searches left stop, and the looks at the
+/// sidebar's favorites that are due start (never before the first frame, and never on this thread). True
+/// when what's on screen changed.
+priv fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    s.side.look_if_due(s.places, s.boot is .None)
+    while s.side.next_look() is .Some(l) { let _ = app.ask(s.lanes.looks[l.slot], .Look(l)) }
+    for ix in 0..s.panes.len() { s.end_searches(mut app, ix) }
+    s.sync_columns(mut app)
+}
+
+/// Reads the volumes again, on a worker (the list on screen stays until it lands).
+pub fn State.refresh_volumes(mut s: State, mut app: App) needs { satchel.Os } {
+    s.volumes_asked = true
+    let _ = app.ask(s.lanes.volumes, .Volumes { user: app.user.clone() })
+}
+
+/// The volumes there are: any pane showing the drives reads them again.
+priv fn State.take_volumes(mut s: State, mut app: App, list: Vec<satchel.volumes.Volume>) -> bool needs { satchel.Os } {
+    if s.volumes == list { return false }
+    s.volumes = list.clone()
+    for ix in 0..s.panes.len() { if s.panes[ix].f.is_drives() { s.reload_pane(mut app, ix, [], false) } }
+    true
+}
+
+/// An answer to something this window asked for in `lane`, as request `req`. True when what's on screen
+/// changes.
+pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: satchel.Answer) -> bool needs { satchel.Os } {
+    let changed = match move answer {
+        .Folder(a) => s.land_read(mut app, lane, move a)
+        .Search(got) => s.land_search(mut app, lane, move got)
+        .Boot(b) => s.land_boot(mut app, move b)
+        .Path(got) => s.went_path(mut app, req, move got)
+        .Settings(c) => {
+            // Every window takes them; this one says so.
+            app.tell_others(s.win, .Settings(c.clone()))
+            s.apply_settings(mut app, c, true)
+            true
+        }
+        .Default(said) => {
+            s.default_req = .None
+            s.note = .Some(move said)
+            app.fx.push(.DefaultChanged)
+            true
+        }
+        .Looked { slot, gone } => s.side.looked(slot, gone)
+        .Volumes(list) => {
+            // The other windows show the same list, without reading it themselves.
+            let news = s.take_volumes(mut app, list)
+            if news { app.tell_others(s.win, .Volumes(move list)) }
+            news
+        }
+        _ => false
+    }
+    if s.look(mut app) { true } else { changed }
+}
+
+/// Reads what the other windows and the app left for this one. True when there was anything.
+pub fn State.read_mail(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let mail = app.mail(s.win)
+    let any = !mail.is_empty()
+    for m in move mail { s.read(mut app, move m) }
+    if any { let _ = s.look(mut app) }
+    any
+}
+
+priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os } {
+    match move m {
+        .Redraw => ()
+        .Settings(c) => s.apply_settings(mut app, c, false)
+        .Favorites(f) => { let _ = s.side.take_favorites(mut s.places, f) }
+        .Volumes(list) => { let _ = s.take_volumes(mut app, list) }
+        .VolumesChanged => s.refresh_volumes(mut app)
+        .Space(a) => for p in mut s.panes { let _ = p.f.land_free(a) }
+        .HistoryLanded => ()
+        .Op => ()
+        .Undone(n) => s.outcome_undone(n)
+        .Show(ask) => s.show_external(mut app, ask.shows)
+        .Say { note, failed } => if failed { s.fail_note(move note) } else { s.note = .Some(move note) }
+    }
+}
+
+/// Outcome `n` was undone: the note that says it goes, unless something else has been said since.
+fn State.outcome_undone(mut s: State, n: u64) {
+    let .Some((of, said)) = s.note_of.clone() else { return }
+    if of != n { return }
+    if s.note == .Some(said) {
+        s.note = .None
+        s.alert = .None
+    }
+    s.note_of = .None
+}
+
+/// Shows what another app asked for: each folder in a new tab of the active pane, items selected in
+/// theirs. The first replaces the window's first tab while nobody has used it.
+pub fn State.show_external(mut s: State, mut app: App, shows: Vec<satchel.incoming.Show>) needs { satchel.Os } {
+    for show in shows {
+        let select: Vec<std.path.OsPath> = if show is .Items(_, names) { names.clone() } else { [] }
+        let dir = match show { .Folder(p) => p.clone(), .Items(p, _) => p.clone() }
+        if !s.untouched() { s.new_tab(mut app) }
+        s.go_full(mut app, dir, .Fresh, select, false)
+        s.external_shows += 1
+    }
+}
+
+/// Whether the window is still as it opened: one tab, nothing navigated, selected, filtered or searched,
+/// and nothing shown for another app yet.
+priv fn State.untouched(s: State) -> bool {
+    if s.panes.len() != 1 || s.panes[0].tabs.len() != 1 || s.external_shows != 0 || s.lands > 1 { return false }
+    let f = s.panes[0].f
+    f.back.is_empty() && f.fwd.is_empty() && f.selection.picks == 0 && f.filter.is_empty() && !f.searching()
+}

@@ -1,0 +1,545 @@
+/// The walk: up to [`THREADS`] of the desk's threads, below the window's priority, sharing one queue
+/// of folders, a stop flag, and one batch of results that the window takes at most once a frame.
+///
+/// The desk keeps the walks ([`Walks`]) and the window names one by its number, so a job that comes
+/// up after its walk was stopped finds nothing and ends. A thread with nothing to read sleeps in the
+/// kernel until another queues a folder, and every one of them leaves when the walk is over.
+namespace satchel.search
+
+/// How a walk goes: where, for what, and what it skips.
+pub struct Spec {
+    pub root: std.path.OsPath
+    pub query: Query
+    pub show_hidden: bool
+    pub cross_devices: bool
+    pub max: u64
+}
+
+/// What a walk has found since the window last looked, and how far it has got.
+pub struct Drained {
+    pub batch: Vec<satchel.fs.Entry> = []
+    pub visited: u64 = 0
+    pub found: u64 = 0
+    pub unreadable: u64 = 0
+    pub capped: bool = false
+    pub done: bool = false
+    /// The root itself couldn't be read.
+    pub error: Option<str> = .None
+    /// The root's canonical path (links resolved), once the walk has looked it up: a change made
+    /// through another path to the same folders (a symlink) is matched by it.
+    pub root_canon: Option<std.path.OsPath> = .None
+}
+
+/// A folder to read: its path below the root, and its identity (device and inode), where one is
+/// needed to know it again.
+priv struct Folder { rel: std.path.OsPath, id: Option<(u64, u64)> }
+
+/// What the threads of a walk share, behind a lock each takes once a folder.
+priv struct Board {
+    /// Breadth first.
+    queue: std.VecDeque<std.path.OsPath>
+    /// Folders queued or being read; the walk is done when it reaches 0.
+    pending: u64
+    /// Threads asleep at the gate.
+    asleep: u64
+    /// The devices it stays on (unless `cross_devices`): found by the thread that reads the root,
+    /// before it queues anything, so starting a walk touches no disk on the window's thread (a slow
+    /// or sleeping disk would hold up the key that started it).
+    devices: Vec<u64>
+    /// The folders it has entered, so one reached by two paths (a bind mount of a folder on the
+    /// same disk, or one of its ancestors) is walked once.
+    entered: Set<(u64, u64)>
+    out: Drained
+    /// The window has been told and hasn't taken the batch yet.
+    told: bool
+    /// When it was last told, from the walk's start.
+    told_at: u64
+}
+
+/// One walk, held by the desk and by each thread working on it.
+pub linear struct Walk {
+    priv no: u64
+    priv spec: Shared<Spec>
+    priv stop: Shared<Atomic<bool>>
+    priv board: Shared<Mutex<Board>>
+    /// Where its threads sleep.
+    priv gate: satchel.host.Gate
+    priv started: u64
+}
+
+priv fn new_walk(no: u64, move spec: Spec) -> Walk needs { satchel.Os } {
+    let queue: std.VecDeque<std.path.OsPath> = std.VecDeque.new()
+    queue.push_back(std.path.OsPath.new())
+    Walk {
+        no, spec: Shared.new(move spec), stop: Shared.new_atomic(false)
+        board: Shared.new_mutex(Board { queue: move queue, pending: 1, asleep: 0, devices: [], entered: Set.new(), out: Drained {}, told: false, told_at: 0 })
+        gate: satchel.host.Gate.new(), started: std.sys.Clock.now()
+    }
+}
+
+priv fn share_walk(w: Walk) -> Walk {
+    Walk { no: w.no, spec: w.spec.share(), stop: w.stop.share(), board: w.board.share(), gate: w.gate, started: w.started }
+}
+
+priv fn release_walk(move w: Walk) needs { satchel.Os } {
+    let Walk { no: _, spec, stop, board, gate, started: _ } = move w
+    Shared.release(move spec)
+    Shared.release_atomic(move stop)
+    let last = false
+    Shared.release_mutex_with(move board) { move _ => last = true }
+    if last { gate.close() }
+}
+
+/// The desk's walks, found by number.
+pub linear struct Walks { priv all: Shared<Mutex<Vec<Walk>>> }
+
+pub fn Walks.new() -> Walks { Walks { all: Shared.new_mutex(Vec.new_linear<Walk>()) } }
+
+pub fn Walks.share(w: Walks) -> Walks { Walks { all: w.all.share() } }
+
+pub fn Walks.release(move w: Walks) needs { satchel.Os } {
+    let Walks { all } = move w
+    Shared.release_mutex_with(move all) { move v => Vec.drain_with(move v) { move x => release_walk(move x) } }
+}
+
+/// A handle on walk `no`, unless it's over.
+priv fn find_walk(w: Walks, no: u64) -> Option<Walk> {
+    Shared.with_mutex(w.all) { mut v =>
+        let at = place(v.view_linear(), no)
+        if at is .Some(i) { .Some(share_walk(v[i])) } else { .None }
+    }
+}
+
+priv fn place(v: [Walk], no: u64) -> Option<u64> {
+    for i in 0..v.len() { if v[i].no == no { return .Some(i) } }
+    .None
+}
+
+/// Takes walk `no` off the desk: whoever still works on it holds it until they leave.
+priv fn drop_walk(w: Walks, no: u64) needs { satchel.Os } {
+    let gone: Option<Walk> = Shared.with_mutex(w.all) { mut v =>
+        let at = place(v.view_linear(), no)
+        if at is .Some(i) { (try v.swap_remove(i)).ok() } else { .None }
+    }
+    if move gone is .Some(x) { release_walk(move x) }
+}
+
+priv fn add_walk(w: Walks, move x: Walk) needs { satchel.Os } {
+    let slot: Option<Walk> = .Some(move x)
+    Shared.with_mutex(w.all) { mut v => if std.mem.take(mut slot) is .Some(x) { v.push_linear(move x) } }
+    // Always taken above; the compiler can't know.
+    if move slot is .Some(x) { release_walk(move x) }
+}
+
+/// A walk in progress, from the window's side. It goes on until it's done or stopped
+/// ([`Running.stop`]): whoever lets go of one stops it first.
+pub struct Running {
+    /// Which walk it is: what [`Got.Walk`] says.
+    pub no: u64
+    priv lanes: Vec<u64>
+    priv started: u64
+}
+
+/// The most threads a walk gets here: [`THREADS`], or fewer on a machine with fewer cores.
+pub fn default_threads() -> u64 needs { satchel.Os } { std.num.min(std.os.cpu_count(), THREADS) }
+
+/// Starts walking `spec.root` in `lanes` (as many of them as [`default_threads`]), as request `req`.
+/// It touches no disk here.
+pub fn start(desk: satchel.Desk, lanes: [u64], req: u64, move spec: Spec) -> Running needs { satchel.Os } {
+    let no = std.sync.next_unique_id()
+    let w = new_walk(no, move spec)
+    let started = w.started
+    add_walk(desk.walks, move w)
+    let crew = lanes[0..std.num.min(lanes.len, default_threads())].to_vec()
+    for lane in crew { desk.ask(lane, req, .Search(.Walk(no))) }
+    Running { no, lanes: move crew, started }
+}
+
+/// Takes what was found since the last call (one batch), and lets the walk tell the window again.
+/// After the one that says it's done there's nothing left of it to stop.
+pub fn Running.take(r: Running, desk: satchel.Desk) -> Drained needs { satchel.Os } {
+    let d = Drained { done: true }
+    if move find_walk(desk.walks, r.no) is .Some(w) {
+        d = drain(w)
+        release_walk(move w)
+    }
+    if d.done { drop_walk(desk.walks, r.no) }
+    d
+}
+
+priv fn drain(w: Walk) -> Drained {
+    Shared.with_mutex(w.board) { mut b =>
+        b.told = false
+        let batch = std.mem.take(mut b.out.batch)
+        Drained {
+            batch: move batch, visited: b.out.visited, found: b.out.found, unreadable: b.out.unreadable, capped: b.out.capped
+            done: b.out.done, error: b.out.error.clone(), root_canon: b.out.root_canon.clone()
+        }
+    }
+}
+
+/// Stops the walk where it is: its threads look at nothing more, and what they had found is gone.
+pub fn Running.stop(r: Running, desk: satchel.Desk) needs { satchel.Os } {
+    for lane in r.lanes { desk.cancel(lane) }
+    if move find_walk(desk.walks, r.no) is .Some(w) {
+        halt(w)
+        release_walk(move w)
+    }
+    drop_walk(desk.walks, r.no)
+}
+
+/// How long it has been going, in nanoseconds.
+pub fn Running.elapsed(r: Running) -> u64 needs { satchel.Os } { std.sys.Clock.now() - r.started }
+
+/// Has every thread of the walk leave: those asleep at once, the others at the next item they look at.
+priv fn halt(w: Walk) needs { satchel.Os } {
+    stop_walk(w)
+    let asleep = Shared.with_mutex(w.board) { mut b =>
+        b.pending -= b.queue.len()
+        b.queue.clear()
+        std.mem.take(mut b.asleep)
+    }
+    for _ in 0..asleep { w.gate.open_one() }
+}
+
+/// The most matches a thread holds before handing them over: a big folder's stream in as it's read,
+/// and the cap stops the read where it's reached rather than after it.
+priv const CHUNK: u64 = 256
+
+/// What a thread keeps from one folder to the next, so reading one costs no new memory.
+priv struct Hands {
+    names: satchel.dirfd.Names
+    /// The folder's path, with the NUL that ends it.
+    path: std.bytes.Bytes
+    /// The name looked at, in lower case.
+    low: Vec<u8>
+    /// Found and not handed over yet, and how many items were looked at since it last was.
+    found: Vec<satchel.fs.Entry>
+    seen: u64
+    folders: Vec<Folder>
+    /// Why the folder couldn't be read.
+    error: Option<str>
+    /// How many more results fit under the cap, when last asked.
+    room: u64
+    /// The walk's, once known.
+    devices: Option<Vec<u64>>
+}
+
+priv fn new_hands() -> Hands {
+    Hands {
+        names: satchel.dirfd.Names.new(), path: std.bytes.Bytes.with_capacity(256), low: Vec.filled(256, 0)
+        found: [], seen: 0, folders: [], error: .None, room: 0, devices: .None
+    }
+}
+
+priv enum Next { Read(std.path.OsPath), Sleep, Leave }
+
+/// What a thread does once it has let go of the lock: how many others to wake, whether the window
+/// is to be told, and what's next for itself.
+priv struct Turn { next: Next, wake: u64 = 0, tell: bool = false }
+
+/// One thread's part of a walk: it takes folders off the queue until the walk is over. `tell`:
+/// there's something for the window to take. `look`: called for each item a folder is found to
+/// hold, right before the stop flag is read.
+priv fn work_on(w: Walk, stop: satchel.Stop, tell: () -> (), look: (std.path.OsPath) -> ()) needs { satchel.Os } {
+    let h = new_hands()
+    let turn = arrive(w, mut h)
+    loop {
+        for _ in 0..turn.wake { w.gate.open_one() }
+        if turn.tell { tell() }
+        match turn.next {
+            .Leave => return
+            .Sleep => {
+                w.gate.wait()
+                turn = arrive(w, mut h)
+            }
+            .Read(rel) => {
+                if stop.now() { stop_walk(w) }
+                // A stopped walk's folders are dropped unread.
+                if !stopped(w) { read_folder(w, rel, mut h, tell, look) }
+                turn = finish(w, rel.is_empty(), mut h)
+            }
+        }
+    }
+}
+
+priv fn stopped(w: Walk) -> bool { w.stop.with { s => s.load(.Relaxed) } }
+
+priv fn stop_walk(w: Walk) { w.stop.with { s => s.store(true, .Relaxed) } }
+
+/// The most results it may find.
+priv fn cap_of(w: Walk) -> u64 { w.spec.with { s => s.max } }
+
+/// The first folder for a thread that has none.
+priv fn arrive(w: Walk, mut h: Hands) -> Turn {
+    let (over, max) = (stopped(w), cap_of(w))
+    Shared.with_mutex(w.board) { mut b => next(mut b, over, max, mut h) }
+}
+
+/// Hands over what was read of a folder (its subfolders, and the matches still held), and takes
+/// the next one.
+priv fn finish(w: Walk, root: bool, mut h: Hands) -> Turn needs { satchel.Os } {
+    let (over, max) = (stopped(w), cap_of(w))
+    let now = std.sys.Clock.now() - w.started
+    let turn = Shared.with_mutex(w.board) { mut b =>
+        if h.error is .Some(e) { if root { b.out.error = .Some(e.clone()) } else { b.out.unreadable += 1 } }
+        if !over { queue_folders(mut b, mut h.folders) }
+        if put(mut b, max, mut h) { over = true }
+        b.pending -= 1
+        let turn = next(mut b, over, max, mut h)
+        turn.tell = tells(mut b, now)
+        turn
+    }
+    if over { stop_walk(w) }
+    h.error = .None
+    h.folders.clear()
+    turn
+}
+
+/// Hands over the matches held part way through a folder; whether to tell the window.
+priv fn hand_over(w: Walk, mut h: Hands) -> bool needs { satchel.Os } {
+    let max = cap_of(w)
+    let now = std.sys.Clock.now() - w.started
+    let full = false
+    let tell = Shared.with_mutex(w.board) { mut b =>
+        full = put(mut b, max, mut h)
+        h.room = room(b, max)
+        tells(mut b, now)
+    }
+    if full { stop_walk(w) }
+    tell
+}
+
+/// What the thread holding the lock does next.
+priv fn next(mut b: Board, over: bool, max: u64, mut h: Hands) -> Turn {
+    if over {
+        b.pending -= b.queue.len()
+        b.queue.clear()
+    }
+    if b.queue.pop_front() is .Some(rel) {
+        h.room = room(b, max)
+        // The root comes first, and nothing else is queued until whoever reads it knows these.
+        if h.devices is .None && !rel.is_empty() { h.devices = .Some(b.devices.clone()) }
+        let wake = std.num.min(b.asleep, b.queue.len())
+        b.asleep -= wake
+        return Turn { next: .Read(rel), wake }
+    }
+    if b.pending == 0 { b.out.done = true }
+    if over || b.pending == 0 { return Turn { next: .Leave, wake: std.mem.take(mut b.asleep) } }
+    b.asleep += 1
+    Turn { next: .Sleep }
+}
+
+/// Queues the subfolders a read found, each folder once.
+priv fn queue_folders(mut b: Board, mut found: Vec<Folder>) {
+    for f in mut found {
+        if f.id is .Some(id) && !b.entered.insert(id) { continue }
+        b.queue.push_back(std.mem.take(mut f.rel))
+        b.pending += 1
+    }
+}
+
+/// How many more results fit under the cap.
+priv fn room(b: Board, max: u64) -> u64 { if b.out.capped || b.out.found >= max { 0 } else { max - b.out.found } }
+
+/// Adds what a thread holds to the shared batch; true once the cap is reached.
+priv fn put(mut b: Board, max: u64, mut h: Hands) -> bool {
+    b.out.visited += std.mem.take(mut h.seen)
+    if b.out.capped { h.found.clear() }
+    if h.found.is_empty() { return b.out.capped }
+    let left = room(b, max)
+    if h.found.len() >= left {
+        h.found.truncate(left)
+        b.out.capped = true
+    }
+    b.out.found += h.found.len()
+    b.out.batch.append_move(std.mem.take(mut h.found))
+    b.out.capped
+}
+
+/// Whether to tell the window now: it has taken what it was told of last, and there's something to
+/// show or progress is due.
+priv fn tells(mut b: Board, now: u64) -> bool {
+    let due = !b.out.batch.is_empty() || b.out.done || now >= b.told_at + PROGRESS_EVERY
+    if b.told || !due { return false }
+    b.told = true
+    b.told_at = now
+    true
+}
+
+/// Folders never entered: pseudo file systems, and on macOS the data volume, firmlinked into `/`
+/// already (`/Users`, `/Applications`…). Searching inside one searches it.
+pub fn never_entered(root: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let all: Vec<str> = match std.os.target() { .Linux => ["/proc", "/sys", "/dev"], .MacOs => ["/System/Volumes/Data"], _ => [] }
+    [std.path.OsPath.from_str(p) for p in all if !satchel.fs.is_under(root, std.path.OsPath.from_str(p))]
+}
+
+/// The names in the folder `dir` that aren't entered.
+priv fn skips_in(root: std.path.OsPath, dir: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    for p in never_entered(root) {
+        if satchel.fs.strip_prefix(p, dir) is .Some(rest) && !rest.is_empty() && !rest.view_of().any({ c => c == '/' }) { out.push(rest) }
+    }
+    out
+}
+
+/// The devices a walk from `root` stays on: the root's, and on macOS both halves of the startup
+/// disk (the sealed system volume and its data volume, joined by firmlinks). None where that isn't
+/// how a mounted disk is told (Windows: it's a link).
+pub fn devices_for(root: std.path.OsPath) -> Vec<u64> needs { satchel.Os } {
+    if std.os.target() is .Windows { return [] }
+    let out: Vec<u64> = []
+    if device(root) is .Some(d) { out.push(d) }
+    if std.os.target() is .MacOs {
+        let pair: Vec<u64> = []
+        for p in ["/", "/System/Volumes/Data"] { if device(std.path.OsPath.from_str(p)) is .Some(d) { pair.push(d) } }
+        if out.len() == 1 && pair.contains(out[0]) { for d in pair { out.push(d) } }
+    }
+    out
+}
+
+priv fn device(p: std.path.OsPath) -> Option<u64> needs { satchel.Os } {
+    match (try satchel.fs.metadata(p)) { .Ok(m) => .Some(m.dev), .Err(_) => .None }
+}
+
+/// Whether a folder with metadata `m` is on one of `devices` (unknown counts as on them).
+priv fn on_devices(m: Option<satchel.fs.Meta>, devices: [u64]) -> bool {
+    match m { .Some(m) => devices.len == 0 || devices.any({ d => d == m.dev }), .None => true }
+}
+
+/// A folder's identity, to enter it once: device and inode. `None` on Windows, whose walks never
+/// enter junctions or mounted folders (they're links).
+priv fn folder_id(m: Option<satchel.fs.Meta>) -> Option<(u64, u64)> {
+    if std.os.target() is .Windows { return .None }
+    match m { .Some(m) => satchel.noclobber.file_id(m), .None => .None }
+}
+
+/// What the thread that reads the root finds out first, for all of them.
+priv fn begin(w: Walk, root: std.path.OsPath) -> Vec<u64> needs { satchel.Os } {
+    let canon = (try satchel.fs.canonicalize(root)).ok()
+    let id = folder_id((try satchel.fs.metadata(root)).ok())
+    let devices = devices_for(root)
+    Shared.with_mutex(w.board) { mut b =>
+        b.out.root_canon = canon.clone()
+        b.devices = devices.clone()
+        if id is .Some(id) { let _ = b.entered.insert(id) }
+    }
+    devices
+}
+
+/// `name` in the folder `rel` below the root.
+priv fn below(rel: std.path.OsPath, name: [u8]) -> std.path.OsPath { if rel.is_empty() { std.path.OsPath.from_bytes(name) } else { rel.join(name) } }
+
+/// Reads one folder: its subfolders and its matches are left in `h`.
+priv fn read_folder(w: Walk, rel: std.path.OsPath, mut h: Hands, tell: () -> (), look: (std.path.OsPath) -> ()) needs { satchel.Os } {
+    w.spec.with { spec =>
+        let dir = if rel.is_empty() { spec.root.clone() } else { spec.root.join_path(rel) }
+        if rel.is_empty() { h.devices = .Some(begin(w, dir)) }
+        if std.os.target() is .Windows { read_listing(w, spec, dir, rel, mut h, tell, look) } else { read_records(w, spec, dir, rel, mut h, tell, look) }
+    }
+}
+
+/// Linux and macOS: the folder's own records, which say what's a folder and what's a link. Only a
+/// folder and a match cost a look at the item itself.
+priv fn read_records(w: Walk, spec: Spec, path: std.path.OsPath, rel: std.path.OsPath, mut h: Hands, tell: () -> (), look: (std.path.OsPath) -> ()) needs { satchel.Os } {
+    h.path.clear()
+    h.path.push_bytes(path.view_of())
+    h.path.push_byte(0)
+    let dir = match move (try satchel.fs.File.open_at(satchel.dirfd.CWD, h.path.view_of(), std.os.O_RDONLY | std.os.o_directory(), 0)) {
+        .Ok(f) => f
+        .Err(e) => { h.error = .Some(e.say.clone()); return }
+    }
+    defer satchel.fs.File.close(move dir)
+    let skips = skips_in(spec.root, path)
+    h.names.again()
+    loop {
+        // Cut short, it shows what was read; not read at all, it says why.
+        let more = try { h.names.step(dir.fd())? } catch { e => {
+            if h.seen == 0 && h.found.is_empty() { h.error = .Some(e.say.clone()) }
+            false
+        } }
+        if !more { return }
+        look(path)
+        if stopped(w) { return }
+        h.seen += 1
+        look_at(spec, dir.fd(), rel, skips, mut h)
+        if h.found.len() >= std.num.min(h.room, CHUNK) && !h.found.is_empty() {
+            if hand_over(w, mut h) { tell() }
+            if stopped(w) { return }
+        }
+    }
+}
+
+/// Linux's and macOS's kinds of directory record.
+priv const DT_UNKNOWN: u8 = 0
+priv const DT_DIR: u8 = 4
+priv const DT_LNK: u8 = 10
+
+/// One item of the open folder `dir`, the one `h.names` is at.
+priv fn look_at(spec: Spec, dir: i32, rel: std.path.OsPath, skips: [std.path.OsPath], mut h: Hands) needs { satchel.Os } {
+    let raw = h.names.raw()
+    let name = raw[0..std.bytes.find_byte(raw, 0, raw.len, 0)]
+    if name[0] == '.' && !spec.show_hidden { return }
+    let mac_hides = std.os.target() is .MacOs && !spec.show_hidden
+    let kind = h.names.kind()
+    let meta: Option<satchel.fs.Meta> = .None
+    // Some file systems don't say in the record.
+    if kind == DT_UNKNOWN {
+        meta = own_meta(dir, raw)
+        if meta is .Some(m) { kind = if m.is_dir() { DT_DIR } else if m.is_symlink() { DT_LNK } else { kind } }
+    }
+    // Not a link: a link to a folder is never entered (no loops).
+    if kind == DT_DIR && !skips.any({ s => s.eq_bytes(name) }) {
+        // One look per folder, for its device and its identity.
+        if meta is .None { meta = own_meta(dir, raw) }
+        // macOS marks some folders hidden by a flag (~/Library).
+        if mac_hides && satchel.fs.is_hidden("", meta) { return }
+        if spec.cross_devices || (h.devices is .Some(d) && on_devices(meta, d)) {
+            h.folders.push(Folder { rel: below(rel, name), id: folder_id(meta) })
+        }
+    }
+    if !spec.query.matches_raw(name, mut h.low) { return }
+    if meta is .None { meta = own_meta(dir, raw) }
+    let text = satchel.fs.lossy_of(name)
+    if mac_hides && satchel.fs.is_hidden(text, meta) { return }
+    let link = kind == DT_LNK
+    // Followed once, as a listing does, so a link to a folder shows as a folder.
+    let target: Option<satchel.fs.Meta> = if link { (try satchel.fs.unix_meta(dir, raw, 0)).ok() } else { .None }
+    // The identity is the item the walk saw: actions check it's still the one at this path.
+    let e = satchel.fs.entry_of(std.path.OsPath.from_bytes(name), kind == DT_DIR, link, move meta, move target)
+    e.os = below(rel, name)
+    e.key = next_key()
+    h.found.push(move e)
+}
+
+priv fn own_meta(dir: i32, name: [u8]) -> Option<satchel.fs.Meta> needs { satchel.Os } {
+    (try satchel.fs.unix_meta(dir, name, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+}
+
+/// Windows: the listing that gives each item's volume and file id, so a result's identity is never
+/// only its creation time (which NTFS can give a newcomer under its name). Junctions and mounted
+/// volumes are links there, and links aren't entered.
+priv fn read_listing(w: Walk, spec: Spec, path: std.path.OsPath, rel: std.path.OsPath, mut h: Hands, tell: () -> (), look: (std.path.OsPath) -> ()) needs { satchel.Os } {
+    let any = false
+    let got = try satchel.fs.each(path, { move e =>
+        look(path)
+        if stopped(w) { return false }
+        any = true
+        h.seen += 1
+        if e.hidden && !spec.show_hidden { return true }
+        if e.is_dir && !e.is_link { h.folders.push(Folder { rel: below(rel, e.os.view_of()), id: .None }) }
+        if !spec.query.matches(e.name, e.lower) { return true }
+        e.os = below(rel, e.os.view_of())
+        e.key = next_key()
+        h.found.push(move e)
+        if h.found.len() >= std.num.min(h.room, CHUNK) {
+            if hand_over(w, mut h) { tell() }
+            if stopped(w) { return false }
+        }
+        true
+    })
+    if got is .Err(e) && !any { h.error = .Some(e.say.clone()) }
+}
+
+/// A fresh row key: `r` and a number never used before in this process.
+pub fn next_key() -> str { "r${std.sync.next_unique_id()}" }
