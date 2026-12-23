@@ -36,7 +36,7 @@ pub fn Rig.new(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } 
     let dirs = satchel.config.Dirs { home: home.clone(), config: .Some(home.join_str(".config").join_str("satchel")) }
     let app = App.open(satchel.Desk.by_hand(), dirs, "tester")
     let win = app.next_window()
-    let s = State.assemble(mut app, win, satchel.config.Config.defaults(), [], satchel.sidebar.Side.new())
+    let s = State.assemble(mut app, win, satchel.config.Config.defaults(), home, [], satchel.sidebar.Side.new())
     Rig { app: move app, s: move s, home: move home, temp: move temp }
 }
 
@@ -56,7 +56,7 @@ pub fn Rig.run(mut r: Rig, cmd: satchel.commands.Cmd) needs { satchel.Os } { r.o
 /// Presses keys, as the settings file spells them: `"down"`, `"shift+f5"`, `"mod+t"`.
 pub fn Rig.key(mut r: Rig, keys: str) -> bool needs { satchel.Os } {
     let (key, mods) = keys_of(keys)
-    let took = r.s.on_key(mut r.app, key, mods)
+    let took = r.s.key(mut r.app, key, mods)
     r.carry()
     took
 }
@@ -64,7 +64,7 @@ pub fn Rig.key(mut r: Rig, keys: str) -> bool needs { satchel.Os } {
 /// Types `text`, a character at a time.
 pub fn Rig.type(mut r: Rig, text: str) needs { satchel.Os } {
     for ch in text.chars() {
-        let _ = r.s.on_key(mut r.app, if ch == ' ' { .Space } else { .Char { ch: ch } }, ui.Mods {})
+        let _ = r.s.key(mut r.app, if ch == ' ' { .Space } else { .Char { ch: ch } }, ui.Mods {})
         r.carry()
     }
 }
@@ -91,10 +91,10 @@ pub fn Rig.land(mut r: Rig) -> bool needs { satchel.Os } {
     let satchel.Done { lane, req, last: _, answer } = move got
     let owner = r.app.owner(lane)
     if owner == .Some(NO_WINDOW) { r.app.land(move answer) }
-    else if owner == .Some(r.s.win) { r.s.land(mut r.app, lane, req, move answer) }
+    else if owner == .Some(r.s.win) { let _ = r.s.land(mut r.app, lane, req, move answer) }
     else {
         let given: Option<satchel.Answer> = .Some(move answer)
-        for s in mut r.more { if owner == .Some(s.win) && std.mem.take(mut given) is .Some(a) { s.land(mut r.app, lane, req, move a) } }
+        for s in mut r.more { if owner == .Some(s.win) && std.mem.take(mut given) is .Some(a) { let _ = s.land(mut r.app, lane, req, move a) } }
     }
     r.carry()
     true

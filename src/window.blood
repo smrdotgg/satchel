@@ -1,0 +1,348 @@
+/// Satchel's windows and the one loop that runs them.
+///
+/// Every window is a real window of the system in the one process, with its own [`satchel.app.State`].
+/// The loop owns the [`satchel.app.App`] they share and does what they ask for: a handler never opens a
+/// window, touches the clipboard or draws; it says so in `fx`, and the loop does it.
+///
+/// # Waiting
+///
+/// With nothing happening it waits in the kernel, with no timeout, for the windows' connections and
+/// one bell. Everything that isn't input rings that bell: an answer from a worker, a request from
+/// another app, a volume that came or went, a signal. Ringing only ends the wait, so each turn looks at
+/// all of them, and a turn that found something is followed by another before waiting again.
+namespace satchel.window
+
+/// A window's size when nothing says otherwise, and the least it can have.
+priv const SIZE: [f32; 2] = [980.0, 620.0]
+priv const MIN_SIZE: [f32; 2] = [520.0, 320.0]
+/// How many of a window's events are taken at once.
+priv const BATCH: u64 = 32
+
+/// One open window: `ui`'s half of it, and Satchel's.
+struct Win {
+    sh: ui.Window
+    scene: ui.Scene<satchel.app.Msg>
+    state: satchel.app.State
+    /// What the system calls it.
+    native: u64
+    /// Its first frame is on screen.
+    shown: bool = false
+    /// It has been told to close.
+    closing: bool = false
+}
+
+/// Draws what changed. `false` when nothing had.
+priv fn Win.draw(mut w: Win) -> bool needs { ui.WindowHost } {
+    let kind = w.scene.step_host_with(w.state, mut w.sh, plain)
+    let active = w.scene.wants_frame()
+    if kind is .Idle && !w.sh.has_pending_submit() { return false }
+    let _ = w.sh.present(mut w.scene, kind, active)
+    true
+}
+
+/// Lets `ui` have `ev`; what the views make of it goes in `said`. `false` when the window is to close.
+priv fn Win.route(mut w: Win, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+    route(mut w.sh, mut w.scene, w.state, ev, mut said)
+}
+
+priv fn route(mut sh: ui.Window, mut scene: ui.Scene<satchel.app.Msg>, state: satchel.app.State, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+    sh.route_event_with(ev, mut scene, mut said, { _, mut v => plain(state, mut v) }, { mut a, move m, move c => a.push(move m); c })
+}
+
+/// What the loop holds.
+linear struct Shell {
+    app: satchel.app.App
+    host: satchel.host.Host
+    wins: Vec<Win> = []
+    inbox: satchel.incoming.Inbox
+    recheck: Option<satchel.incoming.Recheck> = .None
+    quit: satchel.signals.Quit
+    watch: Option<satchel.volumes.Watch> = .None
+    /// Which window asked what's on the clipboard, by request.
+    pastes: Vec<(u64, u64)> = []
+    /// The window files are being dragged out of.
+    dragging: Option<u64> = .None
+    /// Satchel is to end.
+    ending: bool = false
+}
+
+/// Opens the first window and runs until the last one closes. `false` when there's no opening one.
+pub fn run() -> bool needs { ui.WindowHost, satchel.Os } {
+    // The first folder's read overlaps the making of the window.
+    let boot = satchel.app.Boot.read()
+    let env = satchel.incoming.Env.read()
+    let desk = satchel.Desk.new()
+    let app = satchel.app.App.open(move desk, boot.dirs, boot.user)
+    let first = app.first_window(move boot)
+    let host = satchel.host.Host.open()
+    let quit = satchel.signals.forward(app.desk.bell)
+    let inbox = satchel.incoming.Inbox.new(app.desk.bell)
+    // macOS hands a launch's folders over as it finishes launching, which making a window does; on
+    // Linux the listener's own connection must not be taken for the window's.
+    let early = !(std.os.target() is .Linux)
+    let recheck: Option<satchel.incoming.Recheck> = .None
+    if early { recheck = .Some(satchel.incoming.listen(inbox, env)) }
+    let sh = open(mut host, SIZE)
+    let opened = sh.is_open()
+    if !early && opened { recheck = .Some(satchel.incoming.listen(inbox, env)) }
+    let s = Shell { app: move app, host: move host, inbox: move inbox, recheck, quit: move quit }
+    if opened {
+        let state = s.app.boot(first, satchel.app.FIRST_PAINT_WAIT)
+        s.add(move sh, move state, SIZE)
+        let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
+        while s.turn(mut ev) {}
+    }
+    s.end()
+    opened
+}
+
+/// A window of the system's.
+priv fn open(mut host: satchel.host.Host, size: [f32; 2]) -> ui.Window needs { ui.WindowHost, satchel.Os } {
+    host.expect()
+    ui.Window.open(size[0], size[1], "Satchel", .Dark, ui.SurfaceMode.Standard { min_w_pt: MIN_SIZE[0], min_h_pt: MIN_SIZE[1] })
+}
+
+/// `state`'s window is `sh`.
+priv fn Shell.add(mut s: Shell, move sh: ui.Window, move state: satchel.app.State, size: [f32; 2]) needs { ui.WindowHost, satchel.Os } {
+    let native = s.host.adopt(sh.host_handle())
+    s.wins.push(Win { sh: move sh, scene: ui.Scene.new<satchel.app.Msg>(size[0], size[1]), state: move state, native })
+}
+
+/// Once round: `false` when Satchel is to end.
+fn Shell.turn(mut s: Shell, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, satchel.Os } {
+    let busy = s.answers()
+    if s.outside() { busy = true }
+    if s.settle() { busy = true }
+    if s.ending || s.wins.is_empty() { return false }
+    for i in 0..s.wins.len() { s.show(i) }
+    if s.happenings() { busy = true }
+    for i in 0..s.wins.len() { if s.pump(i, mut ev) { busy = true } }
+    // Whoever waited for an answer may have taken the bell's ring for something else.
+    if !busy && !s.app.heard { s.host.wait(s.app.desk.bell, -1) }
+    s.app.heard = false
+    true
+}
+
+/// Lands what the desk has answered.
+priv fn Shell.answers(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
+    let any = false
+    while s.app.take() is .Some(got) {
+        any = true
+        let satchel.Done { lane, req, last: _, answer } = move got
+        let owner = s.app.owner(lane)
+        if owner == .Some(satchel.app.NO_WINDOW) { s.app.land(move answer); continue }
+        let given: Option<satchel.Answer> = .Some(move answer)
+        for i in 0..s.wins.len() {
+            if owner != .Some(s.wins[i].state.win) { continue }
+            if std.mem.take(mut given) is .Some(a) && s.wins[i].state.land(mut s.app, lane, req, move a) { s.wins[i].scene.invalidate() }
+        }
+    }
+    any
+}
+
+/// What comes from outside Satchel: a signal, another app's request, volumes that came or went.
+priv fn Shell.outside(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
+    let any = false
+    if s.quit.asked() is .Some(_) { s.ending = true }
+    while s.inbox.take() is .Some(ask) {
+        any = true
+        s.app.tell_recent(.Show(move ask))
+    }
+    if s.watch is .Some(w) && w.take() {
+        any = true
+        s.app.tell_recent(.VolumesChanged)
+    }
+    any
+}
+
+/// Hands over the mail, does what everyone asked for, and starts what's due, until there's no more of
+/// it.
+priv fn Shell.settle(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
+    let any = false
+    loop {
+        let more = false
+        for i in 0..s.wins.len() {
+            if s.wins[i].state.read_mail(mut s.app) { more = true; s.wins[i].scene.invalidate() }
+            let asked = std.mem.take(mut s.wins[i].state.fx)
+            for fx in move asked { more = true; s.window_does(i, move fx) }
+        }
+        let asked = std.mem.take(mut s.app.fx)
+        for fx in move asked { more = true; s.does(move fx) }
+        s.app.errands()
+        let i: u64 = 0
+        while i < s.wins.len() { if s.wins[i].closing { s.close(i); more = true } else { i += 1 } }
+        if !more { return any }
+        any = true
+    }
+}
+
+/// Does what window `i` wants done to itself.
+priv fn Shell.window_does(mut s: Shell, i: u64, move fx: satchel.app.Fx) needs { ui.WindowHost, satchel.Os } {
+    match move fx {
+        .Title(t) => { let _ = s.wins[i].sh.set_title(t) }
+        .Clipboard(text) => s.host.put(satchel.host.Clip { text: move text })
+        .Close => s.wins[i].closing = true
+        // The views' own: there's no list and no field to do it to yet.
+        .Focus(_) => ()
+        .Blur => ()
+        .ScrollTo { .. } => ()
+        .Reveal { .. } => ()
+        .ScrollPage { .. } => ()
+    }
+}
+
+/// Does what's no single window's.
+priv fn Shell.does(mut s: Shell, move fx: satchel.app.AppFx) needs { ui.WindowHost, satchel.Os } {
+    match move fx {
+        .OpenWindow { from, path } => s.open_window(from, move path)
+        .Quit => s.ending = true
+        .PutClip(clip) => s.host.put(move clip)
+        .AskClip { win, id } => { s.pastes.push((id, win)); s.host.ask(id) }
+        .StartDrag { win, files } => {
+            for w in s.wins { if w.state.win == win && s.host.drag(w.native, files) { s.dragging = .Some(win) } }
+        }
+        .Hover(act) => s.host.hover(act)
+        .DefaultChanged => if std.os.target() is .Linux && s.recheck is .Some(r) { satchel.incoming.recheck(r) }
+    }
+}
+
+/// Another window on `path`, as the window `from` is and the same size.
+priv fn Shell.open_window(mut s: Shell, from: u64, move path: std.path.OsPath) needs { ui.WindowHost, satchel.Os } {
+    let .Some(i) = s.wins.find_index({ w => w.state.win == from }) else { return }
+    let vp = s.wins[i].scene.vp()
+    let size: [f32; 2] = [vp.w, vp.h]
+    // The read starts here and overlaps the making of the window.
+    let state = s.wins[i].state.new_window(mut s.app, path)
+    let sh = open(mut s.host, size)
+    if !sh.is_open() {
+        let _ = state.leave(mut s.app)
+        s.wins[i].state.note = .Some("Couldn't open another window")
+        s.wins[i].scene.invalidate()
+        return
+    }
+    s.add(move sh, move state, size)
+}
+
+/// Window `i` goes: off the screen first, then its lanes come back.
+priv fn Shell.close(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
+    let .Some(took) = s.wins.try_remove(i) else { return }
+    let w = move took
+    s.host.forget(w.sh.host_handle())
+    w.sh.close()
+    let _ = w.state.leave(mut s.app)
+    s.pastes.retain { p => p.1 != w.state.win }
+}
+
+/// Everything goes: the windows off the screen, then what's still to be written gets its last moment.
+priv fn Shell.end(move s: Shell) needs { ui.WindowHost, satchel.Os } {
+    while !s.wins.is_empty() { s.close(s.wins.len() - 1) }
+    s.app.drain()
+    let Shell { app, host, inbox, quit, watch, .. } = move s
+    if move watch is .Some(w) { w.release() }
+    host.close()
+    quit.release()
+    inbox.release()
+    app.close()
+}
+
+/// Draws window `i` if anything changed.
+priv fn Shell.show(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
+    if !s.wins[i].draw() || s.wins[i].shown { return }
+    s.wins[i].shown = true
+    if s.watch is .None {
+        let before = std.mem.replace(mut s.watch, .Some(satchel.volumes.watch(s.app.desk.bell, s.wins[i].native)))
+        if move before is .Some(w) { w.release() }
+    }
+    s.tell(i, .Shown)
+}
+
+/// Something happened in window `i`.
+priv fn Shell.tell(mut s: Shell, i: u64, move msg: satchel.app.Msg) needs { ui.WindowHost, satchel.Os } {
+    s.wins[i].state.on(mut s.app, move msg)
+    s.wins[i].scene.invalidate()
+}
+
+/// Handles the events window `i` has waiting. True when there were any.
+priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, satchel.Os } {
+    let n = s.wins[i].sh.poll_window(0, mut ev, mut s.wins[i].scene, ui.OutlineText {})
+    for k in 0..n {
+        if ev[k].kind.to_u64() == satchel.EV_WAKE { continue }
+        if ev[k].kind == ui.engine.EV_FOCUS {
+            if s.watch is .Some(w) { w.aim(s.wins[i].native) }
+            s.tell(i, .Focus(true))
+        }
+        if ev[k].kind == ui.engine.EV_BLUR { s.tell(i, .Focus(false)) }
+        // A key goes to the field that has the keys, else to Satchel; one it has no use for is ui's.
+        if s.wins[i].scene.focused().is_none() && s.key(i, ev[k]) { continue }
+        let said: Vec<satchel.app.Msg> = []
+        let open = s.wins[i].route(ev[k], mut said)
+        for m in move said { s.tell(i, move m) }
+        if !open { s.tell(i, .Close); break }
+    }
+    n > 0
+}
+
+/// A key pressed in window `i` while no field there has the keys. True when Satchel used it.
+priv fn Shell.key(mut s: Shell, i: u64, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost, satchel.Os } {
+    if !(ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT) { return false }
+    let took = false
+    match s.wins[i].sh.event_input(ev, 0.0, 0.0) {
+        .Some(.Key { key, mods }) => took = s.wins[i].state.key(mut s.app, key, mods)
+        .Some(.Commit { text, .. }) => for ch in text.chars() {
+            if s.wins[i].state.key(mut s.app, if ch == ' ' { .Space } else { .Char { ch } }, ui.Mods {}) { took = true }
+        }
+        _ => ()
+    }
+    if took { s.wins[i].scene.invalidate() }
+    took
+}
+
+/// What `ui`'s own host leaves out: other buttons, drags, the clipboard.
+priv fn Shell.happenings(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
+    let any = false
+    while s.host.next() is .Some(what) {
+        any = true
+        match move what {
+            .Press(p) => if s.at(p.win) is .Some(i) {
+                if p.knob is .Back | .Forward { if p.down { s.tell(i, .Knob(p.knob)) } }
+                else { let _ = p.feed(s.wins[i].sh.host_handle(), s.wins[i].sh.ui_scale()) }
+            }
+            .Hover(h) => if s.at(h.win) is .Some(i) { s.tell(i, .Hover(h)) }
+            .Left(win) => if s.at(win) is .Some(i) { s.tell(i, .HoverLeft) }
+            .Drop(d) => if s.at(d.win) is .Some(i) { s.tell(i, .Drop(move d)) }
+            .Ended(act) => {
+                let from = std.mem.take(mut s.dragging)
+                if from is .Some(win) && s.wins.find_index({ w => w.state.win == win }) is .Some(i) { s.tell(i, .DragEnded(act)) }
+            }
+            .Clip { id, clip } => {
+                let .Some(k) = s.pastes.find_index({ p => p.0 == id }) else { continue }
+                let win = s.pastes[k].1
+                let _ = s.pastes.try_remove(k)
+                if s.wins.find_index({ w => w.state.win == win }) is .Some(i) { s.tell(i, .Clip { id, clip: move clip }) }
+            }
+        }
+    }
+    any
+}
+
+/// The window the system calls `native`.
+priv fn Shell.at(s: Shell, native: u64) -> Option<u64> { s.wins.find_index { w => w.native == native } }
+
+/// How tall a row is, in points.
+priv const ROW: f32 = 24.0
+
+/// The window as a plain list: the folder's path, its names and the status bar's note.
+fn plain(s: satchel.app.State, mut v: ui.View<satchel.app.Msg>) {
+    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(140u8, 140u8, 140u8, 1.0)) })
+    v.col("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let f = s.panes[s.active].f
+        v.text("path", satchel.fs.lossy(f.cwd), dim)
+        v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..f.visible.len() {
+                let bg = v.style(ui.Style { bg: if f.is_selected(i) { .Some(ui.Color.srgb(40u8, 90u8, 200u8, 1.0)) } else { .None } })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), style: bg }) { mut v => v.label(f.entries[f.visible.at(i)].name) }
+            }
+        }
+        v.text("note", s.note ?? "", dim)
+    }
+}
