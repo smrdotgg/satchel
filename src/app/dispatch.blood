@@ -9,7 +9,8 @@ namespace satchel.app
 /// Ignored while renaming.
 pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) needs { satchel.Os } {
     let cmd: satchel.commands.Cmd = match knob { .Back => .Back, .Forward => .Forward, _ => return }
-    if s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
+    // Nothing behind a card is to be reached.
+    if s.carded() || s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
     s.forget_leftovers(mut app)
     s.run(mut app, cmd)
 }
@@ -17,6 +18,8 @@ pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) need
 /// A key no field took. True when it did something.
 pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
     s.clicks.clicks_done()
+    // Esc lets go of what's dragged, undone, before it does anything else.
+    if key is .Escape && s.held is .Some(_) { s.let_go(mut app); return true }
     s.forget_leftovers(mut app)
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
     if s.dialog_key(mut app, key, mods) { return true }
@@ -182,15 +185,22 @@ fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
     let ix = s.active
     if boxed(cmd) { s.run_boxed(mut app, cmd); return }
     match cmd {
-        .Open | .Into => s.open_selected(mut app)
+        .Open => s.open_selected(mut app)
+        .Into => {
+            // The selected folder, never a cursor ⌘-clicked off the selection.
+            if !s.panes[ix].f.is_drives() { if s.panes[ix].f.selected_row() is .Some(row) { s.panes[ix].f.select(row) } else { return } }
+            s.open_selected(mut app)
+        }
         .Parent => s.parent(mut app)
         .Back => if s.panes[ix].f.searching() { s.leave_search(mut app, ix) } else { s.go_back(mut app) }
         .Forward => s.go_forward(mut app)
-        .GoTo => s.open_goto(app)
+        .GoTo => { s.leave_search(mut app, ix); s.open_goto(app) }
         .GoDrives => s.go_drives(mut app)
         .Reload => {
-            // ⌘R also reads the sidebar's volumes again: one of the explicit refreshes, and the column view's columns.
+            // ⌘R also reads the sidebar's volumes again (one of the explicit refreshes), and the column view's
+            // columns; a search walks again.
             s.refresh_volumes(mut app)
+            if s.panes[ix].f.searching() { s.restart_search(mut app, ix); return }
             s.panes[ix].f.reread_columns()
             s.reload(mut app)
         }
@@ -208,23 +218,23 @@ fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .Clear => if app.owns_op(s.win) { s.cancel_job(mut app) } else if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
         .Up => s.step(-1, false)
         .Down => s.step(1, false)
-        .PageUp => s.step(0 - PAGE.to_i64(), false)
-        .PageDown => s.step(PAGE.to_i64(), false)
-        .First => s.step(-1_000_000_000, false)
-        .Last => s.step(1_000_000_000, false)
+        .PageUp => s.step(0 - s.page(), false)
+        .PageDown => s.step(s.page(), false)
+        .First => s.to_end(false, false)
+        .Last => s.to_end(true, false)
         .ExtendUp => s.step(-1, true)
         .ExtendDown => s.step(1, true)
-        .ExtendPageUp => s.step(0 - PAGE.to_i64(), true)
-        .ExtendPageDown => s.step(PAGE.to_i64(), true)
-        .ExtendFirst => s.step(-1_000_000_000, true)
-        .ExtendLast => s.step(1_000_000_000, true)
+        .ExtendPageUp => s.step(0 - s.page(), true)
+        .ExtendPageDown => s.step(s.page(), true)
+        .ExtendFirst => s.to_end(false, true)
+        .ExtendLast => s.to_end(true, true)
         .SelectAll => s.panes[ix].f.select_all()
         .Hidden => {
             s.toggle_hidden()
             // Hidden folders are walked or skipped: searches start again.
             for i in 0..s.panes.len() { s.restart_search(mut app, i) }
         }
-        .FoldersFirst => s.toggle_folders_first()
+        .FoldersFirst => { s.toggle_folders_first(); s.reveal() }
         .SortName => s.sort_by(.Name)
         .SortKind => s.sort_by(.Kind)
         .SortSize => s.sort_by(.Size)
@@ -274,6 +284,26 @@ priv fn State.clear(mut s: State) {
     s.panes[ix].f.goto = false
     s.panes[ix].f.refilter(keep)
     s.reveal()
+}
+
+/// The cursor on the first item, or with `last` the last one, whatever the view.
+priv fn State.to_end(mut s: State, last: bool, extend: bool) {
+    let ix = s.active
+    if std.mem.take(mut s.panes[ix].f.drives) is .Some(took) {
+        let d = move took
+        d.select(if last { d.visible.len().saturating_sub(1) } else { 0 })
+        s.panes[ix].f.drives = .Some(move d)
+        return
+    }
+    s.panes[ix].f.step(if last { 1_000_000_000 } else { -1_000_000_000 }, extend, mut s.fx)
+}
+
+/// How many rows Page Up and Page Down move: of cells in a grid, as many as a page of the list is tall.
+priv fn State.page(s: State) -> i64 {
+    let f = s.panes[s.active].f
+    if f.is_drives() { return 3 }
+    let cell_h: f32 = if f.view.geom(s.icon_size, 1000.0) is .Some(g) { g.cell[1] } else { return PAGE.to_i64() }
+    std.num.max(std.f32.floor(PAGE.to_f32() * satchel.view.ROW_H / cell_h).to_i64(), 1)
 }
 
 /// The cursor `by` rows on (in a grid, `by` rows of cells).

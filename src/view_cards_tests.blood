@@ -1,0 +1,479 @@
+/// What opens over the panes: what a screen reader is told of each, which part has the keys, what the
+/// pointer and the keys do there, and that nothing behind it can be reached.
+namespace satchel.view
+
+priv const PALETTE: str = "palette/room/card"
+priv const JUMP: str = "jump/room/card"
+priv const PICK: str = "pick/room/card"
+priv const CONFIRM: str = "confirm/room/card"
+priv const BATCH: str = "batch/room/card"
+priv const OPEN_WITH: str = "open-with/room/card"
+priv const UPDATES: str = "updates/room/card"
+priv const SETTINGS: str = "settings/room/card"
+
+/// A window on a folder with a folder and two files in it.
+priv fn cards(name: str) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let _ = rig.fill(["Photos/", "notes.txt", "todo.md"]) ?? ()
+    rig.start(rig.home.clone(), 10_000)
+    rig.settle()
+    deck(move rig)
+}
+
+test "a card takes the keys, keeps them, and gives them back" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-focus")?
+        defer d.close()
+        assert d.says("under") == "Reload, button" && d.w.focused().is_none()
+        for (cmd, card, field) in [(satchel.commands.Cmd.Palette, PALETTE, "palette-field"), (.Jump, JUMP, "jump-field"), (.SelectPattern, PICK, "pick-field")] {
+            d.run(cmd)
+            assert d.focused("$card/$field")
+            assert d.says("under") == ""
+            // Tab never leaves the card.
+            for _ in 0..3 {
+                d.key("tab")
+                assert !d.w.focused().is_none() && d.w.focused() != part("under")
+            }
+            d.key("escape")
+            assert !d.rig.s.card_open() && d.w.focused().is_none() && d.says("under") == "Reload, button"
+            assert d.idle()
+        }
+    }
+}
+
+test "the palette is a dialog with a named field over a list of commands, each with its shortcut" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-palette")?
+        defer d.close()
+        d.run(.Palette)
+        assert d.says(PALETTE) == "dialog, Command Palette"
+        assert d.says("$PALETTE/palette-field") == "Type a command, text field"
+        assert d.says("$PALETTE/palette-list") == "group, Commands"
+        let hits = d.rig.s.palette_hits(d.rig.app)
+        assert hits.len() > PALETTE_ROWS
+        let row = fn_row(hits[0].cmd)
+        assert d.says(row).starts_with("${hits[0].title}, button") && d.says(row).ends_with("selected")
+        // One that can't run says so, and still says why when it's chosen.
+        d.type("go back")
+        assert d.rig.s.palette is .Some(p) && p.text == "go back"
+        assert d.says("$PALETTE/palette-field") == "Command, text field, go back"
+        assert d.says(fn_row(.Back)).contains("can't run now")
+        d.key("enter")
+        assert d.says("$PALETTE/palette-why/why").len > 6
+        d.key("mod+a")
+        d.type("open")
+        assert d.says(fn_row(.Open)).starts_with("Open, button, ") && !d.says(fn_row(.Open)).contains("can't")
+        assert d.idle()
+    }
+}
+
+priv fn fn_row(c: satchel.commands.Cmd) -> str { "$PALETTE/palette-list/rows/${satchel.palette.row_key(c)}/press" }
+
+test "the arrows move in the palette while its field keeps the keys, and the list follows" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-arrows")?
+        defer d.close()
+        d.run(.Palette)
+        let hits = d.rig.s.palette_hits(d.rig.app)
+        d.key("down")
+        assert !d.says(fn_row(hits[0].cmd)).contains("selected") && d.says(fn_row(hits[1].cmd)).contains("selected")
+        assert d.focused("$PALETTE/palette-field")
+        for _ in 0..15 { d.key("down") }
+        d.show()
+        assert d.says(fn_row(hits[16].cmd)).contains("selected")
+        assert d.w.rect_of(part(fn_row(hits[0].cmd))) is .None
+        let (list, row) = (d.rect("$PALETTE/palette-list"), d.rect(fn_row(hits[16].cmd)))
+        assert row.y >= list.y && row.bottom() <= list.bottom()
+        // Only the rows on screen are made.
+        let built: u64 = 0
+        for h in hits { if d.w.rect_of(part(fn_row(h.cmd))) is .Some(_) { built += 1 } }
+        assert built <= PALETTE_ROWS + 2
+    }
+}
+
+test "two turns of the wheel before a frame both count, and none goes past the end" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-wheel")?
+        defer d.close()
+        d.run(.Palette)
+        let (x, y) = d.mid("$PALETTE/palette-list")
+        d.point(ui.engine.EV_MOVE, x, y, 0)
+        let turn = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: -20 * 16, t_ns: 2_000_000_000 }
+        d.host(turn)
+        d.host(turn)
+        d.show()
+        let two = d.rig.s.card_scroll("palette-list")
+        assert two > 0.0
+        let n = d.rig.s.palette_hits(d.rig.app).len()
+        for _ in 0..50 {
+            for _ in 0..6 { d.host(turn) }
+            d.show()
+        }
+        assert d.rig.s.card_scroll("palette-list") == palette_rows(n, 0.0).end()
+        d.key("escape")
+        d.run(.Palette)
+        assert d.rig.s.card_scroll("palette-list") == 0.0
+        assert two >= 2.0
+    }
+}
+
+test "a row of the palette runs as the button goes down, and letting go lands on nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-row")?
+        defer d.close()
+        d.run(.Palette)
+        d.type("hidden")
+        let hidden = d.rig.s.show_hidden
+        let at = d.mid(fn_row(.Hidden))
+        d.down(at)
+        assert d.rig.s.palette is .None && d.rig.s.show_hidden != hidden
+        d.up(at)
+        assert d.rig.s.show_hidden != hidden
+        // The other way round when that's the setting.
+        d.rig.s.settings.click_on_press = false
+        d.run(.Palette)
+        d.type("hidden")
+        let at = d.mid(fn_row(.Hidden))
+        d.down(at)
+        assert d.rig.s.palette is .Some(_)
+        d.up(at)
+        assert d.rig.s.palette is .None && d.rig.s.show_hidden == hidden
+    }
+}
+
+test "a press outside a card closes it, and does nothing else" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-outside")?
+        defer d.close()
+        let under = d.mid("under")
+        for cmd in [satchel.commands.Cmd.Palette, .Jump, .SelectPattern, .CheckUpdates, .Settings] {
+            d.run(cmd)
+            assert d.rig.s.card_open()
+            d.click(under)
+            assert !d.rig.s.card_open() && !d.rig.s.is_loading()
+        }
+        // One on the card itself doesn't, and what's typed next still goes to its field.
+        d.run(.SelectPattern)
+        d.type("*.t")
+        d.click(d.mid("$PICK/pick-foot/pick-count"))
+        assert d.rig.s.pick is .Some(_) && !d.focused("$PICK/pick-field")
+        d.type("xt")
+        assert d.rig.s.pick is .Some(p) && p.edit == "*.txt" && d.focused("$PICK/pick-field")
+    }
+}
+
+test "what a field says once its card has closed is nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-late")?
+        defer d.close()
+        for (cmd, field) in [(satchel.commands.Cmd.Palette, CardField.Palette), (.Jump, .Jump), (.SelectPattern, .Pattern)] {
+            d.run(cmd)
+            d.key("escape")
+            d.rig.on(.Box(.Typed { field, text: "late" }))
+            d.show()
+            assert !d.rig.s.card_open()
+            d.run(cmd)
+            let empty = match field { .Palette => d.rig.s.palette is .Some(p) && p.text == "", .Jump => d.rig.s.jump is .Some(j) && j.text == "", .Pattern => d.rig.s.pick is .Some(p) && p.edit == "" }
+            assert empty
+            d.key("escape")
+        }
+    }
+}
+
+test "a card's field edits: a word, a selection, the ends" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-edit")?
+        defer d.close()
+        d.run(.SelectPattern)
+        d.type("one two three")
+        d.key(if std.os.target() is .MacOs { "alt+backspace" } else { "ctrl+backspace" })
+        assert d.rig.s.pick is .Some(p) && p.edit == "one two "
+        d.key("home")
+        d.type("x")
+        assert d.rig.s.pick is .Some(p) && p.edit == "xone two "
+        d.key("mod+a")
+        d.type("y")
+        assert d.rig.s.pick is .Some(p) && p.edit == "y"
+    }
+}
+
+test "Jump and Select by Pattern say what they are, and how many match" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-boxes")?
+        defer d.close()
+        d.run(.Jump)
+        assert d.says(JUMP) == "dialog, Jump to Folder"
+        d.type("nowhere at all")
+        assert d.says("$JUMP/jump-field") == "Folder, text field, nowhere at all"
+        assert d.says("$JUMP/jump-list/says/line-0").starts_with("No folders match") || d.says("$JUMP/jump-list/says/line-0").starts_with("No folders yet")
+        // A path typed there is a folder to go to.
+        d.key("mod+a")
+        d.type("~/Photos")
+        assert d.says("$JUMP/jump-list/rows/${"0"}/press") == ""
+        assert d.w.a11y.speak(part("$JUMP/jump-list/rows").index(0).child("press")) == "Go to ~/Photos, button, selected"
+        d.key("enter")
+        d.rig.settle()
+        assert d.rig.at() == d.rig.path("Photos")
+        d.rig.go(d.rig.home.clone())
+        d.show()
+
+        d.run(.SelectPattern)
+        assert d.says(PICK) == "dialog, Select by Pattern"
+        assert d.says("$PICK/pick-foot/pick-count") == "3 items here, text"
+        d.type("*.txt")
+        assert d.says("$PICK/pick-field") == "Pattern, text field, *.txt"
+        assert d.says("$PICK/pick-foot/pick-count") == "1 of 3 match, text"
+        d.key("enter")
+        assert d.rig.s.pick is .None && d.rig.cursor() == "notes.txt"
+    }
+}
+
+priv const BUTTONS: str = "confirm/room/card/inner/buttons"
+
+test "the confirmation dialog is named by all it says, and a reader is on the button Enter presses" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-confirm")?
+        defer d.close()
+        d.rig.pick("todo.md")
+        d.run(.Delete)
+        let says = d.says(CONFIRM)
+        assert says.starts_with(plain("dialog, Delete “todo.md” Permanently? ")) && says.ends_with("This can't be undone.")
+        // Said at once: a question can't wait for the reader to be done.
+        let last = d.last()
+        assert last.starts_with("!Delete “todo.md” Permanently? ") && last.ends_with("This can't be undone.")
+        assert d.focused("$BUTTONS/confirm-cancel")
+        assert d.says("$BUTTONS/confirm-cancel") == "Cancel, button"
+        assert d.says("$BUTTONS/confirm-action") == "Delete Permanently, button"
+        assert d.says("under") == ""
+        assert d.idle()
+        d.key("tab")
+        assert d.focused("$BUTTONS/confirm-action")
+        d.key("tab")
+        assert d.focused("$BUTTONS/confirm-cancel")
+        d.key("escape")
+        assert d.rig.s.asking is .None && d.has("todo.md") && d.w.focused().is_none()
+        // Enter presses what it opened on, which harms nothing.
+        d.run(.Delete)
+        d.key("enter")
+        d.settle()
+        assert d.rig.s.asking is .None && d.has("todo.md")
+    }
+}
+
+test "the confirmation dialog's buttons wait for the release, so letting go elsewhere is a way out" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-release")?
+        defer d.close()
+        d.rig.pick("todo.md")
+        d.run(.Delete)
+        let (yes, no) = (d.mid("$BUTTONS/confirm-action"), d.mid("$BUTTONS/confirm-cancel"))
+        d.down(yes)
+        assert d.rig.s.asking is .Some(_)
+        d.up((yes.0, yes.1 + 60.0))
+        d.settle()
+        assert d.rig.s.asking is .Some(_) && d.has("todo.md")
+        d.down(no)
+        assert d.rig.s.asking is .Some(_)
+        d.up(no)
+        assert d.rig.s.asking is .None && d.has("todo.md")
+        // A click outside it is Cancel, and presses nothing there.
+        d.run(.Delete)
+        d.click((4.0, 4.0))
+        d.settle()
+        assert d.rig.s.asking is .None && d.has("todo.md")
+        d.run(.Delete)
+        d.click(yes)
+        d.settle()
+        assert d.rig.s.asking is .None && !d.has("todo.md")
+    }
+}
+
+test "the menu's rows carry their shortcuts, and one that can't run is dimmed" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-menu")?
+        defer d.close()
+        let items: Vec<satchel.menu.Item> = [
+            .Act { act: .Cmd(.Open), title: "Open", on: true, keys: "Enter", checked: .None }
+            .Separator
+            .Act { act: .Cmd(.Undo), title: "Undo", on: false, keys: "Ctrl+Z", checked: .None }
+            .Act { act: .Cmd(.FoldersFirst), title: "Folders First", on: true, keys: "", checked: .Some(false) }
+        ]
+        d.rig.s.menu = .Some(satchel.menu.Menu { x: 300.0, y: 200.0, items: move items, sel: .Some(0) })
+        d.show()
+        assert d.says("menu/card") == "group, Actions"
+        assert d.says("menu/card/row-0/press") == "Open, button, Enter"
+        assert d.says("menu/card/row-2/press") == "Undo, button, Ctrl+Z, dimmed"
+        assert d.says("menu/card/row-3/press") == "Folders First, switch"
+        assert d.focused("menu/card/row-0/press")
+        let r = d.rect("menu/card")
+        assert r.x == 300.0 && r.y == 200.0
+        assert d.idle()
+        d.key("down")
+        assert d.focused("menu/card/row-3/press")
+        d.click((4.0, 4.0))
+        assert d.rig.s.menu is .None && d.says("under") == "Reload, button"
+    }
+}
+
+test "Open With names the apps, the default first" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-open-with")?
+        defer d.close()
+        let files: Vec<satchel.openwith.Chosen> = [satchel.openwith.Chosen { path: d.rig.path("notes.txt"), id: .None }]
+        d.rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: files.clone() })
+        d.show()
+        assert d.says(OPEN_WITH) == "dialog, Open With"
+        assert d.says("$OPEN_WITH/head/title") == plain("Open “notes.txt” with, text")
+        assert d.says("$OPEN_WITH/open-with-list/says/line-0") == plain("Looking for apps…, text")
+        let apps: Vec<satchel.openwith.Handler> = [satchel.openwith.Handler { name: "Editor", id: "editor", default: true }, satchel.openwith.Handler { name: "Viewer", id: "viewer", default: false }]
+        d.rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: move files, apps: .Some(.Ok(move apps)) })
+        d.show()
+        assert d.says("$OPEN_WITH/open-with-list/rows/app-0/press") == "Editor, button, Default, selected"
+        assert d.says("$OPEN_WITH/open-with-list/rows/app-1/press") == "Viewer, button"
+        assert d.focused("$OPEN_WITH/open-with-list/rows/app-0/press")
+        assert d.idle()
+    }
+}
+
+test "Batch Rename's fields, switches and choices are named, and Rename waits while nothing changes" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-batch")?
+        defer d.close()
+        d.rig.s.panes[0].f.select_all()
+        d.run(.BatchRename)
+        assert d.says(BATCH) == "dialog, Batch Rename"
+        // An empty field goes by what it shows.
+        for (key, says) in [("batch-find", "Text to find (empty: replace the whole name)"), ("batch-replace", "With: text, {n}, {n:3}, {name}, {ext}, {parent}"), ("batch-start", "Number start"), ("batch-step", "Number step")] {
+            assert d.hears(key).starts_with("$says, text field")
+        }
+        assert d.w.focused() == d.control("batch-find")
+        assert d.saying("Regular expression, switch") is .Some(_) && d.saying("Match capitals, switch") is .Some(_)
+        assert d.saying("Include extension, switch") is .Some(_)
+        assert d.hears("batch-cases") == "group, Case"
+        let on: u64 = 0
+        for c in satchel.rename.ALL {
+            let says = d.hears("case-${c.label()}")
+            assert says.starts_with(plain("${c.label()}, button"))
+            if says.ends_with("selected") { on += 1 }
+        }
+        assert satchel.rename.ALL.len() == 4 && on == 1
+        assert d.hears("batch-apply") == "Rename, button, dimmed"
+        assert d.idle()
+        // What it would do is said as it's typed, and every new name is in the list.
+        d.type("todo")
+        d.settle()
+        assert d.rig.s.batch is .Some(b) && b.find == "todo" && d.hears("batch-find") == "Find, text field, todo"
+        d.input(.Focus { id: d.control("batch-replace") })
+        d.type("done")
+        d.settle()
+        assert d.saying("list item, todo.md becomes done.md") is .Some(_)
+        assert d.hears("batch-apply") == "Rename 1, button"
+        assert d.rig.s.batch is .Some(b) && d.last() == batch_says(b)
+        d.key("escape")
+        assert d.rig.s.batch is .None && d.w.focused().is_none() && d.has("todo.md")
+    }
+}
+
+priv fn release() -> satchel.update.AvailableRelease {
+    satchel.update.AvailableRelease {
+        version: "0.9.0", tag: "v0.9.0", title: "Satchel 0.9.0", html_url: satchel.update.RELEASES_PAGE, notes: "- Faster drives view", prerelease: false, published: "2026-12-21"
+        asset: .Some(satchel.update.Asset { name: "satchel-0.9.0-windows-x86_64.zip", url: "https://github.com/smrdotgg/satchel/releases/download/v0.9.0/satchel-0.9.0-windows-x86_64.zip", size: 8_500_000 })
+    }
+}
+
+test "the Updates card says what was found, and what its main button does is what Enter does" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-updates")?
+        defer d.close()
+        d.rig.s.updates = .Some(satchel.update.UpdateBox { phase: .Available(release()) })
+        d.show()
+        assert d.says(UPDATES) == "dialog, Satchel Updates"
+        assert d.says("$UPDATES/inner/update-buttons/update-install") == "Download & Install, button"
+        assert d.focused("$UPDATES/inner/update-buttons/update-install")
+        assert d.idle()
+        d.key("escape")
+        assert d.rig.s.updates is .None
+        // Each of its other states is drawn, has a way out, and stands still.
+        let phases: Vec<satchel.update.Phase> = [
+            .Checking
+            .UpToDate { latest: .None, url: satchel.update.RELEASES_PAGE }
+            .Downloading { release: release(), done: 4_250_000, total: 8_500_000 }
+            .Installing { version: "0.9.0" }
+            .ReadyToRestart { version: "0.9.0", launch_target: d.rig.path("Satchel") }
+            .Error { message: "No network", url: satchel.update.RELEASES_PAGE }
+        ]
+        for p in move phases {
+            let closes = !(p is .Installing { .. })
+            d.rig.s.updates = .Some(satchel.update.UpdateBox { phase: move p })
+            d.show()
+            assert d.w.a11y.speak(d.control("update-close")).len > 0 == closes
+            assert d.idle()
+            d.key("escape")
+            assert d.rig.s.updates is .None
+        }
+    }
+}
+
+test "the Settings page's switches and choices work by pointer and by keys, and each is saved" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-settings")?
+        defer d.close()
+        d.run(.Settings)
+        assert d.rig.s.prefs == .Some(0) && d.says(SETTINGS) == "dialog, Settings"
+        let rows = "$SETTINGS/settings-rows"
+        assert d.says("$rows/pref-click_on_press/press").starts_with("Click on mouse down, switch") && d.says("$rows/pref-click_on_press/press").ends_with("checked")
+        assert d.focused("$rows/pref-click_on_press/press")
+        assert d.idle()
+        // The switch that says when a click acts flips once per click, both ways.
+        for on in [false, true, false] {
+            d.click(d.mid("$rows/pref-click_on_press/press"))
+            assert d.rig.s.settings.click_on_press == on
+            assert d.says("$rows/pref-click_on_press/press").ends_with("checked") == on
+        }
+        assert d.says("$rows/pref-icon_size/choices") == "group, Icon size"
+        d.click(d.mid("$rows/pref-icon_size/choices/pref-icon_size-2"))
+        assert d.rig.s.icon_size is .Large
+        assert d.says("$rows/pref-icon_size/choices/pref-icon_size-2") == "Large, button, selected"
+        d.click(d.mid("$rows/pref-show_hidden/press"))
+        assert d.rig.s.show_hidden
+        // The keys: on Show hidden files now. Space flips, → is on, ↓ goes on, ← → choose.
+        d.key("space")
+        assert !d.rig.s.show_hidden
+        d.key("right")
+        d.key("right")
+        assert d.rig.s.show_hidden
+        d.key("down")
+        d.key("down")
+        d.key("right")
+        d.key("enter")
+        assert d.rig.s.settings.view_default is .Columns
+        d.key("left")
+        assert d.rig.s.settings.view_default is .Icons
+        d.key("escape")
+        assert d.rig.s.prefs is .None && d.rig.s.panes[0].f.view is .List
+        d.run(.Settings)
+        d.click(d.mid("$SETTINGS/settings-buttons/settings-done"))
+        assert d.rig.s.prefs is .None
+    }
+}
+
+test "the go-to field's completions are read with the one in the field, and leave the window in reach" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-complete")?
+        defer d.close()
+        assert (try d.rig.fill(["Photographs/"])) is .Ok(_)
+        d.rig.s.panes[0].f.type_filter("${satchel.fs.lossy(d.rig.home)}/Pho")
+        d.show()
+        d.key("tab")
+        d.rig.settle()
+        d.key("tab")
+        d.rig.settle()
+        d.show()
+        assert d.says("complete/card") == "group, Completions"
+        assert d.says("complete/card/complete-0").contains("selected") && !d.says("complete/card/complete-1").contains("selected")
+        assert d.says("complete/card/complete-0/name") == "Photographs/, text" && d.says("complete/card/complete-1/name") == "Photos/, text"
+        assert d.says("under") == "Reload, button"
+        assert d.rig.s.panes[0].f.filter.ends_with("Photographs/")
+        assert d.idle()
+    }
+}

@@ -335,6 +335,7 @@ pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says:
     let lit = f.mark.selected && f.mark.focused
     let g = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW_H) })
     v.describe(ui.SELECTABLE | (if f.mark.selected { ui.SELECTED } else { 0 }), says)
+    worded(mut v, f.mark.selected, says, l)
     if c.fill.a > 0.0 || c.edge_w > 0.0 {
         mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: c.fill, radius: 4.0, border_w: c.edge_w, border_color: c.edge })
     }
@@ -362,16 +363,25 @@ pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says:
     v.end(move g)
 }
 
+/// The words of the row, cell or card that's open, see-through, and that it's selected when `on`. On Windows
+/// a reader finds no name on any of them, only on text, so without them it couldn't read what's in a folder.
+fn worded<Msg>(mut v: ui.View<Msg>, on: bool, says: str, l: Look) {
+    if !(std.os.target() is .Windows) { return }
+    let s = v.style(ui.Style { blocks_input: false, color: .Some(CLEAR), font: l.font(SMALL, .Left), ..ui.Style {} })
+    v.text_box("says", on_says(on, says), .Fill, .Fill, s)
+}
+
 /// A column's heading: its name, and which way the list is sorted by it (`desc`), if it is. Pressing it
-/// sends `msg`, when there's something to sort by.
-pub fn column_head<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, desc: Option<bool>, w: ui.Sizing, end: bool, l: Look, msg: Option<Msg>) {
+/// sends `msg`, when there's something to sort by, and the other button `menu`.
+pub fn column_head<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, desc: Option<bool>, w: ui.Sizing, end: bool, l: Look, msg: Option<Msg>, menu: |f32, f32| -> Msg) {
     let color = if desc is .Some(_) { l.t.text } else { l.t.text_secondary }
     let text = match desc { .Some(d) => if d { "$name ↓" } else { "$name ↑" }, .None => name.clone() }
-    let s = v.style(filled(ui.Style { font: l.font(SMALL, if end { .Right } else { .Left }), color: .Some(color), ..ui.Style {} }, l, CLEAR))
+    let s = v.style(filled(ui.Style { font: l.font(SMALL, if end { .Right } else { .Left }), color: .Some(color), pad: pad(0.0, 0.0), ..ui.Style {} }, l, CLEAR))
     match msg {
         .Some(m) => {
             v.button_box(key, text, w, .Fixed(SMALL.line()), s, m.clone())
-            on_down(mut v, l, m)
+            if desc is .Some(d) { v.describe(0, if d { "sorted, descending" } else { "sorted, ascending" }) }
+            on_down_over(mut v, l, m, menu)
         }
         .None => v.text_box(key, text, w, .Fixed(SMALL.line()), s)
     }
@@ -425,6 +435,7 @@ priv fn picture<Msg>(mut v: ui.View<Msg>, e: satchel.fs.Entry, p: Picture, x: f3
 priv fn open_cell<Msg>(mut v: ui.View<Msg>, i: u64, m: Mark, says: str, w: f32, h: f32, c: Shade, l: Look) -> ui.Group {
     let g = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h) })
     v.describe(ui.SELECTABLE | (if m.selected { ui.SELECTED } else { 0 }), says)
+    worded(mut v, m.selected, says, l)
     if c.fill.a > 0.0 || c.edge_w > 0.0 {
         mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: c.fill, radius: 6.0, border_w: c.edge_w, border_color: c.edge })
     }

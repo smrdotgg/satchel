@@ -90,6 +90,8 @@ pub fn X11.adopt(mut x: X11) -> u32 needs { satchel.Os } {
             x.wins.push(win)
             // Press and release, delivered as they happen, from any modifier.
             for b in BUTTONS { let _ = Xcb.grab(x.c, 0u8, win, 0x000cu16, 1u8, 1u8, 0, 0, b, ANY_MODIFIER) }
+            // When the pointer goes out of it (`LeaveWindow`): `ui` asks for no such thing.
+            let _ = Xcb.change_window(x.c, win, 0x800, [0x20u32])
             x.welcome(win)
             let _ = Xcb.flush(x.c)
             return win
@@ -146,6 +148,8 @@ pub fn X11.pending(mut x: X11) -> bool needs { satchel.Os } {
 priv fn X11.hear(mut x: X11, e: XEvent) needs { satchel.Os } {
     match e.kind() {
         E_PRESS | E_RELEASE => x.pressed(e)
+        // Not into a part of the window, nor while a button or the window manager holds the pointer.
+        E_LEAVE => if e.detail() != 2 && e.w[7] & 0xff_1f00 == 0 { x.inbox.push_back(.Away(e.w[3].to_u64())) }
         E_MESSAGE => if !x.hear_visit(e) { x.hear_carry(e) }
         E_REQUEST => if e.w[4] == x.at.xdnd { serve(x.c, x.at, x.offer, mut x.sends, e) }
         E_ANSWER => x.hear_fetches(e)
