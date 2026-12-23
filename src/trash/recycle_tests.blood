@@ -1,0 +1,149 @@
+namespace satchel.trash
+
+/// Only a local disk goes on; network locations, discs and RAM disks are refused up front.
+test "Windows asks the shell only about local disks" {
+    assert precheck(r"C:\", FIXED) == .None
+    assert precheck(r"C:\mnt\data\", FIXED) == .None
+    assert precheck(r"\\?\Volume{1234}\", FIXED) == .None
+    // A removable drive goes on to the registry's settings (`bin_verdict`).
+    assert precheck(r"E:\", REMOVABLE) == .None
+    let no: Vec<(str, u32, str)> = [
+        (r"Z:\", REMOTE, "drive Z: is a network location"), (r"\\nas\photos\", REMOTE, r"“\\nas\photos” is a network location")
+        (r"\\nas\photos\", FIXED, "network location"), (r"\\?\UNC\nas\photos\", FIXED, "network location"), (r"D:\", DISC, "disc")
+        (r"R:\", RAM_DISK, "RAM disk"), (r"Q:\", 0, "can't tell"), (r"Q:\", 1, "can't tell")
+    ]
+    for (root, kind, says) in no { assert precheck(root, kind) is .Some(why) && why.contains(says) }
+}
+
+/// Which failure it was, and its words.
+priv fn said(r: Result<(), TrashError>) -> str {
+    match r { .Ok(_) => "ok", .Err(.NoTrash(w)) => "no trash: $w", .Err(.Failed(w)) => "failed: $w", .Err(.DeletedForGood) => "deleted", .Err(.Cancelled) => "cancelled" }
+}
+
+/// The shell's answers: recycled only when PostDeleteItem says the item landed in the bin.
+test "Windows' verdicts never call a delete a recycle" {
+    let at = "drive C:"
+    assert said(try verdict(false, 0, .Some((0, true)), at)) == "ok"
+    // Refused before deleting: offer the confirm.
+    let r = said(try verdict(true, ABORT, .None, at))
+    assert r.starts_with("no trash: ") && r.contains("drive C:")
+    assert said(try verdict(true, 0, .Some((0, true)), at)).starts_with("no trash: ")
+    // Deleted, but not into the bin: said plainly.
+    assert said(try verdict(false, 0, .Some((0, false)), at)) == "deleted"
+    // Failures, and silence.
+    let denied: i32 = -2147024891
+    let missing: i32 = -2147024894
+    assert said(try verdict(false, 0, .Some((denied, false)), at)) == "failed: the $BIN refused it (code 0x80070005)"
+    assert said(try verdict(false, missing, .None, at)) == "failed: the $BIN refused it (code 0x80070002)"
+    assert said(try verdict(false, missing, .Some((0, true)), at)) == "failed: the $BIN refused it (code 0x80070002)"
+    assert said(try verdict(false, 0, .None, at)) == "failed: Windows didn't say whether it went to the $BIN"
+    assert hex_code(ABORT) == "0x80004004" && hex_code(NO_INTERFACE) == "0x80004002" && hex_code(-2147467259) == "0x80004005"
+}
+
+priv fn why(s: BinSettings, size: Option<u64>) -> str {
+    match (try bin_verdict(s, size, "drive C:", false)) { .Ok(_) => "fits", .Err(e) => e.say }
+}
+
+/// An item goes to the shell only when the registry says the volume's Recycle Bin keeps files and
+/// is big enough for it; anything turned off, too big or unknown is left for Satchel's own
+/// question.
+test "Windows recycles only what the bin would keep" {
+    let ok = BinSettings { volume_key: true, nuke: .Some(0), max_mb: .Some(100) }
+    let mb: u64 = 1 << 20
+    assert why(ok, .Some(100 * mb)) == "fits"
+    assert why(ok, .Some(200 * mb)).contains("bigger (210 MB) than the $BIN on drive C: can hold (105 MB)")
+    assert why(ok, .Some(100 * mb + 1)).contains("bigger")
+    assert why(ok, .None).contains("couldn't read all of it")
+    assert why(BinSettings { nuke: .Some(1), ..ok }, .Some(1)).contains("remove files immediately")
+    // The volume's own setting wins over the parent key's; without one, the parent's counts.
+    assert why(BinSettings { global_nuke: .Some(1), ..ok }, .Some(1)) == "fits"
+    assert why(BinSettings { nuke: .None, global_nuke: .Some(1), ..ok }, .Some(1)).contains("immediately")
+    assert why(BinSettings { nuke: .None, global_nuke: .Some(0), ..ok }, .Some(1)) == "fits"
+    // Unknown: no key, no say on nuking, no size.
+    assert why(BinSettings { nuke: .None, ..ok }, .Some(1)).contains("doesn't say whether")
+    assert why(BinSettings { max_mb: .None, ..ok }, .Some(1)).contains("doesn't say how big")
+    assert why(BinSettings { volume_key: false, ..ok }, .Some(1)).contains("no $BIN settings for drive C:")
+    assert (try bin_verdict(BinSettings {}, .Some(1), "drive E:", true)) is .Err(e) && e.say.contains("drive E: is a removable drive")
+    // A removable drive with a bin.
+    assert (try bin_verdict(ok, .Some(1), "drive E:", true)) is .Ok(_)
+    // Policies: off, or a smaller limit.
+    assert why(BinSettings { policy_off: true, ..ok }, .Some(1)).contains("policy")
+    // RecycleBinSize is a percentage of the drive, not megabytes.
+    let gb: u64 = 1 << 30
+    let ten_percent = BinSettings { max_mb: .None, policy_percent: .Some(10), volume_bytes: .Some(500 * gb), ..ok }
+    assert why(ten_percent, .Some(20 * mb)) == "fits"
+    assert why(ten_percent, .Some(50 * gb)) == "fits"
+    assert why(ten_percent, .Some(50 * gb + 1)).contains("bigger")
+    // The smaller of the two limits counts.
+    assert why(BinSettings { max_mb: .Some(100), ..ten_percent }, .Some(200 * mb)).contains("can hold (105 MB)")
+    assert why(BinSettings { policy_percent: .Some(1), volume_bytes: .Some(gb), ..ok }, .Some(20 * mb)).contains("bigger")
+    // 0%: no bin.
+    assert why(BinSettings { policy_percent: .Some(0), volume_bytes: .Some(gb), ..ok }, .Some(1)).contains("bigger")
+    // A percentage of a drive whose size is unknown: unknown, so it asks.
+    assert why(BinSettings { volume_bytes: .None, ..ten_percent }, .Some(1)).contains("share of it")
+    // Numbers no drive has don't stop it.
+    assert why(BinSettings { max_mb: .Some(std.u64.MAX), policy_percent: .Some(std.u64.MAX), volume_bytes: .Some(std.u64.MAX), ..ok }, .Some(std.u64.MAX)) == "fits"
+    assert place_of(r"C:\") == "drive C:"
+    assert place_of(r"\\nas\photos\") == r"“\\nas\photos”"
+}
+
+/// The size walk adds up files, doesn't follow links, and stops when told.
+test "the size walk adds up files and stops when told" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-size") { d =>
+            satchel.fs.create_dir_all(satchel.fs.at(d, "t/sub"))?
+            satchel.fs.write(satchel.fs.at(d, "t/a"), Vec.zeroed_u8(1000))?
+            satchel.fs.write(satchel.fs.at(d, "t/sub/b"), Vec.zeroed_u8(24))?
+            satchel.fs.create_dir_all(satchel.fs.at(d, "big"))?
+            satchel.fs.write(satchel.fs.at(d, "big/huge"), Vec.zeroed_u8(5000))?
+            let _ = try satchel.fs.symlink(satchel.fs.at(d, "big"), satchel.fs.at(d, "t/link"), true)
+            let stop = satchel.Stop.new()
+            defer stop.release()
+            assert tree_size(satchel.fs.at(d, "t"), stop) == .Known(1024)
+            assert tree_size(satchel.fs.at(d, "gone"), stop) == .Unreadable
+            stop.set()
+            assert tree_size(satchel.fs.at(d, "t"), stop) == .Stopped
+        }?
+    }
+}
+
+/// The names COM goes by, as the shell's headers write them, against the numbers it's handed.
+test "interfaces are named as the shell names them" {
+    let all: Vec<(Guid, str)> = [
+        (IUNKNOWN, "00000000-0000-0000-c000-000000000046"), (IFILE_OPERATION, "947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8")
+        (ISINK, "04b0f1a7-9490-44bc-96e1-4296a31252e2"), (ISHELL_ITEM, "43826d1e-e718-42ee-bc55-a1e261c37bfe")
+        (FILE_OPERATION, "3ad05575-8857-4850-9277-11b85bdb8e09")
+    ]
+    for (g, says) in all {
+        let b = g.bytes()
+        let hex = ""
+        // The first three parts are numbers, lowest byte first in memory; the rest is bytes in order.
+        for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+            if hex.len() == 8 || hex.len() == 13 || hex.len() == 18 || hex.len() == 23 { hex.push("-") }
+            std.text.push_hex_u64(mut hex, b[i].to_u64(), 2)
+        }
+        assert hex == says
+    }
+    assert IUNKNOWN.words() == [0u64, 0x4600_0000_0000_00c0]
+    assert ISHELL_ITEM.words() == [0x42ee_e718_4382_6d1e, 0xfe7b_c361_e2a1_55bc]
+}
+
+/// The sink answers to its own interface and `IUnknown` only, stands in the table where the
+/// shell looks, and lets through only what will be recycled.
+test "the sink refuses whatever wouldn't be recycled" {
+    assert is_sink(IUNKNOWN.words()) && is_sink(ISINK.words())
+    assert !is_sink(ISHELL_ITEM.words()) && !is_sink([ISINK.words()[0], 0]) && !is_sink([0u64, 0])
+    let t = sink_table(SinkCalls { ask: 1, hold: 2, drop: 3, fine: 4, before: 5, after: 6 })
+    assert t == [1u64, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 6, 4, 4, 4, 4, 4, 4]
+    assert will_recycle(0x80) && will_recycle(0xc2)
+    assert !will_recycle(0) && !will_recycle(0x40) && !will_recycle(0xffff_ff7f)
+    assert RECYCLE_FLAGS == 0x8_0654
+}
+
+test "what the registry holds is read as it is" {
+    assert guid_in(r"\\?\Volume{0a1b-2c}\") == .Some("{0a1b-2c}")
+    assert guid_in(r"\\?\Volume\") == .None && guid_in("}{") == .None && guid_in("{") == .None
+    assert dword_of(4, [1u8, 2, 0, 0x80]) == .Some(0x8000_0201)
+    // Another kind of value, or half of one, isn't a number.
+    assert dword_of(1, [1u8, 0, 0, 0]) == .None && dword_of(4, [1u8, 0]) == .None
+}

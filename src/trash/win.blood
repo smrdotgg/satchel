@@ -1,0 +1,324 @@
+/// Windows: the Recycle Bin, item by item, through `IFileOperation` with `FOFX_RECYCLEONDELETE` and
+/// no UI. The shell calls our progress sink's `PreDeleteItem` before it deletes, with
+/// `TSF_DELETE_RECYCLE_IF_POSSIBLE` set only when it's about to recycle the item; without it (no
+/// Recycle Bin on the volume, the item too big for it, the bin turned off for the drive, a virtual
+/// drive that doesn't support it), the sink returns `E_ABORT`, which cancels that delete before
+/// anything is removed. Electron's `shell.trashItem` relies on the same contract
+/// (`platform_util_win.cc`). `PostDeleteItem` then says whether the item landed in the bin (its new
+/// item is null when it was deleted for good).
+///
+/// `SHFileOperationW` with `FOF_WANTNUKEWARNING` isn't enough: with `FOF_NOCONFIRMATION` it deletes
+/// from some drives (WinFsp and Cryptomator volumes, for one) for good without the warning, and its
+/// warning is Windows' own dialog, not Satchel's.
+///
+/// The tables of functions follow `shobjidl.h`.
+namespace satchel.trash
+
+/// `SHQUERYRBINFO`.
+@derive(Copy)
+@repr(C)
+pub struct BinTotals { size: u32 = 24, bytes: i64 = 0, items: i64 = 0 }
+
+/// Windows doesn't say where the item went (Satchel can't undo it; restore it from the Recycle
+/// Bin), so this returns `None`.
+///
+/// Before the shell is asked, on this worker: the registry's settings for the item's volume and
+/// the item's size (a walk that never follows links, junctions or mounted volumes, and stops
+/// when `stop` says), so an item the bin wouldn't keep (turned off, too big, unknown) is never
+/// handed to a delete that might be permanent. It's left for Satchel's own question instead.
+fn win_trash(path: std.path.OsPath, stop: satchel.Stop) -> Option<std.path.OsPath> needs { satchel.Os } fails { TrashError } {
+    if !(std.os.target() is .Windows) { fail TrashError.Failed("not Windows") }
+    let abs = full_path(path)?
+    let (root, kind) = volume(abs)
+    if precheck(root, kind) is .Some(why) { fail TrashError.NoTrash(why) }
+    let settings = bin_settings(root)
+    let size: Option<u64> = match tree_size(abs, stop) {
+        .Stopped => fail TrashError.Cancelled
+        .Known(n) => .Some(n)
+        .Unreadable => .None
+    }
+    let place = place_of(root)
+    try { bin_verdict(settings, size, place, kind == REMOVABLE)? } catch { e => fail TrashError.NoTrash(e.say) }
+    let r = recycle(abs)?
+    verdict(r.refused, r.performed, r.deleted, place)?
+    .None
+}
+
+/// `path` from its drive's root, with backslashes, which is all the shell takes.
+priv fn full_path(path: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { TrashError } {
+    if std.os.target() is .Windows {
+        let w = try { satchel.ffi.wide(path)? } catch { e => fail TrashError.Failed(e.say) }
+        let room = 512u32
+        loop {
+            let buf: Vec<u16> = Vec.filled(room.to_u64(), 0)
+            let n = satchel.ffi.Win.full_path(w.view_of(), room, mut buf, .None)
+            if n == 0 { fail TrashError.Failed(satchel.fs.IoError.last_win().say) }
+            if n < room { return satchel.ffi.from_wide(buf.view_of()[0..n.to_u64()]) }
+            room = n + 1
+        }
+    }
+    path.clone()
+}
+
+/// The volume `abs` is on: its root (`C:\`, `\\server\share\`) and drive type.
+priv fn volume(abs: std.path.OsPath) -> (str, u32) needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let .Ok(path) = (try satchel.ffi.wide(abs)) else { return (satchel.fs.lossy(abs), 0) }
+        let buf: [u16; 1024] = [0u16; 1024]
+        if satchel.volumes.WinVolumes.volume_path(path.view_of(), mut buf, 1024) == 0 { return (satchel.fs.lossy(abs), 0) }
+        return (wide_text(buf), satchel.volumes.WinVolumes.drive_type(buf))
+    }
+    (satchel.fs.lossy(abs), 0)
+}
+
+/// The text in `units`, up to its NUL.
+priv fn wide_text(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[..n])
+}
+
+// `HKEY_CURRENT_USER`, `HKEY_LOCAL_MACHINE`.
+priv const USER: u64 = 0xffff_ffff_8000_0001
+priv const MACHINE: u64 = 0xffff_ffff_8000_0002
+priv const POLICIES: str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+priv const BITBUCKET: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket"
+
+/// The registry's Recycle Bin settings for the volume at `root`.
+priv fn bin_settings(root: str) -> BinSettings needs { satchel.Os } {
+    let s = BinSettings {
+        policy_off: (policy("NoRecycleFiles") ?? 0) != 0
+        policy_percent: match policy("RecycleBinSize") { .Some(n) => .Some(n.to_u64()), .None => .None }
+        global_nuke: dword(USER, BITBUCKET, "NukeOnDelete")
+    }
+    let .Some(key) = volume_key(root) else { return s }
+    if open_key(USER, key) is .Some(h) {
+        s.volume_key = true
+        close_key(h)
+    }
+    s.nuke = dword(USER, key, "NukeOnDelete")
+    if dword(USER, key, "MaxCapacity") is .Some(mb) { s.max_mb = .Some(mb.to_u64()) }
+    if s.policy_percent is .Some(_) { s.volume_bytes = volume_bytes(root) }
+    s
+}
+
+/// An Explorer policy: the user's, else the computer's.
+priv fn policy(name: str) -> Option<u32> needs { satchel.Os } {
+    if dword(USER, POLICIES, name) is .Some(n) { return .Some(n) }
+    dword(MACHINE, POLICIES, name)
+}
+
+/// The key of the volume at `root`, which its GUID names: Windows calls it `\\?\Volume{…}\`.
+priv fn volume_key(root: str) -> Option<str> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let name: [u16; 64] = [0u16; 64]
+        if satchel.volumes.WinVolumes.volume_name(satchel.openwith.wide(root), mut name, 64) == 0 { return .None }
+        return .Some("$BITBUCKET\\Volume\\${guid_in(wide_text(name))?}")
+    }
+    .None
+}
+
+/// The size of the volume at `root`, for the percentage policy.
+priv fn volume_bytes(root: str) -> Option<u64> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let (free, total, all_free) = (0u64, 0u64, 0u64)
+        if satchel.ffi.Win.disk_space(satchel.openwith.wide(root), mut free, mut total, mut all_free) != 0 && total > 0 { return .Some(total) }
+    }
+    .None
+}
+
+priv fn open_key(root: u64, key: str) -> Option<u64> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let h: u64 = 0
+        // KEY_READ
+        if satchel.handler.Registry.open(root, satchel.openwith.wide(key), 0, 0x20019, mut h) == 0 { return .Some(h) }
+    }
+    .None
+}
+
+priv fn close_key(h: u64) needs { satchel.Os } { if std.os.target() is .Windows { let _ = satchel.handler.Registry.close(h) } }
+
+/// The number at `name` in `key`; `None` when there's none, or it's not one (`REG_DWORD`).
+priv fn dword(root: u64, key: str, name: str) -> Option<u32> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let h = open_key(root, key)?
+        defer close_key(h)
+        let data: [u8; 4] = [0u8; 4]
+        let (kind, len) = (0u32, 4u32)
+        if satchel.handler.Registry.query(h, satchel.openwith.wide(name), 0, mut kind, mut data, mut len) != 0 { return .None }
+        return dword_of(kind, data[..std.num.min<u64>(len.to_u64(), 4)])
+    }
+    .None
+}
+
+/// What the shell said about one delete.
+@derive(Copy)
+struct Recycled { refused: bool, performed: i32, deleted: Option<(i32, bool)> }
+
+/// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`: a single-threaded apartment, as the shell wants.
+priv const APARTMENT: u32 = 2 | 4
+/// `CLSCTX_ALL`.
+priv const ANYWHERE: u32 = 23
+
+/// One `IFileOperation` deleting `abs` to the Recycle Bin, with our sink watching. The worker
+/// thread is its own single-threaded apartment for the call.
+priv fn recycle(abs: std.path.OsPath) -> Recycled needs { satchel.Os } fails { TrashError } {
+    if !(std.os.target() is .Windows) { fail TrashError.Failed("not Windows") }
+    let path = try { satchel.ffi.wide(abs)? } catch { e => fail TrashError.Failed(e.say) }
+    let init = satchel.thumb.Shell.com_start(0, APARTMENT)
+    if init < 0 { fail shell_failed("couldn't start the shell's file operations", init) }
+    defer satchel.thumb.Shell.com_end()
+    // Each object is let go once, here, after the operation is done with it.
+    let op: u64 = 0
+    let made = satchel.host.Win32.create(FILE_OPERATION.bytes(), 0, ANYWHERE, IFILE_OPERATION.bytes(), mut op)
+    if made < 0 || op == 0 { fail shell_failed("couldn't start the shell's file operations", made) }
+    defer let_go(op)
+    let sink = new_sink()
+    if sink == 0 { fail TrashError.Failed("couldn't start the shell's file operations (no memory)") }
+    defer { let _ = sink_held(sink, false) }
+    let item: u64 = 0
+    let found = satchel.thumb.Shell.item(path.view_of(), 0, ISHELL_ITEM.words(), mut item)
+    if found < 0 || item == 0 { fail shell_failed("the shell couldn't find it", found) }
+    defer let_go(item)
+    if Calls.recycle_at().raw() == 0 { fail TrashError.Failed("couldn't start the shell's file operations") }
+    let step: u32 = 0
+    let said = Calls.recycle(op, item, sink, mut step)
+    if step == STEP_FLAGS { fail shell_failed("the shell refused the Recycle Bin flags", said) }
+    if step == STEP_QUEUE { fail shell_failed("the shell couldn't queue it", said) }
+    let at = std.ffi.Ptr.from_raw<u64>(sink)
+    let deleted: Option<(i32, bool)> = if at.read_at(SINK_POSTED) != 0 { .Some((at.read_at(SINK_SAID).to_u32().to_i32(), at.read_at(SINK_LANDED) != 0)) } else { .None }
+    Recycled { refused: at.read_at(SINK_REFUSED) != 0, performed: said, deleted }
+}
+
+priv fn shell_failed(what: str, hr: i32) -> TrashError { .Failed("$what (code ${hex_code(hr)})") }
+
+/// Lets go of a COM object.
+priv fn let_go(o: u64) needs { satchel.Os } { if std.os.target() is .Windows { if satchel.host.Com.release_at().raw() != 0 { satchel.host.Com.release(o) } } }
+
+/// The shell's `IFileOperation`. Calls through an address are only allowed in a function that is
+/// provided for on its own, so [`bin_recycle`] is one, called by its C name.
+@target(os: "windows")
+priv shareable extern service FileOperation {
+    @indirect fn flags(f: u64, this: u64, flags: u32) -> i32;
+    @indirect fn delete(f: u64, this: u64, item: u64, sink: u64) -> i32;
+    @indirect fn perform(f: u64, this: u64) -> i32;
+}
+
+priv const STEP_FLAGS: u32 = 1
+priv const STEP_QUEUE: u32 = 2
+priv const STEP_PERFORM: u32 = 3
+
+/// `SetOperationFlags`, `DeleteItem`, then `PerformOperations`: what the last one made said, with
+/// `step` saying which that was.
+@target(os: "windows")
+@c_fn("satchel_bin_recycle")
+pub fn bin_recycle(op: u64, item: u64, sink: u64, step: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { FileOperation } {
+            let table = std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(op).read())
+            let at = std.ffi.MutPtr.from_raw<u32>(step)
+            at.write(STEP_FLAGS)
+            let hr = FileOperation.flags(table.read_at(5), op, RECYCLE_FLAGS)
+            if hr >= 0 {
+                at.write(STEP_QUEUE)
+                hr = FileOperation.delete(table.read_at(18), op, item, sink)
+                if hr >= 0 {
+                    at.write(STEP_PERFORM)
+                    hr = FileOperation.perform(table.read_at(21), op)
+                }
+            }
+            hr
+        }
+    }
+}
+
+/// Our `IFileOperationProgressSink`: these words, with its table right behind. It's freed when its
+/// last reference goes. Windows calls it on the thread that made it, so nothing here is locked.
+priv const SINK_TABLE: u64 = 0
+priv const SINK_HELD: u64 = 1
+priv const SINK_REFUSED: u64 = 2
+/// `PostDeleteItem` came: its HRESULT, and whether the item landed in the bin.
+priv const SINK_POSTED: u64 = 3
+priv const SINK_SAID: u64 = 4
+priv const SINK_LANDED: u64 = 5
+priv const SINK_WORDS: u64 = 6
+
+/// A new sink, held once; 0 when there's no memory for it.
+priv fn new_sink() -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let fns = sink_table(SinkCalls {
+        ask: Calls.ask_at().raw(), hold: Calls.hold_at().raw(), drop: Calls.drop_at().raw(), fine: Calls.fine_at().raw()
+        before: Calls.before_at().raw(), after: Calls.after_at().raw()
+    })
+    let at = satchel.host.Win32.alloc(0u32, (SINK_WORDS + fns.len()) * 8)
+    if at == 0 { return 0 }
+    let o = std.ffi.MutPtr.from_raw<u64>(at)
+    for i in 0..SINK_WORDS { o.write_at(i, 0) }
+    o.write_at(SINK_TABLE, at + SINK_WORDS * 8)
+    o.write_at(SINK_HELD, 1)
+    for i in 0..fns.len() { o.write_at(SINK_WORDS + i, fns[i]) }
+    at
+}
+
+/// One more reference to the sink, or one fewer; the last to go frees it.
+priv fn sink_held(this: u64, more: bool) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let n = std.ffi.Ptr.from_raw<u64>(this).read_at(SINK_HELD)
+    let n = if more { n + 1 } else { n - 1 }
+    std.ffi.MutPtr.from_raw<u64>(this).write_at(SINK_HELD, n)
+    if n == 0 { let _ = satchel.host.Win32.free(this) }
+    n
+}
+
+/// `QueryInterface`.
+@target(os: "windows")
+@c_fn("satchel_bin_ask")
+pub fn bin_ask(this: u64, name: u64, out: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        if out == 0 { return NO_INTERFACE }
+        let asked = std.ffi.Ptr.from_raw<u64>(name)
+        let known = is_sink([asked.read_at(0), asked.read_at(1)])
+        std.ffi.MutPtr.from_raw<u64>(out).write(if known { this } else { 0u64 })
+        if known { let _ = sink_held(this, true) }
+        if known { 0 } else { NO_INTERFACE }
+    }
+}
+
+@target(os: "windows")
+@c_fn("satchel_bin_hold")
+pub fn bin_hold(this: u64) -> u32 { provide { satchel.Live, std.Unsafe } { sink_held(this, true).to_u32() } }
+
+@target(os: "windows")
+@c_fn("satchel_bin_drop")
+pub fn bin_drop(this: u64) -> u32 { provide { satchel.Live, std.Unsafe } { sink_held(this, false).to_u32() } }
+
+/// Everything else the shell tells a sink: fine. The caller clears its own arguments, so one
+/// function does for all of them.
+@target(os: "windows")
+@c_fn("satchel_bin_fine")
+pub fn bin_fine(this: u64) -> i32 { 0 }
+
+/// `PreDeleteItem`: refuses, before anything is removed, any delete the shell isn't going to
+/// recycle.
+@target(os: "windows")
+@c_fn("satchel_bin_before")
+pub fn bin_before(this: u64, flags: u32, item: u64) -> i32 {
+    provide { std.Unsafe } {
+        if will_recycle(flags) { return 0 }
+        std.ffi.MutPtr.from_raw<u64>(this).write_at(SINK_REFUSED, 1)
+        ABORT
+    }
+}
+
+/// `PostDeleteItem`.
+@target(os: "windows")
+@c_fn("satchel_bin_after")
+pub fn bin_after(this: u64, flags: u32, item: u64, said: i32, new: u64) -> i32 {
+    provide { std.Unsafe } {
+        let o = std.ffi.MutPtr.from_raw<u64>(this)
+        o.write_at(SINK_SAID, said.to_u32().to_u64())
+        o.write_at(SINK_LANDED, if new != 0 { 1u64 } else { 0 })
+        o.write_at(SINK_POSTED, 1)
+        0
+    }
+}
