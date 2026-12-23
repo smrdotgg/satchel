@@ -19,6 +19,8 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
     s.forget_leftovers(mut app)
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
     let ix = s.active
+    // In a search with the results focused, ⌫ edits the query (as typing does, below).
+    if s.panes[ix].f.searching() && key is .Backspace && plain { s.type_in_search(mut app, ix, .None); return true }
     // An open go-to field that Backspace emptied keeps Backspace and Enter: held down to clear the field,
     // Backspace would otherwise go on to the parent folder.
     if s.panes[ix].f.goto && s.panes[ix].f.filter.is_empty() && key is .Backspace | .Enter && !mods.cmd && !mods.ctrl { return true }
@@ -32,6 +34,8 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
         return true
     }
     if s.keymap.pressed(key, mods) is .Some(cmd) {
+        // A running file operation comes first; then in a search, Esc stops the walk or leaves.
+        if cmd is .Clear && !app.owns_op(s.win) && s.panes[ix].f.searching() { s.search_escape(mut app, ix); return true }
         if s.unavailable(app, cmd) is .Some(why) {
             // Closing the last tab does nothing, the same on every platform: passed on, ⌘W would close
             // the window on macOS. An action on a row whose rename is on its way says why, rather than
@@ -42,6 +46,10 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
         }
         s.run(mut app, cmd)
         return true
+    }
+    if s.panes[ix].f.searching() {
+        if typed(key, mods) is .Some(text) { s.type_in_search(mut app, ix, .Some(text)); return true }
+        return false
     }
     // Space with nothing typed types nothing: a filter never starts with a space.
     if key is .Space && s.panes[ix].f.filter.is_empty() { return false }
@@ -101,7 +109,7 @@ priv const NOT_YET: str = "Satchel can't do this yet"
 pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Option<str> {
     let p = s.panes[s.active]
     let f = p.f
-    let drives = f.is_drives()
+    let (drives, searching) = (f.is_drives(), f.searching())
     let nothing = if drives { f.selected_drive() is .None } else { f.selected_row() is .None }
     let empty = if f.drives is .Some(d) { d.visible.is_empty() } else { f.visible.is_empty() }
     let pick = if drives { "Select a drive first" } else { "Select an item first" }
@@ -109,11 +117,12 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     match cmd {
         .Open => no(nothing, pick)
         .Into => if drives { no(nothing, pick) } else { no(!(f.selected() is .Some(e) && e.is_dir), "Select a folder first") }
-        .Parent => no(drives || (satchel.fs.parent(f.cwd) is .None && !(std.os.target() is .Windows)), "Already at the top")
-        .Back => no(f.back.is_empty(), "Nothing to go back to")
+        .Parent => if searching { .Some("Leave the search first (Esc)") } else { no(drives || (satchel.fs.parent(f.cwd) is .None && !(std.os.target() is .Windows)), "Already at the top") }
+        // In a search, Back leaves it.
+        .Back => no(!searching && f.back.is_empty(), "Nothing to go back to")
         .Forward => no(f.fwd.is_empty(), "Nothing to go forward to")
         .GoDrives => no(drives, if std.os.target() is .Windows { "Already showing This PC" } else { "Already showing Drives" })
-        .Clear => no(f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
+        .Clear => no(!searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
         .Up | .Down | .PageUp | .PageDown | .First | .Last => no(empty, if drives { "No drives" } else { "Nothing to select" })
         .ExtendUp | .ExtendDown | .ExtendPageUp | .ExtendPageDown | .ExtendFirst | .ExtendLast | .SelectAll => if drives { .Some("Open a drive first") } else { no(empty, "Nothing to select") }
         .SortName => sorted(f, .Name, "name")
@@ -128,6 +137,8 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
         .MoveTabLeft => if p.tabs.len() == 1 { .Some("There's only one tab here") } else { no(p.tab == 0, "This is already the first tab") }
         .MoveTabRight => if p.tabs.len() == 1 { .Some("There's only one tab here") } else { no(p.tab + 1 == p.tabs.len(), "This is already the last tab") }
         .MoveTabOther | .OtherPane => no(!s.split(), NOT_SPLIT)
+        .GoTrash => no(s.trash_place is .None, "The Recycle Bin is a shell folder Satchel can't show: open it in Explorer")
+        .Search => if drives { .Some("Open a drive first") } else { .None }
         .AsList => no(f.view is .List, "Already showing as a list")
         .AsIcons => no(f.view is .Icons, "Already showing as icons")
         .AsColumns => no(f.view is .Columns, "Already showing as columns")
@@ -156,7 +167,7 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
     match cmd {
         .Open | .Into => s.open_selected(mut app)
         .Parent => s.parent(mut app)
-        .Back => s.go_back(mut app)
+        .Back => if s.panes[ix].f.searching() { s.leave_search(mut app, ix) } else { s.go_back(mut app) }
         .Forward => s.go_forward(mut app)
         .GoTo => s.open_goto(app)
         .GoDrives => s.go_drives(mut app)
@@ -171,7 +182,12 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .ReloadSettings => s.reload_settings(mut app)
         .MakeDefault => s.change_default(mut app, .Make)
         .RestoreDefault => s.change_default(mut app, .Restore)
-        .Clear => s.clear()
+        .GoTrash => if s.trash_place.clone() is .Some(p) {
+            s.leave_search(mut app, ix)
+            s.go_to(mut app, p)
+        }
+        .Search => s.open_search(mut app)
+        .Clear => if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
         .Up => s.step(-1, false)
         .Down => s.step(1, false)
         .PageUp => s.step(0 - PAGE.to_i64(), false)
@@ -185,7 +201,11 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .ExtendFirst => s.step(-1_000_000_000, true)
         .ExtendLast => s.step(1_000_000_000, true)
         .SelectAll => s.panes[ix].f.select_all()
-        .Hidden => s.toggle_hidden()
+        .Hidden => {
+            s.toggle_hidden()
+            // Hidden folders are walked or skipped: searches start again.
+            for i in 0..s.panes.len() { s.restart_search(mut app, i) }
+        }
         .FoldersFirst => s.toggle_folders_first()
         .SortName => s.sort_by(.Name)
         .SortKind => s.sort_by(.Kind)
@@ -193,7 +213,7 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .SortModified => s.sort_by(.Modified)
         .SortCreated => s.sort_by(.Created)
         .SortReverse => s.sort_by(s.panes[ix].f.sort.key)
-        .NewTab => s.new_tab()
+        .NewTab => s.new_tab(mut app)
         .NewWindow => app.fx.push(.OpenWindow { from: s.win, path: s.panes[ix].f.cwd.clone() })
         .OpenInNewWindow => if s.folder_to_open() is .Some(p) { app.fx.push(.OpenWindow { from: s.win, path: p }) }
         // The last tab of the window, with other windows open: the window goes.

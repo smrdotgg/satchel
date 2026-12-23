@@ -1,0 +1,219 @@
+/// Searches in a window: opened, typed, hidden, left. The walk itself is tested beside
+/// `src/search.blood`.
+namespace satchel.app
+
+/// Types `query` into the active pane's search, opening it first.
+priv fn Rig.search(mut r: Rig, query: str) needs { satchel.Os } {
+    if !r.s.cur().searching() { r.can(.Search) }
+    r.s.search_text(mut r.app, r.s.cur().id, query)
+    r.carry()
+}
+
+/// The results' paths below the root, by name, a space before each.
+priv fn Rig.found(r: Rig) -> str {
+    let f = r.s.panes[r.s.active].f
+    let all = [satchel.fs.lossy(f.entries[f.visible.at(i)].os).replace("\\", "/") for i in 0..f.visible.len()]
+    all.sort()
+    let out = ""
+    for n in all { out.push(" "); out.push(n) }
+    out
+}
+
+/// What the active pane's search says in the status bar.
+priv fn Rig.status(r: Rig) -> str needs { satchel.Os } {
+    let f = r.s.panes[r.s.active].f
+    if f.search is .Some(q) { q.status(f.cwd, f.entries.len()) } else { "no search" }
+}
+
+priv fn Rig.walking(r: Rig) -> bool { r.s.cur().search is .Some(q) && q.walking() }
+
+test "a search streams its results into the window, and walks again when asked" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search")?
+        defer rig.close()
+        rig.fill(["in/", "in/a.txt", "in/sub/", "in/sub/b.txt", "in/sub/deeper/", "in/sub/deeper/c.txt", "in/sub/other.md"])?
+        rig.go(rig.path("in"))
+        let lanes = rig.app.lanes()
+        rig.can(.Search)
+        assert rig.s.cur().searching() && rig.s.cur().entries.is_empty() && rig.at() == rig.path("in")
+        assert rig.status().starts_with("Search names in")
+        rig.search(".txt")
+        assert rig.walking() && rig.status().starts_with("Searching… ")
+        rig.settle()
+        assert rig.found() == " a.txt sub/b.txt sub/deeper/c.txt"
+        assert rig.status().starts_with("3 found in 6 items · ")
+        // Nothing is kept: the same search walks again.
+        rig.can(.Reload)
+        assert rig.walking() && rig.found() == ""
+        rig.settle()
+        assert rig.found() == " a.txt sub/b.txt sub/deeper/c.txt"
+        // A new query: its own results only, whatever the walk before it had found.
+        rig.search("b")
+        rig.search("other")
+        rig.settle()
+        assert rig.found() == " sub/other.md"
+        // Its lanes come back when it ends.
+        assert rig.app.lanes() == lanes + satchel.search.LANES
+        rig.can(.Back)
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.app.lanes() == lanes && rig.names() == " sub a.txt"
+    }
+}
+
+test "hiding a tab stops its search, and showing it searches again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search-hide")?
+        defer rig.close()
+        rig.fill(["in/", "in/s0/", "in/s0/f0", "in/s1/", "in/s1/f1", "in/s2/", "in/s2/f2", "other/", "other/x"])?
+        rig.go(rig.path("in"))
+        rig.can(.NewTab)
+        rig.go(rig.path("other"))
+        rig.can(.PrevTab)
+        rig.settle()
+        let lanes = rig.app.lanes()
+        rig.search("f")
+        assert rig.walking()
+        rig.can(.NextTab)
+        assert !rig.s.cur().searching() && rig.app.lanes() == lanes
+        rig.settle()
+        assert rig.names() == " x"
+        // Shown again: it searches again, for the same query.
+        rig.can(.PrevTab)
+        assert rig.s.cur().search is .Some(q) && q.query == "f" && q.walking() && q.focused
+        rig.settle()
+        assert rig.found() == " s0/f0 s1/f1 s2/f2"
+        // Esc while walking keeps what was found; again, it leaves.
+        rig.can(.Reload)
+        rig.can(.Clear)
+        assert rig.s.cur().searching() && !rig.walking() && rig.status().starts_with("Stopped · ")
+        rig.can(.Clear)
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.names() == " s0 s1 s2" && rig.app.lanes() == lanes
+        // Going elsewhere and closing the tab stop it too.
+        rig.search("f")
+        rig.s.go_to(mut rig.app, rig.path("other"))
+        assert !rig.s.cur().searching() && rig.app.lanes() == lanes
+        rig.settle()
+        rig.can(.Back)
+        rig.settle()
+        rig.search("f")
+        rig.can(.CloseTab)
+        assert !rig.s.cur().searching() && rig.app.lanes() == lanes
+        rig.settle()
+        assert rig.names() == " x"
+    }
+}
+
+test "leaving a search shows the listing as it was" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search-leave")?
+        defer rig.close()
+        rig.fill(["in/", "in/apple", "in/banana", "in/cherry", "in/sub/", "in/sub/banana-split"])?
+        rig.go(rig.path("in"))
+        rig.pick("banana")
+        rig.type("an")
+        assert rig.names() == " banana"
+        rig.search("banana")
+        rig.settle()
+        assert rig.found() == " banana sub/banana-split" && rig.s.cur().filter == ""
+        // Esc with the walk done leaves; so do Back, and clearing the query.
+        assert rig.key("escape")
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.s.cur().filter == "an" && rig.names() == " banana" && rig.cursor() == "banana"
+        rig.search("cherry")
+        rig.can(.Back)
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.at() == rig.path("in")
+        rig.search("cherry")
+        rig.search("")
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.cursor() == "banana"
+    }
+}
+
+test "typing with the results focused edits the query" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search-type")?
+        defer rig.close()
+        rig.fill(["in/", "in/alpha", "in/beta", "in/sub/", "in/sub/alphabet"])?
+        rig.go(rig.path("in"))
+        rig.search("alp")
+        rig.settle()
+        rig.s.focus_results(0)
+        assert rig.s.cur().search is .Some(q) && !q.focused
+        rig.type("h")
+        assert rig.s.cur().search is .Some(q) && q.query == "alph" && q.focused
+        assert rig.key("backspace")
+        assert rig.s.cur().search is .Some(q) && q.query == "alp"
+        rig.settle()
+        assert rig.found() == " alpha sub/alphabet"
+        assert rig.s.unavailable(rig.app, .Parent) == .Some("Leave the search first (Esc)")
+    }
+}
+
+test "a new tab or a split from a search shows the folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search-split")?
+        defer rig.close()
+        rig.fill(["in/", "in/a/", "in/a/hit", "in/b"])?
+        rig.go(rig.path("in"))
+        rig.search("hit")
+        rig.settle()
+        rig.can(.NewTab)
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.names() == " a b"
+        assert rig.s.panes[0].tabs[0] is .Some(m) && m.search == .Some("hit")
+        rig.can(.PrevTab)
+        rig.settle()
+        assert rig.found() == " a/hit"
+        rig.can(.Split)
+        rig.settle()
+        assert !rig.s.cur().searching() && rig.names() == " a b"
+        // Its field gave the keys up to the new pane.
+        assert rig.s.panes[0].f.search is .Some(q) && !q.focused
+        // A window closing stops its searches.
+        rig.can(.OtherPane)
+        rig.can(.Reload)
+        assert rig.walking() && rig.app.desk.waiting() > 0
+        assert rig.s.leave(mut rig.app)
+        assert rig.app.desk.waiting() == 0
+    }
+}
+
+test "hidden files shown or not, a search walks again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search-hidden")?
+        defer rig.close()
+        rig.fill(["in/", "in/hit", "in/.dot/", "in/.dot/hit"])?
+        rig.go(rig.path("in"))
+        rig.search("hit")
+        rig.settle()
+        assert rig.found() == " hit"
+        rig.can(.Hidden)
+        rig.settle()
+        assert rig.found() == " .dot/hit hit"
+    }
+}
+
+test "after a change the results it touched are looked at again, the selection with them" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-search-recheck")?
+        defer rig.close()
+        rig.fill(["in/", "in/a/", "in/a/hit-1", "in/b/", "in/b/hit-2", "in/c/", "in/c/hit-3"])?
+        rig.go(rig.path("in"))
+        rig.search("hit")
+        rig.settle()
+        rig.pick("hit-3")
+        satchel.fs.remove_file(rig.path("in/a/hit-1"))?
+        rig.fill(["in/b/hit-4"])?
+        rig.s.recheck_search(mut rig.app, 0, [rig.path("in/a"), rig.path("in/b")], [rig.path("in/b/hit-4")])
+        rig.settle()
+        assert rig.found() == " b/hit-2 b/hit-4 c/hit-3"
+        assert rig.cursor() == "hit-3" && rig.s.target_paths() == [rig.path("in/c/hit-3")]
+        // Nothing changed: the rows stay the very same.
+        let version = rig.s.cur().version
+        rig.s.recheck_search(mut rig.app, 0, [rig.path("in/b")], [])
+        rig.settle()
+        assert rig.s.cur().version == version && rig.cursor() == "hit-3"
+    }
+}

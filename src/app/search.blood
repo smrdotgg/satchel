@@ -1,0 +1,195 @@
+/// A pane's search, from the window's side: opening it on the active tab, its query, its walks
+/// started, stopped and landed, and going back to the folder. What a search is and does is in
+/// `src/search.blood`; its results are the folder's entries.
+///
+/// A search has lanes of its own ([`satchel.search.LANES`]). Whatever ends one (going elsewhere, hiding
+/// its tab, closing its pane or window) leaves it with its folder, and [`State.end_searches`] stops its
+/// walk and gives the lanes back.
+namespace satchel.app
+
+/// ⌘F: the active tab becomes a search of its folder, its field taking the keys. Already searching, the
+/// field takes them again.
+pub fn State.open_search(mut s: State, mut app: App) needs { satchel.Os } {
+    s.end_rename()
+    let ix = s.active
+    if s.panes[ix].f.searching() {
+        let _ = field_focus(mut s.panes[ix].f, true)
+        return
+    }
+    let memo = s.panes[ix].f.memo()
+    s.begin_search(mut app, ix, move memo, "")
+}
+
+/// Pane `ix` shows a search of its folder for `query`, keeping `memo` to go back to.
+fn State.begin_search(mut s: State, mut app: App, ix: u64, move memo: satchel.folder.TabMemo, query: str) needs { satchel.Os } {
+    app.cancel(s.panes[ix].f.lane)
+    s.panes[ix].f.pending = .None
+    s.panes[ix].f.ask = .None
+    s.panes[ix].f.filter = ""
+    memo.search = .None
+    let lanes: Vec<u64> = []
+    for _ in 0..satchel.search.LANES { lanes.push(app.lane(s.win)) }
+    let q = satchel.search.Search.new(query, move lanes)
+    // Only the active pane's field takes the keys.
+    q.focused = ix == s.active
+    s.panes[ix].f.plain = .Some(move memo)
+    s.panes[ix].f.search = .Some(move q)
+    s.restart_search(mut app, ix)
+}
+
+/// The query field of pane `id` says `text` now: a new walk for the new query (the old one stops at
+/// once), or, cleared, back to the folder.
+pub fn State.search_text(mut s: State, mut app: App, id: u64, text: str) needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(id) else { return }
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return }
+    let q = move took
+    q.edit = text.clone()
+    let was = q.query.clone()
+    s.panes[ix].f.search = .Some(move q)
+    let now = satchel.words.trim(text)
+    if now.is_empty() && !was.is_empty() { s.leave_search(mut app, ix) } else if now != was { s.restart_search(mut app, ix) }
+}
+
+/// Starts a walk for what pane `ix`'s field says, stopping the one before, with no results yet.
+pub fn State.restart_search(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return }
+    let q = move took
+    let req = app.next_request()
+    let _ = q.restart(app.desk, req, s.panes[ix].f.cwd, s.show_hidden, s.settings.search_cross_devices)
+    s.panes[ix].f.search = .Some(move q)
+    s.panes[ix].f.now = satchel.folder.now()
+    s.panes[ix].f.drop_target = .None
+    s.panes[ix].f.clear()
+    s.fx.push(.ScrollTo { list: s.panes[ix].f.list_key(), x: 0.0, y: 0.0 })
+}
+
+/// Esc while walking: stops, keeping what was found.
+fn State.stop_search(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    // What's waiting in the batch is found too.
+    let _ = s.poll_search(mut app, ix)
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return }
+    let q = move took
+    let (stopped, sorted) = (q.stop(app.desk), q.sorted)
+    s.panes[ix].f.search = .Some(move q)
+    if !stopped { return }
+    // What it found and the list hadn't taken in yet joins it.
+    take_in(mut s.panes[ix].f)
+    if sorted { s.panes[ix].f.resort() }
+}
+
+/// Back to the plain folder: read fresh (waiting at most a frame, as showing a tab does), with the
+/// selection and scroll it had.
+pub fn State.leave_search(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    if !s.panes[ix].f.searching() { return }
+    if field_focus(mut s.panes[ix].f, false) && ix == s.active { s.fx.push(.Blur) }
+    // The view it has now, which may have changed during the search.
+    let memo = s.panes[ix].f.memo()
+    memo.search = .None
+    let req = app.next_request()
+    s.panes[ix].f.show(req, move memo, mut app.spaces)
+    s.send_now(mut app, ix, s.show_wait)
+}
+
+/// Esc in a search: stops its walk, else leaves it.
+pub fn State.search_escape(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    if s.panes[ix].f.search is .Some(q) && q.walking() { s.stop_search(mut app, ix) } else { s.leave_search(mut app, ix) }
+}
+
+/// Keys go to the results, out of the field.
+pub fn State.focus_results(mut s: State, ix: u64) { if field_focus(mut s.panes[ix].f, false) { s.fx.push(.Blur) } }
+
+/// Typing outside the field (the results have the keys): it goes into the query, which takes the keys
+/// back. `None` for Backspace.
+fn State.type_in_search(mut s: State, mut app: App, ix: u64, text: Option<str>) needs { satchel.Os } {
+    let .Some(q) = s.panes[ix].f.search else { return }
+    let says = q.edit.clone()
+    match text {
+        .Some(t) => says.push(t)
+        .None => says = says[0..std.text.char_start_before(says, says.len())].clone()
+    }
+    let _ = field_focus(mut s.panes[ix].f, true)
+    s.search_text(mut app, s.panes[ix].f.id, says)
+}
+
+/// What a search asked for in `lane` has come: a batch of results, how far the walk is, or a recheck.
+fn State.land_search(mut s: State, mut app: App, lane: u64, move got: satchel.search.Got) -> bool needs { satchel.Os } {
+    let .Some(ix) = s.panes.find_index({ p => p.f.search is .Some(q) && q.lanes.contains(lane) }) else { return false }
+    match move got {
+        .Walk(_) => s.poll_search(mut app, ix)
+        .Rechecked(found) => if move found is .Some(r) { land_recheck(mut s.panes[ix].f, move r) } else { false }
+    }
+}
+
+/// Takes what pane `ix`'s walk has found since the last time. True when anything on screen changed.
+priv fn State.poll_search(mut s: State, mut app: App, ix: u64) -> bool needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return false }
+    let q = move took
+    let root = s.panes[ix].f.cwd.clone()
+    let news = q.poll(app.desk, root, mut s.panes[ix].f.entries)
+    s.panes[ix].f.search = .Some(move q)
+    take_in(mut s.panes[ix].f)
+    if news.verify { s.recheck_search(mut app, ix, [], []) }
+    // Sorted by a header click while it was walking: what came after joins the order.
+    if news.resort { s.panes[ix].f.resort() }
+    news.changed
+}
+
+/// After `folders` changed on disk and items landed at `landed` (each as pane `ix`'s search spells it,
+/// [`satchel.search.Search.root_based`]): the results that may have changed are looked at again.
+pub fn State.recheck_search(mut s: State, mut app: App, ix: u64, folders: [std.path.OsPath], landed: [std.path.OsPath]) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return }
+    let q = move took
+    let req = app.next_request()
+    let _ = q.recheck_results(app.desk, req, s.panes[ix].f.cwd, s.panes[ix].f.entries, s.panes[ix].f.show_hidden, folders, landed)
+    s.panes[ix].f.search = .Some(move q)
+}
+
+/// The searches pane `ix` has left stop, and their lanes come back.
+fn State.end_searches(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    if s.panes[ix].f.ended.is_empty() { return }
+    let ended = s.panes[ix].f.ended_searches()
+    for q in mut ended {
+        q.stop_all(app.desk)
+        for lane in q.lanes { app.give_back(lane) }
+    }
+}
+
+/// Whether `f`'s query field has the keys, from now on; whether it had them.
+priv fn field_focus(mut f: satchel.folder.Folder, on: bool) -> bool {
+    let .Some(took) = std.mem.take(mut f.search) else { return false }
+    let q = move took
+    let was = std.mem.replace(mut q.focused, on)
+    f.search = .Some(move q)
+    was
+}
+
+/// The results the list has room for join it.
+priv fn take_in(mut f: satchel.folder.Folder) {
+    let .Some(took) = std.mem.take(mut f.search) else { return }
+    let q = move took
+    if q.take_in(f.entries.len()) is .Some((from, to)) { add_rows(mut f.visible, f.entries, from, to, f.show_hidden) }
+    f.search = .Some(move q)
+}
+
+priv fn add_rows(mut rows: satchel.marked.Rows, entries: [satchel.fs.Entry], from: u64, to: u64, hidden: bool) {
+    for i in from..to {
+        if hidden || !entries[i].hidden { rows.push(i, satchel.marked.Weight { size: entries[i].size, is_dir: entries[i].is_dir }) }
+    }
+}
+
+/// A recheck's findings: rows change only when it found something, and the selection stays on its items.
+priv fn land_recheck(mut f: satchel.folder.Folder, move r: satchel.search.Recheck) -> bool {
+    let keep = f.cursor_name()
+    f.carry_marks()
+    let .Some(took) = std.mem.take(mut f.search) else { return false }
+    let q = move took
+    let touched = q.apply_recheck(move r, mut f.entries, mut f.carry)
+    f.search = .Some(move q)
+    if !touched {
+        f.restore_marks()
+        return false
+    }
+    let at: Option<u64> = if keep is .Some(n) { f.entries.find_index({ e => e.os == n }) } else { .None }
+    let _ = f.refilter_carried(at)
+    true
+}
