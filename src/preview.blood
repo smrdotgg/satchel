@@ -1,20 +1,149 @@
+/// Quick preview (NORTHSTAR Core: "on demand, no cache"). Space opens a panel showing the active
+/// pane's selected item: the head of a text file, an image shrunk to the panel, the OS's own
+/// thumbnail of anything else it can show (PDF, video, office documents, fonts: Quick Look on
+/// macOS, the shell's thumbnail cache on Windows; see `thumb.blood`), or a card of what Satchel
+/// knows about it (a folder's item count).
+///
+/// It's view-triggered background work, so it follows every NORTHSTAR rule for that:
+///
+/// - **Closed costs nothing.** No reads, no decoding, nothing per key.
+/// - **First paint never waits.** The panel's header (name, kind, size, date, all from the
+///   listing) shows in the key's own frame; the body lands from a worker when it's ready.
+/// - **Scoped to what's on screen.** A selection change or closing the panel sets the read's stop,
+///   which every read and every decoded row checks, and an older answer never lands (each request
+///   has its own number). A request to the OS's thumbnailer is waited on with a [`thumb.Bell`]
+///   rung with the stop, so it's cancelled at once.
+/// - **Finishes and stops.** One read of one file (or one listing of a folder, to count it), then
+///   nothing: no watching.
+/// - **Nothing stored.** Moving away and back reads the file again. The decoded pixels go when the
+///   selection moves.
+/// - **A slow disk slows the preview, never the UI.** All reading and decoding runs off the UI
+///   thread, one at a time ([`Worker`]): a new request replaces one still waiting (which then
+///   never runs) and never runs beside the one in progress. Only regular files are opened: a pipe
+///   would block its reader forever.
+/// - **Memory stays bounded.** One decode at a time, and every image's size is checked from its
+///   header before its pixels are allocated. Pictures held whole while they're decoded
+///   (interlaced PNG and GIF, progressive JPEG) are refused over [`MAX_PIXELS_WHOLE`]. WebP can't
+///   be stopped once it starts (its decoder takes the whole file in one call), so it's held to
+///   [`MAX_PIXELS_WEBP`]: an exception to the view-triggered work rule, signed off by the owner
+///   (NORTHSTAR.md, Exceptions log).
 namespace satchel.preview
 
 /// How much of a text file is shown at most: 256 KB (decimal, as sizes show everywhere).
 pub const TEXT_MAX: u64 = 256_000
+/// How much is read first to tell an image or text from anything else.
+priv const HEAD: u64 = 8 * 1024
 /// Text lines longer than this many characters are cut (a minified file is one huge line, and
 /// laying it out would cost more than the whole rest of the panel).
 pub const MAX_COLS: u64 = 1000
 /// Columns a tab advances to the next multiple of.
-priv const TAB: u64 = 4
-/// The most pixels an image may have when its decoder streams it (PNG rows) or shrinks it while
-/// decoding (JPEG's IDCT scaling): the result is panel-sized whatever the source.
+const TAB: u64 = 4
+/// The most pixels an image may have when its decoder hands over rows (PNG, BMP) or shrinks it
+/// while decoding (JPEG): the result is panel-sized whatever the source.
 pub const MAX_PIXELS: u64 = 100_000_000
-/// The most pixels for formats decoded whole before shrinking.
+/// The most pixels for pictures held whole before shrinking (BMP, interlaced PNG and GIF,
+/// progressive and lossless JPEG). It bounds how much memory one takes: 24 MP (6000 × 4000, a
+/// full-frame camera's size) is 96 MB of RGBA, plus as much again for a GIF's canvas. One at a
+/// time, that's at most about 200 MB for a moment on an 8 GB machine, however fast Space is tapped.
 pub const MAX_PIXELS_WHOLE: u64 = 24_000_000
+/// WebP decodes whole, in one call with no way to stop partway, so a decode that has started runs
+/// to the end after it's told to stop, and its result is dropped. That breaks the view-triggered
+/// work rule's "cancels it immediately", by an exception the owner signed off (NORTHSTAR.md,
+/// Exceptions log): lossy, lossless and animated WebP up to 4 MP (2309 × 1732 at 4:3), "Too large
+/// to preview" above. The UI thread is never involved: one decode at a time on the preview's
+/// worker, and a newer request replaces any waiting one.
 pub const MAX_PIXELS_WEBP: u64 = 4_000_000
-/// The widest or tallest image decoded.
+/// The widest or tallest image decoded: JPEG's own limit. A pixel limit alone lets a
+/// 99,999,999 × 1 image through, whose rows and column map would take gigabytes; with each side at
+/// most this, a row is at most 512 KB (16-bit RGBA) and the column map 256 KB.
 pub const MAX_SIDE: u64 = 65_535
+/// The most metadata (APPn and comment segments) a JPEG may carry: real files carry a few hundred
+/// KB at most (an ICC profile, EXIF with a thumbnail, XMP), and thousands of segments are only
+/// there to be read through before any pixel shows.
 pub const MAX_JPEG_META: u64 = 16_777_216
 /// What every "too big" refusal starts with: the panel shows it as a card, not an error.
 pub const TOO_LARGE: str = "Too large to preview"
+
+/// The panel's size in device pixels before it has been laid out once: a 2× display's panel of
+/// about 500 points.
+pub const DEFAULT_FIT: [u32; 2] = [1024, 1024]
+
+/// The item a preview is for, as the listing has it.
+@derive(Eq, Show)
+pub struct Target {
+    pub pane: u64
+    pub dir: std.path.OsPath
+    pub os: std.path.OsPath
+    pub name: str
+    pub is_dir: bool
+    pub is_link: bool
+    pub size: u64
+    pub mtime_ms: i64
+}
+
+pub fn Target.of(pane: u64, dir: std.path.OsPath, e: satchel.fs.Entry) -> Target {
+    Target { pane, dir: dir.clone(), os: e.os.clone(), name: e.name.clone(), is_dir: e.is_dir, is_link: e.is_link, size: e.size, mtime_ms: e.mtime_ms }
+}
+
+/// Whether this is still `e` in pane `pane` showing `dir` (no allocation: it runs every frame while
+/// the panel is open). A changed size or date (a reload after an edit) is a new target, read again.
+pub fn Target.same(t: Target, pane: u64, dir: std.path.OsPath, e: satchel.fs.Entry) -> bool {
+    t.pane == pane && t.size == e.size && t.mtime_ms == e.mtime_ms && t.os == e.os && t.dir == dir
+}
+
+pub fn Target.path(t: Target) -> std.path.OsPath { t.dir.join(t.os.view_of()) }
+
+/// The lowercased extension.
+pub fn Target.ext(t: Target) -> str {
+    let lower = satchel.fs.lower(t.name)
+    satchel.fs.ext(lower).clone()
+}
+
+/// What to read for it, its image shrunk to fit `fit` (device pixels).
+pub fn Target.job(t: Target, fit: [u32; 2]) -> Job {
+    Job { path: t.path(), is_dir: t.is_dir, is_link: t.is_link, ext: t.ext(), size: t.size, fit }
+}
+
+/// What the panel's body shows.
+@derive(Eq, Show)
+pub enum Body {
+    /// Nothing selected.
+    Empty
+    /// The worker hasn't answered yet.
+    Loading
+    Text(Text)
+    Image(Picture)
+    Card(Card)
+    /// It couldn't be read.
+    Error(str)
+}
+
+/// Everything else: what the listing says, plus a folder's item count and a note.
+@derive(Eq, Show)
+pub struct Card {
+    /// A folder's entries (hidden ones too).
+    pub items: Option<u64> = .None
+    pub note: Option<str> = .None
+}
+
+/// What was read for one item.
+@derive(Eq)
+pub struct Loaded {
+    pub body: Body
+    /// "Link to …", for a symbolic link.
+    pub link: Option<str> = .None
+    /// For an image: the shrunk pixels.
+    pub rgba: Option<satchel.thumb.Rgba> = .None
+}
+
+/// What the worker needs to know.
+@derive(Eq, Show)
+pub struct Job {
+    pub path: std.path.OsPath
+    pub is_dir: bool
+    pub is_link: bool
+    pub ext: str
+    pub size: u64
+    /// The box (device pixels) an image shrinks to fit.
+    pub fit: [u32; 2]
+}

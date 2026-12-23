@@ -27,3 +27,31 @@ pub fn ext(lower: str) -> str {
     }
     if dot == 0 { "" } else { lower[dot + 1..] }
 }
+
+pub struct IoError { pub say: str }
+
+pub struct Entry { pub os: std.path.OsPath, pub name: str, pub is_dir: bool, pub is_link: bool, pub size: u64, pub mtime_ms: i64 }
+
+pub fn Entry.test(name: str, is_dir: bool) -> Entry { Entry { os: std.path.OsPath.from_str(name), name: name.clone(), is_dir, is_link: false, size: 0, mtime_ms: 0 } }
+
+/// Only ever a folder here, read when it's opened: its "descriptor" is how many names it holds.
+pub linear struct File { holds: i32 }
+
+pub fn File.fd(f: File) -> i32 { f.holds }
+
+pub fn File.close(move f: File) needs { satchel.Os } { let File { holds: _ } = move f }
+
+pub fn folder(p: std.path.OsPath) -> File needs { satchel.Os } fails { IoError } {
+    try { File { holds: std.sys.Fs.list_lossless(p.to_str_lossy())?.entries.len().to_i32() } } catch { std.sys.IoError { kind, .. } => fail IoError { say: satchel.preview.reason(kind) } }
+}
+
+pub fn read_link(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { IoError } {
+    try { std.path.OsPath.from_str(std.sys.Fs.read_link(p.to_str_lossy())?) } catch { std.sys.IoError { kind, .. } => fail IoError { say: satchel.preview.reason(kind) } }
+}
+
+pub fn each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+    let got = try { std.sys.Fs.list(path.to_str_lossy())? } catch { std.sys.IoError { kind, .. } => fail IoError { say: satchel.preview.reason(kind) } }
+    for e in got { if !f(Entry.test(e.name, e.kind is .Dir)) { return } }
+}
+
+pub fn lower(s: str) -> str { std.text.lower(s) }
