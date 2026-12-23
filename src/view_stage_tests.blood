@@ -78,7 +78,11 @@ priv fn route(mut sh: ui.Window, mut w: ui.Scene<satchel.app.Msg>, rig: satchel.
 
 /// Draws what there is now, and puts the keys where the state asked for them.
 pub fn Deck.show(mut d: Deck) needs { ui.WindowHost, satchel.Os } {
-    if d.whole { d.rig.s.fit(STAGE, 1.0) } else { d.rig.s.fit_panel() }
+    if d.whole {
+        let size = d.rig.s.size
+        d.rig.s.fit(size, 1.0)
+        let _ = d.rig.s.sync_tiles(mut d.rig.app)
+    } else { d.rig.s.fit_panel() }
     d.w.invalidate()
     step(mut d.w, mut d.sh, d.rig, d.whole)
     for t in d.heard.next(d.rig.s, d.rig.app) { d.told.push(if t.polite { t.text.clone() } else { "!${t.text}" }) }
@@ -134,11 +138,16 @@ pub fn Deck.input(mut d: Deck, ev: ui.Input) needs { ui.WindowHost, satchel.Os }
 
 /// The same for the pointer, which is only heard through the window. `mods`: 1 ⌘, 2 ⇧, 4 ⌥, 8 ⌃.
 pub fn Deck.point(mut d: Deck, kind: u32, x: f32, y: f32, mods: u32) needs { ui.WindowHost, satchel.Os } {
+    d.unseen(kind, x, y, mods)
+    d.show()
+}
+
+/// The same with no frame after it: what comes next finds the window as it was drawn before.
+pub fn Deck.unseen(mut d: Deck, kind: u32, x: f32, y: f32, mods: u32) needs { ui.WindowHost, satchel.Os } {
     d.now += 10
     if d.whole { d.rig.s.pointer = .Some([x, y]) }
     let ev = ui.engine.HostEvent { kind, mods: mods | d.held, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: d.now * 1_000_000 }
     d.host(ev)
-    d.show()
 }
 
 /// An event of the window's, with no frame after it.
@@ -157,6 +166,26 @@ pub fn Deck.again(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os
 pub fn Deck.glide(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.point(ui.engine.EV_MOVE, at.0, at.1, 0) }
 pub fn Deck.up(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.point(ui.engine.EV_UP, at.0, at.1, 0) }
 pub fn Deck.click(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.down(at); d.up(at) }
+
+/// A click of another button: the right one (`1`) or the middle one (`2`).
+pub fn Deck.press(mut d: Deck, button: u32, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } {
+    d.now += 1000
+    d.glide(at)
+    d.point(ui.engine.EV_DOWN, at.0, at.1, button << 16)
+    d.point(ui.engine.EV_UP, at.0, at.1, button << 16)
+}
+
+pub fn Deck.right(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.press(1, at) }
+
+/// Presses the mouse's Back or Forward, wherever the pointer is.
+pub fn Deck.knob(mut d: Deck, knob: satchel.host.Knob) needs { ui.WindowHost, satchel.Os } { d.rig.on(.Knob(knob)); d.settle() }
+
+/// Lets go of the file `name` of the home folder at `at`, dragged there from another app.
+pub fn Deck.let_go(mut d: Deck, name: str, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } {
+    d.rig.s.note = .None
+    d.rig.on(.Drop(satchel.host.Drop { win: 0, files: [d.rig.path(name)], x: at.0, y: at.1, act: .Move, mods: 0, own: false }))
+    d.settle()
+}
 
 /// Presses at `from`, moves through `path`, and lets go at the end of it.
 pub fn Deck.drag(mut d: Deck, from: (f32, f32), path: [(f32, f32)]) needs { ui.WindowHost, satchel.Os } {
@@ -236,12 +265,43 @@ pub fn Deck.outline(d: Deck) -> str {
 }
 
 /// Where the list's item called `name` is: a row, a cell or a tile.
-pub fn Deck.row(d: Deck, name: str) -> ui.Rect { d.placed_at(d.saying("list item, $name")) }
+pub fn Deck.row(d: Deck, name: str) -> ui.Rect { d.placed_at(d.item(name)) }
+
+/// The part that's the list's item called `name`, which a reader names first.
+pub fn Deck.item(d: Deck, name: str) -> Option<ui.Id> {
+    for start in ["list item, $name,", "group, $name,"] { if d.saying(start) is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// What a reader says of that item; nothing when it isn't on screen.
+pub fn Deck.tells(d: Deck, name: str) -> str { if d.item(name) is .Some(id) { d.w.a11y.speak(id) } else { "" } }
+
+/// How many of the lines a reader can say start with `says`.
+pub fn Deck.count(d: Deck, says: str) -> u64 {
+    let n: u64 = 0
+    for line in d.outline().split("\n") { if line.starts_with(says) { n += 1 } }
+    n
+}
+
+/// The names of the active pane's selected items, a space before each.
+pub fn Deck.picked(d: Deck) -> str {
+    let f = d.rig.s.panes[d.rig.s.active].f
+    let out = ""
+    for i in 0..f.visible.len() { if f.is_selected(i) { out.push(" "); out.push(f.entries[f.visible.at(i)].name) } }
+    out
+}
+
+/// On the name of the item in row `name`, and on the empty room at the row's end.
+pub fn Deck.on_row(d: Deck, name: str) -> ((f32, f32), (f32, f32)) {
+    let r = d.row(name)
+    ((r.x + 30.0, r.y + r.h / 2.0), (r.right() - 30.0, r.y + r.h / 2.0))
+}
 
 /// Where the part called `key` is.
 pub fn Deck.place(d: Deck, key: str) -> ui.Rect { let id = d.control(key); d.placed_at(if id.is_none() { .None } else { .Some(id) }) }
 
-priv fn Deck.placed_at(d: Deck, id: Option<ui.Id>) -> ui.Rect {
+/// Where the part `id` is.
+pub fn Deck.placed_at(d: Deck, id: Option<ui.Id>) -> ui.Rect {
     if id is .Some(id) && d.w.rect_of(id) is .Some(r) { return r }
     assert "it" == "drawn"
     ui.Rect.new(0.0, 0.0, 0.0, 0.0)
