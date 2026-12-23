@@ -1,0 +1,16 @@
+/// The pause before something is said of a control the pointer rests on.
+namespace satchel.window
+
+test "what's said of a control is said once, and nothing is waited for after" {
+    let tip = satchel.view.Tip { says: "New Tab", of: ui.Rect.new(1.0, 2.0, 3.0, 4.0) }
+    let rest: Option<Rest> = .Some(Rest { tip: tip.clone(), due: 2_000_000_000 })
+    assert wait_for(rest, 1_500_000_000, -1) == 500 && wait_for(rest, 1_500_000_000, 20) == 20
+    // Never less than it takes, or the loop would go round until it's time.
+    assert wait_for(rest, 1_999_999_999, -1) == 1
+    assert come_due(mut rest, 1_999_999_999) is .None
+    assert wait_for(rest, 2_000_000_000, -1) == 0
+    assert come_due(mut rest, 2_000_000_000) is .Some(t) && t == tip
+    assert come_due(mut rest, 9_000_000_000) is .None
+    assert wait_for(rest, 9_000_000_000, -1) == -1 && wait_for(rest, 9_000_000_000, 7) == 7
+    assert wait_for(.None, 0, -1) == -1
+}

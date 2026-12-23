@@ -179,7 +179,8 @@ test "a file stalled mid-copy at quit is recorded" {
             let _ = satchel.ops.go_with(.Copy { sources: satchel.ops.paths(d, ["src/big.bin"]), dest: satchel.ops.at(d, "dst") }, satchel.ops.Rig {}) { t, _ =>
                 behind.hear(t)
                 if t is .Created(p, _) {
-                    assert (try satchel.fs.metadata(p)) is .Ok(m) && m.len == 0
+                    // Nothing is in it yet, unless a Mac cloned it: then it was whole from the start.
+                    assert (try satchel.fs.metadata(p)) is .Ok(m) && (m.len == 0 || std.os.target() is .MacOs && m.len == 8192)
                     if behind.first(record(d)) is .Some(c) { apply(c) }
                     // The next launch offers it: it's still the file Satchel made, though not yet filled.
                     left = take(record(d))
