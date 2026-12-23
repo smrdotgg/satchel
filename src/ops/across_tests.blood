@@ -303,3 +303,31 @@ test "a move across disks leaves the originals on a disk mounted inside" {
         }?
     }
 }
+
+/// The original goes only while it's still what was copied: a file edited since its copy was made, and
+/// one put in its folder meanwhile, stay where they are, and it says so.
+test "a move across disks never deletes what changed since it was copied" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-edited") { d =>
+            three(d, ["a", "b", "c"])?
+            let done = false
+            let o = go_with(copy_or_move(d, true), Rig { cross_device: true }) { t, _ =>
+                // The last of them copied: nothing has been deleted yet.
+                if t is .Copied(_) && !done && names(d, "into/src").len() == 3 {
+                    done = true
+                    put(d, "src/b", "edited since it was copied") catch { _ => assert false }
+                    put(d, "src/new", "new") catch { _ => assert false }
+                }
+                .Go
+            }
+            assert done
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("it changed during the move")
+            assert text(d, "src/b") == "edited since it was copied"
+            assert text(d, "src/new") == "new"
+            assert names(d, "src") == ["b", "new"]
+            // The copy is whole all the same.
+            for n in ["a", "b", "c"] { assert text(d, "into/src/$n") == n }
+        }?
+    }
+}
