@@ -1,0 +1,347 @@
+/// The pointer in a window: what a press on a place, a tab, a row or the room beside them does, and
+/// where a drag of one goes.
+///
+/// Whatever the button went down on keeps the pointer until it comes up ([`Held`]), and only one thing
+/// can. A click acts as `src/click.blood` says, as the button goes down or as it comes up. Nothing here
+/// looks at the screen: where things are comes from [`satchel.view.placed`], and what's under the
+/// pointer from whoever drew it.
+namespace satchel.app
+
+/// What the button went down on, and where, in points from the window's top left corner.
+@derive(Copy, Eq, Show)
+pub struct Held {
+    pub on: Grip
+    pub x: f32
+    pub y: f32
+    /// The second press of a double-click.
+    pub second: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Grip {
+    /// A place in the sidebar, by its number there.
+    Place { i: u64 }
+    /// Tab `j` of pane `pane`, whose tabs are `step` points apart.
+    Tab { pane: u64, j: u64, step: f32 }
+    /// An item of a list where it can be dragged from: its name, or anywhere once it's selected.
+    Item { pane: u64, i: u64, version: u64 }
+    /// The rest of a list: an item's empty part, or no item at all. A selection rectangle starts here.
+    Room { pane: u64, i: Option<u64>, version: u64 }
+}
+
+/// How far the pointer is from where the button went down.
+priv fn Held.moved(h: Held, x: f32, y: f32) -> (f32, f32) { (x - h.x, y - h.y) }
+
+priv fn far(d: (f32, f32)) -> bool { std.f32.hypot(d.0, d.1) > satchel.view.DRAG_START }
+
+fn State.on_side(mut s: State, mut app: App, move m: satchel.view.SideMsg) needs { satchel.Os } {
+    match move m {
+        .Go(i) => s.go_place(mut app, i)
+        .Place { i, t } => s.place_touched(mut app, i, t)
+        .Drives => s.go_drives(mut app)
+        .Trash => if s.unavailable(app, .GoTrash) is .None { s.run(mut app, .GoTrash) }
+        .TrashMenu { .. } => ()
+    }
+}
+
+/// The pointer on place `i` of the sidebar. A favorite drags up or down to another place in the list.
+priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.Touch) needs { satchel.Os } {
+    match t {
+        .Down { x, y, button: .Left, .. } => {
+            s.held = .Some(Held { on: .Place { i }, x, y })
+            if s.clicks.click_down(s.settings.click_on_press) { s.go_place(mut app, i) }
+        }
+        .Move { x, y } => {
+            let .Some(h) = s.held else { return }
+            if h.on != (Grip.Place { i }) { return }
+            s.move_place(mut app, i, .Moving, h.moved(x, y).1)
+        }
+        .Up { x, y, button: .Left, inside, now, .. } => {
+            let .Some(h) = std.mem.take(mut s.held) else { return }
+            if h.on != (Grip.Place { i }) { return }
+            s.clicks.click_up(now)
+            let d = h.moved(x, y)
+            s.move_place(mut app, i, .Dropped, d.1)
+            if inside && !far(d) && !s.clicks.click_over(now) { s.go_place(mut app, i) }
+        }
+        .Cancel => { s.held = .None; s.move_place(mut app, i, .Cancelled, 0.0) }
+        _ => ()
+    }
+}
+
+priv fn State.move_place(mut s: State, mut app: App, i: u64, stage: satchel.sidebar.DragStage, dy: f32) {
+    if i >= s.places.len() { return }
+    let did = s.side.drag_favorite_by(mut s.places, mut app.favorites, i, stage, dy)
+    if did.note is .Some(n) { s.note = .Some(n.clone()) }
+}
+
+fn State.on_pane(mut s: State, mut app: App, move m: satchel.view.PaneMsg) needs { satchel.Os } {
+    match move m {
+        .Activate(id) => { let _ = s.activate_id(id) }
+        .Run { pane, cmd } => if s.activate_id(pane) && s.unavailable(app, cmd) is .None { s.run(mut app, cmd) }
+        .Go { pane, path } => if s.activate_id(pane) { s.go_to(mut app, move path) }
+        .ShowTab { pane, j } => if s.pane_ix(pane) is .Some(ix) { s.activate(ix); s.show_tab(mut app, ix, j) }
+        .Tab { pane, j, step, t } => s.tab_touched(mut app, pane, j, step, t)
+        .NewTab(id) => if s.activate_id(id) { s.new_tab(mut app) }
+        .InSearch(id) => if s.pane_ix(id) is .Some(ix) { s.activate(ix); s.focus_search(ix) }
+        .Search { pane, text } => s.search_text(mut app, pane, text)
+    }
+}
+
+/// The pointer on tab `j` of pane `id`: a click shows it, a middle click closes it, and it drags along its
+/// strip or into the other pane's.
+priv fn State.tab_touched(mut s: State, mut app: App, id: u64, j: u64, step: f32, t: satchel.view.Touch) needs { satchel.Os } {
+    match t {
+        .Down { x, y, button: .Left, .. } => {
+            s.held = .Some(Held { on: .Tab { pane: id, j, step }, x, y })
+            if s.clicks.click_down(s.settings.click_on_press) { s.click_tab(mut app, id, j) }
+        }
+        .Down { button: .Middle, .. } => {
+            let .Some(ix) = s.pane_ix(id) else { return }
+            if s.settings.click_on_press { s.close_tab(mut app, ix, j) }
+        }
+        .Move { x, y } => {
+            let .Some(h) = s.held else { return }
+            if !(h.on is .Tab { .. }) { return }
+            let d = h.moved(x, y)
+            let _ = s.drag_tab(mut app, id, j, .Moving, d.0, step, s.tab_over(id, x, y, d))
+        }
+        .Up { x, y, button: .Left, inside, now, .. } => {
+            let .Some(h) = std.mem.take(mut s.held) else { return }
+            if !(h.on is .Tab { .. }) { return }
+            s.clicks.click_up(now)
+            let d = h.moved(x, y)
+            let _ = s.drag_tab(mut app, id, j, .Dropped, d.0, step, s.tab_over(id, x, y, d))
+            if inside && !far(d) && !s.clicks.click_over(now) { s.click_tab(mut app, id, j) }
+        }
+        .Up { button: .Middle, inside, .. } => {
+            let .Some(ix) = s.pane_ix(id) else { return }
+            if inside && !s.settings.click_on_press { s.close_tab(mut app, ix, j) }
+        }
+        .Cancel => { s.held = .None; let _ = s.drag_tab(mut app, id, j, .Cancelled, 0.0, step, .None) }
+        _ => ()
+    }
+}
+
+priv fn State.click_tab(mut s: State, mut app: App, id: u64, j: u64) needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(id) else { return }
+    s.activate(ix)
+    s.show_tab(mut app, ix, j)
+}
+
+/// The other pane a tab of pane `id` is over, and its place in that one's strip.
+priv fn State.tab_over(s: State, id: u64, x: f32, y: f32, d: (f32, f32)) -> Option<(u64, u64)> {
+    if !far(d) { return .None }
+    let at = satchel.view.placed(s).pane_over(x, y)?
+    if at.id == id { return .None }
+    let ix = s.pane_ix(at.id)?
+    .Some((at.id, satchel.view.strip_slot(at.r, s.panes[ix].tabs.len(), s.panes[ix].tab, x, y)))
+}
+
+fn State.on_list(mut s: State, mut app: App, move m: satchel.view.ListMsg) needs { satchel.Os } {
+    match move m {
+        .Sort { pane, key } => if s.activate_id(pane) { s.set_sort(key); s.reveal() }
+        .HeaderMenu { pane, .. } => { let _ = s.activate_id(pane) }
+        .Edge { pane, field, slack, slide } => s.drag_header(mut app, pane, field, slack, slide)
+        .Ev { pane, version, grab, ev } => s.list_event(mut app, pane, version, grab, ev)
+    }
+}
+
+/// A column header's left edge is dragged: `slack` is what the name could give when it was drawn. The
+/// width follows the pointer; it's saved when the drag ends, and put back when it's cancelled.
+priv fn State.drag_header(mut s: State, mut app: App, id: u64, field: satchel.listcols.Field, slack: f32, slide: satchel.view.Slide) {
+    if slide is .Start {
+        if s.activate_id(id) { s.head_drag = .Some(satchel.listcols.HeadDrag.new(field, app.cols, slack)) }
+        return
+    }
+    let .Some(d) = s.head_drag else { return }
+    match slide {
+        .By { dx, .. } => d.moved(mut app.cols, dx)
+        .End => {
+            s.head_drag = .None
+            let cols = app.cols
+            if d.ended(cols) { app.change_columns(cols) }
+        }
+        .Cancel => { s.head_drag = .None; d.cancel(mut app.cols) }
+        .Start => ()
+    }
+}
+
+/// What the pointer did in pane `id`'s list, drawn when it was at `version`. `grab`: on an item where it
+/// drags from.
+priv fn State.list_event(mut s: State, mut app: App, id: u64, version: u64, grab: bool, ev: satchel.view.ListEv) needs { satchel.Os } {
+    let .Some(at) = satchel.view.placed(s).pane(id) else { return }
+    let (ox, oy) = (at.body.x, at.body.y)
+    match ev {
+        .Down { at: p, button: .Left, .. } => s.list_down(mut app, id, version, p, ox + p.x, oy + p.y, grab, at.body)
+        .Down { button: .Right, .. } => { let _ = s.activate_id(id) }
+        .Down { .. } => ()
+        .Move(p) => if s.held is .None { s.point_at(id, p.item) } else { s.list_drag(mut app, id, ox + p.x, oy + p.y) }
+        .Up { at: p, button: .Left } => s.list_up(mut app, id, p, ox + p.x, oy + p.y)
+        .Up { .. } => ()
+        .Cancel => s.let_go(mut app)
+        .Leave => if s.hover is .Some((pane, _)) && pane == id { s.hover = .None }
+        .Wheel { at: p, dy, .. } => {
+            let .Some(ix) = s.pane_ix(id) else { return }
+            s.pointer = .Some([ox + p.x, oy + p.y])
+            s.scroll_list(ix, s.panes[ix].f.scroll + dy)
+        }
+    }
+}
+
+/// The pointer is over item `i` of pane `id`'s list, with no button down.
+priv fn State.point_at(mut s: State, id: u64, i: Option<u64>) { s.hover = if i is .Some(i) { .Some((id, i)) } else { .None } }
+
+priv fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel.view.Spot, x: f32, y: f32, grab: bool, body: ui.Rect) needs { satchel.Os } {
+    s.let_go(mut app)
+    if !s.activate_id(id) { return }
+    let ix = s.active
+    if s.panes[ix].f.version != version { return }
+    let on_press = s.settings.click_on_press
+    let (cmd, shift) = (p.mods.cmd || p.mods.ctrl, p.mods.shift)
+    let held = Held { on: .Room { pane: id, i: p.item, version }, x, y }
+    if p.item is .Some(i) && grab { held.on = .Item { pane: id, i, version } }
+    if held.on is .Room { .. } {
+        // The rectangle first: it notes the selection the click changes, to start from.
+        let f = s.panes[ix].f
+        let how: satchel.band.Layout = match f.view.geom(s.icon_size, body.w) { .Some(g) => .Grid(g), .None => .List { row_h: satchel.view.ROW_H } }
+        s.band = .Some(satchel.band.Band.press(id, version, [x, y], satchel.band.Mode.of(cmd, shift), how, [body.x, body.y, body.w, body.h], f.scroll, p.item is .None, on_press, f.selection))
+    }
+    let .Some(i) = p.item else {
+        s.held = .Some(held)
+        if s.clicks.click_down(on_press) { s.click_room(ix) }
+        return
+    }
+    s.clicks.clicks_done()
+    // ⌘ on a selected item waits for the release: it may be starting a drag of the selection.
+    if !(cmd && s.panes[ix].f.is_selected(i)) {
+        let name = s.panes[ix].f.entries[s.panes[ix].f.visible.at(i)].os.clone()
+        held.second = s.clicks.second_click(id, name, p.now, [x, y], satchel.click.double_click_interval()) && !cmd && !shift
+        if s.clicks.click_down(on_press) { s.click_item(mut app, ix, i, held.second, p.mods) }
+    }
+    s.held = .Some(held)
+}
+
+/// A click in a list's empty space.
+priv fn State.click_room(mut s: State, ix: u64) {
+    if std.mem.take(mut s.band) is .Some(took) {
+        let b = move took
+        b.click_empty(mut s.panes[ix].f.selection)
+        s.band = .Some(move b)
+    }
+}
+
+/// A click on row `i` of the active pane: it's selected as the keys held say, or, the second of two
+/// quick ones, opened.
+priv fn State.click_item(mut s: State, mut app: App, ix: u64, i: u64, second: bool, mods: ui.Mods) needs { satchel.Os } {
+    if second && s.rename is .None {
+        s.panes[ix].f.select(i)
+        s.open_selected(mut app)
+        return
+    }
+    // A press on another item ends an inline rename by committing it, then does what it does. Only while
+    // the rename can't go (another operation is running) does the press stop there, the field staying open.
+    if s.rename is .Some(r) && s.panes[ix].f.entries[s.panes[ix].f.visible.at(i)].os != r.os {
+        s.press_ends_rename(mut app)
+        if s.rename is .Some(_) { return }
+    }
+    // The results take the keys from the search field.
+    s.focus_results(ix)
+    if mods.shift { s.panes[ix].f.extend_to(i) }
+    else if mods.cmd || mods.ctrl { s.panes[ix].f.toggle_mark(i) }
+    else if s.panes[ix].f.is_selected(i) && s.panes[ix].f.selection.marked.len() > 1 {
+        // A plain click inside a multiple selection keeps it, so it can be dragged.
+        s.panes[ix].f.selection.sel = i
+    } else { s.panes[ix].f.select(i) }
+}
+
+/// A press outside the rename's field.
+priv fn State.press_ends_rename(mut s: State, mut app: App) needs { satchel.Os } { s.end_rename() }
+
+/// The pointer moved to window point (`x`, `y`) with the button that went down in pane `id`'s list held.
+priv fn State.list_drag(mut s: State, mut app: App, id: u64, x: f32, y: f32) needs { satchel.Os } {
+    let .Some(h) = s.held else { return }
+    let d = h.moved(x, y)
+    match h.on {
+        .Room { pane, .. } => if pane == id {
+            s.clicks.click_dragged(d.0, d.1)
+            s.drag_band(id, x, y, d)
+        }
+        .Item { pane, i, version } => if pane == id {
+            s.clicks.click_dragged(d.0, d.1)
+            if far(d) { s.drag_item(mut app, pane, i, version, .Over(s.row_over(pane, x, y))) }
+        }
+        _ => ()
+    }
+}
+
+priv fn State.drag_band(mut s: State, id: u64, x: f32, y: f32, d: (f32, f32)) {
+    let .Some(ix) = s.pane_ix(id) else { return }
+    let .Some(took) = std.mem.take(mut s.band) else { return }
+    let b = move took
+    let (version, scroll) = (s.panes[ix].f.version, s.panes[ix].f.scroll)
+    match b.drag([x, y], d.0, d.1, version, scroll, mut s.panes[ix].f.selection, s.panes[ix].f.visible) {
+        .Over => return
+        .Waiting => ()
+        .To { scroll } => if scroll is .Some(to) { s.panes[ix].f.scroll = to }
+    }
+    s.hover = .None
+    s.band = .Some(move b)
+}
+
+priv fn State.list_up(mut s: State, mut app: App, id: u64, p: satchel.view.Spot, x: f32, y: f32) needs { satchel.Os } {
+    let .Some(h) = std.mem.take(mut s.held) else { return }
+    s.clicks.click_up(p.now)
+    let d = h.moved(x, y)
+    let ix = s.pane_ix(id) ?? s.active
+    match h.on {
+        .Room { pane, i, version } => {
+            if std.mem.take(mut s.band) is .Some(took) {
+                let b = move took
+                // The release of a rectangle isn't a click.
+                if b.release(false, s.panes[ix].f.version, mut s.panes[ix].f.selection, s.panes[ix].f.visible) { return }
+            }
+            if i is .Some(i) { s.click_up_on(mut app, pane, i, version, h.second, p) }
+        }
+        .Item { pane, i, version } => {
+            if far(d) { s.drag_item(mut app, pane, i, version, .Drop { on: s.row_over(pane, x, y), copy: p.mods.opt }); return }
+            s.click_up_on(mut app, pane, i, version, h.second, p)
+        }
+        _ => ()
+    }
+}
+
+/// The button came up over what it went down on, item `i`: the click, unless it was made as it went down.
+priv fn State.click_up_on(mut s: State, mut app: App, id: u64, i: u64, version: u64, second: bool, p: satchel.view.Spot) needs { satchel.Os } {
+    if p.item != .Some(i) || s.clicks.click_over(p.now) || !s.activate_id(id) { return }
+    if s.panes[s.active].f.version == version { s.click_item(mut app, s.active, i, second, p.mods) }
+}
+
+/// A drag of row `i` of pane `id` inside the window.
+priv fn State.drag_item(mut s: State, mut app: App, id: u64, i: u64, version: u64, move stage: RowStage) needs { satchel.Os } {
+    s.on(mut app, .Rows(RowDrag { pane: id, i, version, stage: move stage }))
+}
+
+/// What takes a row dragged from pane `id` to window point (`x`, `y`): the sidebar, or the other pane's
+/// folder. Nothing in its own list does.
+priv fn State.row_over(s: State, id: u64, x: f32, y: f32) -> Option<Spot> {
+    if x < satchel.view.SIDEBAR_W { return .Some(.Sidebar) }
+    if satchel.view.placed(s).pane_over(x, y) is .Some(at) && at.id != id { return .Some(.List { pane: at.id }) }
+    .None
+}
+
+/// Whatever is dragged is let go of, undone: the pointer was taken away, or another press began.
+fn State.let_go(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(h) = std.mem.take(mut s.held) else { return }
+    s.clicks.clicks_done()
+    match h.on {
+        .Place { i } => s.move_place(mut app, i, .Cancelled, 0.0)
+        .Tab { pane, j, step } => { let _ = s.drag_tab(mut app, pane, j, .Cancelled, 0.0, step, .None) }
+        .Item { pane, i, version } => s.drag_item(mut app, pane, i, version, .Cancel)
+        .Room { pane, .. } => if std.mem.take(mut s.band) is .Some(took) {
+            let b = move took
+            let .Some(ix) = s.pane_ix(pane) else { return }
+            let _ = b.release(true, s.panes[ix].f.version, mut s.panes[ix].f.selection, s.panes[ix].f.visible)
+        }
+    }
+}
