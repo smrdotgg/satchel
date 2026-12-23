@@ -90,13 +90,21 @@ fn list_rows_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satc
         let row = row_of(s, f, i, e, focused, narrow)
         let cols: Vec<Col> = []
         let says = e.name.clone()
-        if place > 0.0 { cols.push(Col { text: names.fit_path(where_is(e), place).0, w: place, t: BODY }) }
+        let kind = false
+        if place > 0.0 {
+            let dir = where_is(e)
+            if dir != "—" { says.push(", in $dir") }
+            cols.push(Col { text: names.fit_path(dir, place).0, w: place, t: BODY })
+        }
         for (field, cw) in shown {
+            if field is .Kind { kind = true }
             let text = field.cell_at(e, date_of(s, id, i, field), f.now)
             // A "—" (a folder's size, no birth time) says nothing to a reader.
             if text != "—" { says.push(", "); says.push(text) }
             cols.push(Col { text: move text, w: cw, end: field.end_aligned() })
         }
+        // The ▸ of a folder is only seen.
+        if e.is_dir && !kind { says.push(", Folder") }
         file_row(mut v, i, row, cols, says, w, names, l)
     }, { mut v =>
         if field is .Some(i) { rename_over(mut v, s, i, rows, fit, w, narrow, l) }
