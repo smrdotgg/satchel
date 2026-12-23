@@ -1,0 +1,105 @@
+/// The shell's `IShellLinkW` and `IPersistFile`, which write a Windows shortcut (`.lnk`). Their
+/// functions are found by place, as `shobjidl_core.h` and `objidl.h` list them.
+namespace satchel.ops
+
+@target(os: "windows")
+priv shareable extern service ShellLink {
+    @indirect fn text(f: u64, this: u64, s: u64) -> i32;
+    @indirect fn ask(f: u64, this: u64, @ptr iid: [u8], mut out: u64) -> i32;
+    @indirect fn save(f: u64, this: u64, name: u64, remember: i32) -> i32;
+}
+
+/// Calls into the shell's objects. They go through an address, which Blood only lets a function
+/// provide for itself, not get from its caller: so each is a root of its own, called by its C name.
+/// Every text is UTF-16 that ends with a NUL.
+@target(os: "windows")
+pub shareable extern service Lnk {
+    /// `IShellLinkW::SetPath`.
+    fn aim(link: u64, @ptr target: [u16]) -> i32 = "satchel_lnk_aim";
+    /// `IShellLinkW::SetWorkingDirectory`.
+    fn start_in(link: u64, @ptr dir: [u16]) -> i32 = "satchel_lnk_start_in";
+    /// Its `IPersistFile`; or, with the top bit set, the code it failed with.
+    fn file(link: u64) -> u64 = "satchel_lnk_file";
+    /// `IPersistFile::Save`.
+    fn save(file: u64, @ptr name: [u16]) -> i32 = "satchel_lnk_save";
+    /// A call by name alone leaves a root out of the program; naming its address keeps it in.
+    @c_symbol("satchel_lnk_aim") fn aim_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_lnk_start_in") fn start_in_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_lnk_file") fn file_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_lnk_save") fn save_at() -> std.ffi.CFn<u64>;
+}
+
+/// The `n`th function of the COM object `o`.
+priv fn com_fn(o: u64, n: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(o).read()).read_at(n) }
+
+@target(os: "windows")
+@c_fn("satchel_lnk_aim")
+pub fn lnk_aim(link: u64, target: u64) -> i32 { provide { std.Unsafe } { provide { ShellLink } { ShellLink.text(com_fn(link, 20), link, target) } } }
+
+@target(os: "windows")
+@c_fn("satchel_lnk_start_in")
+pub fn lnk_start_in(link: u64, dir: u64) -> i32 { provide { std.Unsafe } { provide { ShellLink } { ShellLink.text(com_fn(link, 9), link, dir) } } }
+
+@target(os: "windows")
+@c_fn("satchel_lnk_file")
+pub fn lnk_file(link: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { ShellLink } {
+            let file = 0u64
+            let said = ShellLink.ask(com_fn(link, 0), link, PERSIST_FILE, mut file)
+            if said < 0 || file == 0 { FAILED | (said.to_i64() & 0xffff_ffff).to_u64() } else { file }
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("satchel_lnk_save")
+pub fn lnk_save(file: u64, name: u64) -> i32 { provide { std.Unsafe } { provide { ShellLink } { ShellLink.save(com_fn(file, 6), file, name, 1) } } }
+
+/// No address has it: see [`Lnk.file`].
+priv const FAILED: u64 = 1 << 63
+
+/// `CLSID_ShellLink`, `IID_IShellLinkW` and `IID_IPersistFile`.
+priv const LINK_CLASS: [u8; 16] = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+priv const SHELL_LINK: [u8; 16] = b"\xf9\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+priv const PERSIST_FILE: [u8; 16] = b"\x0b\x01\x00\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
+
+priv fn shell_said(what: str, code: i32) -> satchel.fs.IoError {
+    let digits: Vec<u8> = []
+    digits.push_hex((code.to_i64() & 0xffff_ffff).to_u64(), 8, .Lower)
+    satchel.fs.IoError.of(.Other, "$what (code 0x${std.text.from_utf8_lossy(digits.view_of())})")
+}
+
+/// Writes a shortcut to `target` into `file` (which `IPersistFile::Save` replaces). The thread is
+/// its own single-threaded apartment for the call.
+fn write_shortcut(target: std.path.OsPath, file: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if !(std.os.target() is .Windows) { return }
+    // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+    let init = satchel.thumb.Shell.com_start(0, 2 | 4)
+    if init < 0 { fail shell_said("couldn't start the shell", init) }
+    defer satchel.thumb.Shell.com_end()
+    let link = 0u64
+    let hr = satchel.host.Win32.create(LINK_CLASS, 0, 1u32, SHELL_LINK, mut link)
+    if hr < 0 || link == 0 { fail shell_said("the shell couldn't make a shortcut", hr) }
+    defer satchel.host.com_release(link)
+    let to = satchel.ffi.wide(target)?
+    let aimed = Lnk.aim(link, to.view_of())
+    if aimed < 0 { fail shell_said("the shell refused the shortcut's target", aimed) }
+    if satchel.fs.parent(target) is .Some(dir) {
+        let d = satchel.ffi.wide(dir)?
+        let _ = Lnk.start_in(link, d.view_of())
+    }
+    let pf = Lnk.file(link)
+    if pf & FAILED != 0 { fail shell_said("the shell couldn't save a shortcut", (pf & 0xffff_ffff).to_u32().to_i32()) }
+    defer satchel.host.com_release(pf)
+    let name = satchel.ffi.wide(file)?
+    let saved = Lnk.save(pf, name.view_of())
+    if saved < 0 { fail shell_said("the shell couldn't save the shortcut", saved) }
+}
+
+/// Names the roots by address, for whoever writes a shortcut.
+fn lnk_there() -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let all: Vec<u64> = [Lnk.aim_at().raw(), Lnk.start_in_at().raw(), Lnk.file_at().raw(), Lnk.save_at().raw()]
+    !all.contains(0)
+}
