@@ -1,0 +1,190 @@
+/// The icon view's thumbnails, in the window: what's decoding, what waits, and the pictures on screen.
+///
+/// What to decode and what to drop is [`satchel.tiles`]'s to say. Here are the places it's done in: two
+/// ([`satchel.tiles.WORKERS`]), each with one decode at a time ([`Seat`]), behind everything the window
+/// waits for. A cell that leaves the screen stops its decode, and its picture goes from the window.
+namespace satchel.app
+
+pub struct Thumbs {
+    /// Where they're decoded.
+    priv seats: Vec<Seat>
+    /// What each is decoding.
+    priv on: Vec<Option<satchel.tiles.Stop>>
+    priv queue: satchel.tiles.Queue
+    /// How many grids there have been: each has a number of its own.
+    priv grids: u64 = 0
+    /// Each pane's grid, by the pane's id. A grid with nothing to thumbnail isn't here.
+    priv panes: Vec<(u64, satchel.tiles.Tiles<Pic>)> = []
+}
+
+/// What a worker is asked.
+pub struct ThumbAsk { pub job: satchel.tiles.Job, pub hold: Hold }
+
+/// Decodes it. `None`: there's none to show, or it was stopped.
+pub fn run_thumb(ask: ThumbAsk, task: satchel.Task) -> Option<satchel.thumb.Rgba> needs { satchel.Os } {
+    let stop = task.stop_of(ask.hold.lane, ask.hold.req)
+    defer stop.release()
+    if stop.now() { return .None }
+    let fit: [u32; 2] = [ask.job.fit, ask.job.fit]
+    if !ask.job.os { return satchel.preview.image_thumbnail(ask.job.path, fit, stop) }
+    match move satchel.thumb.thumbnail(ask.job.path, fit, stop, ask.hold.bell) { .Some(.Image(px)) => .Some(move px), _ => .None }
+}
+
+fn Thumbs.lend(mut app: App, win: u64) -> Thumbs {
+    Thumbs {
+        seats: [Seat.lend(mut app, win) for _ in 0..satchel.tiles.WORKERS]
+        on: [.None for _ in 0..satchel.tiles.WORKERS]
+        queue: satchel.tiles.Queue.new()
+    }
+}
+
+/// The thumbnail for row `i` of pane `pane`, once it's decoded.
+pub fn Thumbs.shown(t: Thumbs, pane: u64, i: u64) -> Option<Pic> {
+    for p in t.panes { if p.0 == pane { return p.1.shown.lookup(i) } }
+    .None
+}
+
+/// How many are on screen in pane `pane`, and how many are waited for.
+pub fn Thumbs.counts(t: Thumbs, pane: u64) -> (u64, u64) {
+    for p in t.panes { if p.0 == pane { return (p.1.shown.len(), p.1.waiting()) } }
+    (0, 0)
+}
+
+/// How many are being decoded, wanted or not.
+pub fn Thumbs.busy(t: Thumbs) -> u64 {
+    let n: u64 = 0
+    for s in t.seats { if !s.free() { n += 1 } }
+    n
+}
+
+priv fn Thumbs.take_grid(mut t: Thumbs, pane: u64) -> Option<satchel.tiles.Tiles<Pic>> {
+    let .Some(i) = t.panes.find_index({ p => p.0 == pane }) else { return .None }
+    let .Some(p) = t.panes.try_remove(i) else { return .None }
+    .Some(p.1)
+}
+
+/// What `grid` shows.
+priv fn pics(grid: Option<satchel.tiles.Tiles<Pic>>) -> Vec<Pic> { if grid is .Some(t) { [p for p in t.shown.values_view()] } else { [] } }
+
+/// The icon's side in pane `ix`'s grid, in device pixels: what its thumbnails decode to.
+pub fn State.tile_fit(s: State, ix: u64) -> u32 { satchel.tiles.tile_fit(s.panes[ix].f.view.icon(s.icon_size), s.ui_scale) }
+
+/// Whether pane `ix` shows a grid with cells in it.
+pub fn State.grid_on_screen(s: State, ix: u64) -> bool {
+    let f = s.panes[ix].f
+    satchel.tiles.grid_on_screen(f.view.is_grid() && !f.is_drives(), f.visible.len(), s.covered(ix))
+}
+
+/// Whether the preview or Get Info is in pane `ix`'s place.
+pub fn State.covered(s: State, ix: u64) -> bool { s.split() && ix != s.active && s.panel_docked() }
+
+/// Rows `rows` of pane `pane`'s grid, `cols` cells wide, are on screen: whoever draws it says so whenever that
+/// changes. Thumbnails are asked for in their cells, and everything for cells that left is dropped. True when
+/// what's on screen changed.
+pub fn State.tiles_visible(mut s: State, mut app: App, pane: u64, rows: satchel.band.Range, cols: u64) -> bool needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(pane) else { return false }
+    if !s.grid_on_screen(ix) { return s.drop_tiles(app, pane) }
+    let fit = s.tile_fit(ix)
+    s.panes[ix].f.grid_cols = std.num.max(cols, 1)
+    s.panes[ix].f.grid_rows = .Some(rows)
+    s.panes[ix].f.tiles_for = .Some((s.panes[ix].f.version, fit))
+    let grid = s.thumbs.take_grid(pane)
+    let before = pics(grid)
+    let f = s.panes[ix].f
+    let work = satchel.tiles.tiles_visible(mut grid, satchel.tiles.items_in(rows, cols, f.visible.len()), f.version, fit, mut s.thumbs.grids) { i =>
+        let e = f.entries[f.visible.at(i)]
+        let ext = satchel.fs.ext(e.lower)
+        if satchel.tiles.wants(e.is_dir, e.size, ext, satchel.preview.platform_kind(ext) is .Some(_)) is .Some(os) {
+            .Some(satchel.tiles.Want { path: f.cwd.join_path(e.os), os })
+        } else { .None }
+    }
+    s.settle_grid(app, pane, move grid, before, move work)
+    s.decode(mut app)
+    before.len() > 0 && s.thumbs.counts(pane).0 < before.len()
+}
+
+/// Pane `pane`'s grid isn't on screen, or shows something else: its thumbnails go, and what's decoding for them
+/// stops. True when there were any.
+fn State.drop_tiles(mut s: State, app: App, pane: u64) -> bool needs { satchel.Os } {
+    let grid = s.thumbs.take_grid(pane)
+    if grid is .None { return false }
+    let before = pics(grid)
+    let work = satchel.tiles.tiles_gone(mut grid)
+    s.settle_grid(app, pane, .None, before, move work)
+    true
+}
+
+/// Does what a change of a grid asks: what's stopped stops, pictures no longer on it go, and the rest is
+/// queued.
+priv fn State.settle_grid(mut s: State, app: App, pane: u64, move grid: Option<satchel.tiles.Tiles<Pic>>, before: Vec<Pic>, move work: satchel.tiles.Work) needs { satchel.Os } {
+    let now = pics(grid)
+    for p in before { if !now.contains(p) { s.pictures.drop(p) } }
+    if move grid is .Some(t) { s.thumbs.panes.push((pane, move t)) }
+    let satchel.tiles.Work { stop, jobs, .. } = move work
+    s.thumbs.queue.stop(stop)
+    for i in 0..s.thumbs.seats.len() {
+        if s.thumbs.on[i] is .Some(on) && stop.contains(on) { s.thumbs.seats[i].halt(app); s.thumbs.on[i] = .None }
+    }
+    s.thumbs.queue.submit(move jobs)
+}
+
+/// Starts what waits, wherever there's room.
+priv fn State.decode(mut s: State, mut app: App) needs { satchel.Os } {
+    for i in 0..s.thumbs.seats.len() {
+        if !s.thumbs.seats[i].free() { continue }
+        let .Some(job) = s.thumbs.queue.next() else { return }
+        s.thumbs.on[i] = .Some(satchel.tiles.Stop { grid: job.grid, item: job.item })
+        let hold = s.thumbs.seats[i].take(mut app)
+        app.ask_as(s.thumbs.seats[i].lane, hold.req, .Thumb(ThumbAsk { job: move job, hold }))
+    }
+}
+
+/// A decode ended: its thumbnail shows in its cell, unless that has left meanwhile. True when it does.
+fn State.land_thumb(mut s: State, mut app: App, lane: u64, req: u64, move got: Option<satchel.thumb.Rgba>) -> bool needs { satchel.Os } {
+    let .Some(i) = s.thumbs.seats.find_index({ x => x.lane == lane }) else { return false }
+    let wanted = s.thumbs.seats[i].ended(app, req)
+    let on = std.mem.take(mut s.thumbs.on[i])
+    let changed = false
+    if wanted && on is .Some(at) {
+        for p in mut s.thumbs.panes {
+            if p.1.id != at.grid { continue }
+            let pic: Option<Pic> = if std.mem.take(mut got) is .Some(px) { .Some(s.pictures.add(move px)) } else { .None }
+            changed = p.1.land(at.item, pic)
+            if !changed && pic is .Some(x) { s.pictures.drop(x) }
+        }
+    }
+    s.decode(mut app)
+    changed
+}
+
+/// Keeps thumbnails to the grids on screen, after everything that can change that: a pane that shows none
+/// (another tab, the list, a filter that leaves nothing, the preview over it, a folder on its way in) drops
+/// them all, and a grid whose listing or icon size changed since is asked for again, for the rows last seen: a
+/// reload or a new size can leave every row as it was, and then nobody says so. True when anything changed.
+fn State.sync_tiles(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let changed = false
+    // A pane that closed.
+    let gone = [p.0 for p in s.thumbs.panes if s.pane_ix(p.0) is .None]
+    for id in gone { if s.drop_tiles(app, id) { changed = true } }
+    for ix in 0..s.panes.len() {
+        let id = s.panes[ix].f.id
+        if !s.grid_on_screen(ix) {
+            if s.drop_tiles(app, id) { changed = true }
+            s.panes[ix].f.grid_rows = .None
+            s.panes[ix].f.tiles_for = .None
+            continue
+        }
+        if !satchel.tiles.stale(s.panes[ix].f.tiles_for, s.panes[ix].f.version, s.tile_fit(ix)) { continue }
+        if s.panes[ix].f.grid_rows is .Some(rows) {
+            if s.tiles_visible(mut app, id, rows, s.panes[ix].f.grid_cols) { changed = true }
+        } else if s.drop_tiles(app, id) { changed = true }
+    }
+    changed
+}
+
+/// The window closes: every decode stops.
+fn Thumbs.leave(mut t: Thumbs, mut app: App) needs { satchel.Os } {
+    t.queue = satchel.tiles.Queue.new()
+    for s in mut t.seats { s.leave(mut app) }
+    t.panes = []
+}
