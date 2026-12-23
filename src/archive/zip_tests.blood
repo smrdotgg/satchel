@@ -445,3 +445,42 @@ test "a file that grew since it was listed goes in whole" {
         assert (try { w.dir(out, "n".repeat(65_536), true, .None, 0o755)?; "" } catch { e => e.say() }) == "a path is too long for a ZIP archive"
     }
 }
+
+/// Its first part packs, so it's deflated, and then the rest only grows: nothing of that try may be
+/// left in the archive.
+test "a file deflate only makes bigger is stored after all" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = std.r#test.TempDir.with_prefix("zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.zip")?
+        let out = satchel.archive.made.create(path)?
+        defer satchel.fs.File.close(move out)
+        let w = Writer.new(3)
+        let src = satchel.fs.File.open_how(std.path.OsPath.from_str(t.join("src")?), satchel.fs.How { read: true, write: true, create_new: true })?
+        defer satchel.fs.File.close(move src)
+        // Deflate looks 32 KB back, so it can't see that the noise repeats. It adds some 93 bytes to
+        // each MB of it, and saves 8 KB on the start.
+        // A whole number of MB, so all of the try is on the disk when it's given up.
+        let noise = satchel.archive.made.noise(1 << 20)
+        src.write_all(Vec.filled(8300, 0u8))?
+        src.write_all(noise.view_of()[8300..])?
+        for _ in 0..100 { src.write_all(noise)? }
+        let size: u64 = 101 << 20
+        let heard: u64 = 0
+        w.file(out, "a", true, src, size, .None, 0o644, true) { n => heard += n; true }?
+        // Read twice: once to deflate it, once to store it.
+        assert heard == size * 2
+        w.finish(out)?
+        let len = out.metadata()?.len
+        assert len > size && len < size + 200
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
+        let l = read_list(fd)?
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        let d = l.open(fd, 0)?
+        let v = std.bytes.Bytes.new()
+        while d.read(fd, stop, mut v)? > 0 { v.clear() }
+        d.finish(fd, stop)?
+    }
+}
