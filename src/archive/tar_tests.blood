@@ -383,37 +383,39 @@ test "gzip headers with everything in them" {
 }
 
 /// Changed at random, a tar reads or is refused; it never stops Satchel.
-test "changed tars never trap" {
-    provide { satchel.Live, std.Unsafe } {
-        let t = std.r#test.TempDir.with_prefix("tar")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let good = sample("${"deep".repeat(40)}/file.txt")
-        let packed = satchel.archive.made.gz(good)
-        let bad = satchel.prop.check("changed tars", 3000) { mut r =>
-            let gzipped = r.one_in(3)
-            let v = if gzipped && r.one_in(2) { packed.clone() } else { good.clone() }
-            for _ in 0..1 + r.below(3) {
-                if v.len() == good.len() && !r.one_in(4) {
-                    // A header made right again after the change, so what's in it is believed.
-                    let at = r.below(v.len() / 512) * 512
-                    let h: Vec<u8> = []
-                    h.push_bytes(v.view_of()[at..at + 512])
-                    let field = r.pick([0u64, 100, 124, 136, 156, 157, 257, 345])
-                    for i in 0..1 + r.below(12) { h[field + i] = if r.one_in(2) { 0xFF } else { r.byte() } }
-                    satchel.archive.made.sum(mut h)
-                    v.copy_from_slice(at, h, 0, 512)
-                } else {
-                    let i = r.below(v.len())
-                    v.set(i, r.byte())
-                }
+priv fn never_traps(seeds: str) -> bool needs { satchel.Os } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("tar")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let good = sample("${"deep".repeat(40)}/file.txt")
+    let packed = satchel.archive.made.gz(good)
+    let bad = satchel.prop.check(seeds, 1000) { mut r =>
+        let gzipped = r.one_in(3)
+        let v = if gzipped && r.one_in(2) { packed.clone() } else { good.clone() }
+        for _ in 0..1 + r.below(3) {
+            if v.len() == good.len() && !r.one_in(4) {
+                // A header made right again after the change, so what's in it is believed.
+                let at = r.below(v.len() / 512) * 512
+                let h: Vec<u8> = []
+                h.push_bytes(v.view_of()[at..at + 512])
+                let field = r.pick([0u64, 100, 124, 136, 156, 157, 257, 345])
+                for i in 0..1 + r.below(12) { h[field + i] = if r.one_in(2) { 0xFF } else { r.byte() } }
+                satchel.archive.made.sum(mut h)
+                v.copy_from_slice(at, h, 0, 512)
+            } else {
+                let i = r.below(v.len())
+                v.set(i, r.byte())
             }
-            if r.one_in(8) { v.truncate(r.below(v.len())) }
-            let whole = v.len() == good.len()
-            try { let _ = if gzipped && whole { wrong(t, satchel.archive.made.gz(v), true)? } else { wrong(t, v, gzipped)? }; true } catch { _ => false }
         }
-        assert bad == .None
+        if r.one_in(8) { v.truncate(r.below(v.len())) }
+        let whole = v.len() == good.len()
+        try { let _ = if gzipped && whole { wrong(t, satchel.archive.made.gz(v), true)? } else { wrong(t, v, gzipped)? }; true } catch { _ => false }
     }
+    bad is .None
 }
+
+test "changed tars never trap, part 1" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed tars 1")? } }
+test "changed tars never trap, part 2" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed tars 2")? } }
+test "changed tars never trap, part 3" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed tars 3")? } }
 
 test "Satchel reads other tools' tars" {
     provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
