@@ -441,7 +441,7 @@ test "Satchel reads other tools' tars" {
             std.sys.Fs.make_dir_all(t.join("src/$long/$long")?)?
             std.sys.Fs.write(t.join("src/$long/$long/f")?, satchel.archive.made.noise(700_000))?
             std.sys.Fs.write(t.join("src/é")?, b"text".to_vec())?
-            std.sys.Fs.symlink("é", t.join("src/l")?)?
+            satchel.fs.symlink(std.path.OsPath.from_str("é"), std.path.OsPath.from_str(t.join("src/l")?), false)?
             // A Mac's tar, and Windows' own, is another program: it calls GNU's format by another name,
             // writes it in the system's own letters unless told otherwise, and on a Mac adds files of
             // its own for what only a Mac keeps about a file.
@@ -451,13 +451,18 @@ test "Satchel reads other tools' tars" {
                 let argv: Vec<str> = ["tar", "-C", t.path(), "--no-recursion", flags.clone(), "-cf", t.join(name)?]
                 if std.os.target() is .MacOs { argv.push("--no-mac-metadata") }
                 if std.os.windows() && !gnu && name == "a.tar" { argv.push("--options"); argv.push("hdrcharset=UTF-8") }
+                // To GNU's, the `C:` in a path is another computer's name.
+                if std.os.windows() && gnu { argv.push("--force-local") }
                 for e in entries { argv.push(e.clone()) }
                 let _ = satchel.archive.made.run(argv)?
                 let fd = satchel.archive.made.open(t.join(name)?)?
                 defer satchel.fs.File.close(move fd)
                 let got = unpack(fd, name == "c.tgz")?
-                assert got.map { e => e.0.name.clone() } == ["src/", "src/l", "src/$long/", "src/$long/$long/", "src/$long/$long/f", "src/é"]
-                assert got[1].0.kind == .Link("é")
+                // As text, which a failure shows.
+                let said = ""
+                for e in got { said.push("${e.0.name}|") }
+                assert said == "src/|src/l|src/$long/|src/$long/$long/|src/$long/$long/f|src/é|"
+                assert (if got[1].0.kind is .Link(to) { "to $to" } else { "no link" }) == "to é"
                 assert std.bytes.eq(got[4].1, satchel.archive.made.noise(700_000)) && std.bytes.eq(got[5].1, "text")
             }
         }
