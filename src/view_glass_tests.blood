@@ -1,0 +1,164 @@
+/// The whole window for tests, drawn on nothing: a Satchel ([`satchel.app.Rig`]) whose parts lie where
+/// they would on a screen, hearing the pointer as the main loop passes it on.
+namespace satchel.view
+
+pub linear struct Glass {
+    pub rig: satchel.app.Rig
+    pub sh: ui.Window
+    pub w: ui.Scene<satchel.app.Msg>
+    pub size: (f32, f32)
+    /// Where the pointer is.
+    pub at: (f32, f32)
+    /// When the next event is, in milliseconds.
+    pub now: u64 = 1000
+}
+
+/// Shows `rig` in a window of the usual size.
+pub fn glass(move rig: satchel.app.Rig) -> Glass needs { ui.WindowHost, satchel.Os } { glass_of(move rig, WINDOW[0], WINDOW[1]) }
+
+pub fn glass_of(move rig: satchel.app.Rig, w: f32, h: f32) -> Glass needs { ui.WindowHost, satchel.Os } {
+    let g = Glass { rig: move rig, sh: ui.Window.headless(.Dark), w: ui.Scene.open<satchel.app.Msg>(64, w, h), size: (w, h), at: (-1.0, -1.0) }
+    calm(mut g.w)
+    g.show()
+    g
+}
+
+pub fn Glass.close(move g: Glass) needs { satchel.Os } {
+    let Glass { rig, .. } = move g
+    rig.close()
+}
+
+priv fn draw(mut w: ui.Scene<satchel.app.Msg>, mut sh: ui.Window, rig: satchel.app.Rig) needs { ui.WindowHost } {
+    let _ = w.step_with(rig.s, mut sh, ui.OutlineText {}, { s, mut v => window_view(mut v, s, rig.app) })
+}
+
+priv fn pass(mut sh: ui.Window, mut w: ui.Scene<satchel.app.Msg>, rig: satchel.app.Rig, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+    sh.route_event_with(ev, mut w, mut said, { _, mut v => window_view(mut v, rig.s, rig.app) }, { mut a, move m, move c => a.push(move m); c })
+}
+
+/// Draws what there is now, the lists scrolled as was asked.
+pub fn Glass.show(mut g: Glass) needs { ui.WindowHost, satchel.Os } {
+    let kept: Vec<satchel.app.Fx> = []
+    let asked = std.mem.take(mut g.rig.fx)
+    for fx in move asked {
+        if fx is .ScrollTo { .. } | .Reveal { .. } | .ScrollPage { .. } { g.fit(); g.rig.s.scroll_as_asked(fx) } else { kept.push(move fx) }
+    }
+    g.rig.fx = move kept
+    g.fit()
+    let _ = g.rig.s.sync_tiles(mut g.rig.app)
+    g.w.invalidate()
+    draw(mut g.w, mut g.sh, g.rig)
+}
+
+priv fn Glass.fit(mut g: Glass) needs { satchel.Os } { g.rig.s.fit([g.size.0, g.size.1], 1.0) }
+
+/// Something the window's own host says, with no frame after it.
+pub fn Glass.host(mut g: Glass, kind: u32, mods: u32, a: f32, b: f32) needs { ui.WindowHost, satchel.Os } {
+    g.now += 8
+    let ev = ui.engine.HostEvent { kind, mods, a: (a * 16.0).to_i32(), b: (b * 16.0).to_i32(), t_ns: g.now * 1_000_000 }
+    if kind != ui.engine.EV_SCROLL { g.at = (a, b); g.rig.s.pointer = .Some([a, b]) }
+    let said: Vec<satchel.app.Msg> = []
+    assert pass(mut g.sh, mut g.w, g.rig, ev, mut said)
+    while said.try_remove(0) is .Some(m) { g.rig.on(move m) }
+}
+
+/// The pointer goes to (`x`, `y`).
+pub fn Glass.to(mut g: Glass, x: f32, y: f32) needs { ui.WindowHost, satchel.Os } { g.host(ui.engine.EV_MOVE, 0, x, y); g.show() }
+
+/// What's held with a press.
+pub const PLAIN: u32 = 0
+pub const HELD_CMD: u32 = 1
+pub const HELD_SHIFT: u32 = 2
+pub const HELD_ALT: u32 = 4
+/// Which button, in the bits `ui` puts it in.
+pub const OTHER: u32 = 1 << 16
+pub const MIDDLE: u32 = 2 << 16
+
+pub fn Glass.down(mut g: Glass, how: u32) needs { ui.WindowHost, satchel.Os } { let (x, y) = g.at; g.host(ui.engine.EV_DOWN, how, x, y); g.show() }
+pub fn Glass.up(mut g: Glass, how: u32) needs { ui.WindowHost, satchel.Os } { let (x, y) = g.at; g.host(ui.engine.EV_UP, how, x, y); g.show() }
+
+/// A click at (`x`, `y`), long after whatever came before it.
+pub fn Glass.click(mut g: Glass, x: f32, y: f32) needs { ui.WindowHost, satchel.Os } { g.click_with(x, y, PLAIN) }
+pub fn Glass.click_with(mut g: Glass, x: f32, y: f32, how: u32) needs { ui.WindowHost, satchel.Os } {
+    g.now += 2000
+    g.to(x, y)
+    g.down(how)
+    g.up(how)
+}
+
+/// Drags from (`x`, `y`) by way of `through`, and holds the button there.
+pub fn Glass.drag(mut g: Glass, x: f32, y: f32, through: [(f32, f32)]) needs { ui.WindowHost, satchel.Os } {
+    g.now += 2000
+    g.to(x, y)
+    g.down(PLAIN)
+    for p in through { g.to(p.0, p.1) }
+}
+
+/// The wheel turned by so many points, down and to the right.
+pub fn Glass.wheel(mut g: Glass, dx: f32, dy: f32, how: u32) needs { ui.WindowHost, satchel.Os } { g.host(ui.engine.EV_SCROLL, how, -dx, -dy); g.show() }
+
+/// Presses keys ([`satchel.app.keys_of`]) with the keys in no field.
+pub fn Glass.key(mut g: Glass, keys: str) needs { ui.WindowHost, satchel.Os } {
+    assert g.rig.key(keys)
+    g.rig.settle()
+    g.show()
+}
+
+/// The folder being read lands, and it's drawn.
+pub fn Glass.settle(mut g: Glass) needs { ui.WindowHost, satchel.Os } { g.rig.settle(); g.show() }
+
+/// Pane `ix` as it lies in the window.
+pub fn Glass.pane(g: Glass, ix: u64) -> PaneAt {
+    let .Some(at) = placed(g.rig.s).pane(g.rig.s.panes[ix].f.id) else { assert ix == 99; return placed(g.rig.s).panes[0] }
+    at
+}
+
+/// The part at `path` of the window's own parts, e.g. `"sidebar/all"`.
+pub fn Glass.part(g: Glass, path: str) -> ui.Id {
+    let id = ui.key("window").child("parts")
+    for p in path.split("/") { id = id.child(p) }
+    id
+}
+
+/// The part at `path` of pane `ix`.
+pub fn Glass.of_pane(g: Glass, ix: u64, path: str) -> ui.Id {
+    let id = g.part("main/panes").child("pane").index(g.rig.s.panes[ix].f.id).child("parts")
+    for p in path.split("/") { id = id.child(p) }
+    id
+}
+
+/// Where `id` was drawn.
+pub fn Glass.rect(g: Glass, id: ui.Id) -> ui.Rect {
+    let .Some(r) = g.w.rect_of(id) else { assert id.is_none(); return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    r
+}
+
+/// The middle of `id`.
+pub fn Glass.mid(g: Glass, id: ui.Id) -> (f32, f32) { let r = g.rect(id); (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// Row `i` of the active pane's list, `x` points from its left end.
+pub fn Glass.row(g: Glass, i: u64, x: f32) -> (f32, f32) {
+    let s = g.rig.s
+    let body = list_at(s.panes[s.active].f, s.col_w, g.pane(s.active).body)
+    (body.x + x, body.y + i.to_f32() * ROW_H - s.panes[s.active].f.scroll + ROW_H / 2.0)
+}
+
+/// Favorite or volume `i` in the sidebar.
+pub fn Glass.place(g: Glass, i: u64) -> (f32, f32) { g.mid(g.part("sidebar/all/places").child("place").index(i)) }
+
+/// What's selected in the active pane, a space before each name.
+pub fn Glass.picked(g: Glass) -> str {
+    let f = g.rig.s.panes[g.rig.s.active].f
+    let out = ""
+    for i in 0..f.visible.len() { if f.is_selected(i) { out.push(" "); out.push(f.entries[f.visible.at(i)].name) } }
+    out
+}
+
+/// How far the active pane's list is scrolled.
+pub fn Glass.scroll(g: Glass) -> f32 { g.rig.s.panes[g.rig.s.active].f.scroll }
+
+/// Nothing is drawn, or waited for, unless something happens.
+pub fn Glass.idle(g: Glass) -> bool { !g.w.wants_frame() && g.w.next_deadline_ns() is .None }
+
+/// `n` files, `"a00"` to `"a99"` and on.
+pub fn files(n: u64) -> Vec<str> { [if i < 10 { "a0$i" } else { "a$i" } for i in 0..n] }
