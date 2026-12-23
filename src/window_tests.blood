@@ -1,0 +1,188 @@
+/// Several windows in the one process, and what they share.
+namespace satchel.app
+
+/// A first window on `~/d`, and a second opened from it with ⌘N, both settled.
+priv fn two(name: str, names: [str]) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    match (try rig.fill(names)) { .Ok(_) => (), .Err(e) => { rig.close(); fail e } }
+    rig.start(rig.path("d"), 5_000)
+    rig.s.show_wait = 5_000
+    rig.run(.NewWindow)
+    rig.settle()
+    rig
+}
+
+test "requests go to the window focused last, or the first" {
+    assert pick([]) is .None
+    // None focused yet: the first opened.
+    assert pick([(0, 0), (3, 0)]) == .Some(0)
+    assert pick([(0, 5), (3, 9), (4, 2)]) == .Some(3)
+    assert pick([(0, 0), (3, 4)]) == .Some(3)
+}
+
+test "a request goes to the window that took focus last, never to a closed one" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two("satchel-windows-focus", ["d/", "d/one/", "d/two/"])?
+        defer rig.close()
+        let (a, b) = (rig.s.win, rig.more[0].win)
+        assert rig.app.recent() == .Some(a) && rig.app.others(a) == [b]
+        rig.app.focused(b)
+        assert rig.app.recent() == .Some(b) && rig.app.recent_but(b) == .Some(a)
+        rig.on(.Focus(true))
+        assert rig.app.recent() == .Some(a)
+        rig.app.focused(b)
+        rig.app.tell_recent(.Show(satchel.incoming.Ask { shows: [.Folder(rig.path("d/one"))], token: .None }))
+        rig.settle()
+        assert rig.at() == rig.path("d") && rig.more[0].panes[0].f.cwd == rig.path("d/one")
+        rig.shut(b)
+        assert rig.app.recent() == .Some(a) && rig.app.windows() == 1
+        rig.app.tell(b, .Say { note: "nobody", failed: false })
+        rig.settle()
+        assert rig.s.note is .None && !rig.app.has_mail()
+    }
+}
+
+/// ⌘N: a second window on the folder on screen, sharing the first's settings and favorites, with its own
+/// tabs, selection, history and view; neither changes the other.
+test "two windows have their own tabs, selection and history" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two("satchel-windows-own", ["d/", "d/a/", "d/b/", "d/file.txt"])?
+        defer rig.close()
+        let (a, b) = (rig.s.win, rig.more[0].win)
+        assert a != b && rig.more[0].panes[0].f.cwd == rig.path("d") && listed(rig.more[0]) == rig.names()
+        assert rig.more[0].places == rig.s.places && rig.app.windows() == 2
+        assert rig.more[0].fx.contains(.Title("d"))
+        rig.turn_to(b)
+        rig.go(rig.path("d/a"))
+        rig.can(.NewTab)
+        rig.can(.AsIcons)
+        rig.turn_to(a)
+        rig.pick("file.txt")
+        assert rig.at() == rig.path("d") && rig.s.panes[0].tabs.len() == 1 && rig.s.panes[0].f.back.is_empty()
+        assert rig.s.panes[0].f.view is .List
+        rig.turn_to(b)
+        assert rig.s.panes[0].tabs.len() == 2 && rig.s.panes[0].f.view is .Icons
+        rig.can(.PrevTab)
+        assert rig.s.panes[0].f.back == [rig.path("d")]
+        rig.can(.Back)
+        rig.settle()
+        assert rig.at() == rig.path("d")
+        rig.turn_to(a)
+        assert rig.cursor() == "file.txt" && !rig.app.has_mail()
+    }
+}
+
+test "Open in New Window opens the selected folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-windows-open")?
+        defer rig.close()
+        rig.fill(["d/", "d/a/", "d/a/inner", "d/file.txt"])?
+        rig.start(rig.path("d"), 5_000)
+        rig.pick("file.txt")
+        assert rig.s.unavailable(rig.app, .OpenInNewWindow) == .Some("Select one folder first")
+        rig.can(.SelectAll)
+        assert rig.s.unavailable(rig.app, .OpenInNewWindow) == .Some("Select one folder first")
+        rig.can(.Clear)
+        rig.pick("a")
+        rig.can(.OpenInNewWindow)
+        rig.settle()
+        assert rig.more.len() == 1 && rig.more[0].panes[0].f.cwd == rig.path("d/a") && listed(rig.more[0]) == " inner"
+        // A fresh history, and the first window stays where it was.
+        assert rig.more[0].panes[0].f.back.is_empty() && rig.at() == rig.path("d")
+    }
+}
+
+/// ⌘W on a window's last tab closes the window while another is open; the very last tab of the very last
+/// window stays.
+test "closing the last tab closes the window only while another is open" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two("satchel-windows-close", ["d/", "d/f"])?
+        defer rig.close()
+        let (a, b) = (rig.s.win, rig.more[0].win)
+        assert rig.s.unavailable(rig.app, .CloseTab) is .None
+        rig.turn_to(b)
+        rig.fx = []
+        // A window with two tabs closes a tab, not itself.
+        rig.can(.NewTab)
+        rig.can(.CloseTab)
+        assert rig.s.panes[0].tabs.len() == 1 && !rig.fx.contains(.Close)
+        rig.can(.CloseTab)
+        assert rig.fx.contains(.Close)
+        let lanes = rig.app.lanes()
+        rig.turn_to(a)
+        rig.shut(b)
+        assert rig.app.windows() == 1 && rig.app.lanes() < lanes
+        assert rig.s.unavailable(rig.app, .CloseTab) == .Some("This is the only tab")
+        // A window opened again takes the same lanes: none was lost.
+        rig.run(.NewWindow)
+        rig.settle()
+        assert rig.app.lanes() == lanes
+    }
+}
+
+/// What a closed window had asked for is dropped, and doesn't reach the window that has its lanes next.
+test "a closed window's reads never land in another" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two("satchel-windows-late", ["d/", "d/f", "e/", "e/g"])?
+        defer rig.close()
+        let (a, b) = (rig.s.win, rig.more[0].win)
+        rig.turn_to(b)
+        rig.s.go_to(mut rig.app, rig.path("e"))
+        assert rig.app.desk.waiting() > 0
+        rig.turn_to(a)
+        rig.shut(b)
+        rig.run(.NewWindow)
+        rig.settle()
+        assert rig.more.len() == 1 && rig.more[0].panes[0].f.cwd == rig.path("d") && listed(rig.more[0]) == " f"
+        assert rig.at() == rig.path("d") && rig.names() == " f"
+    }
+}
+
+/// Reload Settings in one window applies in every window; only the one that asked says so.
+test "settings reloaded in one window apply in all" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two("satchel-windows-settings", ["d/", "d/.h", "d/f"])?
+        defer rig.close()
+        rig.set("{\"general\": {\"show_hidden\": true}}")?
+        rig.can(.ReloadSettings)
+        rig.settle()
+        assert rig.s.show_hidden && rig.s.note == .Some("Settings reloaded")
+        assert rig.more[0].show_hidden && listed(rig.more[0]) == " .h f" && rig.more[0].note is .None
+    }
+}
+
+/// The volumes are read once for every window.
+test "one window's volumes are every window's" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two("satchel-windows-volumes", ["d/"])?
+        defer rig.close()
+        rig.on(.Shown)
+        rig.settle()
+        assert rig.s.volumes == rig.more[0].volumes
+        // A window opened from one that has them doesn't ask.
+        let volume = satchel.volumes.Volume { name: "Stick", path: rig.path("d"), eject: true }
+        rig.s.volumes = [volume.clone()]
+        rig.run(.NewWindow)
+        assert rig.more[1].volumes_asked && rig.more[1].volumes == [volume]
+    }
+}
+
+/// Another app's folder replaces the first tab while nobody has used the window, and is a new tab after
+/// that; items are selected in their folder.
+test "what another app asks to be shown" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-windows-external")?
+        defer rig.close()
+        rig.fill(["d/", "d/f", "e/", "e/g", "e/h", "e/i"])?
+        rig.start(rig.path("d"), 5_000)
+        rig.s.show_external(mut rig.app, [.Folder(rig.path("e"))])
+        rig.settle()
+        assert rig.s.panes[0].tabs.len() == 1 && rig.at() == rig.path("e") && rig.s.panes[0].f.back.is_empty()
+        rig.s.show_external(mut rig.app, [.Items(rig.path("e"), [std.path.OsPath.from_str("h"), std.path.OsPath.from_str("i")]), .Folder(rig.path("d"))])
+        rig.settle()
+        assert rig.s.panes[0].tabs.len() == 3 && rig.at() == rig.path("d")
+        rig.can(.PrevTab)
+        rig.settle()
+        assert rig.at() == rig.path("e") && rig.s.target_paths() == [rig.path("e/h"), rig.path("e/i")]
+    }
+}

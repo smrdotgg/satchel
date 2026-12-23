@@ -1,0 +1,311 @@
+/// Tabs and split view.
+namespace satchel.app
+
+/// A window on `~/a`, whose tabs always wait for their folder to be read.
+priv fn on_a(name: str, names: [str]) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    match (try rig.fill(names)) { .Ok(_) => (), .Err(e) => { rig.close(); fail e } }
+    rig.start(rig.path("a"), 5_000)
+    rig.s.show_wait = 5_000
+    rig
+}
+
+/// The folders of pane `ix`'s tabs, by name, a space before each.
+priv fn tabs(r: Rig, ix: u64) -> str {
+    let out = ""
+    for j in 0..r.s.panes[ix].tabs.len() { out.push(" "); out.push(title(r.s.panes[ix].tab_path(j))) }
+    out
+}
+
+test "tabs open, close and wrap around" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-life", ["a/", "a/a1", "a/a2", "b/", "b/b1"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .CloseTab) == .Some("This is the only tab")
+        assert rig.s.unavailable(rig.app, .NextTab) == .Some("There's only one tab here")
+        let lands = rig.s.lands
+        rig.can(.NewTab)
+        assert rig.s.panes[0].tabs.len() == 2 && rig.s.panes[0].tab == 1
+        // On the same folder, with its listing: nothing is read.
+        assert rig.at() == rig.path("a") && rig.names() == " a1 a2" && rig.s.lands == lands && !rig.s.is_loading()
+        rig.go(rig.path("b"))
+        assert tabs(rig, 0) == " a b"
+        // The hidden tab keeps no listing: only its memo.
+        assert rig.s.panes[0].tabs[0] is .Some(_) && rig.s.panes[0].tabs[1] is .None
+        rig.can(.NextTab)
+        assert rig.s.panes[0].tab == 0 && rig.at() == rig.path("a") && rig.names() == " a1 a2"
+        rig.can(.CloseTab)
+        // Closing shows the neighbour.
+        assert rig.s.panes[0].tabs.len() == 1 && rig.at() == rig.path("b") && rig.names() == " b1"
+        // ⌘W on the last tab is taken, but does nothing.
+        assert rig.key("mod+w") && rig.s.panes[0].tabs.len() == 1 && rig.s.note == .Some("This is the only tab")
+        assert !rig.fx.contains(.Close)
+    }
+}
+
+test "Reopen Closed Tab brings back what it had" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-reopen", ["a/", "a/x", "a/y", "a/z", "b/", "b/q"])?
+        defer rig.close()
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.can(.PrevTab)
+        rig.pick("z")
+        assert rig.s.unavailable(rig.app, .ReopenTab) == .Some("No closed tabs to reopen")
+        rig.can(.CloseTab)
+        assert rig.at() == rig.path("b")
+        rig.can(.ReopenTab)
+        assert rig.s.panes[0].tabs.len() == 2 && rig.s.panes[0].tab == 1
+        assert rig.at() == rig.path("a") && rig.cursor() == "z" && rig.s.closed.is_empty()
+        // Twenty are kept, the newest.
+        for _ in 0..25 { rig.can(.NewTab); rig.can(.CloseTab) }
+        assert rig.s.closed.len() == 20
+    }
+}
+
+test "each tab has its own history" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-history", ["a/", "b/", "c/"])?
+        defer rig.close()
+        rig.go(rig.path("b"))
+        rig.can(.NewTab)
+        assert rig.s.panes[0].f.back.is_empty()
+        rig.go(rig.path("c"))
+        rig.can(.Back)
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.s.panes[0].f.fwd == [rig.path("c")]
+        rig.can(.PrevTab)
+        assert rig.at() == rig.path("b") && rig.s.panes[0].f.back == [rig.path("a")] && rig.s.panes[0].f.fwd.is_empty()
+        rig.can(.Back)
+        rig.settle()
+        assert rig.at() == rig.path("a")
+        rig.can(.NextTab)
+        assert rig.at() == rig.path("b") && rig.s.panes[0].f.fwd == [rig.path("c")]
+    }
+}
+
+/// Showing a hidden tab reads its folder again: a file made while it was hidden shows up, and the
+/// selection and the sort come back.
+test "showing a tab reads it fresh and brings back the selection" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-fresh", ["a/", "a/apple", "a/banana", "a/cherry", "b/", "b/other"])?
+        defer rig.close()
+        // The read always lands later.
+        rig.s.show_wait = 0
+        rig.can(.SortSize)
+        rig.pick("banana")
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.fill(["a/date"])?
+        rig.can(.PrevTab)
+        // At once: the tab's path, an empty list, waiting for the read.
+        assert rig.at() == rig.path("a") && rig.names() == "" && rig.s.is_loading()
+        rig.settle()
+        assert rig.s.panes[0].f.entries.len() == 4 && rig.cursor() == "banana" && rig.s.panes[0].f.sort.key is .Size
+        // Showing a tab isn't a navigation.
+        assert rig.s.panes[0].f.back.is_empty()
+    }
+}
+
+test "a local folder lands as its tab is shown" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-same-frame", ["a/", "a/one", "a/two", "b/"])?
+        defer rig.close()
+        rig.pick("two")
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.can(.PrevTab)
+        assert !rig.s.is_loading() && rig.names() == " one two" && rig.cursor() == "two"
+    }
+}
+
+/// A folder read again while its tab is still being shown: the tab gets its selection back.
+test "a reload while showing a tab keeps its selection" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-show-reload", ["a/", "a/one", "a/two", "a/zoo", "b/"])?
+        defer rig.close()
+        rig.s.show_wait = 0
+        rig.pick("zoo")
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.can(.PrevTab)
+        rig.can(.Reload)
+        assert rig.s.panes[0].f.pending is .Some(p) && p.nav is .Show
+        rig.settle()
+        assert rig.cursor() == "zoo" && rig.names() == " one two zoo"
+    }
+}
+
+test "a tab keeps its filter and everything selected" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-filter", ["a/", "a/red", "a/green", "a/blue", "a/grey"])?
+        defer rig.close()
+        rig.type("gr")
+        rig.can(.SelectAll)
+        assert rig.s.target_paths() == [rig.path("a/green"), rig.path("a/grey")]
+        rig.can(.NewTab)
+        assert rig.s.panes[0].f.filter == "" && rig.names() == " blue green grey red"
+        rig.can(.PrevTab)
+        assert rig.s.panes[0].f.filter == "gr" && rig.names() == " green grey"
+        assert rig.s.target_paths() == [rig.path("a/green"), rig.path("a/grey")]
+    }
+}
+
+test "split view shows the folder twice, and closing it keeps the active pane" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-split", ["a/", "a/f1", "a/f2", "b/"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .OtherPane) == .Some(NOT_SPLIT) && rig.s.other() is .None
+        let lanes = rig.app.lanes()
+        rig.can(.Split)
+        // The new pane is on the right, active, on the same folder at once.
+        assert rig.s.panes.len() == 2 && rig.s.active == 1 && rig.at() == rig.path("a") && rig.names() == " f1 f2"
+        rig.go(rig.path("b"))
+        rig.can(.OtherPane)
+        assert rig.s.active == 0 && rig.at() == rig.path("a")
+        assert rig.s.other() is .Some(f) && f.cwd == rig.path("b")
+        // Closing the split keeps the active pane; the other's tab can be reopened.
+        rig.can(.Split)
+        assert rig.s.panes.len() == 1 && rig.s.active == 0 && rig.at() == rig.path("a")
+        assert rig.s.closed[rig.s.closed.len() - 1].path == rig.path("b")
+        // ⌘W on a split pane's last tab closes that pane.
+        rig.can(.Split)
+        rig.can(.CloseTab)
+        assert rig.s.panes.len() == 1 && rig.s.active == 0
+        rig.settle()
+        // Every lane the panes had has come back.
+        assert rig.app.lanes() == lanes
+    }
+}
+
+/// What a folder is being read for is gone: nobody waits for the read, so it stops, and nothing of it
+/// lands.
+test "hiding a tab and closing a pane stop their reads" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-stop", ["a/", "a/f0", "b/", "b/g0"])?
+        defer rig.close()
+        rig.s.show_wait = 0
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.can(.PrevTab)
+        let lane = rig.s.panes[0].f.lane
+        let req = if rig.s.panes[0].f.pending is .Some(p) { p.req } else { 0 }
+        assert rig.app.waits(lane, req)
+        rig.can(.NextTab)
+        assert !rig.app.waits(lane, req)
+        let lands = rig.s.lands
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.s.lands == lands + 1
+        rig.can(.Split)
+        rig.s.go_to(mut rig.app, rig.path("a"))
+        let lane = rig.s.panes[1].f.lane
+        let req = if rig.s.panes[1].f.pending is .Some(p) { p.req } else { 0 }
+        assert rig.app.waits(lane, req)
+        // The split pane's only tab.
+        rig.can(.CloseTab)
+        assert rig.s.panes.len() == 1 && !rig.app.waits(lane, req)
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.names() == " g0"
+    }
+}
+
+/// What was drawn before a pane closed names a pane that's gone: nothing happens.
+test "a pane that's gone takes no clicks" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-stale", ["a/", "a/f"])?
+        defer rig.close()
+        rig.can(.Split)
+        let gone = rig.s.panes[0].f.id
+        rig.can(.Split)
+        assert rig.s.pane_ix(gone) is .None && !rig.s.activate_id(gone)
+        assert !rig.s.drag_tab(mut rig.app, gone, 0, .Dropped, 100.0, 50.0, .None)
+        assert rig.s.panes.len() == 1 && rig.s.activate_id(rig.s.panes[0].f.id)
+    }
+}
+
+/// Move Tab Left and Right: the shown tab moves along its strip and stays shown; the others keep what
+/// they had, with nothing read; at the ends they can't run, and say why.
+test "Move Tab Left and Right keep every tab as it was" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-move", ["a/", "a/x", "b/", "b/y", "b/z", "c/"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .MoveTabLeft) == .Some("There's only one tab here")
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.pick("z")
+        rig.can(.NewTab)
+        rig.go(rig.path("c"))
+        assert tabs(rig, 0) == " a b c"
+        assert rig.s.unavailable(rig.app, .MoveTabRight) == .Some("This is already the last tab")
+        let lands = rig.s.lands
+        rig.can(.MoveTabLeft)
+        rig.can(.MoveTabLeft)
+        assert tabs(rig, 0) == " c a b" && rig.s.panes[0].tab == 0 && rig.at() == rig.path("c") && rig.s.lands == lands
+        assert rig.s.unavailable(rig.app, .MoveTabLeft) == .Some("This is already the first tab")
+        rig.can(.MoveTabRight)
+        assert tabs(rig, 0) == " a c b"
+        rig.can(.NextTab)
+        assert rig.at() == rig.path("b") && rig.cursor() == "z" && rig.s.panes[0].f.back == [rig.path("a")]
+    }
+}
+
+test "dragging a tab along its strip moves it when it's let go" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-drag", ["a/", "b/", "c/"])?
+        defer rig.close()
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.can(.NewTab)
+        rig.go(rig.path("c"))
+        let id = rig.s.panes[0].f.id
+        assert rig.s.drag_tab(mut rig.app, id, 0, .Moving, 130.0, 100.0, .None) && rig.s.tab_drag == .Some((id, 0, 1))
+        // Nothing to draw while the place stays the same.
+        assert !rig.s.drag_tab(mut rig.app, id, 0, .Moving, 140.0, 100.0, .None)
+        assert rig.s.drag_tab(mut rig.app, id, 0, .Moving, 260.0, 100.0, .None) && rig.s.tab_drag == .Some((id, 0, 2))
+        rig.s.drag_tab(mut rig.app, id, 0, .Cancelled, 260.0, 100.0, .None)
+        assert rig.s.tab_drag is .None && tabs(rig, 0) == " a b c"
+        rig.s.drag_tab(mut rig.app, id, 0, .Dropped, 260.0, 100.0, .None)
+        assert tabs(rig, 0) == " b c a" && rig.at() == rig.path("c")
+        // Past the end of the strip is its end.
+        rig.s.drag_tab(mut rig.app, id, 2, .Dropped, -1000.0, 100.0, .None)
+        assert tabs(rig, 0) == " a b c"
+    }
+}
+
+/// Move Tab to Other Pane, and a tab dropped on the other pane: it goes into that pane's strip with what
+/// it had, shown there and read fresh, and that pane is active; its old pane shows its neighbour. A pane's
+/// only tab moving closes the pane.
+test "a tab moves to the other pane with everything it had" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_a("satchel-panes-other", ["a/", "a/a1", "a/a2", "b/", "b/b1", "c/"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .MoveTabOther) == .Some(NOT_SPLIT)
+        rig.go(rig.path("c"))
+        rig.go(rig.path("a"))
+        rig.pick("a2")
+        rig.can(.NewTab)
+        rig.go(rig.path("b"))
+        rig.can(.Split)
+        rig.can(.OtherPane)
+        rig.can(.PrevTab)
+        assert rig.s.active == 0 && rig.at() == rig.path("a")
+        rig.can(.MoveTabOther)
+        rig.settle()
+        assert rig.s.active == 1 && tabs(rig, 1) == " b a" && tabs(rig, 0) == " b"
+        assert rig.at() == rig.path("a") && rig.cursor() == "a2" && rig.s.panes[1].f.back == [rig.path("a"), rig.path("c")]
+        assert rig.s.panes[0].f.cwd == rig.path("b")
+        // Dropped at the front of the left pane's strip.
+        let (left, right) = (rig.s.panes[0].f.id, rig.s.panes[1].f.id)
+        assert rig.s.drag_tab(mut rig.app, right, 1, .Moving, -400.0, 100.0, .Some((left, 0)))
+        assert rig.s.pane_drop == .Some(left) && rig.s.tab_drag is .None
+        rig.s.drag_tab(mut rig.app, right, 1, .Dropped, -400.0, 100.0, .Some((left, 0)))
+        rig.settle()
+        assert rig.s.active == 0 && tabs(rig, 0) == " a b" && rig.cursor() == "a2" && rig.s.pane_drop is .None
+        // The right pane's only tab moves: that pane closes, and nothing goes to the closed list.
+        let closed = rig.s.closed.len()
+        rig.can(.OtherPane)
+        rig.can(.MoveTabOther)
+        rig.settle()
+        assert rig.s.panes.len() == 1 && rig.s.active == 0 && tabs(rig, 0) == " a b b" && rig.s.closed.len() == closed
+    }
+}
