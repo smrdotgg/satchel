@@ -3,9 +3,9 @@ namespace satchel.trash
 
 priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
 
-/// The place, or `no: ` and why not.
+/// The place, with `/` between its names, or `no: ` and why not.
 priv fn read(text: str, top: Option<std.path.OsPath>) -> str {
-    match (try parse_info(text, top)) { .Ok(w) => w.to_str_lossy(), .Err(e) => "no: ${e.say}" }
+    match (try parse_info(text, top)) { .Ok(w) => satchel.fs.slashed(w), .Err(e) => "no: ${e.say}" }
 }
 
 priv fn refuses(text: str, top: Option<std.path.OsPath>) -> bool { read(text, top).starts_with("no: ") }
@@ -71,6 +71,8 @@ test "any record gives a safe place or an error" {
 
 /// What Satchel's own trash writes reads back as the same place, for any name.
 test "any path round trips through a record" {
+    // Only Linux keeps these records, and only there is a name any bytes.
+    if std.os.target() is .Windows { return }
     let bad = satchel.prop.check("trashinfo_round_trip", 2000) { mut r =>
         let b: Vec<u8> = []
         for _ in 0..1 + r.below(4) {

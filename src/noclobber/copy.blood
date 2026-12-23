@@ -241,6 +241,8 @@ priv fn carry_xattr(from: satchel.fs.File, to: satchel.fs.File, name: [u8]) -> b
 priv fn copy_win(from: std.path.OsPath, to: std.path.OsPath, stop: satchel.Stop, tell: (Copying) -> ()) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
     if std.os.target() is .Windows {
         let (f, t) = (satchel.ffi.wide_path(from)?, satchel.ffi.wide_path(to)?)
+        // It would make what a link at `to` points at, when nothing's there. ERROR_FILE_EXISTS.
+        if (try satchel.fs.symlink_metadata(to)) is .Ok(_) { fail satchel.fs.IoError.from_raw(80) }
         let told = false
         let last = 0i64
         let done = satchel.ffi.Win.copy_file(f.view_of(), t.view_of(), |_total: i64, over: i64, _stream: i64, _stream_over: i64, _number: u32, why: u32, _src: Option<satchel.ffi.Null>, dst: Option<satchel.ffi.Null>, _ctx: std.ffi.Ctx| -> u32 {
