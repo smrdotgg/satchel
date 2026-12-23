@@ -1,29 +1,48 @@
-/// What can be asked of the [`Desk`], and what comes back.
+/// What can be asked of the [`Desk`], and what comes back: one variant for each module that has slow
+/// work to do, in that module's own types. This file only joins them.
 namespace satchel
 
 pub enum Work {
-    List { dir: str }
+    /// The startup read.
+    Boot(satchel.app.Boot)
+    /// What's at a path somebody typed.
+    Path(satchel.app.PathAsk)
+    /// The settings file, read again.
+    Settings(satchel.app.SettingsAsk)
+    /// The columns or the settings, written.
+    Save(satchel.app.Save)
+    History(satchel.jump.Job)
+    Favorites(satchel.sidebar.Batch)
+    /// Whether a favorite is still there.
+    Look(satchel.sidebar.Look)
+    /// A volume's free space.
+    Space(satchel.volinfo.Query)
+    /// The volumes there are, for `user`.
+    Volumes { user: str }
 }
 
-@derive(Eq, Show)
-pub struct Name { pub text: str, pub dir: bool }
-
 pub enum Answer {
-    Listed(Vec<Name>)
-    Failed(str)
+    Boot(satchel.app.Booted)
+    Path(satchel.app.PathGot)
+    Settings(satchel.config.Config)
+    Saved(satchel.app.Saved)
+    History(satchel.jump.Did)
+    Favorites(satchel.sidebar.Written)
+    Looked { slot: u64, gone: bool }
+    Space { slot: u64, space: Option<satchel.fs.DiskSpace> }
+    Volumes(Vec<satchel.volumes.Volume>)
 }
 
 fn run(move work: Work, task: Task) -> Answer needs { Os } {
     match move work {
-        .List { dir } => list(dir)
-    }
-}
-
-fn list(dir: str) -> Answer needs { Os } {
-    try {
-        let got = std.sys.Fs.list_lossless(dir)?
-        .Listed([Name { text: e.name.clone(), dir: e.kind is .Dir } for e in got.entries])
-    } catch {
-        std.sys.IoError { .. } => .Failed("can't open $dir")
+        .Boot(ask) => .Boot(satchel.app.run_boot(move ask, task))
+        .Path(ask) => .Path(satchel.app.run_path(ask))
+        .Settings(ask) => .Settings(satchel.app.run_settings(ask))
+        .Save(save) => .Saved(save.run())
+        .History(job) => .History(job.run())
+        .Favorites(batch) => .Favorites(batch.write())
+        .Look(look) => .Looked { slot: look.slot, gone: satchel.sidebar.is_gone(look.path) }
+        .Space(q) => .Space { slot: q.slot, space: satchel.fs.volume_space(q.path) }
+        .Volumes { user } => .Volumes(satchel.volumes.list(user))
     }
 }
