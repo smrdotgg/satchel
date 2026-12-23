@@ -2,14 +2,15 @@
 # The version main releases a commit as, worked out from git's history alone:
 #
 #   scripts/version.sh           # prints it: 0.1.0-alpha.12
-#   scripts/version.sh --stamp   # also writes it into Cargo.toml, Cargo.lock and
-#                                # src/update/version.blood (CI, before it builds the packages;
-#                                # never committed)
+#   scripts/version.sh --stamp   # also writes it into src/update/version.blood (CI, before it
+#                                # builds the packages; never committed)
+#   scripts/version.sh --built   # prints what src/update/version.blood says now: what a build of
+#                                # these files calls itself
 #
-# The commit that last changed `version` in Cargo.toml is released as exactly that version, and
-# each commit on main after it adds one to the last number: 0.1.0-alpha.10, 0.1.0-alpha.11, …, or
-# 0.1.0, 0.1.1, …. A merge counts as one commit, however many it brings. So nobody bumps a
-# version to release: change it in Cargo.toml only to move to another series (0.1.0-beta.1,
+# The commit that last changed VERSION in src/update/version.blood is released as exactly that
+# version, and each commit on main after it adds one to the last number: 0.1.0-alpha.10,
+# 0.1.0-alpha.11, …, or 0.1.0, 0.1.1, …. A merge counts as one commit, however many it brings. So
+# nobody bumps a version to release: change VERSION only to move to another series (0.1.0-beta.1,
 # 0.1.0, 0.2.0).
 #
 # Going by history, not by the tags that exist, gives every commit its own number however
@@ -17,25 +18,43 @@
 # whole history (actions/checkout's fetch-depth: 0).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+file=src/update/version.blood
+
+# The version in what's piped in; nothing when there's none. (It reads to the end: a reader that
+# stops early makes git fail with a broken pipe, which pipefail would take for an error.)
+read_version() { sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p'; }
+
+if [ "${1:-}" = --built ]; then
+	read_version <"$file"
+	exit 0
+fi
 
 if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
 	echo "version.sh: needs the whole history (git fetch --unshallow)" >&2
 	exit 1
 fi
 
-# [package]'s version, the first `version` line, at commit $1 (nothing before Cargo.toml existed).
-at() { git show "$1:Cargo.toml" 2>/dev/null | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n1; }
+# The version at commit $1. The line was in Cargo.toml before it was in $file, with the same
+# number, so the count goes on through the commit that moved it. (Nothing before either existed.)
+at() {
+	local v
+	v=$(git show "$1:$file" 2>/dev/null | read_version) || true
+	if [ -z "$v" ]; then
+		v=$(git show "$1:Cargo.toml" 2>/dev/null | awk -F '"' '!done && /^version = ".*"$/ { print $2; done = 1 }') || true
+	fi
+	printf '%s' "$v"
+}
 
 base=$(at HEAD)
 set_by=
-for c in $(git rev-list --first-parent HEAD -- Cargo.toml); do
+for c in $(git rev-list --first-parent HEAD -- "$file" Cargo.toml); do
 	if [ "$(at "$c^")" != "$base" ]; then
 		set_by=$c
 		break
 	fi
 done
 if [ -z "$base" ] || [ -z "$set_by" ]; then
-	echo "version.sh: no version in Cargo.toml" >&2
+	echo "version.sh: no version in $file" >&2
 	exit 1
 fi
 since=$(git rev-list --count --first-parent "$set_by..HEAD")
@@ -47,23 +66,12 @@ fi
 version=${base%.*}.$((last + since))
 
 if [ "${1:-}" = --stamp ]; then
-	# Cargo.lock names Satchel's own version too, and builds are --locked.
-	for f in Cargo.toml Cargo.lock; do
-		awk -v v="$version" '
-			!done && /^name = "satchel"$/ { ours = 1 }
-			!done && ours && /^version = "/ { $0 = "version = \"" v "\""; done = 1 }
-			{ print }
-			END { exit !done }' "$f" >"$f.stamped"
-		cat "$f.stamped" >"$f"
-		rm "$f.stamped"
-	done
-	# What the app says it is, and compares releases with (Blood reads nothing at build time).
-	f=src/update/version.blood
+	# What the app says it is, compares releases with, and is packaged as.
 	awk -v v="$version" '
 		/^pub const VERSION: str = "/ { $0 = "pub const VERSION: str = \"" v "\""; done = 1 }
 		{ print }
-		END { exit !done }' "$f" >"$f.stamped"
-	cat "$f.stamped" >"$f"
-	rm "$f.stamped"
+		END { exit !done }' "$file" >"$file.stamped"
+	cat "$file.stamped" >"$file"
+	rm "$file.stamped"
 fi
 echo "$version"

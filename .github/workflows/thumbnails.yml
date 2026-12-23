@@ -1,7 +1,7 @@
 name: OS thumbnail timings
 
 # Numbers for the owner's decision on full Windows thumbnail generation, which can't be
-# cancelled (src/thumb.rs, UNCANCELLABLE_WINDOWS_THUMBNAILS): how long the shell takes for a
+# cancelled (src/thumb.blood, UNCANCELLABLE_WINDOWS_THUMBNAILS): how long the shell takes for a
 # PDF and for videos, cache-only and full (BENCH.md, "The OS's thumbnailer"). A measurement,
 # not a check, so it runs by hand and not with CI:
 #
@@ -15,31 +15,55 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 defaults:
   run:
     shell: bash
 
+env:
+  TEST: how long the OS's thumbnailer takes
+
 jobs:
+  # Blood has no release for Windows: the first half of the build is Linux's (scripts/windows-exe.sh).
+  windows-ir:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: The test
+        run: |
+          python3 scripts/tests-exe.py write build/tests windows "$TEST"
+          cd build/tests
+          ../../scripts/windows-exe.sh export satchel.all.main ../windows-tests-ir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-ir
+          path: build/windows-tests-ir
+          if-no-files-found: error
+          retention-days: 1
+
   timings:
     name: ${{ matrix.os }}
+    needs: windows-ir
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - name: Check out without converting line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      # The test job's cache (ci.yml): the same build.
       - uses: ./.github/actions/setup
+        if: runner.os == 'macOS'
+      - uses: actions/download-artifact@v4
+        if: runner.os == 'Windows'
         with:
-          cache: test
+          name: windows-ir
+          path: build/windows-tests-ir
 
-      # The videos: ffmpeg's test pattern. Without ffmpeg, only the tests' one-page PDF is timed.
+      # The videos: ffmpeg's test pattern. Without ffmpeg, only the test's own PDFs are timed.
       - name: Videos
         run: |
           dir="$RUNNER_TEMP/thumbs" && mkdir -p "$dir"
@@ -52,9 +76,16 @@ jobs:
             ffmpeg -loglevel error -f lavfi -i testsrc2=duration=120:size=3840x2160:rate=30 -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$dir/video-4k-120s.mp4"
             ffmpeg -loglevel error -f lavfi -i testsrc2=duration=10:size=1920x1080:rate=30 -c:v libvpx-vp9 -deadline realtime "$dir/video-1080p-10s.webm"
           else
-            echo "::warning::No ffmpeg on this runner: no videos, only the PDF is timed"
+            echo "::warning::No ffmpeg on this runner: no videos, only the PDFs are timed"
           fi
           ls -l "$dir"
 
-      - name: Timings
-        run: SATCHEL_THUMB_DIR="$RUNNER_TEMP/thumbs" cargo test --release --locked -- --ignored --nocapture os_thumbnail_speed
+      - name: Timings (macOS)
+        if: runner.os == 'macOS'
+        run: SATCHEL_THUMB_DIR="$RUNNER_TEMP/thumbs" blood test src/thumb_tests.blood --release --tag bench -k "$TEST" --show-output --timeout 600
+
+      - name: Timings (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          scripts/windows-exe.sh link build/windows-tests-ir build/thumbnails.exe
+          SATCHEL_THUMB_DIR="$(cygpath -w "$RUNNER_TEMP")\\thumbs" build/thumbnails.exe 0

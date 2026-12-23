@@ -12,11 +12,9 @@ Everything here is worked around in `src/view/`; nothing in `pkg/` is touched.
 - **Text on Linux at 1x** is drawn a pixel or two shorter, and lighter, than the look means it: `ui` fits
   letters to the pixel grid differently. Widths and baselines are the same.
 - **Equal-width digits.** Font features work on macOS only, so a copy of Inter with equal-width digits
-  is shipped (`assets/fonts/Inter-Tabular.ttf`, made by `scripts/tabular.py`).
-- **Fonts are files.** `ui` loads a font from a path, so Inter lies beside the program instead of in
-  it: `fonts/` next to it on Windows, `Resources/fonts` in the app on macOS, `share/satchel/fonts`
-  on Linux. Without them text is in the system's font. Packaging has to copy `assets/fonts` there, and
-  an update that replaces only the program won't bring them.
+  comes along (`src/view/fonts/Inter-Tabular.ttf`, made by `scripts/tabular.py`).
+- **Fonts inside the program.** `ui` loads a font from a path or by an installed one's name only. See
+  `gaps/ship.md`.
 - **Weights.** The extension on a file's icon is semibold, not bold.
 - **Two centred lines** of a name in the icon view, and text of several lines, are broken by Satchel,
   between words and by character widths. Scripts without spaces break anywhere.
