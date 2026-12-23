@@ -1,0 +1,549 @@
+/// The pointer in the whole window: clicks, drags, the wheel, and what's beside them. Every event goes
+/// the way the main loop sends it, to parts that lie where they're drawn.
+namespace satchel.view
+
+priv fn os(p: str) -> std.path.OsPath { std.path.OsPath.from_str(p) }
+
+/// A window on a home folder that holds `names`.
+priv fn on(names: [str], press: bool) -> Glass needs { ui.WindowHost, satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
+    let rig = satchel.app.Rig.new("satchel-window")?
+    errdefer rig.close()
+    rig.fill(names)?
+    rig.run(.Reload)
+    rig.settle()
+    rig.s.settings.click_on_press = press
+    glass(move rig)
+}
+
+/// The middle of tab `j` of the first pane.
+priv fn tab_mid(g: Glass, j: u64) -> (f32, f32) { g.mid(g.of_pane(0, "tabs/tab-$j")) }
+
+/// The middle of the first pane's drive `i`.
+priv fn card_mid(g: Glass, i: u64) -> (f32, f32) {
+    let cols = drive_cols(g.pane(0).body.w).0
+    g.mid(g.of_pane(0, "body").child(g.rig.s.panes[0].f.list_key()).child("cards").index(i / cols).index(i))
+}
+
+test "a click selects, with ⌘ adds, with ⇧ reaches, and beside the rows leaves one" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on(files(8), press)?
+            let at = g.row(2, 60.0)
+            g.to(at.0, at.1)
+            assert g.rig.s.hover == .Some((g.rig.s.panes[0].f.id, 2))
+            g.down(PLAIN)
+            // As the button goes down, or as it comes up.
+            assert (g.picked() == " a02") == press
+            g.up(PLAIN)
+            assert g.picked() == " a02" && g.rig.s.held is .None
+            let at = g.row(5, 60.0)
+            g.click_with(at.0, at.1, HELD_CMD)
+            assert g.picked() == " a02 a05"
+            let at = g.row(7, 60.0)
+            g.click_with(at.0, at.1, HELD_SHIFT)
+            assert g.picked() == " a05 a06 a07"
+            // ⌘ takes one out again, once the button is up: it could have been a drag of them all.
+            let at = g.row(6, 60.0)
+            g.now += 2000
+            g.to(at.0, at.1)
+            g.down(HELD_CMD)
+            assert g.picked() == " a05 a06 a07"
+            g.up(HELD_CMD)
+            assert g.picked() == " a05 a07"
+            // A plain click on one of several keeps them all.
+            let at = g.row(5, 60.0)
+            g.click(at.0, at.1)
+            assert g.picked() == " a05 a07" && g.rig.cursor() == "a05"
+            // Beside them all it keeps the one under the cursor.
+            let at = g.row(12, 60.0)
+            g.click(at.0, at.1)
+            assert g.picked() == " a05"
+            assert g.idle()
+            g.close()
+        }
+    }
+}
+
+test "a press on one row let go of on another does nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(files(4), false)?
+        let (a, b) = (g.row(1, 36.0), g.row(3, 36.0))
+        g.now += 2000
+        g.to(a.0, a.1)
+        g.down(PLAIN)
+        g.to(b.0, b.1)
+        g.up(PLAIN)
+        // It went down on one and came up on another.
+        assert g.picked() == " a00" && g.rig.s.held is .None && g.rig.s.band is .None
+        g.close()
+    }
+}
+
+test "two quick clicks open a folder, two slow ones or two on different rows don't" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on(["one/", "one/in it", "two/"], press)?
+            let home = g.rig.home.clone()
+            let at = g.row(0, 60.0)
+            g.click(at.0, at.1)
+            g.click(at.0, at.1)
+            assert g.rig.at() == home
+            let other = g.row(1, 60.0)
+            g.to(other.0, other.1)
+            g.down(PLAIN)
+            g.up(PLAIN)
+            assert g.rig.at() == home && g.picked() == " two"
+            // Near enough in time and place.
+            g.click(at.0, at.1)
+            g.now += 200
+            g.to(at.0 + 1.0, at.1 + 1.0)
+            g.down(PLAIN)
+            g.up(PLAIN)
+            g.settle()
+            assert g.rig.at() == g.rig.path("one") && g.rig.names() == " in it"
+            g.close()
+        }
+    }
+}
+
+test "the rest of a row, and the room under the rows, drag out a selection" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on(files(9), press)?
+            let (from, to) = (g.row(1, 340.0), g.row(3, 300.0))
+            g.drag(from.0, from.1, [(from.0 - 2.0, from.1 + 1.0)])
+            assert !(g.rig.s.band is .Some(b) && b.moved)
+            g.to(to.0, to.1)
+            assert g.picked() == " a01 a02 a03"
+            // Drawn over the rows, where it was dragged.
+            assert g.rig.s.band is .Some(b) && b.moved
+            // Back to one, then on again: it follows the pointer.
+            g.to(from.0 - 40.0, from.1 + 4.0)
+            assert g.picked() == " a01"
+            g.to(to.0, to.1)
+            g.up(PLAIN)
+            assert g.picked() == " a01 a02 a03" && g.rig.s.band is .None
+            // From under the last row upwards, adding to what's selected.
+            let (from, to) = (g.row(11, 200.0), g.row(8, 260.0))
+            g.now += 2000
+            g.to(from.0, from.1)
+            g.down(HELD_CMD)
+            g.host(ui.engine.EV_MOVE, HELD_CMD, to.0, to.1)
+            g.show()
+            assert g.picked() == " a01 a02 a03 a08"
+            g.up(HELD_CMD)
+            assert g.picked() == " a01 a02 a03 a08"
+            assert g.idle()
+            g.close()
+        }
+    }
+}
+
+test "a selection dragged past the list's edge scrolls it as the pointer moves" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(files(60), true)?
+        let body = g.pane(0).body
+        let from = g.row(10, 340.0)
+        g.drag(from.0, from.1, [(from.0, body.bottom() - 2.0)])
+        let was = g.scroll()
+        assert was > 0.0
+        // Held still, nothing moves by itself.
+        g.show()
+        assert g.scroll() == was && g.idle()
+        for k in 0..60 { g.to(from.0 + (k % 2).to_f32(), body.bottom() - 2.0) }
+        assert g.scroll() == 60.0 * ROW_H - body.h
+        assert g.picked().starts_with(" a10 a11") && g.picked().ends_with(" a58 a59")
+        g.up(PLAIN)
+        assert g.rig.s.band is .None
+        g.close()
+    }
+}
+
+test "the headers sort, and turn round" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on([], true)?
+        assert (try g.rig.write("b", "long enough")) is .Ok(_)
+        assert (try g.rig.write("a", "")) is .Ok(_)
+        assert (try g.rig.write("c", "some")) is .Ok(_)
+        g.rig.run(.Reload)
+        g.settle()
+        assert g.rig.names() == " a b c"
+        let name = g.mid(g.of_pane(0, "header/sort-Name"))
+        g.click(name.0, name.1)
+        assert g.rig.names() == " c b a"
+        let size = g.mid(g.of_pane(0, "header/sort-Size"))
+        g.click(size.0, size.1)
+        // Largest first, then smallest.
+        let first = g.rig.names()
+        g.click(size.0, size.1)
+        assert (first == " b c a" && g.rig.names() == " a c b") || (first == " a c b" && g.rig.names() == " b c a")
+        // The other button has a menu of the columns, on the names of them and between.
+        let sorted = g.rig.names()
+        let edge = g.mid(g.of_pane(0, "header/edge-size"))
+        for at in [size, edge, (g.pane(0).r.x + 4.0, size.1)] {
+            g.click_with(at.0, at.1, OTHER)
+            assert g.rig.s.menu is .Some(_) && g.rig.names() == sorted
+            g.click(600.0, 500.0)
+            assert g.rig.s.menu is .None
+        }
+        g.close()
+    }
+}
+
+test "a column's edge is dragged, and the pointer says so" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(files(3), true)?
+        let at = g.pane(0)
+        let .Some(head) = at.head else { assert false; return }
+        let cols = g.rig.app.cols.fit(head.w, false).columns()
+        let (field, was) = cols[cols.len() - 1]
+        let x = head.right() - satchel.listcols.PAD - was - satchel.listcols.GAP / 2.0
+        let y = head.y + head.h / 2.0
+        g.to(x, y)
+        assert shape_at(g.w, g.rig.s, g.rig.app.cols, x, y) == .ResizeEW
+        g.down(PLAIN)
+        g.to(x - 30.0, y)
+        assert shape_at(g.w, g.rig.s, g.rig.app.cols, x - 30.0, y) == .ResizeEW
+        g.up(PLAIN)
+        let now = g.rig.app.cols.fit(head.w, false).columns()
+        assert now[now.len() - 1] == (field, was + 30.0) && g.rig.s.head_drag is .None
+        // A click on a file's name: an arrow there.
+        let row = g.row(1, 60.0)
+        g.to(row.0, row.1)
+        assert shape_at(g.w, g.rig.s, g.rig.app.cols, row.0, row.1) == .Default
+        // A hand over a button.
+        let up = g.mid(g.of_pane(0, "pathbar/up"))
+        g.to(up.0, up.1)
+        assert shape_at(g.w, g.rig.s, g.rig.app.cols, up.0, up.1) == .Pointer
+        g.close()
+    }
+}
+
+test "the sidebar goes to its places, and its favorites change places" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on(["one/", "one/a", "two/", "two/b", "three/"], press)?
+            g.rig.s.places = [("One", g.rig.path("one")), ("Two", g.rig.path("two")), ("Three", g.rig.path("three"))]
+            g.show()
+            let at = g.place(1)
+            g.now += 2000
+            g.to(at.0, at.1)
+            g.down(PLAIN)
+            g.rig.settle()
+            assert (g.rig.names() == " b") == press
+            g.up(PLAIN)
+            g.settle()
+            assert g.rig.names() == " b" && g.rig.s.held is .None
+            // Down past the next: the click it began with isn't made again.
+            let (from, to) = (g.place(0), g.place(2))
+            g.drag(from.0, from.1, [(from.0, from.1 + 10.0), (from.0, to.1)])
+            assert g.rig.s.side.drag == .Some((0, 2))
+            g.up(PLAIN)
+            assert g.rig.s.side.drag is .None
+            let named = [p.0.clone() for p in g.rig.s.places]
+            assert named == ["Two", "Three", "One"]
+            // The other button has a menu there.
+            g.click_with(from.0, from.1, OTHER)
+            assert g.rig.s.menu is .Some(_)
+            g.close()
+        }
+    }
+}
+
+test "tabs are shown, closed, opened and moved with the pointer" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on(["one/", "two/", "three/"], press)?
+            for name in ["one", "two", "three"] {
+                if name != "one" { g.rig.run(.NewTab) }
+                let to = g.rig.path(name)
+                g.rig.go(to)
+            }
+            g.show()
+            assert g.rig.s.panes[0].tab == 2
+            let at = tab_mid(g, 0)
+            g.click(at.0, at.1)
+            g.settle()
+            assert g.rig.s.panes[0].tab == 0 && g.rig.at() == g.rig.path("one")
+            // Dragged along the strip, past the last one.
+            let (from, to) = (tab_mid(g, 0), tab_mid(g, 2))
+            g.drag(from.0, from.1, [(from.0 + 20.0, from.1), (to.0, to.1)])
+            assert g.rig.s.tab_drag == .Some((g.rig.s.panes[0].f.id, 0, 2))
+            g.up(PLAIN)
+            g.settle()
+            assert g.rig.s.tab_drag is .None && g.rig.s.panes[0].tab == 2 && g.rig.at() == g.rig.path("one")
+            assert g.rig.s.panes[0].tab_path(0) == g.rig.path("two")
+            // The middle button closes the one it's on.
+            let at = tab_mid(g, 0)
+            g.click_with(at.0, at.1, MIDDLE)
+            g.settle()
+            assert g.rig.s.panes[0].tabs.len() == 2 && g.rig.at() == g.rig.path("one")
+            let at = g.mid(g.of_pane(0, "tabs/new"))
+            g.click(at.0, at.1)
+            g.settle()
+            assert g.rig.s.panes[0].tabs.len() == 3
+            g.close()
+        }
+    }
+}
+
+test "a tab goes to the other pane" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(["one/", "two/"], true)?
+        g.rig.run(.NewTab)
+        let one = g.rig.path("one")
+        g.rig.go(one)
+        g.rig.run(.Split)
+        g.settle()
+        let left = g.rig.s.panes[0].f.id
+        let n = g.rig.s.panes[1].tabs.len()
+        let from = g.mid(g.of_pane(0, "tabs/tab-0"))
+        let over = g.pane(1).body
+        g.drag(from.0, from.1, [(from.0 + 20.0, from.1), (over.x + 80.0, over.y + 60.0)])
+        assert g.rig.s.pane_drop == .Some(g.rig.s.panes[1].f.id)
+        g.up(PLAIN)
+        g.settle()
+        assert g.rig.s.panes[0].f.id == left && g.rig.s.panes[0].tabs.len() == 1 && g.rig.s.panes[1].tabs.len() == n + 1
+        assert g.rig.s.active == 1 && g.rig.s.pane_drop is .None
+        g.close()
+    }
+}
+
+test "the path bar goes back, up and to a folder on the way" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(["one/", "one/deep/", "one/deep/x"], true)?
+        let deep = g.rig.path("one/deep")
+        g.rig.go(deep)
+        g.show()
+        let all = crumbs_of(g.rig.at())
+        let at = g.mid(g.of_pane(0, "pathbar/crumbs/crumb-${all.len() - 2}"))
+        g.click(at.0, at.1)
+        g.settle()
+        assert g.rig.at() == g.rig.path("one")
+        let at = g.mid(g.of_pane(0, "pathbar/back"))
+        g.click(at.0, at.1)
+        g.settle()
+        assert g.rig.at() == g.rig.path("one/deep") && g.rig.names() == " x"
+        let at = g.mid(g.of_pane(0, "pathbar/up"))
+        g.click(at.0, at.1)
+        g.settle()
+        assert g.rig.at() == g.rig.path("one") && g.rig.cursor() == "deep"
+        // The view switch.
+        let at = g.mid(g.of_pane(0, "pathbar/view-mode/icons"))
+        g.click(at.0, at.1)
+        g.settle()
+        assert g.rig.s.panes[0].f.view is .Icons
+        g.close()
+    }
+}
+
+test "the wheel scrolls, and what's under the pointer is another row" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(files(80), true)?
+        let id = g.rig.s.panes[0].f.id
+        let at = g.row(3, 60.0)
+        g.to(at.0, at.1)
+        assert g.rig.s.hover == .Some((id, 3))
+        g.wheel(0.0, 50.0, PLAIN)
+        assert g.scroll() == 50.0 && g.rig.s.hover == .Some((id, 5))
+        // No further than the ends.
+        g.wheel(0.0, 90000.0, PLAIN)
+        assert g.scroll() == 80.0 * ROW_H - g.pane(0).body.h
+        g.wheel(0.0, -90000.0, PLAIN)
+        assert g.scroll() == 0.0 && g.rig.s.hover == .Some((id, 3)) && g.idle()
+        // Off the rows, none of them is.
+        let bar = g.mid(g.of_pane(0, "pathbar/up"))
+        g.to(bar.0, bar.1)
+        assert g.rig.s.hover is .None
+        g.close()
+    }
+}
+
+test "the keys keep the cursor on screen, and Back finds the list as it was" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let names = files(80)
+        names.push("zz/")
+        let g = on(names, true)?
+        g.rig.run(.FoldersFirst)
+        g.settle()
+        let body = g.pane(0).body
+        for _ in 0..40 { g.key("down") }
+        let (_, y) = g.row(g.rig.s.panes[0].f.selection.sel, 0.0)
+        assert g.scroll() > 0.0 && y > body.y && y < body.bottom()
+        g.key("end")
+        assert g.rig.cursor() == "zz" && g.scroll() == 81.0 * ROW_H - body.h
+        g.wheel(0.0, -100.0, PLAIN)
+        let was = g.scroll()
+        g.key("enter")
+        assert g.rig.names() == "" && g.scroll() == 0.0
+        g.rig.on(.Knob(.Back))
+        g.settle()
+        assert g.rig.cursor() == "zz" && g.scroll() == was
+        g.key("home")
+        assert g.scroll() == 0.0
+        g.close()
+    }
+}
+
+test "a row dragged to the other pane is copied or moved there, and out of the window it's the system's" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(["from/", "from/a", "from/b", "to/"], true)?
+        let from = g.rig.path("from")
+        g.rig.go(from)
+        g.rig.run(.Split)
+        g.rig.settle()
+        let to = g.rig.path("to")
+        g.rig.go(to)
+        g.show()
+        assert g.rig.s.active == 1
+        let list = g.pane(0).body
+        let over = g.pane(1).body
+        let at = (list.x + 40.0, list.y + 12.0)
+        g.drag(at.0, at.1, [(at.0 + 30.0, at.1 + 20.0), (over.x + 60.0, over.y + 200.0)])
+        assert g.rig.s.pane_drop == .Some(g.rig.s.panes[1].f.id)
+        // Back over its own pane it would do nothing.
+        g.to(at.0 + 30.0, at.1 + 80.0)
+        assert g.rig.s.pane_drop is .None
+        g.to(over.x + 60.0, over.y + 200.0)
+        g.up(PLAIN)
+        g.settle()
+        assert satchel.fs.exists(g.rig.path("to/a")) && !satchel.fs.exists(g.rig.path("from/a"))
+        assert g.rig.s.pane_drop is .None && g.rig.s.held is .None
+        // The other one, out of the window's left side: from there the system drags it.
+        g.drag(at.0, at.1, [(at.0 + 30.0, at.1 + 20.0), (-4.0, at.1)])
+        assert g.rig.asked == [.StartDrag { win: g.rig.s.win, files: [g.rig.path("from/b")] }]
+        assert g.rig.s.held is .None
+        g.close()
+    }
+}
+
+test "a folder dragged onto the sidebar is a favorite" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(["one/", "two"], true)?
+        let n = g.rig.s.places.len()
+        let at = g.row(0, 40.0)
+        g.drag(at.0, at.1, [(at.0 - 20.0, at.1 + 10.0), (80.0, 300.0)])
+        assert g.rig.s.side.drop_hover
+        g.up(PLAIN)
+        g.settle()
+        assert !g.rig.s.side.drop_hover && g.rig.s.places.len() == n + 1 && g.rig.s.places[n].1 == g.rig.path("one")
+        g.close()
+    }
+}
+
+test "the other button opens the menu of what it's on" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(files(4), true)?
+        let at = g.row(2, 60.0)
+        g.click_with(at.0, at.1, OTHER)
+        assert g.rig.s.menu is .Some(_) && g.picked() == " a02"
+        // A press beside it puts it away, and selects nothing.
+        let away = g.row(0, 60.0)
+        g.click(away.0, away.1)
+        assert g.rig.s.menu is .None && g.picked() == " a02"
+        let at = g.row(9, 60.0)
+        g.click_with(at.0, at.1, OTHER)
+        assert g.rig.s.menu is .Some(_)
+        g.close()
+    }
+}
+
+test "a split window acts on the pane that's clicked" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(files(4), true)?
+        g.rig.run(.Split)
+        g.settle()
+        assert g.rig.s.active == 1
+        // Its path bar, where there's no button.
+        let at = g.pane(0).r
+        g.click(at.x + at.w / 2.0, at.y + 3.0)
+        assert g.rig.s.active == 0
+        let list = g.pane(1).body
+        g.click(list.x + 60.0, list.y + 3.0 * ROW_H + 12.0)
+        assert g.rig.s.active == 1 && g.picked() == " a03"
+        g.close()
+    }
+}
+
+test "icons and tiles are clicked and dragged over like rows" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for view in [satchel.commands.Cmd.AsIcons, .AsTiles] {
+            let g = on(files(30), true)?
+            g.rig.run(view)
+            g.settle()
+            let body = g.pane(0).body
+            let .Some(c) = grid_cells(g.rig.s.panes[0].f, g.rig.s.icon_size, body) else { assert false; return }
+            let r = c.rect(4)
+            g.click(body.x + r.x + r.w / 2.0, body.y + r.y + 20.0)
+            assert g.picked() == " a04"
+            let id = g.rig.s.panes[0].f.id
+            assert g.rig.s.hover == .Some((id, 4))
+            // From the room between them, over the first two.
+            let (a, b) = (c.rect(0), c.rect(1))
+            g.drag(body.x + 1.0, body.y + 1.0, [(body.x + b.x + 10.0, body.y + a.y + 20.0)])
+            assert g.picked() == " a00 a01"
+            g.up(PLAIN)
+            assert g.picked() == " a00 a01" && g.idle()
+            g.close()
+        }
+    }
+}
+
+test "columns are clicked, dragged wider and turned through" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on(["one/", "one/deep/", "one/deep/x", "one/y", "two/"], true)?
+        let one = g.rig.path("one")
+        g.rig.go(one)
+        g.rig.run(.AsColumns)
+        g.settle()
+        let f = g.rig.s.panes[0].f
+        let at = columns_at(f, g.rig.s.col_w, g.pane(0).body)
+        let .Some(cols) = f.cols else { assert false; return }
+        let active = cols.active()
+        let .Some(mine) = at.find({ c => c.k == active }) else { assert false; return }
+        // The column on the left is the home folder's: "two" is in its second row.
+        g.click(mine.r.x - 60.0, mine.r.y + ROW_H + 12.0)
+        g.settle()
+        assert g.rig.at() == g.rig.home && g.picked() == " two"
+        let was = g.rig.s.col_w
+        let f = g.rig.s.panes[0].f
+        let at = columns_at(f, was, g.pane(0).body)
+        let edge = at[0].r.right() + satchel.columns.DIVIDER / 2.0
+        g.to(edge, 300.0)
+        assert shape_at(g.w, g.rig.s, g.rig.app.cols, edge, 300.0) == .ResizeEW
+        g.drag(edge, 300.0, [(edge + 40.0, 300.0)])
+        g.up(PLAIN)
+        assert g.rig.s.col_w == was + 40.0
+        g.close()
+    }
+}
+
+test "the drives are clicked, opened, and let go of beside them" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on(["disk/", "disk/x", "stick/"], press)?
+            g.rig.s.go_drives(mut g.rig.app)
+            g.rig.settle()
+            let two: Vec<satchel.drives.Drive> = [
+                satchel.drives.Drive { name: "Disk", lower: "disk", path: g.rig.path("disk"), kind: .Fixed }
+                satchel.drives.Drive { name: "Stick", lower: "stick", path: g.rig.path("stick"), kind: .Removable, eject: true }
+            ]
+            g.rig.s.panes[0].f.drives = .Some(satchel.drives.Drives.new(move two))
+            g.show()
+            let at = card_mid(g, 1)
+            g.click(at.0, at.1)
+            assert g.rig.s.panes[0].f.drives is .Some(d) && !d.none && d.sel == 1
+            let body = g.pane(0).body
+            g.click(body.x + 100.0, body.bottom() - 20.0)
+            assert g.rig.s.panes[0].f.drives is .Some(d) && d.none
+            let at = card_mid(g, 0)
+            g.click(at.0, at.1)
+            g.now += 100
+            g.down(PLAIN)
+            g.up(PLAIN)
+            g.settle()
+            assert g.rig.at() == g.rig.path("disk") && g.rig.names() == " x"
+            g.close()
+        }
+    }
+}
