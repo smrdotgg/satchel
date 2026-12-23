@@ -151,6 +151,24 @@ test "a folder just renamed isn't dropped on the sidebar" {
     }
 }
 
+/// Opening the window waits for no favorite: one on a disk that's gone to sleep would hold it up.
+test "favorites are looked at once the first frame is on screen" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two_windows("satchel-side-look")?
+        defer rig.close()
+        rig.pick("y")
+        rig.run(.SidebarAdd)
+        rig.settle()
+        satchel.fs.remove_dir(rig.path("y"))?
+        rig.start(rig.home.clone(), 5000)
+        rig.settle()
+        assert favorites(rig.s) == " x w y" && !rig.s.side.is_missing(rig.path("y"))
+        rig.on(.Shown)
+        rig.settle()
+        assert rig.s.side.is_missing(rig.path("y")) && !rig.s.side.is_missing(rig.path("x"))
+    }
+}
+
 test "a sidebar that can't be saved is said" {
     provide { satchel.Live, std.Unsafe } {
         let rig = Rig.new("satchel-side-fails")?
