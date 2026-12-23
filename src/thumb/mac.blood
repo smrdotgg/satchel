@@ -27,10 +27,10 @@ pub shareable extern service QuickLook {
     fn cancel(o: u64, s: u64, request: u64) = "objc_msgSend";
 
     fn words(n: u64, size: u64) -> u64 = "calloc";
-    fn free(at: u64) = "free";
     fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
     @c_symbol("_NSConcreteStackBlock") fn block_class() -> std.ffi.Ptr<u64>;
     @c_symbol("satchel_quick_done") fn done() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_quick_shape") fn shape() -> std.ffi.Ptr<u64>;
 
     fn keep(image: u64) -> u64 = "CGImageRetain";
     fn let_go(image: u64) = "CGImageRelease";
@@ -55,11 +55,8 @@ priv const RGBA_BYTES: u32 = 1 | (4 << 12)
 priv const HIGH: i32 = 3
 
 /// The words of the block handed to Quick Look: its class, flags, the function it calls, what
-/// describes it, and the one thing it holds.
+/// describes it (`thumb/block.c`), and the one thing it holds, the place for the answer.
 priv const BLOCK_WORDS: u64 = 5
-/// The words kept beside it for as long as it lives: the description (0 and the block's size), then
-/// where the answer goes.
-priv const HELD_WORDS: u64 = 3
 
 fn quick_look(path: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop, bell: Bell) -> Thumb needs { satchel.Os } {
     if std.os.target() is .MacOs {
@@ -102,16 +99,11 @@ fn quick_look(path: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop, bell: Be
 /// Asks for the thumbnail. Quick Look copies the block, and calls the copy once, on its own thread.
 priv fn ask(generator: u64, request: u64, move reply: Reply) -> bool needs { satchel.Os } {
     if std.os.target() is .MacOs {
-        let held = QuickLook.words(HELD_WORDS, 8)
-        if held == 0 { reply.drop(); return false }
         let to = match move std.hot.try_box_new_shared<Reply>(move reply) {
             .Ok(to) => to
-            .Err(reply) => { reply.drop(); QuickLook.free(held); return false }
+            .Err(reply) => { reply.drop(); return false }
         }
-        let at = std.ffi.MutPtr.from_raw<u64>(held)
-        at.write_at(1, BLOCK_WORDS * 8)
-        at.write_at(2, to)
-        let block: [u64; 5] = [QuickLook.block_class().raw(), 0, QuickLook.done().raw(), held, held]
+        let block: [u64; 5] = [QuickLook.block_class().raw(), 0, QuickLook.done().raw(), QuickLook.shape().raw(), to]
         QuickLook.best(generator, QuickLook.selector(c"generateBestRepresentationForRequest:completionHandler:"), request, block)
         return true
     }
@@ -132,12 +124,11 @@ priv fn cancel(generator: u64, request: u64, image: Option<u64>) needs { satchel
 pub fn quick_done(block: u64, rep: u64, _error: u64) {
     provide { satchel.Live, std.Unsafe } {
         let mine = std.ffi.MutPtr.from_raw<u64>(block + (BLOCK_WORDS - 1) * 8)
-        let held = mine.read()
+        let to = mine.read()
         // Once is all it's called; a second call would find nothing.
-        if held == 0 { return }
+        if to == 0 { return }
         mine.write(0)
-        let reply = std.hot.box_into_inner<Reply>(std.ffi.Ptr.from_raw<u64>(held).read_at(2))
-        QuickLook.free(held)
+        let reply = std.hot.box_into_inner<Reply>(to)
         let image = if rep == 0 { 0u64 } else { QuickLook.get(rep, QuickLook.selector(c"CGImage")) }
         if image != 0 { let _ = QuickLook.keep(image) }
         if !reply.give(image) { let_go(image) }
