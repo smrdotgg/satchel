@@ -3,8 +3,7 @@
 namespace satchel.preview
 
 priv fn job_at(d: std.r#test.TempDir, name: str, size: u64) -> Job fails { std.sys.IoError } {
-    let ext = satchel.fs.ext(name)
-    Job { path: std.path.OsPath.from_str(d.join(name)?), is_dir: false, is_link: false, ext: ext.clone(), size, fit: DEFAULT_FIT }
+    Job { path: std.path.OsPath.from_str(d.join(name)?), is_dir: false, is_link: false, ext: "${satchel.fs.ext(name)}", size, fit: DEFAULT_FIT }
 }
 
 fn last_name(p: std.path.OsPath) -> str { match p.file_name() { .Some(n) => std.path.OsPath.from_bytes(n).to_str_lossy(), .None => "" } }
@@ -51,7 +50,7 @@ priv layer Silent(over: Shared<Mutex<Vec<str>>>, limit: u64): satchel.thumb.Thum
 }
 
 test "Latin-1 text shows as Windows-1252" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         std.sys.Fs.write(d.join("latin1.txt")?, b"Caf\xe9 cr\xe8me br\xfbl\xe9e\nna\xefve r\xe9sum\xe9\n\x93quoted\x94 \x80 5\n")?
@@ -69,7 +68,7 @@ test "Latin-1 text shows as Windows-1252" {
 
 /// A 1 MB text file: only the bounded head is read, and the panel says so.
 test "a big text file reads only its head" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         std.sys.Fs.write(d.join("big.txt")?, bytes_of(std.text.repeat("0123456789abcde\n", 65_536)))?
@@ -104,7 +103,7 @@ priv fn bytes_of(s: str) -> Vec<u8> {
 }
 
 test "every format lands with its pixels, and a broken one says so" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         for (name, format, bytes) in every_image() {
@@ -133,7 +132,7 @@ test "every format lands with its pixels, and a broken one says so" {
 }
 
 test "a folder shows how many items it holds" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         for name in ["a", "b", ".hidden"] { std.sys.Fs.write(d.join(name)?, b"")? }
@@ -146,7 +145,7 @@ test "a folder shows how many items it holds" {
 
 test "a link previews its target and says it is a link" {
     if std.os.target() is .Windows { return }
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         std.sys.Fs.write(d.join("target.txt")?, b"through the link")?
@@ -185,7 +184,7 @@ priv layer Swaps(path: str, with: str): std.sys.Fs needs { std.sys.Fs } {
 /// A FIFO would block its reader until something writes to it: it's never opened, and one swapped
 /// in after the check isn't waited for.
 test "a FIFO is not read" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         if !fifo(d.join("pipe")?) { return }
@@ -204,7 +203,7 @@ test "a FIFO is not read" {
 }
 
 test "empty, binary, missing and platform-only files get a card" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         std.sys.Fs.write(d.join("a.pdf")?, b"%PDF-1.4")?
@@ -229,7 +228,7 @@ test "what goes to the OS thumbnailer" {
     for ext in ["pdf", "mp4", "mov", "mkv", "mp3", "m4a", "flac", "docx", "xlsx", "pages", "rtf", "epub", "ttf", "otf", "heic", "tiff", "dng"] { assert platform_kind(ext) is .Some(_) }
     // Their bytes decide: these are often text.
     for ext in ["png", "jpg", "gif", "webp", "bmp", "txt", "rs", "svg", "key", "ts", "json", ""] { assert platform_kind(ext) is .None }
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let names: Vec<str> = []
@@ -268,7 +267,7 @@ test "what goes to the OS thumbnailer" {
 /// An OS request that never answers is given up on after its limit: the card shows, not
 /// "Loading…" for good.
 test "an OS request that never answers is given up on" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         std.sys.Fs.write(d.join("a.pdf")?, b"%PDF-1.4")?
@@ -291,7 +290,7 @@ priv layer StopsAt(n: u64, reads: Shared<Mutex<Vec<u64>>>, want: Shared<Mutex<Ve
 
 /// The selection moves in the middle of a read: nothing more is read, and nothing is shown.
 test "a read stops at the next piece of the file" {
-    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+    provide { satchel.Live, std.Unsafe } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let px = noise(500, 400, 8)
