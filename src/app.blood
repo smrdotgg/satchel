@@ -2,6 +2,7 @@
 /// [`App`] and lends it to whichever window ([`State`]) is handling something:
 ///
 /// - **the desk**, where everything slow happens, and its **lanes** (below);
+/// - **the running file operation**, one at a time, and what can be undone and redone;
 /// - **what ⌘C or ⌘X put aside** (the system clipboard is shared anyway);
 /// - **the Jump history**, the list's columns, and whatever writes user data;
 /// - **the windows**: which are open, which was focused last, and what they have to tell each other.
@@ -62,6 +63,17 @@ pub linear struct App {
     /// The columns and the settings on their way to their files.
     pub cols_saver: ColsSaver
     pub settings_saver: SettingsSaver
+    /// The file operation running, or done and not taken yet.
+    pub job: Option<OpJob> = .None
+    /// What can be undone, newest last, each with the number of the outcome it undoes: once it's undone,
+    /// every window still saying that outcome's note stops.
+    pub undo: Vec<(u64, satchel.ops.Undo)> = []
+    /// Undone operations that can be redone, newest last, numbered the same way.
+    pub redo: Vec<(u64, satchel.ops.Undo)> = []
+    /// Where what an operation cut short by quitting left is recorded, and how long its cleanup may take
+    /// once no window is open, in milliseconds.
+    pub record: Option<std.path.OsPath> = .None
+    pub quit_wait: u64 = satchel.leftovers.QUIT_WAIT
     /// The last outcome's number: what a note says was done, and what undoing it takes back.
     pub outcomes: u64 = 0
     /// The bell was listened to outside the main loop, which looks at everything it can ring for
@@ -89,7 +101,7 @@ pub struct Member {
 }
 
 /// The lanes of what the app itself has done.
-priv struct OwnLanes { history: u64 = 0, favorites: u64 = 0, cols: u64 = 0, settings: u64 = 0, spaces: Vec<u64> = [] }
+priv struct OwnLanes { history: u64 = 0, favorites: u64 = 0, cols: u64 = 0, settings: u64 = 0, op: u64 = 0, halt: u64 = 0, record: u64 = 0, spaces: Vec<u64> = [] }
 
 /// `files` says where user data is kept; `None` keeps everything in memory, as tests do.
 pub fn App.open(move desk: satchel.Desk, dirs: satchel.config.Dirs, user: str) -> App needs { satchel.Os } {
@@ -106,12 +118,16 @@ pub fn App.open(move desk: satchel.Desk, dirs: satchel.config.Dirs, user: str) -
         cols: satchel.listcols.ListCols.defaults()
         cols_saver: ColsSaver.new(satchel.listcols.file_path(dirs), dirs.home)
         settings_saver: SettingsSaver.new(settings, dirs.home)
+        record: satchel.leftovers.file(dirs)
         own: OwnLanes {}
     }
     app.own.history = app.lane(NO_WINDOW)
     app.own.favorites = app.lane(NO_WINDOW)
     app.own.cols = app.lane(NO_WINDOW)
     app.own.settings = app.lane(NO_WINDOW)
+    app.own.op = app.lane(NO_WINDOW)
+    app.own.halt = app.lane(NO_WINDOW)
+    app.own.record = app.lane(NO_WINDOW)
     for _ in 0..satchel.volinfo.THREADS { app.own.spaces.push(app.lane(NO_WINDOW)) }
     move app
 }
@@ -181,6 +197,15 @@ pub fn App.take(mut app: App) -> Option<satchel.Done> {
     }
     let .Some(got) = app.desk.take() else { return .None }
     .Some(app.taken(move got))
+}
+
+/// [`App.take`], waiting at most `ms` for one.
+pub fn App.take_within(mut app: App, ms: u64) -> Option<satchel.Done> needs { satchel.Os } {
+    let got = app.take()
+    if got is .Some(_) { return move got }
+    app.heard = true
+    let .Some(d) = app.desk.take_within(ms) else { return .None }
+    .Some(app.taken(move d))
 }
 
 /// `got` goes to whoever asked: after the last answer its lane waits for nothing.

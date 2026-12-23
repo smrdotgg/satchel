@@ -50,9 +50,13 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n
 }
 
-/// The window closes: nothing it asked for is wanted any more, and it leaves the others. True when it was
-/// the last.
+/// The window closes: nothing it asked for is wanted any more, and it leaves the others, making one of them
+/// (the one focused last) the owner of its running file operation, which shows and lands it from then on.
+/// When it was the last, the operation stops as for a quit. True when it was the last.
 pub fn State.leave(mut s: State, mut app: App) -> bool {
+    if app.owns_op(s.win) {
+        if app.recent_but(s.win) is .Some(to) { app.own_op(to) } else { app.stop_op_for_quit() }
+    }
     for ix in 0..s.panes.len() { s.leave_folder(mut app, ix) }
     app.part(s.win)
     app.windows() == 0
@@ -68,6 +72,7 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         .Focus(on) => if on { app.focused(s.win) }
         .Shown => {
             s.side.shown = true
+            s.forget_leftovers(mut app)
             // The sidebar's volumes, from the first frame on: never before it.
             if !s.volumes_asked { s.refresh_volumes(mut app) }
         }
@@ -160,6 +165,7 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .VolumesChanged => s.refresh_volumes(mut app)
         .Space(a) => for p in mut s.panes { let _ = p.f.land_free(a) }
         .HistoryLanded => ()
+        .Op => ()
         .Undone(n) => s.outcome_undone(n)
         .Show(ask) => s.show_external(mut app, ask.shows)
         .Say { note, failed } => if failed { s.fail_note(move note) } else { s.note = .Some(move note) }

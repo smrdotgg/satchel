@@ -26,6 +26,8 @@ pub struct Start {
     pub note: Option<str> = .None
     /// `places` are the user's own list, from `sidebar.toml`.
     pub custom: bool = false
+    /// What an operation cut short by quitting left.
+    pub leftovers: Option<satchel.leftovers.Seen> = .None
     /// The list's columns (`columns.toml`, or the defaults).
     pub cols: satchel.listcols.ListCols
 }
@@ -76,7 +78,8 @@ pub fn read_start(ask: Boot) -> Start needs { satchel.Os } {
     if note is .Some(n) { said.push(n) }
     if fav.error is .Some(n) { said.push(n) }
     if cols.error is .Some(n) { said.push(n) }
-    Start { config, start, places, custom, cols: cols.cols, note: if said.is_empty() { .None } else { .Some(std.text.join(said, " · ")) } }
+    let leftovers: Option<satchel.leftovers.Seen> = if satchel.leftovers.file(ask.dirs) is .Some(p) { satchel.leftovers.look(p) } else { .None }
+    Start { config, start, places, custom, leftovers, cols: cols.cols, note: if said.is_empty() { .None } else { .Some(std.text.join(said, " · ")) } }
 }
 
 /// The sidebar: the settings file's places, or the ones found on this machine.
@@ -134,9 +137,11 @@ pub fn App.boot(mut app: App, first: First, ms: u64) -> State needs { satchel.Os
     // Without the settings yet: the defaults, in the default start location until they land.
     let none: Vec<(str, std.path.OsPath)> = []
     let silent: Option<str> = .None
+    let left: Option<satchel.leftovers.Seen> = .None
     let (config, cwd, places, note, custom) = if std.mem.take(mut start) is .Some(took) {
         let s = move took
         app.cols = s.cols
+        left = s.leftovers.clone()
         (s.config.clone(), s.start.clone(), s.places.clone(), s.note.clone(), s.custom)
     } else {
         (satchel.config.Config.defaults(), default_start_dir(std.os.target() is .Windows, current_folder(), app.dirs.home), move none, move silent, false)
@@ -161,6 +166,9 @@ pub fn App.boot(mut app: App, first: First, ms: u64) -> State needs { satchel.Os
         // What the settings had to say isn't lost to a folder that can't be read.
         s.note = both(std.mem.take(mut s.note), move said)
     }
+    s.take_leftovers(left)
+    // A window opening as columns has them from its first frame.
+    let _ = s.sync_columns(mut app)
     s
 }
 
@@ -197,7 +205,7 @@ priv fn State.booted(mut s: State) -> Option<u64> {
 /// folder only while its first read is still the one it waits for (nothing shown, nobody navigated). A
 /// preference applies only where the user hasn't set it since the window opened on the defaults (even
 /// back to the default: a flag says so, not a comparison).
-fn State.land_start(mut s: State, mut app: App, move start: Start) {
+fn State.land_start(mut s: State, mut app: App, move start: Start) needs { satchel.Os } {
     // The columns, unless the user changed them already.
     if !app.cols_set { app.cols = start.cols }
     if s.boot_req is .Some(req) {
@@ -232,6 +240,7 @@ fn State.land_start(mut s: State, mut app: App, move start: Start) {
     app.keep_history_as(new)
     let summary = start.config.summary()
     if summary is .Some(_) { s.note = summary } else if start.note is .Some(n) { s.note = .Some(n.clone()) }
+    s.take_leftovers(start.leftovers)
     s.keymap = start.config.keymap.clone()
     s.settings = move new
 }
