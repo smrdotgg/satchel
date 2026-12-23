@@ -6,30 +6,36 @@
 /// so it never acts twice.
 namespace satchel.view
 
-/// `top` laid over `under`, both with their alphas: what hovering does to a fill.
-pub fn over(top: ui.Color, under: ui.Color) -> ui.Color {
-    let k = under.a * (1.0 - top.a)
-    let a = top.a + k
-    if !(a > 0.0) { return CLEAR }
-    ui.Color { r: (top.r * top.a + under.r * k) / a, g: (top.g * top.a + under.g * k) / a, b: (top.b * top.a + under.b * k) / a, a }
-}
-
 /// `x` points of room at each side, `y` above and below.
 pub fn pad(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y, right: x, bottom: y } }
 
-/// `s` filled with `fill`, and with `l`'s hover colour over that while the pointer is on it.
+/// `s` filled with `fill`, and with the hover colour over that while the pointer is on it.
 pub fn hovers(s: ui.Style, l: Look, fill: ui.Color) -> ui.Style {
-    let lit = over(l.t.hover, fill)
-    still(ui.Style { bg: .Some(fill), hover_bg: .Some(lit), pressed_bg: .Some(lit), ..s })
+    let lit = l.flat(over(l.t.hover, fill))
+    ui.Style { hover_bg: .Some(lit), pressed_bg: .Some(lit), ..filled(s, l, fill) }
 }
 
-/// `s` filled with `fill`, the pointer on it or not.
-pub fn filled(s: ui.Style, fill: ui.Color) -> ui.Style {
-    still(ui.Style { bg: .Some(fill), hover_bg: .Some(fill), pressed_bg: .Some(fill), ..s })
+/// `s` filled with `fill`, the pointer on it or not. Its edges and its text lie on that.
+pub fn filled(s: ui.Style, l: Look, fill: ui.Color) -> ui.Style {
+    let bg = l.flat(fill)
+    let on = l.over(fill)
+    still(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(bg), pressed_bg: .Some(bg)
+        border: laid(on, s.border), hover_border: laid(on, s.hover_border), pressed_border: laid(on, s.pressed_border), color: laid(on, s.color), ..s
+    })
 }
+
+priv fn laid(l: Look, c: Option<ui.Color>) -> Option<ui.Color> { match c { .Some(c) => .Some(l.flat(c)), .None => .None } }
 
 /// A text of `t` in `color`, as a style.
-pub fn inked(l: Look, t: TextStyle, color: ui.Color) -> ui.Style { still(ui.Style { font: l.font(t, .Left), color: .Some(color), ..ui.Style {} }) }
+pub fn inked(l: Look, t: TextStyle, color: ui.Color) -> ui.Style { still(ui.Style { font: l.font(t, .Left), color: .Some(l.flat(color)), ..ui.Style {} }) }
+
+/// Paints a shape on the open box, and text over the shapes on it. Text on a shape says so with
+/// [`Look.over`].
+pub fn mark<Msg>(mut v: ui.View<Msg>, l: Look, p: ui.PaintRect) {
+    let _ = v.paint_rect(ui.PaintRect { fill: l.flat(p.fill), border_color: l.over(p.fill).flat(p.border_color), ..p })
+}
+pub fn print<Msg>(mut v: ui.View<Msg>, l: Look, text: str, p: ui.PaintText) { let _ = v.paint_text(text, ui.PaintText { color: l.flat(p.color), ..p }) }
 
 /// Makes the control just drawn act as the button goes down, when that's the setting.
 pub fn on_down<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg) {
@@ -43,11 +49,11 @@ pub fn on_down<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg) {
 
 /// A line across, and one down.
 pub fn hr<Msg>(mut v: ui.View<Msg>, key: str, l: Look) {
-    let s = v.style(filled(ui.Style {}, l.t.separator))
+    let s = v.style(filled(ui.Style {}, l, l.t.separator))
     v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: s })
 }
 pub fn vr<Msg>(mut v: ui.View<Msg>, key: str, l: Look) {
-    let s = v.style(filled(ui.Style {}, l.t.separator))
+    let s = v.style(filled(ui.Style {}, l, l.t.separator))
     v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: s })
 }
 
@@ -94,9 +100,9 @@ pub fn button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Bu
         border_w: if how.focused { 2.0 } else { 0.0 }, border: .Some(ring), ..ui.Style {}
     }
     let s = v.style(match how.tone {
-        .Plain => if how.enabled { hovers(base, l, l.t.control_off) } else { filled(base, l.t.control_off) }
-        .Primary => filled(base, if how.enabled { l.accent } else { l.accent.scale_alpha(0.4) })
-        .Danger => filled(base, if how.enabled { red() } else { red().scale_alpha(0.4) })
+        .Plain => if how.enabled { hovers(base, l, l.t.control_off) } else { filled(base, l, l.t.control_off) }
+        .Primary => filled(base, l, if how.enabled { l.accent } else { l.accent.scale_alpha(0.4) })
+        .Danger => filled(base, l, if how.enabled { red() } else { red().scale_alpha(0.4) })
     })
     let again = msg.clone()
     v.button_box(key, label, .Hug, .Fixed(how.h), s, move msg)
@@ -107,7 +113,7 @@ pub fn button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Bu
 /// in see-through text: a reader says what it does, not what it looks like.
 priv fn press_area<Msg: std.Clone>(mut v: ui.View<Msg>, label: str, radius: f32, enabled: bool, fill: ui.Color, l: Look, move msg: Msg) {
     let base = ui.Style { radius, color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }
-    let s = v.style(if enabled { hovers(base, l, fill) } else { filled(base, fill) })
+    let s = v.style(if enabled { hovers(base, l, fill) } else { filled(base, l, fill) })
     let again = msg.clone()
     v.button_box("press", label, .Fill, .Fill, s, move msg)
     if enabled { on_down(mut v, l, again) } else { v.describe(ui.DISABLED, "") }
@@ -139,14 +145,14 @@ pub fn glyph_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, text: str, la
     let box = v.open_stack(key, ui.Box { w: .Fixed(how.w), h: .Fixed(how.h) })
     press_area(mut v, label, how.radius, how.enabled, CLEAR, l, move msg)
     let marks = open_marks(mut v)
-    let _ = v.paint_text(text, glyph(l, how.t, color, how.w))
+    print(mut v, l, text, glyph(l, how.t, color, how.w))
     v.end(move marks)
     v.end(move box)
 }
 
 /// One rounded shape of a mark, at a place in the box it's painted on.
-fn shape<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color) {
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+fn shape<Msg>(mut v: ui.View<Msg>, l: Look, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color) {
+    mark(mut v, l, ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
 }
 
 /// The button of the view switch that shows a folder as `mode`: three bars, four squares, three
@@ -156,15 +162,16 @@ pub fn view_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, mode: satchel.
     let box = v.open_stack(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) })
     press_area(mut v, label, 5.0, true, if on { l.t.control_off } else { CLEAR }, l, move msg)
     chosen(mut v, on)
+    let l = if on { l.over(l.t.control_off) } else { l }
     let marks = open_marks(mut v)
     match mode {
-        .List => for i in 0..3 { shape(mut v, 6.0, 6.0 + 5.0 * i.to_f32(), 12.0, 2.0, 1.0, ink) }
-        .Icons => for i in 0..4 { shape(mut v, 6.0 + 7.0 * (i % 2).to_f32(), 6.0 + 7.0 * (i / 2).to_f32(), 5.0, 5.0, 1.0, ink) }
-        .Columns => for i in 0..3 { shape(mut v, 6.0 + 4.5 * i.to_f32(), 6.5, 3.0, 11.0, 0.5, ink) }
+        .List => for i in 0..3 { shape(mut v, l, 6.0, 6.0 + 5.0 * i.to_f32(), 12.0, 2.0, 1.0, ink) }
+        .Icons => for i in 0..4 { shape(mut v, l, 6.0 + 7.0 * (i % 2).to_f32(), 6.0 + 7.0 * (i / 2).to_f32(), 5.0, 5.0, 1.0, ink) }
+        .Columns => for i in 0..3 { shape(mut v, l, 6.0 + 4.5 * i.to_f32(), 6.5, 3.0, 11.0, 0.5, ink) }
         .Tiles => for i in 0..2 {
             let y = 6.0 + 7.0 * i.to_f32()
-            shape(mut v, 5.5, y, 5.0, 5.0, 1.0, ink)
-            shape(mut v, 12.5, y + 1.5, 6.0, 2.0, 1.0, ink)
+            shape(mut v, l, 5.5, y, 5.0, 5.0, 1.0, ink)
+            shape(mut v, l, 12.5, y + 1.5, 6.0, 2.0, 1.0, ink)
         }
     }
     v.end(move marks)
@@ -174,10 +181,13 @@ pub fn view_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, mode: satchel.
 /// Tells a reader that the button just drawn is one of several, and whether it's the one chosen.
 priv fn chosen<Msg>(mut v: ui.View<Msg>, on: bool) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
 
-/// The track the choices of [`choice`] lie on.
-pub fn choices<Msg>(mut v: ui.View<Msg>, key: str, l: Look, body: |mut ui.View<Msg>| -> ()) {
-    let s = v.style(filled(ui.Style { radius: 6.0, ..ui.Style {} }, l.t.control_off))
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0, pad: pad(2.0, 2.0), style: s }, body)
+/// The track the choices of [`choice`] lie on, which `body` draws in the look it's given.
+pub fn choices<Msg>(mut v: ui.View<Msg>, key: str, l: Look, body: |mut ui.View<Msg>, move Look| -> ()) {
+    let s = v.style(filled(ui.Style { radius: 6.0, ..ui.Style {} }, l, l.t.control_off))
+    let g = v.open_row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0, pad: pad(2.0, 2.0), style: s })
+    let inner = l.over(l.t.control_off)
+    body(mut v, move inner)
+    v.end(move g)
 }
 
 /// One choice of several, of which one is on. `x` is the room at each side of its name.
@@ -186,7 +196,7 @@ pub fn choice<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, on: bool
         font: l.font(SMALL, .Center), color: .Some(if on { l.t.text } else { l.t.text_secondary }), pad: pad(x, 0.0), radius: 4.0
         border_w: if on { 1.0 } else { 0.0 }, border: .Some(l.t.card_border), ..ui.Style {}
     }
-    let s = v.style(if on { filled(base, l.t.card) } else { hovers(base, l, CLEAR) })
+    let s = v.style(if on { filled(base, l, l.t.card) } else { hovers(base, l, CLEAR) })
     let again = msg.clone()
     v.button_box(key, name, .Hug, .Fixed(22.0), s, move msg)
     chosen(mut v, on)
@@ -200,7 +210,8 @@ pub fn chip<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, text: str, label: str
     press_area(mut v, label, 5.0, true, if on { l.accent } else { l.t.control_off }, l, move msg)
     v.describe_switch(on)
     let marks = open_marks(mut v)
-    let _ = v.paint_text(text, centred(l, CHIP, if on { WHITE } else { l.t.text_secondary }, w))
+    let l = l.over(if on { l.accent } else { l.t.control_off })
+    print(mut v, l, text, centred(l, CHIP, if on { WHITE } else { l.t.text_secondary }, w))
     v.end(move marks)
     v.end(move box)
 }
@@ -212,8 +223,8 @@ pub fn chip_w<Msg>(mut v: ui.View<Msg>, l: Look, text: str) -> f32 { std.f32.cei
 
 /// A switch: 32 by 18, drawn on the open box at `x`, `y`. The row it's on is what is pressed.
 priv fn switch_mark<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, on: bool, l: Look) {
-    shape(mut v, x, y, 32.0, 18.0, 9.0, if on { l.accent } else { l.t.text_secondary.with_alpha(0.45) })
-    shape(mut v, if on { x + 16.0 } else { x + 2.0 }, y + 2.0, 14.0, 14.0, 7.0, WHITE)
+    shape(mut v, l, x, y, 32.0, 18.0, 9.0, if on { l.accent } else { l.t.text_secondary.with_alpha(0.45) })
+    shape(mut v, l, if on { x + 16.0 } else { x + 2.0 }, y + 2.0, 14.0, 14.0, 7.0, WHITE)
 }
 
 /// A setting that's on or off, on a row `w` points wide: what it is, a line about it (none when
@@ -223,12 +234,13 @@ pub fn switch_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, det
     let box = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) })
     // Its name is the button's own text, so it needs no see-through one.
     let base = ui.Style { radius: 6.0, font: l.font(BODY, .Left), color: .Some(l.t.text), pad: setting_pad(detail, h, 52.0), ..ui.Style {} }
-    let s = v.style(filled(base, if at { l.t.hover } else { CLEAR }))
+    let s = v.style(filled(base, l, if at { l.t.hover } else { CLEAR }))
     let again = msg.clone()
     v.button_box("press", title, .Fill, .Fill, s, move msg)
     v.describe_switch(on)
     on_down(mut v, l, again)
     let marks = open_marks(mut v)
+    let l = if at { l.over(l.t.hover) } else { l }
     setting_detail(mut v, detail, w, h, 52.0, l)
     switch_mark(mut v, w - 40.0, (h - 18.0) / 2.0, on, l)
     v.end(move marks)
@@ -237,10 +249,11 @@ pub fn switch_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, det
 
 /// A setting with choices, on a row `w` points wide: what it is and a line about it, then `body` draws
 /// the choices ([`choice`]), which take `room` points.
-pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, at: bool, w: f32, room: f32, l: Look, body: |mut ui.View<Msg>| -> ()) {
+pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, at: bool, w: f32, room: f32, l: Look, body: |mut ui.View<Msg>, move Look| -> ()) {
     let h = setting_h(detail)
-    let s = v.style(filled(ui.Style { radius: 6.0, ..ui.Style {} }, if at { l.t.hover } else { CLEAR }))
+    let s = v.style(filled(ui.Style { radius: 6.0, ..ui.Style {} }, l, if at { l.t.hover } else { CLEAR }))
     let row = v.open_row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, gap: 12.0, pad: pad(8.0, 0.0), style: s })
+    let l = if at { l.over(l.t.hover) } else { l }
     let words = v.open_col("words", ui.Box { w: .Fixed(w - room - 28.0), h: .Hug, gap: 1.0 })
     line(mut v, "title", title, BODY, l.t.text, l)
     if detail.len > 0 { line(mut v, "detail", detail, SMALL, l.t.text_secondary, l) }
@@ -261,7 +274,7 @@ priv fn setting_pad(detail: str, h: f32, right: f32) -> ui.Insets {
 priv fn setting_detail<Msg>(mut v: ui.View<Msg>, detail: str, w: f32, h: f32, right: f32, l: Look) {
     if detail.len == 0 { return }
     let y = (h - BODY.line() - SMALL.line() - 1.0) / 2.0 + BODY.line() + 1.0
-    let _ = v.paint_text(detail, ui.PaintText { at: ui.Rect.new(8.0, y, w - 8.0 - right, SMALL.line()), color: l.t.text_secondary, font: l.font(SMALL, .Left) })
+    print(mut v, l, detail, ui.PaintText { at: ui.Rect.new(8.0, y, w - 8.0 - right, SMALL.line()), color: l.t.text_secondary, font: l.font(SMALL, .Left) })
 }
 
 /// A box to tick, with its name after it.
@@ -274,13 +287,73 @@ pub fn checkbox<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, on: bo
     on_down(mut v, l, again)
     let marks = open_marks(mut v)
     let y = (SMALL.line() - 14.0) / 2.0
-    let _ = v.paint_rect(ui.PaintRect {
+    mark(mut v, l, ui.PaintRect {
         at: ui.Rect.new(0.0, y, 14.0, 14.0), fill: if on { l.accent } else { CLEAR }, radius: 3.0
         border_w: 1.5, border_color: if on { l.accent } else { l.t.text_secondary.with_alpha(0.6) }
     })
-    if on { let _ = v.paint_text("✓", ui.PaintText { at: ui.Rect.new(0.0, y, 14.0, 14.0), color: WHITE, font: l.font(TICK, .Center) }) }
+    if on { print(mut v, l, "✓", ui.PaintText { at: ui.Rect.new(0.0, y, 14.0, 14.0), color: WHITE, font: l.font(TICK, .Center) }) }
     v.end(move marks)
     v.end(move box)
 }
 
 priv const TICK: TextStyle = TextStyle { size: 10.0, face: .SemiBold }
+
+/// How a [`pick_row`] looks: its height, the room at each side, its corners and its texts' fonts.
+@derive(Copy)
+pub struct PickRow { pub h: f32, pub x: f32, pub radius: f32, pub t: TextStyle = BODY, pub hint: TextStyle = SMALL }
+
+pub const PLACE_ROW: PickRow = PickRow { h: 26.0, x: 8.0, radius: 5.0 }
+pub const PALETTE_ROW: PickRow = PickRow { h: 28.0, x: 10.0, radius: 5.0, hint: NUM }
+pub const COMPLETION_ROW: PickRow = PickRow { h: 22.0, x: 8.0, radius: 4.0, t: MONO }
+
+/// A [`pick_row`]'s colours: what's behind it, its name and its hint.
+@derive(Copy)
+pub struct PickShade { pub fill: ui.Color, pub ink: ui.Color, pub dim: ui.Color, pub hovers: bool = true }
+
+/// A place in the sidebar: the folder that's shown is `here`, and one that's gone is `missing`.
+pub fn place_shade(here: bool, missing: bool, l: Look) -> PickShade {
+    PickShade { fill: if here { l.t.control_off } else { CLEAR }, ink: if missing { l.t.text_secondary.with_alpha(0.5) } else { l.t.text }, dim: l.t.text_secondary.with_alpha(0.6), hovers: !here }
+}
+
+/// A command in the palette: `on` is the one Enter runs, `able` whether it can run now.
+pub fn palette_shade(on: bool, able: bool, l: Look) -> PickShade {
+    let (t, d) = (l.t.text, l.t.text_secondary)
+    if on && able { return PickShade { fill: l.accent, ink: WHITE, dim: WHITE.with_alpha(0.75), hovers: false } }
+    if on { return PickShade { fill: l.t.control_off, ink: t.with_alpha(0.55), dim: d.with_alpha(0.55), hovers: false } }
+    if able { PickShade { fill: CLEAR, ink: t, dim: d.with_alpha(0.8) } } else { PickShade { fill: CLEAR, ink: t.with_alpha(0.4), dim: d.with_alpha(0.4), hovers: false } }
+}
+
+/// One of a list of things to pick: its name, and at its right edge a `hint` (its shortcut, or none when
+/// empty). `on` says to a reader that it's the one picked.
+pub fn pick_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, how: PickRow, c: PickShade, l: Look, move msg: Msg) {
+    let hint_w = if hint.len > 0 { std.f32.ceil(v.measure_text(hint, l.font(how.hint, .Left))) } else { 0.0 }
+    let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(how.h) })
+    let right = if hint_w > 0.0 { how.x + hint_w + 12.0 } else { how.x }
+    let base = ui.Style { radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: ui.Insets { left: how.x, top: 0.0, right, bottom: 0.0 }, ..ui.Style {} }
+    let s = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
+    let again = msg.clone()
+    v.button_box("press", name, .Fill, .Fill, s, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, hint)
+    on_down(mut v, l, again)
+    if hint_w > 0.0 {
+        let marks = open_marks(mut v)
+        print(mut v, l.over(c.fill), hint, ui.PaintText { at: ui.Rect.new(0.0 - how.x, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
+        v.end(move marks)
+    }
+    v.end(move box)
+}
+
+/// Opens a panel beside a list: its `title`, cut in the middle, and a line about it over what the caller
+/// draws. `name` is what a reader calls it, and `room` how wide it is. Close it with `View.end`.
+pub fn open_panel<Msg>(mut v: ui.View<Msg>, key: str, name: str, title: str, meta: str, room: f32, l: Look) -> ui.Group {
+    let s = v.style(filled(ui.Style { clip_children: true, ..ui.Style {} }, l, l.t.bg))
+    let g = v.open_col(key, ui.Box { w: .Fixed(room), h: .Fill, style: s })
+    v.describe(0, name)
+    let head = v.open_col("head", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: pad(14.0, 9.0) })
+    let cut = advances(mut v, l, PANEL).fit_middle(title, room - 28.0) ?? title
+    line(mut v, "title", cut, PANEL, l.t.text, l)
+    line(mut v, "meta", meta, SMALL, l.t.text_secondary, l)
+    v.end(move head)
+    hr(mut v, "head-line", l)
+    g
+}
