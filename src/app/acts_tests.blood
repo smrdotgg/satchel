@@ -1,0 +1,417 @@
+/// The commands that act on files, from the key or the menu to what's on disk, in the status bar and
+/// selected. What each operation does by itself is tested beside `src/ops.blood`.
+namespace satchel.app
+
+/// ⇧⌘Z redoes what ⌘Z undid; a redone operation can be undone again; a new operation ends what could be
+/// redone.
+test "redo after undo, and a new operation clears it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-redo", ["d/", "d/a.txt"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .Redo) == .Some("Nothing to redo")
+        rig.did(.Duplicate)
+        assert rig.has("d/a copy.txt") && rig.picked() == " a copy.txt"
+        rig.did(.Undo)
+        assert !rig.has("d/a copy.txt") && rig.app.undo.is_empty() && rig.app.redo.len() == 1
+        rig.did(.Redo)
+        assert rig.has("d/a copy.txt") && rig.note() == "Made “a copy.txt” again"
+        assert rig.app.undo.len() == 1 && rig.app.redo.is_empty()
+        rig.did(.Undo)
+        assert rig.app.redo.len() == 1
+        rig.run(.NewFolder)
+        assert rig.app.redo.is_empty()
+        rig.settle()
+        let _ = rig.key("escape")
+        rig.did(.Undo)
+        assert rig.app.redo.len() == 1
+        rig.pick("a.txt")
+        rig.run(.Duplicate)
+        assert rig.app.redo.is_empty()
+        rig.settle()
+    }
+}
+
+/// Undo and redo say what they did.
+test "undo and redo say what they did" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-words", ["d/", "d/a.txt"])?
+        defer rig.close()
+        let bin = satchel.trash.BIN
+        rig.did(.NewFile)
+        let _ = rig.key("escape")
+        rig.did(.Undo)
+        assert rig.note() == "Moved “untitled.txt” to the $bin"
+        rig.did(.Redo)
+        assert rig.note() == "Made “untitled.txt” again"
+        rig.did(.Undo)
+        rig.pick("a.txt")
+        rig.did(.MakeLink)
+        assert rig.note() == "Made 1 link"
+        rig.did(.Undo)
+        assert rig.note() == "Removed 1 link"
+        rig.did(.Redo)
+        assert rig.note() == "Made 1 link again"
+        rig.did(.Undo)
+        rig.pick("a.txt")
+        rig.did(.Duplicate)
+        assert rig.note() == "Copied 1 item"
+        rig.did(.Undo)
+        assert rig.note() == "Moved “a copy.txt” to the $bin"
+        assert rig.inside("d") == " .trash a.txt"
+    }
+}
+
+/// While one runs, no other starts: not from its key, not from the menu, and the status bar says why; what
+/// touches no file goes on.
+test "file operations are unavailable while one runs" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-busy", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .Duplicate) is .None
+        assert rig.s.unavailable(rig.app, .Cancel) == .Some("No file operation is running")
+        rig.can(.Duplicate)
+        assert rig.app.busy()
+        for cmd in [satchel.commands.Cmd.Duplicate, .Trash, .Delete, .EmptyTrash, .Paste, .PasteMove, .Undo, .Redo, .NewFolder, .NewFile, .MakeLink, .Compress] {
+            assert rig.s.unavailable(rig.app, cmd) == .Some(BUSY)
+        }
+        for cmd in [satchel.commands.Cmd.Cancel, .Clear, .Copy, .Rename, .Down] { assert rig.s.unavailable(rig.app, cmd) is .None }
+        assert rig.s.job_status(rig.app) is .Some(s) && s.starts_with("Copying… 1 of ")
+        rig.settle()
+        assert rig.inside("d") == " a a copy b" && rig.s.job_status(rig.app) is .None
+        // Esc stops it, and it says so.
+        rig.pick("b")
+        rig.can(.Duplicate)
+        assert rig.key("escape") && rig.note() == "Cancelling…"
+        rig.settle()
+        assert rig.note() == "Cancelled after 0 items" && rig.inside("d") == " a a copy b"
+    }
+}
+
+/// The selection made while a reload is on its way stands: the reload New Folder asks for would have put it
+/// on the new folder, and ⌘C copied that.
+test "a reload keeps a selection made while it was on its way" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-pick", ["d/", "d/delete-me-1.txt", "d/other.txt"])?
+        defer rig.close()
+        rig.can(.NewFolder)
+        assert rig.app.busy() && !rig.has("d/untitled folder")
+        rig.finish()
+        assert rig.s.is_loading()
+        rig.pick("delete-me-1.txt")
+        rig.settle()
+        assert rig.cursor() == "delete-me-1.txt" && rig.s.rename is .None
+        rig.can(.Copy)
+        assert rig.app.clip is .Some(c) && c.paths == [rig.path("d/delete-me-1.txt")] && !c.cut
+        assert rig.asked[rig.asked.len() - 1] is .PutClip(c) && c.files == [rig.path("d/delete-me-1.txt")] && !c.cut
+        // With nothing picked meanwhile, it still selects the new folder, renaming it.
+        rig.did(.NewFolder)
+        assert rig.cursor() == "untitled folder 2" && rig.s.rename is .Some(_)
+    }
+}
+
+/// A file edited after its folder was listed (Satchel doesn't watch folders) is still the item chosen.
+test "an item edited after the listing is still acted on" {
+    provide { satchel.Live, std.Unsafe } {
+        let names = ["a-delete", "b-trash", "c-rename"]
+        let rig = on_d("satchel-acts-edited", ["d/", "d/a-delete", "d/b-trash", "d/c-rename"])?
+        defer rig.close()
+        for n in names {
+            rig.write("d/$n", "edited after the listing, and longer")?
+            satchel.fs.set_times(rig.path("d/$n"), .Some(satchel.fs.Time.from_ms(4_000_000_000_000)), .None)?
+        }
+        rig.pick("a-delete")
+        rig.run(.Delete)
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert !rig.has("d/a-delete") && rig.note() == "Deleted 1 item permanently"
+        rig.pick("b-trash")
+        rig.did(.Trash)
+        assert !rig.has("d/b-trash") && rig.note() == "Moved 1 item to the ${satchel.trash.BIN}"
+        rig.pick("c-rename")
+        rig.retitle("c-renamed")
+        rig.settle()
+        assert rig.has("d/c-renamed") && !rig.has("d/c-rename") && rig.s.note is .None
+    }
+}
+
+/// The item was replaced since its folder was listed (another app saving over it, or deleting it and making
+/// another): every action leaves the newcomer alone and says to read the folder again.
+test "a listed item replaced since is left alone" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-replaced", ["d/", "into/", "d/a-trash", "d/b-rename", "d/c-cut", "d/d-f6", "d/e-f5", "d/f-delete", "d/g-drag", "d/h-link", "d/i-zip", "d/j-copy"])?
+        defer rig.close()
+        rig.beside("into")
+        let since = "was replaced since the folder was read"
+        rig.replaced("a-trash")?
+        rig.did(.Trash)
+        rig.untouched("a-trash", since)
+        rig.replaced("b-rename")?
+        rig.retitle("b-renamed")
+        rig.settle()
+        rig.untouched("b-rename", since)
+        assert !rig.has("d/b-renamed")
+        // Cut here, pasted in the other pane.
+        rig.replaced("c-cut")?
+        rig.can(.Cut)
+        rig.can(.OtherPane)
+        rig.can(.Paste)
+        rig.can(.OtherPane)
+        rig.clip([rig.path("d/c-cut")])
+        rig.settle()
+        rig.untouched("c-cut", since)
+        rig.replaced("d-f6")?
+        rig.did(.MoveToOther)
+        rig.untouched("d-f6", since)
+        rig.replaced("e-f5")?
+        rig.did(.CopyToOther)
+        rig.untouched("e-f5", since)
+        rig.replaced("f-delete")?
+        rig.run(.Delete)
+        rig.on(.Answer(.Action))
+        rig.settle()
+        rig.untouched("f-delete", "isn't the item you chose")
+        // A drag starts at once with the row as listed; dropped on the other pane, the worker leaves the
+        // newcomer alone.
+        rig.replaced("g-drag")?
+        let (from, i, version, to) = (rig.s.panes[0].f.id, rig.s.cur().selection.sel, rig.s.cur().version, rig.s.panes[1].f.id)
+        rig.on(.Rows(RowDrag { pane: from, i, version, stage: .Drop { on: .Some(.List { pane: to }), copy: false } }))
+        rig.settle()
+        rig.untouched("g-drag", since)
+        for (n, cmd) in [("h-link", satchel.commands.Cmd.MakeLink), ("i-zip", .Compress), ("j-copy", .Duplicate)] {
+            rig.replaced(n)?
+            rig.did(cmd)
+            rig.untouched(n, since)
+        }
+        assert rig.inside("into") == ""
+        // Read again, the newcomer is what the row is: it goes.
+        rig.did(.Reload)
+        rig.pick("a-trash")
+        rig.did(.Trash)
+        assert !rig.has("d/a-trash")
+    }
+}
+
+/// `name` is selected as it was listed, and then replaced on disk.
+priv fn Rig.replaced(mut r: Rig, name: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    r.settle()
+    r.pick(name)
+    r.replace("d/$name")?
+    r.s.note = .None
+}
+
+priv fn Rig.untouched(r: Rig, name: str, said: str) needs { satchel.Os } {
+    assert r.text("d/$name") == "someone else's"
+    assert r.note().contains(said)
+}
+
+/// A row whose identity couldn't be read when its folder was listed (a folder readable but not searchable
+/// then) is never moved, renamed or removed: whatever is at its path may be something else. A copy, which
+/// leaves it where it is, goes ahead.
+test "a row listed without an identity is never moved or removed" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-acts-unverified")?
+        defer rig.close()
+        let names = ["a-trash", "b-rename", "c-cut", "d-drop", "e-batch", "f-copy", "g-delete"]
+        rig.fill(["d/", "into/"])?
+        for n in names { rig.write("d/$n", "as listed")? }
+        satchel.fs.set_mode(rig.path("d"), 0o400)?
+        rig.start(rig.path("d"), 5_000)
+        rig.settle()
+        satchel.fs.set_mode(rig.path("d"), 0o700)?
+        // (Root reads them all the same.)
+        if rig.s.cur().entries.any({ e => e.id is .Some(_) }) { return }
+        assert rig.s.cur().entries.len() == names.len
+        rig.beside("into")
+        for n in names { rig.replace("d/$n")? }
+        let unsure = "Couldn't verify"
+        rig.pick("a-trash")
+        rig.did(.Trash)
+        rig.untouched("a-trash", unsure)
+        rig.pick("b-rename")
+        rig.retitle("b-renamed")
+        rig.settle()
+        rig.untouched("b-rename", unsure)
+        rig.pick("c-cut")
+        rig.can(.Cut)
+        rig.can(.OtherPane)
+        rig.can(.Paste)
+        rig.can(.OtherPane)
+        rig.clip([rig.path("d/c-cut")])
+        rig.settle()
+        rig.untouched("c-cut", unsure)
+        rig.pick("d-drop")
+        let (from, i, version, to) = (rig.s.panes[0].f.id, rig.s.cur().selection.sel, rig.s.cur().version, rig.s.panes[1].f.id)
+        rig.on(.Rows(RowDrag { pane: from, i, version, stage: .Drop { on: .Some(.List { pane: to }), copy: false } }))
+        rig.settle()
+        rig.untouched("d-drop", unsure)
+        rig.pick("g-delete")
+        rig.run(.Delete)
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert rig.text("d/g-delete") == "someone else's" && rig.note().starts_with("Deleted 0 of 1 item permanently. ")
+        assert rig.inside("into") == ""
+        rig.pick("e-batch")
+        rig.can(.BatchRename)
+        rig.settle()
+        assert rig.s.batch is .Some(b) && b.plan.status[0] is .Problem(why) && why.contains("couldn't be verified")
+        let _ = rig.key("escape")
+        rig.pick("f-copy")
+        rig.did(.CopyToOther)
+        assert rig.text("into/f-copy") == "someone else's"
+    }
+}
+
+/// Make Symbolic Link: a link beside each selected item, selected once listed; one undo removes them.
+test "Make Link selects the links it made" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-links", ["d/", "d/a.txt", "d/b.txt", "d/sub/"])?
+        defer rig.close()
+        rig.pick_all(["a.txt", "b.txt"])
+        rig.did(.MakeLink)
+        assert rig.note() == "Made 2 links" && rig.picked() == " a link.txt b link.txt"
+        assert satchel.fs.read_link(rig.path("d/a link.txt"))? == rig.path("d/a.txt")
+        // Show Original goes from the link to its item.
+        rig.pick("b link.txt")
+        rig.did(.ShowOriginal)
+        assert rig.cursor() == "b.txt"
+        rig.did(.Undo)
+        assert rig.inside("d") == " a.txt b.txt sub"
+    }
+}
+
+test "Compress and Extract Here, and their undo" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-zip", ["d/", "d/a.txt", "d/b.txt"])?
+        defer rig.close()
+        assert rig.s.unavailable(rig.app, .Extract) == .Some("Select .zip, .tar or .tar.gz archives")
+        rig.run(.SelectAll)
+        rig.did(.Compress)
+        assert rig.inside("d") == " Archive.zip a.txt b.txt" && rig.cursor() == "Archive.zip"
+        rig.did(.Extract)
+        assert rig.inside("d/Archive") == " a.txt b.txt" && rig.cursor() == "Archive" && rig.text("d/Archive/a.txt") == "d/a.txt"
+        rig.did(.Undo)
+        assert !rig.has("d/Archive")
+        rig.did(.Undo)
+        assert !rig.has("d/Archive.zip") && rig.has("d/a.txt")
+        assert rig.s.unavailable(rig.app, .Undo) == .Some("Nothing to undo")
+    }
+}
+
+/// F5 and F6: copies or moves the selection into the other pane, which shows it.
+test "copying and moving to the other pane" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-other", ["d/", "d/f1", "d/f2", "into/"])?
+        defer rig.close()
+        for cmd in [satchel.commands.Cmd.CopyToOther, .MoveToOther, .OtherPane] { assert rig.s.unavailable(rig.app, cmd) == .Some(NOT_SPLIT) }
+        rig.did(.Split)
+        assert rig.s.unavailable(rig.app, .CopyToOther) == .Some("Both panes show the same folder")
+        rig.go(rig.path("into"))
+        rig.did(.OtherPane)
+        rig.pick("f1")
+        rig.did(.CopyToOther)
+        assert rig.inside("into") == " f1" && rig.has("d/f1") && rig.app.undo.len() == 1 && rig.note() == "Copied 1 item"
+        assert rig.s.panes[1].f.entries.len() == 1 && rig.at() == rig.path("d")
+        // Never over what's there: the copy gets a name of its own.
+        rig.pick("f1")
+        rig.did(.MoveToOther)
+        assert rig.inside("into") == " f1 f1 2" && !rig.has("d/f1") && rig.names() == " f2"
+        rig.did(.Undo)
+        assert rig.has("d/f1") && rig.inside("into") == " f1"
+    }
+}
+
+/// The other pane's folder was replaced by another since it was listed: nothing goes into it.
+test "a folder replaced since it was listed takes nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-dest", ["d/", "d/f", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        satchel.fs.rename(rig.path("into"), rig.path("moved"))?
+        satchel.fs.create_dir(rig.path("into"))?
+        rig.pick("f")
+        for cmd in [satchel.commands.Cmd.MoveToOther, .CopyToOther] {
+            rig.did(cmd)
+            assert rig.note().starts_with("Nothing was ${if cmd is .MoveToOther { "moved" } else { "copied" }}") && rig.note().contains("another folder now")
+        }
+        assert rig.has("d/f") && rig.inside("into") == "" && rig.inside("moved") == ""
+    }
+}
+
+/// An operation that ends while the other pane is on its way to another folder leaves that navigation
+/// alone, and reads again only the panes showing a folder it changed.
+test "a finished operation keeps a navigation going" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-keepnav", ["d/", "d/f0", "into/", "c/", "c/c0"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.pick("f0")
+        rig.can(.CopyToOther)
+        rig.can(.OtherPane)
+        rig.s.go_to(mut rig.app, rig.path("c"))
+        let told = rig.unheard()
+        rig.heard(move told)
+        assert !rig.app.busy() && rig.s.pending_path() == .Some(rig.path("c")) && rig.s.panes[0].f.pending is .None
+        rig.settle()
+        assert rig.at() == rig.path("c") && rig.has("into/f0")
+    }
+}
+
+/// A navigation into the folder an operation changed is asked again, so what lands is read after the change.
+test "a navigation into a changed folder reads it again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-renav", ["d/", "d/f0", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.can(.OtherPane)
+        rig.go(rig.path("d"))
+        rig.can(.OtherPane)
+        assert rig.s.start(mut rig.app, .Copy { sources: [rig.path("d/f0")], dest: rig.path("into") })
+        rig.can(.OtherPane)
+        rig.can(.Back)
+        let .Some(p) = rig.s.cur().pending else { assert false; return }
+        let before = p.req
+        let told = rig.unheard()
+        rig.heard(move told)
+        let .Some(p) = rig.s.cur().pending else { assert false; return }
+        assert p.path == rig.path("into") && p.nav is .Back && p.req != before
+        rig.settle()
+        assert rig.at() == rig.path("into") && rig.names() == " f0"
+    }
+}
+
+/// What one window's operation changed shows in the other.
+test "the other window reads what an operation changed" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-windows", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        rig.run(.NewWindow)
+        rig.settle()
+        rig.pick("b")
+        rig.can(.Trash)
+        assert rig.more[0].unavailable(rig.app, .Trash) == .Some(BUSY_ELSEWHERE)
+        rig.settle()
+        assert rig.names() == " a" && listed(rig.more[0]) == " a" && rig.more[0].note is .None
+        // Undone there, it's back in both, and this one no longer says it was trashed.
+        rig.turn_to(rig.more[0].win)
+        rig.did(.Undo)
+        assert rig.names() == " a b" && listed(rig.more[0]) == " a b" && rig.more[0].note is .None
+    }
+}
+
+/// Put Back, in the test's own Trash: the item returns to where its record says it was.
+test "Put Back returns an item to where it was" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-acts-put-back", ["d/", ".Trash-1000/", ".Trash-1000/files/", ".Trash-1000/info/", ".Trash-1000/files/gone"])?
+        defer rig.close()
+        rig.write(".Trash-1000/info/gone.trashinfo", "[Trash Info]\nPath=d/was%20here\nDeletionDate=2026-01-01T00:00:00\n")?
+        assert rig.s.unavailable(rig.app, .PutBack) == .Some("Put Back works on items in the Trash: Go to Trash first")
+        rig.go(rig.path(".Trash-1000/files"))
+        rig.pick("gone")
+        rig.did(.PutBack)
+        assert rig.note() == "Put back 1 item" && rig.text("d/was here") == ".Trash-1000/files/gone" && rig.inside(".Trash-1000/files") == ""
+    }
+}
