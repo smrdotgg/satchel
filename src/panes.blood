@@ -1,0 +1,251 @@
+/// Tabs and split view. The window has one or two panes side by side; each has its own tabs, and each
+/// tab its own folder, history, selection, scroll, filter and sort. One pane is active: it gets keys,
+/// commands and the status bar. File operations stay global (one operation at a time, one undo stack,
+/// one clipboard).
+///
+/// Only the visible tab of each pane has a listing ([`Pane.f`]). A hidden tab is a
+/// [`satchel.folder.TabMemo`]: no entries and no work, no reads and no watching. Showing it reads its
+/// folder fresh, waiting at most [`State.show_wait`] so a local folder lands in the same frame, then
+/// restores the selection and the scroll.
+namespace satchel.app
+
+/// How many closed tabs "Reopen Closed Tab" remembers.
+priv const CLOSED_MAX: u64 = 20
+
+/// The pane that isn't active, when split.
+pub fn State.other(s: State) -> Option<view satchel.folder.Folder> {
+    if !s.split() { return .None }
+    .Some(s.panes[1 - std.num.min(s.active, 1)].f)
+}
+
+/// A rename ends unsaved, as Esc would end it.
+fn State.end_rename(mut s: State) {
+    if s.rename is .Some(_) { s.fx.push(.Blur) }
+    s.rename = .None
+}
+
+/// Makes pane `ix` the active one: it gets keys and the status bar. A rename in the other pane ends.
+pub fn State.activate(mut s: State, ix: u64) {
+    if ix == s.active || ix >= s.panes.len() { return }
+    s.end_rename()
+    s.active = ix
+    s.fx.push(.Title(title(s.panes[ix].f.cwd)))
+}
+
+/// A click in the pane with this id. False when it has closed since the frame drawn.
+pub fn State.activate_id(mut s: State, id: u64) -> bool {
+    let .Some(ix) = s.pane_ix(id) else { return false }
+    s.activate(ix)
+    true
+}
+
+/// ⌘T: a new tab on the same folder, after this one. The listing on screen becomes the new tab's (no
+/// read); the old tab keeps only its lightweight state.
+pub fn State.new_tab(mut s: State) {
+    s.end_rename()
+    let ix = s.active
+    s.panes[ix].hide_shown()
+    let f = s.settings.view_default
+    s.panes[ix].f.view = f
+    s.panes[ix].f.back.clear()
+    s.panes[ix].f.fwd.clear()
+    // No go-to field open in it, whatever the old tab had.
+    s.panes[ix].f.goto = false
+    if !s.panes[ix].f.filter.is_empty() {
+        s.panes[ix].f.filter = ""
+        s.panes[ix].f.refilter_here()
+    }
+}
+
+/// The tab on screen becomes a hidden one, with a new visible one after it (whose folder is still the
+/// one on screen).
+priv fn Pane.hide_shown(mut p: Pane) {
+    p.tabs[p.tab] = .Some(p.f.memo())
+    p.tab += 1
+    satchel.sidebar.put(mut p.tabs, p.tab, .None)
+}
+
+/// Shows tab `j` of pane `ix`, reading its folder fresh (see the top of this file).
+pub fn State.show_tab(mut s: State, mut app: App, ix: u64, j: u64) needs { satchel.Os } {
+    if j == s.panes[ix].tab || j >= s.panes[ix].tabs.len() { return }
+    let at = s.panes[ix].tab
+    s.panes[ix].tabs[at] = .Some(s.panes[ix].f.memo())
+    s.unhide(mut app, ix, j)
+}
+
+/// Makes hidden tab `j` of pane `ix` the visible one (the one visible before has been put away).
+priv fn State.unhide(mut s: State, mut app: App, ix: u64, j: u64) needs { satchel.Os } {
+    s.panes[ix].tab = j
+    if std.mem.take(mut s.panes[ix].tabs[j]) is .Some(m) { s.reveal_tab(mut app, ix, move m) }
+}
+
+/// Puts `m` on screen in pane `ix` (whose tab slot for it is already `None`).
+priv fn State.reveal_tab(mut s: State, mut app: App, ix: u64, move m: satchel.folder.TabMemo) needs { satchel.Os } {
+    if ix == s.active { s.end_rename() }
+    let req = app.next_request()
+    s.panes[ix].f.show(req, move m, mut app.spaces)
+    if ix == s.active { s.fx.push(.Title(title(s.panes[ix].f.cwd))) }
+    s.send_now(mut app, ix, s.show_wait)
+}
+
+/// ⌃Tab / ⌃⇧Tab: the next or previous tab of the active pane, wrapping around.
+pub fn State.cycle_tab(mut s: State, mut app: App, by: i64) needs { satchel.Os } {
+    let n = s.panes[s.active].tabs.len().to_i64()
+    let at = (s.panes[s.active].tab.to_i64() + by) % n
+    s.show_tab(mut app, s.active, (if at < 0 { at + n } else { at }).to_u64())
+}
+
+/// ⌘W (or a middle click on a tab): closes tab `j` of pane `ix`. Its lightweight state goes to the
+/// closed list. The last tab of a pane closes the pane when split; the last tab of the last pane stays.
+pub fn State.close_tab(mut s: State, mut app: App, ix: u64, j: u64) needs { satchel.Os } {
+    if ix >= s.panes.len() || j >= s.panes[ix].tabs.len() { return }
+    if s.panes[ix].tabs.len() == 1 {
+        if s.split() { s.close_pane(mut app, ix) }
+        return
+    }
+    let gone = s.panes[ix].take_tab(j)
+    s.remember_closed(move gone)
+    s.after_take(mut app, ix, j)
+}
+
+/// Takes tab `j` out of the strip: what it keeps.
+priv fn Pane.take_tab(mut p: Pane, j: u64) -> satchel.folder.TabMemo {
+    if move p.tabs.try_remove(j) is .Some(.Some(m)) { return m }
+    p.f.memo()
+}
+
+/// Tab `j` of pane `ix` has gone: when it was the visible one, its neighbour is shown.
+priv fn State.after_take(mut s: State, mut app: App, ix: u64, j: u64) needs { satchel.Os } {
+    if j < s.panes[ix].tab { s.panes[ix].tab -= 1 }
+    else if j == s.panes[ix].tab { s.unhide(mut app, ix, std.num.min(j, s.panes[ix].tabs.len() - 1)) }
+}
+
+/// Closes pane `ix` and its tabs (each can be reopened). The other pane stays, active.
+priv fn State.close_pane(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    if !s.split() { return }
+    let live = s.panes[ix].f.memo()
+    let tabs = std.mem.take(mut s.panes[ix].tabs)
+    for t in move tabs { s.remember_closed(if t is .Some(m) { m.clone() } else { live.clone() }) }
+    s.drop_pane(mut app, ix)
+    s.fx.push(.Title(title(s.panes[0].f.cwd)))
+}
+
+/// Pane `ix` goes, and the other is active.
+priv fn State.drop_pane(mut s: State, mut app: App, ix: u64) {
+    s.leave_folder(mut app, ix)
+    let _ = s.panes.try_remove(ix)
+    s.end_rename()
+    s.pane_drop = .None
+    s.active = 0
+}
+
+/// Pane `ix`'s folder goes away: nothing it asked for is wanted, and its lanes come back.
+fn State.leave_folder(mut s: State, mut app: App, ix: u64) {
+    s.panes[ix].f.leave(mut app.spaces)
+    s.panes[ix].f.drop_columns()
+    for lane in s.panes[ix].f.done_lanes() { app.give_back(lane) }
+    app.give_back(s.panes[ix].f.lane)
+}
+
+priv fn State.remember_closed(mut s: State, move m: satchel.folder.TabMemo) {
+    if s.closed.len() == CLOSED_MAX { let _ = s.closed.try_remove(0) }
+    s.closed.push(move m)
+}
+
+/// ⇧⌘T: the last closed tab, as a new tab after the active one, read fresh.
+pub fn State.reopen_tab(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(m) = s.closed.try_pop() else { return }
+    let ix = s.active
+    s.panes[ix].hide_shown()
+    s.reveal_tab(mut app, ix, move m)
+}
+
+/// ⌘\: splits the window, the new pane on the active pane's folder (and active), or closes the other
+/// pane, keeping the active one.
+pub fn State.toggle_split(mut s: State, mut app: App) needs { satchel.Os } {
+    if s.split() {
+        s.close_pane(mut app, 1 - s.active)
+        return
+    }
+    let id = s.new_pane_id()
+    let (lane, req) = (app.lane(s.win), app.next_request())
+    let f = satchel.folder.Folder.same_as(id, lane, s.panes[s.active].f, req, mut app.spaces)
+    f.view = s.settings.view_default
+    s.panes.push(Pane { f: move f })
+    s.send(mut app, 1)
+    s.activate(1)
+}
+
+/// Moves tab `from` of pane `ix` to place `to` in the same strip. The shown tab stays shown; nothing
+/// is read (each tab keeps its own state).
+pub fn State.move_tab(mut s: State, ix: u64, from: u64, to: u64) {
+    if ix >= s.panes.len() { return }
+    let n = s.panes[ix].tabs.len()
+    if from >= n || to >= n || from == to { return }
+    if move s.panes[ix].tabs.try_remove(from) is .Some(t) { satchel.sidebar.put(mut s.panes[ix].tabs, to, move t) }
+    // The shown tab is the one slot without a memo.
+    s.panes[ix].tab = s.panes[ix].tabs.find_index({ t => t is .None }) ?? 0
+}
+
+/// "Move Tab Left/Right": the active pane's shown tab, one place along its strip.
+pub fn State.move_tab_by(mut s: State, by: i64) {
+    let ix = s.active
+    let (at, last) = (s.panes[ix].tab.to_i64(), s.panes[ix].tabs.len().to_i64() - 1)
+    s.move_tab(ix, at.to_u64(), std.num.clamp(at + by, 0, last).to_u64())
+}
+
+/// Moves tab `j` of pane `from` into pane `to`'s strip at place `at` (the end when past it), where it's
+/// shown, read fresh, and that pane becomes active. It keeps its state (a lightweight memo, as a hidden
+/// tab does). A pane left with no tabs closes.
+pub fn State.move_tab_to_pane(mut s: State, mut app: App, from: u64, j: u64, to: u64, at: u64) needs { satchel.Os } {
+    let n = s.panes.len()
+    if from == to || from >= n || to >= n || j >= s.panes[from].tabs.len() { return }
+    let into = to
+    let memo: Option<satchel.folder.TabMemo> = .None
+    if s.panes[from].tabs.len() == 1 {
+        // Its pane's only tab: the pane goes (nothing to remember: the tab lives on).
+        memo = .Some(s.panes[from].f.memo())
+        s.drop_pane(mut app, from)
+        into = 0
+    } else {
+        memo = .Some(s.panes[from].take_tab(j))
+        s.after_take(mut app, from, j)
+    }
+    let shown = s.panes[into].tab
+    s.panes[into].tabs[shown] = .Some(s.panes[into].f.memo())
+    let place = std.num.min(at, s.panes[into].tabs.len())
+    satchel.sidebar.put(mut s.panes[into].tabs, place, .None)
+    s.panes[into].tab = place
+    s.activate(into)
+    if std.mem.take(mut memo) is .Some(m) { s.reveal_tab(mut app, into, move m) }
+}
+
+/// Where a drag of a tab is.
+@derive(Copy, Eq, Show)
+pub enum TabDrag { Moving, Dropped, Cancelled }
+
+/// A drag of tab `j` in pane `id`: along its own strip, the place it would land shows while it moves
+/// (one place per tab's width travelled, `step`) and letting go moves it there; over the other pane
+/// (`over`: that pane and the place in its strip), letting go moves it into that pane. True when
+/// something on screen changed.
+pub fn State.drag_tab(mut s: State, mut app: App, id: u64, j: u64, stage: TabDrag, dx: f32, step: f32, over: Option<(u64, u64)>) -> bool needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(id) else { return false }
+    let n = s.panes[ix].tabs.len()
+    if j >= n { return false }
+    let places = std.f32.round(dx / std.num.max(step, 1.0))
+    let to = std.num.clamp(j.to_f32() + places, 0.0, (n - 1).to_f32()).to_u64()
+    if stage is .Moving {
+        let drag: Option<(u64, u64, u64)> = if over is .Some(_) { .None } else { .Some((id, j, to)) }
+        let drop: Option<u64> = if over is .Some((o, _)) { .Some(o) } else { .None }
+        if s.tab_drag == drag && s.pane_drop == drop { return false }
+        s.tab_drag = drag
+        s.pane_drop = drop
+        return true
+    }
+    s.tab_drag = .None
+    s.pane_drop = .None
+    if stage is .Cancelled { return true }
+    if over is .Some((o, at)) && s.pane_ix(o) is .Some(oix) { s.move_tab_to_pane(mut app, ix, j, oix, at) }
+    else if to != j { s.move_tab(ix, j, to) }
+    true
+}

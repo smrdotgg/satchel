@@ -133,7 +133,7 @@ pub fn Op.folders(op: Op) -> Vec<std.path.OsPath> {
         .MakeLinks(items) => for p in items { push_parent(mut v, p) },
         .Compress { dir, .. } => v.push(dir.clone()),
         .Extract(archives) => for p in archives { push_parent(mut v, p) },
-        .Checked { op, .. } => return op.view().folders(),
+        .Checked { op: inner, .. } => return inner.view().folders(),
         .Undo(u) => for s in u.steps {
             push_parent(mut v, s.at)
             if s.back is .Some(back) { push_parent(mut v, back) }
@@ -163,7 +163,7 @@ pub fn Op.verb(op: Op) -> str {
         .Compress { .. } => "Compressing",
         .Extract(_) => "Extracting",
         .Undo(u) => if u.redo { "Redoing" } else { "Undoing" },
-        .Checked { op, .. } => op.view().verb(),
+        .Checked { op: inner, .. } => inner.view().verb(),
     }
 }
 
@@ -245,7 +245,7 @@ pub enum Told {
     Far(Progress),
     /// It just made the item at this path (with its mark, `creation_mark`) and nothing is in it
     /// yet: until the copy it belongs to is [`Told`]'s `Settled`, it's only partly there. What
-    /// quitting now would leave.
+    /// quitting now would leave (`leftovers.blood`). A folder stands for what goes in it.
     Created(std.path.OsPath, str),
     /// That item is gone again, or has its place under another name.
     Uncreated(std.path.OsPath),
@@ -265,6 +265,8 @@ pub enum Told {
     About(std.path.OsPath),
     /// About to give an item this name: `Refuse` fails it.
     Renaming(std.path.OsPath),
+    /// About to put this item in the Trash: `Refuse` fails it.
+    Trashing(std.path.OsPath),
     /// About to remove this item, one of a cross-disk move's originals or a link: `Refuse` fails it.
     Removing(std.path.OsPath),
     /// Cleanup is about to remove this item it made: `Refuse` fails it.

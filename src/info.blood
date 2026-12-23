@@ -1,0 +1,350 @@
+/// Get Info (⌘I): a panel, where the quick preview goes, with what the disk says about the
+/// selected item: name, kind, where it is (copyable), size, created, modified and accessed,
+/// permissions and owner (Unix) or attributes (Windows), where a link points, and for a folder
+/// (or several items) the total size and item count.
+///
+/// The total is view-triggered background work and follows NORTHSTAR's rules for it:
+///
+/// - **First paint never waits:** the panel shows at once with what the listing knows (name,
+///   kind, size, modified); the item's own details land from a worker a moment later (the key
+///   never waits for them), and the total streams in.
+/// - **Scoped to what's on screen:** moving the selection or closing the panel cancels the walk's
+///   lane, which it looks at before every entry; its later counts never land.
+/// - **Finishes and stops:** one walk, no watching. It never follows links, never enters
+///   another file system mounted inside (the device, and on macOS the volume, as Delete
+///   Permanently tells them apart), and counts what it couldn't read instead of guessing.
+/// - **Nothing stored:** come back and it walks again.
+/// - **A slow disk slows the count, never the window:** the walk is a worker's, and tells the
+///   window its running count at most every 30 ms.
+///
+/// The details and the total are two requests, each in a lane of its own: a slow walk never holds
+/// up the details of the next item.
+///
+/// Rename is offered (the list's own inline rename, undoable). Toggling attributes isn't: it
+/// couldn't go on the undo stack (DECISIONS.md).
+namespace satchel.info
+
+/// What the disk says about one item.
+@derive(Eq, Show)
+pub struct Meta {
+    pub kind: str = ""
+    pub size: u64 = 0
+    pub is_dir: bool = false
+    /// Milliseconds since the Unix epoch, when the platform says.
+    pub created: Option<i64> = .None
+    pub modified: Option<i64> = .None
+    pub accessed: Option<i64> = .None
+    /// Unix: `drwxr-xr-x (755)`.
+    pub mode: Option<str> = .None
+    /// Unix: `smr:staff`.
+    pub owner: Option<str> = .None
+    /// Windows: Read-only, Hidden, System, Archive.
+    pub attrs: Option<str> = .None
+    /// A link's target.
+    pub link: Option<str> = .None
+}
+
+/// A walk's running count: what it has found so far, and whether it's finished. `files` and
+/// `folders` are what's inside the folders walked, never the selected items themselves (a
+/// folder of 2,000 files is 2,000 items, as Finder and Explorer say); `bytes` adds the selected
+/// files' own sizes.
+@derive(Copy, Eq, Show)
+pub struct Total {
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+    pub folders: u64 = 0
+    /// Folders it couldn't read (no permission, gone meanwhile).
+    pub unreadable: u64 = 0
+    /// Other file systems mounted inside, not entered.
+    pub mounts: u64 = 0
+    /// How many items are selected when it's several (0 for one folder, or the folder on
+    /// screen), and how many of those are folders that are walked.
+    pub selected: u64 = 0
+    pub selected_dirs: u64 = 0
+    pub done: bool = false
+}
+
+/// One folder: "1,234 items · 4.5 GB", or "Empty". Several items: "3 selected · 2,014 items
+/// inside · 4.5 GB" ("3 selected · 62 B" when none is a folder). With "so far" while it
+/// counts.
+pub fn Total.line(t: Total) -> str {
+    let n = t.files + t.folders
+    let items = "${group(n)} item${s(n)}"
+    let size = satchel.fs.fmt_size(t.bytes)
+    let line = if t.selected > 1 {
+        let picked = "${group(t.selected)} selected"
+        if t.selected_dirs == 0 { "$picked · $size" } else { "$picked · $items inside · $size" }
+    } else if n == 0 && t.done && t.unreadable == 0 && t.mounts == 0 {
+        "Empty"
+    } else {
+        "$items · $size"
+    }
+    if !t.done { line.push(" so far…") }
+    line
+}
+
+/// What it left out, if anything.
+pub fn Total.caveats(t: Total) -> Option<str> {
+    let out: str = ""
+    if t.unreadable > 0 { out.push("${group(t.unreadable)} folder${s(t.unreadable)} couldn't be read") }
+    if t.mounts > 0 {
+        if out != "" { out.push(" · ") }
+        out.push("${t.mounts} mounted disk${s(t.mounts)} inside not counted")
+    }
+    if out == "" { .None } else { .Some(out) }
+}
+
+priv fn s(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// 12345 → "12,345".
+pub fn group(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// What a worker is asked: one item's details, or what's inside folders. A lane each.
+pub enum Ask {
+    Meta(std.path.OsPath)
+    /// `seed` is what's counted already: the selected files' sizes, which the listing had.
+    Total { roots: Vec<Root>, seed: Total }
+}
+
+/// What it answers. A total comes again and again while the walk counts; the last one is `done`.
+pub enum Got {
+    Meta(Result<Meta, satchel.Refused>)
+    Total(Total)
+}
+
+/// Does what's asked, on a worker.
+pub fn run(move ask: Ask, task: satchel.Task) -> Got needs { satchel.Os } {
+    match move ask {
+        .Meta(p) => .Meta(try meta(p))
+        .Total { roots, seed } => .Total(walk(roots, seed, task.stop, { t => task.tell(satchel.Answer.Info(.Total(t))) }))
+    }
+}
+
+/// Reads what the disk says about `p` (an `lstat`, the owner's names, a link's target). On a
+/// worker.
+pub fn meta(p: std.path.OsPath) -> Meta needs { satchel.Os } fails { satchel.Refused } {
+    let m = satchel.fs.symlink_metadata(p) catch { e => fail satchel.Refused { say: e.say } }
+    let link: Option<str> = .None
+    if m.is_symlink() {
+        link = .Some(match (try satchel.fs.read_link(p)) { .Ok(t) => satchel.fs.lossy(t), .Err(e) => "(couldn't read it: ${e.say})" })
+    }
+    let kind: str = if m.is_symlink() {
+        if satchel.fs.is_dir(p) { "Link to a folder" } else { "Link" }
+    } else if m.is_dir() {
+        "Folder"
+    } else {
+        kind_name(match satchel.fs.file_name(p) { .Some(n) => satchel.fs.lossy(n), .None => "" })
+    }
+    let unix = !(std.os.target() is .Windows)
+    Meta {
+        kind, size: if m.is_dir() { 0 } else { m.len }, is_dir: m.is_dir(),
+        created: ms(m.created), modified: ms(m.modified), accessed: ms(m.accessed),
+        mode: if unix { .Some(mode_string(m.mode)) } else { .None },
+        owner: if unix { .Some("${user(m.uid)}:${group_name(m.gid)}") } else { .None },
+        attrs: if unix { .None } else { .Some(attr_string(m.mode)) },
+        link,
+    }
+}
+
+/// Nothing for a time before 1970.
+priv fn ms(t: Option<satchel.fs.Time>) -> Option<i64> { if t is .Some(at) && at.secs >= 0 { .Some(at.ms()) } else { .None } }
+
+/// "PNG file", "File".
+pub fn kind_name(name: str) -> str {
+    let low = satchel.fs.lower(name)
+    let big = satchel.casing.upper(satchel.fs.ext(low).to_owned())
+    if big == "" { "File" } else { "$big file" }
+}
+
+/// A Unix mode as `ls -l` writes it, with its octal permissions: `-rw-r--r-- (644)`.
+pub fn mode_string(mode: u32) -> str {
+    let octal: str = ""
+    for at in [9u32, 6, 3, 0] {
+        if at == 0 || octal != "" || (mode & 0o7777) >> at != 0 { octal.push_u64(((mode >> at) & 7).to_u64()) }
+    }
+    "${satchel.fs.fmt_unix_mode(mode)} ($octal)"
+}
+
+/// Windows attributes in words: "Read-only, Hidden", or "Normal".
+pub fn attr_string(a: u32) -> str {
+    let out: str = ""
+    for (bit, name) in [(0x1u32, "Read-only"), (0x2, "Hidden"), (0x4, "System"), (0x20, "Archive"), (0x400, "Reparse point"), (0x800, "Compressed"), (0x4000, "Encrypted")] {
+        if a & bit == 0 { continue }
+        if out != "" { out.push(", ") }
+        out.push(name)
+    }
+    if out == "" { "Normal" } else { out }
+}
+
+/// The names of accounts and groups. `entry` is a `passwd` or a `group`, with room for every
+/// system's, whose first word points to the name (kept in `room`); `found` is 0 when there's no
+/// such account. They answer the error's number themselves, 0 for none.
+pub shareable extern service Accounts {
+    @target(os: "linux", os: "macos") fn user(uid: u32, @ptr mut entry: [u64], mut room: [u8], mut found: u64) -> i32 = "getpwuid_r";
+    @target(os: "linux", os: "macos") fn of_group(gid: u32, @ptr mut entry: [u64], mut room: [u8], mut found: u64) -> i32 = "getgrgid_r";
+}
+
+priv const ENTRY: u64 = 16
+priv const ROOM: u64 = 4096
+
+/// The account's name, or its number where it has none.
+priv fn user(uid: u32) -> str needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs {
+        let entry: Vec<u64> = Vec.filled(ENTRY, 0)
+        let room: Vec<u8> = Vec.filled(ROOM, 0)
+        let found = 0u64
+        if Accounts.user(uid, mut entry, mut room, mut found) == 0 && found != 0 && entry[0] != 0 { return c_text(entry[0]) }
+    }
+    "$uid"
+}
+
+/// [`user`], for a group.
+priv fn group_name(gid: u32) -> str needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs {
+        let entry: Vec<u64> = Vec.filled(ENTRY, 0)
+        let room: Vec<u8> = Vec.filled(ROOM, 0)
+        let found = 0u64
+        if Accounts.of_group(gid, mut entry, mut room, mut found) == 0 && found != 0 && entry[0] != 0 { return c_text(entry[0]) }
+    }
+    "$gid"
+}
+
+/// The C string at `addr`, which must be one that's still there.
+priv fn c_text(addr: u64) -> str needs { satchel.Os } {
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let out: Vec<u8> = []
+    // A name is in `ROOM`, so it ends by then.
+    for i in 0..ROOM {
+        let b = p.read_at(i)
+        if b == 0 { break }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A full date: "9 Nov 2026, 14:03".
+pub fn fmt_date(ms: Option<i64>) -> str needs { satchel.Os } {
+    let .Some(at) = ms else { return "—" }
+    if at == 0 { return "—" }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let t = satchel.fs.LocalTime.at(at)
+    let month = months[if t.month < 1 { 0u64 } else if t.month > 12 { 11 } else { t.month.to_u64() - 1 }]
+    let out = "${t.day} $month ${t.year}, "
+    out.push_u64_pad_start(t.hour.to_u64(), 2, std.text.Char('0'))
+    out.push(":")
+    out.push_u64_pad_start(t.minute.to_u64(), 2, std.text.Char('0'))
+    out
+}
+
+/// The panel while it's open: plain data, which the window's state fills in as answers land.
+pub struct Info {
+    /// The pane, folder and selection it shows (to follow the selection without allocating).
+    key: Key
+    dir: std.path.OsPath
+    /// The items, from the listing.
+    pub paths: Vec<std.path.OsPath>
+    pub name: str
+    pub dirs: u64
+    pub files: u64
+    /// The listing's size of a single file.
+    pub size: u64
+    /// One item's details, once read (`None` while on its way; always `None` for several).
+    pub meta: Option<Result<Meta, satchel.Refused>> = .None
+    /// What the listing already says about the one item (kind, size, modified), shown until
+    /// its details land.
+    pub known: Option<Meta>
+    /// The total, for a folder or several items: what the walk has counted so far.
+    pub total: Option<Total>
+    /// The requests whose answers it waits for, once they're made; 0 is none.
+    pub meta_req: u64 = 0
+    pub total_req: u64 = 0
+}
+
+/// The pane's folder, its version, its selection's version, the selected row and how many are
+/// marked: while these stay, so does what the panel shows.
+@derive(Copy, Eq, Show)
+pub struct Key { pub folder: u64, pub version: u64, pub picks: u64, pub row: u64, pub marked: u64 }
+
+/// What a panel just opened needs read, each in a lane of its own. `None`: whatever that lane was
+/// doing for the last item is cancelled.
+pub struct Asks { pub meta: Option<Ask>, pub total: Option<Ask> }
+
+/// The panel for the selection `picked` (indexes into the folder's `entries`) in `dir`, and what
+/// to ask for it; for the folder on screen itself when nothing is selected, whose name is `here`
+/// and whose identity is `dir_id`. (An item showing a label isn't read until the folder is read
+/// again: the folder is shown meanwhile.) Nothing here reads the disk: the panel shows at once.
+pub fn Info.of(key: Key, dir: std.path.OsPath, dir_id: Option<satchel.noclobber.DirId>, here: str, entries: [satchel.fs.Entry], picked: [u32]) -> (Info, Asks) {
+    let i = Info { key, dir: dir.clone(), paths: [], name: here.clone(), dirs: 0, files: 0, size: 0, known: .None, total: .None }
+    // Folders (not links to them) are walked; selected files count from the listing.
+    let roots: Vec<Root> = []
+    for at in picked {
+        let e = entries[at.to_u64()]
+        let p = dir.join_path(e.os)
+        if e.is_dir && !e.is_link { roots.push(.Picked(p.clone(), e.id)) } else { i.files += 1 }
+        if !e.is_dir { i.size = i.size.saturating_add(e.size) }
+        i.paths.push(p)
+    }
+    i.dirs = roots.len()
+    if picked.len == 0 {
+        i.dirs = 1
+        i.paths.push(dir.clone())
+        i.known = .Some(Meta { kind: "Folder", is_dir: true })
+        roots.push(.Here(dir.clone(), dir_id))
+    } else if picked.len == 1 {
+        let e = entries[picked[0].to_u64()]
+        i.name = e.name.clone()
+        i.known = .Some(Meta {
+            kind: if e.is_link { "Link" } else if e.is_dir { "Folder" } else { kind_name(e.name) }
+            size: e.size, is_dir: e.is_dir && !e.is_link, modified: if e.mtime_ms != 0 { .Some(e.mtime_ms) } else { .None }
+        })
+    } else {
+        i.name = "${picked.len} items"
+    }
+    // The item's details come from a worker; the key never waits for them (a local disk
+    // answers within the next frame, a slow one when it can).
+    let several = i.paths.len() > 1
+    let asks = Asks { meta: if several { .None } else { .Some(.Meta(i.paths[0].clone())) }, total: .None }
+    if several || roots.len() > 0 {
+        let seed = if several { Total { bytes: i.size, selected: i.paths.len(), selected_dirs: roots.len() } } else { Total {} }
+        i.total = .Some(seed)
+        asks.total = .Some(.Total { roots: move roots, seed })
+    }
+    (move i, move asks)
+}
+
+/// Whether it still shows what's selected: a comparison of five numbers and the folder.
+pub fn Info.shows(i: Info, key: Key, dir: std.path.OsPath) -> bool { i.key == key && i.dir == dir }
+
+/// Takes the answer to request `req`, if it's one this panel waits for (not the last item's).
+/// Whether anything changed.
+pub fn Info.land(mut i: Info, req: u64, move got: Got) -> bool {
+    match move got {
+        .Meta(m) => {
+            if req == 0 || i.meta_req != req { return false }
+            i.meta = .Some(move m)
+        }
+        .Total(t) => {
+            if req == 0 || i.total_req != req { return false }
+            i.total = .Some(t)
+        }
+    }
+    true
+}
+
+/// "Copy" beside the path: the items' full paths as text, one a line.
+pub fn Info.paths_text(i: Info) -> str {
+    let out: str = ""
+    for p in i.paths {
+        if out != "" { out.push("\n") }
+        out.push(satchel.fs.lossy(p))
+    }
+    out
+}

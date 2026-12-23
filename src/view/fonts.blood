@@ -1,0 +1,82 @@
+/// Which font each [`Face`] is, and where it comes from.
+///
+/// Satchel looks the same on every system, so it brings its own font: Inter, in `fonts` beside the
+/// program (or where that platform's packages keep such files). Without those files an installed
+/// Inter does, and without that the system's own font: then text is a little wider or narrower,
+/// and everything still works.
+///
+/// `ui` can't ask a font for equal-width digits on Linux and Windows, so `Inter-Tabular.ttf` is
+/// Inter with them in the usual digits' place (`scripts/tabular.py`).
+namespace satchel.view
+
+/// The window's font slot for each [`Face`].
+@derive(Copy, Eq, Show)
+pub struct Faces { pub regular: u8, pub medium: u8, pub semibold: u8, pub tabular: u8, pub code: u8 }
+
+pub fn Faces.slot(f: Faces, face: Face) -> u8 {
+    match face {
+        .Regular => f.regular
+        .Medium => f.medium
+        .SemiBold => f.semibold
+        .Tabular => f.tabular
+        .Code => f.code
+    }
+}
+
+/// The system's own fonts, which need no loading. Only macOS has one with equal-width digits under
+/// this slot; elsewhere it's a monospaced font, so numbers use the regular one.
+pub fn Faces.system() -> Faces {
+    let tabular = if std.os.target() is .MacOs { ui.FACE_TABULAR_MONO } else { ui.FACE_REGULAR }
+    Faces { regular: ui.FACE_REGULAR, medium: ui.FACE_MEDIUM, semibold: ui.FACE_SEMIBOLD, tabular, code: ui.FACE_MONO }
+}
+
+/// A font of Satchel's own: its slot, its file, and the family and weight that stand in for it.
+priv struct Own { face: Face, slot: u8, file: str, weight: u8 }
+
+/// The folders the font files may be in, the nearest first: beside the program (Windows, a build
+/// tree), an app bundle's resources (macOS), and where `install.sh` puts them (Linux).
+fn font_dirs(exe: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let .Some(dir) = exe.parent() else { return [] }
+    let here = std.path.OsPath.from_bytes(dir)
+    let dirs = [here.join_str("fonts")]
+    if here.parent() is .Some(up) {
+        let up = std.path.OsPath.from_bytes(up)
+        dirs.push(up.join_str("Resources").join_str("fonts"))
+        dirs.push(up.join_str("share").join_str("satchel").join_str("fonts"))
+    }
+    dirs
+}
+
+/// Loads the fonts into window `w`. `exe` is where the program is, when the system says.
+pub fn Faces.load(mut w: ui.Window, exe: Option<std.path.OsPath>) -> Faces needs { ui.WindowHost } {
+    let own = [
+        Own { face: .Regular, slot: ui.FACE_USER, file: "Inter-Regular.ttf", weight: 0 }
+        Own { face: .Medium, slot: ui.FACE_USER + 1, file: "Inter-Medium.ttf", weight: 1 }
+        Own { face: .SemiBold, slot: ui.FACE_USER + 2, file: "Inter-SemiBold.ttf", weight: 2 }
+        Own { face: .Tabular, slot: ui.FACE_USER + 3, file: "Inter-Tabular.ttf", weight: 0 }
+    ]
+    let dirs = match exe { .Some(p) => font_dirs(p), .None => [] }
+    let got = Faces.system()
+    for o in own {
+        if o.found(mut w, dirs) {
+            match o.face {
+                .Regular => got.regular = o.slot
+                .Medium => got.medium = o.slot
+                .SemiBold => got.semibold = o.slot
+                .Tabular => got.tabular = o.slot
+                .Code => ()
+            }
+        }
+    }
+    got
+}
+
+priv fn Own.found(o: Own, mut w: ui.Window, dirs: Vec<std.path.OsPath>) -> bool needs { ui.WindowHost } {
+    for d in dirs {
+        // A folder whose name isn't text can't be told to the font loader.
+        let .Some(path) = (try d.join_str(o.file).to_str()).ok() else { continue }
+        if w.font(o.slot, path, o.weight) { return true }
+    }
+    // An installed Inter has equal-width digits only on request, which macOS alone takes.
+    if o.face is .Tabular { w.font(o.slot, "Inter", 0) && w.font_features(o.slot, "tnum") } else { w.font(o.slot, "Inter", o.weight) }
+}

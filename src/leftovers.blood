@@ -1,0 +1,283 @@
+/// What a file operation cut short by quitting left on disk, kept until the next launch says so.
+///
+/// Closing the last window (or quitting) with an operation running stops it at once and lets the
+/// window go; the operation's own cleanup (a cancelled copy removing what it made) carries on, off
+/// the UI thread, for at most [`QUIT_WAIT`]. Nothing it couldn't finish is lost:
+///
+/// 1. [`Behind`] knows at any moment what the running operation would leave, from what it tells as
+///    it goes. Right after the window went, the provisional record is written ([`Behind.first`]):
+///    what's only partly there (the copy being made, and anything cleanup already had to leave).
+/// 2. When the cleanup is done, or `QUIT_WAIT` passes, the record is made exact ([`Behind.last`]):
+///    what cleanup left and why, or, if it didn't finish, what was still partly there. Satchel ends
+///    at most [`WRITE_MARGIN`] after that, even when the disk under the record doesn't answer. So
+///    both are written on a thread of the desk ([`run`]), never the UI thread's: with a disk that's
+///    stuck, only what wasn't written then is lost.
+/// 3. The next launch reads the record on the startup thread ([`look`]) and offers only what's
+///    still as Satchel made it; the first window says it ([`note`]), with a button that shows the
+///    item, and only once that frame has been presented (or the user typed or started an
+///    operation) is what was read removed from the record ([`forget`]).
+///
+/// The record is user data (it can't be re-derived), a small text file beside the settings: one item
+/// per line, its path, its mark and why, separated by tabs, each escaped so any path (tabs, line
+/// breaks, bytes that aren't UTF-8) round-trips exactly; the note shows it lossily.
+namespace satchel.leftovers
+
+/// How long the cleanup of an operation cut short by quitting may take, after the window has gone,
+/// in milliseconds.
+pub const QUIT_WAIT: u64 = 2000
+
+/// How much past its deadline quitting waits for the record to be written, in milliseconds.
+pub const WRITE_MARGIN: u64 = 250
+
+/// Why an item is in the record when the cleanup didn't get to it.
+pub const UNFINISHED: str = "Satchel quit before it could remove it"
+
+/// Something an operation made and left, its mark as it made it ([`satchel.ops.still_made`]), and
+/// why.
+@derive(Eq, Show)
+pub struct Leftover {
+    pub path: std.path.OsPath
+    pub mark: str
+    pub why: str
+}
+
+/// Where the record lives (beside `settings.json`).
+pub fn file(dirs: satchel.config.Dirs) -> Option<std.path.OsPath> {
+    if dirs.config is .Some(d) { .Some(d.join_str("leftovers.txt")) } else { .None }
+}
+
+/// The record at `file` (empty when there's none).
+pub fn read(file: std.path.OsPath) -> Vec<Leftover> needs { satchel.Os } {
+    let .Ok(text) = (try satchel.fs.read_to_string(file)) else { return [] }
+    let out: Vec<Leftover> = []
+    for l in text.lines() { if entry(l) is .Some(e) { out.push(e) } }
+    out
+}
+
+/// One line's entry; `None` when it isn't one.
+priv fn entry(l: str) -> Option<Leftover> {
+    let .Ok(first) = (try l.split_once("\t")) else { return .None }
+    let .Ok(second) = (try first.after.split_once("\t")) else { return .None }
+    let (Option.Some(path), Option.Some(why)) = (decode_path(first.before), unescape(second.after)) else { return .None }
+    .Some(Leftover { path, mark: second.before.clone(), why: satchel.fs.lossy_of(why.view_of()) })
+}
+
+/// One entry's line: its path exactly as the OS has it (any bytes, tabs and line breaks included),
+/// its mark and why, each escaped so the line is plain text.
+priv fn line(l: Leftover) -> str { "${encode_path(l.path)}\t${escape(std.bytes.of_str(l.mark).view_of())}\t${escape(std.bytes.of_str(l.why).view_of())}\n" }
+
+/// Bytes as text: printable ASCII stays (but `%`), anything else is `%XX`.
+priv fn escape(bytes: [u8]) -> str {
+    let s = ""
+    for b in bytes { if plain(b.to_u64()) { s.push_byte(b) } else { s.push("%${hex(b.to_u64(), 2)}") } }
+    s
+}
+
+/// Printable ASCII, but for `%`.
+priv fn plain(c: u64) -> bool { c >= 0x20 && c < 0x7f && c != 0x25 }
+
+/// `n` in `width` capital hex digits.
+priv fn hex(n: u64, width: u64) -> str {
+    let s = ""
+    for i in 0..width { s.push_byte(std.enc.hex_digit_upper(n >> (4 * (width - 1 - i)) & 15)) }
+    s
+}
+
+/// The number the `width` hex digits at `at` of `b` spell.
+priv fn unhex(b: [u8], at: u64, width: u64) -> Option<u64> {
+    if b.len < at + width { return .None }
+    let n = 0u64
+    for d in b[at..at + width] { n = n * 16 + std.enc.hex_nibble(d)?.to_u64() }
+    .Some(n)
+}
+
+/// [`escape`] undone; `None` for a malformed escape.
+priv fn unescape(s: str) -> Option<Vec<u8>> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' {
+            out.push(unhex(b, i + 1, 2)?.to_u8())
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+/// A path, losslessly: its bytes on Unix; on Windows its UTF-16 units (an unpaired surrogate
+/// included) as `%uXXXX` where they aren't printable ASCII.
+priv fn encode_path(p: std.path.OsPath) -> str { if std.os.target() is .Windows { encode_units(p) } else { escape(p.view_of()) } }
+
+priv fn decode_path(s: str) -> Option<std.path.OsPath> { if std.os.target() is .Windows { decode_units(s) } else { .Some(std.path.OsPath.from_bytes(unescape(s)?.view_of())) } }
+
+/// [`encode_path`] on Windows.
+fn encode_units(p: std.path.OsPath) -> str {
+    let units = (try satchel.ffi.wide(p)).ok() ?? []
+    let s = ""
+    for u in units {
+        // The one that ends it.
+        if u == 0 { break }
+        if plain(u.to_u64()) { s.push_byte(u.to_u8()) } else { s.push("%u${hex(u.to_u64(), 4)}") }
+    }
+    s
+}
+
+/// [`decode_path`] on Windows.
+fn decode_units(s: str) -> Option<std.path.OsPath> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u16> = Vec.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' {
+            if i + 1 >= b.len() || b[i + 1] != 'u' { return .None }
+            out.push(unhex(b, i + 2, 4)?.to_u16())
+            i += 6
+        } else {
+            out.push(b[i].to_u16())
+            i += 1
+        }
+    }
+    .Some(satchel.ffi.from_wide(out.view_of()))
+}
+
+/// What the startup read found in the record: everything in it (to forget once said), and what to
+/// say, the items still as Satchel made them.
+pub struct Seen {
+    pub file: std.path.OsPath
+    pub read: Vec<Leftover>
+    pub offered: Vec<Leftover>
+}
+
+/// The record at `file`, left in place until the first window has shown what it says ([`forget`]): a
+/// crash before then keeps it for the next launch. Only items still as Satchel made them are offered
+/// (not gone, not replaced since). Disk I/O: the startup thread's.
+pub fn look(file: std.path.OsPath) -> Option<Seen> needs { satchel.Os } {
+    let all = read(file)
+    if all.is_empty() { return .None }
+    let offered = [l.clone() for l in all if satchel.ops.still_made(l.path, l.mark)]
+    .Some(Seen { file: file.clone(), read: move all, offered })
+}
+
+/// The record's entries `seen` read, removed once said (in a lane of the desk: never the UI
+/// thread); anything another Satchel added since stays.
+pub fn forget(seen: Seen) needs { satchel.Os } {
+    let _ = try satchel.persist.locked<()>(seen.file, { => try without(seen) })
+}
+
+priv fn without(seen: Seen) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let left = [l.clone() for l in read(seen.file) if !seen.read.contains(l)]
+    write(seen.file, left)?
+}
+
+/// The first window's note for `left`.
+pub fn note(left: [Leftover]) -> Option<str> needs { satchel.Os } {
+    if left.is_empty() { return .None }
+    let first = left[0]
+    let dir = if satchel.fs.parent(first.path) is .Some(d) { satchel.fs.pretty(d) } else { "" }
+    let more = if left.len > 1 { " (and ${left.len - 1} more)" } else { "" }
+    .Some("Satchel quit during a file operation and left “${satchel.ops.name_of(first.path)}” partly done in $dir: ${first.why}$more")
+}
+
+/// One change to a record: entries added (replacing any for the same path) and paths dropped.
+@derive(Eq, Show)
+pub struct Change {
+    pub file: std.path.OsPath
+    pub add: Vec<Leftover>
+    pub drop: Vec<std.path.OsPath>
+}
+
+/// Makes change `c` to its record, under the record's lock (in a lane of the desk: never the UI
+/// thread).
+pub fn apply(c: Change) needs { satchel.Os } {
+    let _ = try satchel.persist.locked<()>(c.file, { => try change(c) })
+}
+
+priv fn change(c: Change) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let all: Vec<Leftover> = []
+    for l in read(c.file) { if !c.drop.contains(l.path) && !c.add.any({ a => a.path == l.path }) { all.push(l.clone()) } }
+    for a in c.add { all.push(a.clone()) }
+    write(c.file, all)?
+}
+
+/// The record at `file` holding `all`: no file at all when that's nothing.
+priv fn write(file: std.path.OsPath, all: [Leftover]) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if all.is_empty() {
+        if (try satchel.fs.remove_file(file)) is .Err(e) && e.kind != .NotFound { fail e }
+        return
+    }
+    let text = ""
+    for l in all { text.push(line(l)) }
+    satchel.persist.replace(file, std.bytes.of_str(text).view_of(), .Plain)?
+}
+
+/// What the running operation would leave if Satchel ended now: a new one for each operation, told
+/// everything the operation tells ([`Behind.hear`]). All of it from memory: whoever holds it never
+/// looks at the disk.
+@derive(Eq, Show)
+pub struct Behind {
+    /// What the copy in progress confirmed it made, by its top items (a folder stands for what's in
+    /// it), each with its mark.
+    priv made: Vec<(std.path.OsPath, str)>
+    /// What cleanup couldn't remove.
+    priv kept: Vec<Leftover>
+}
+
+pub fn Behind.new() -> Behind { Behind { made: [], kept: [] } }
+
+pub fn Behind.hear(mut b: Behind, told: satchel.ops.Told) {
+    match told {
+        .Created(p, mark) => if !b.made.any({ m => satchel.fs.is_under(p, m.0) }) { b.made.push((p.clone(), mark.clone())) },
+        .Uncreated(p) => b.made = [m.clone() for m in b.made if m.0 != p],
+        .Settled => b.made = [],
+        .Kept(p, mark, why) => b.kept.push(Leftover { path: p.clone(), mark: mark.clone(), why: why.clone() }),
+        _ => {},
+    }
+}
+
+/// What cleanup left, and what's still only partly there.
+priv fn Behind.all(b: Behind) -> Vec<Leftover> {
+    let out = b.kept.clone()
+    for m in b.made { out.push(Leftover { path: m.0.clone(), mark: m.1.clone(), why: UNFINISHED }) }
+    out
+}
+
+/// The provisional record, once the operation has been told to stop: `None` when it would leave
+/// nothing.
+pub fn Behind.first(b: Behind, file: std.path.OsPath) -> Option<Change> {
+    let add = b.all()
+    if add.is_empty() { .None } else { .Some(Change { file: file.clone(), add, drop: [] }) }
+}
+
+/// The exact record, after `first` was written: `finished` when the cleanup is done, not when its time
+/// ran out.
+pub fn Behind.last(b: Behind, file: std.path.OsPath, first: Option<Change>, finished: bool) -> Change {
+    let add = if finished { b.kept.clone() } else { b.all() }
+    let drop: Vec<std.path.OsPath> = []
+    if first is .Some(c) { for l in c.add { if !add.any({ a => a.path == l.path }) { drop.push(l.path.clone()) } } }
+    Change { file: file.clone(), add, drop }
+}
+
+/// What a lane of the desk is asked to do with a record.
+pub enum Ask {
+    Look(std.path.OsPath),
+    Forget(Seen),
+    Write(Change),
+}
+
+pub enum Answer {
+    Looked(Option<Seen>),
+    /// The record is written, as far as it could be.
+    Written,
+}
+
+pub fn run(ask: Ask) -> Answer needs { satchel.Os } {
+    match ask {
+        .Look(file) => .Looked(look(file)),
+        .Forget(seen) => { forget(seen); .Written },
+        .Write(c) => { apply(c); .Written },
+    }
+}

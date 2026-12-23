@@ -1,0 +1,68 @@
+namespace satchel.trash
+
+/// The dialog says the count and size when known, an empty Trash plainly, and on macOS how
+/// to grant Full Disk Access when the Trash can't be read.
+test "the dialog says what the count found" {
+    provide { satchel.Live, std.Unsafe } {
+        let w = ask_words(.None)
+        assert w.title == "Empty the $BIN?"
+        assert w.body.starts_with("Counting") && w.body.ends_with("This can't be undone.")
+        // No button before the count.
+        assert w.action is .None && w.counting && !w.settings
+        assert ask_words(.Some(Summary {})) == w
+        assert ask_words(.Some(Summary { count: .Some(1234) })).body == "The 1,234 items in the $BIN will be deleted permanently. This can't be undone."
+        assert ask_words(.Some(Summary { count: .Some(3), bytes: .Some((2048, true)) })).body == "The 3 items in the $BIN (2.0 KB) will be deleted permanently. This can't be undone."
+        assert ask_words(.Some(Summary { count: .Some(1), bytes: .Some((10, false)) })).body.starts_with("The item in the $BIN (at least")
+        assert ask_words(.Some(Summary { count: .Some(1) })).action == .Some("Empty $BIN")
+        let partly = ask_words(.Some(Summary { count: .Some(2), problem: .Some(.Unreadable("Satchel couldn't read “/x” (denied)")) })).body
+        assert partly.contains("The 2 items Satchel can read") && partly.contains("This can't be undone.")
+        // It names the trash it can't read.
+        assert partly.ends_with("Satchel couldn't read “/x” (denied), so what's in it stays.")
+    }
+}
+
+/// Nothing to empty (an empty Trash, or one Satchel can't read): the dialog informs and has no
+/// destructive button. Where macOS refused, it explains Full Disk Access and offers the
+/// settings; where only some trashes refused, it counts what can be emptied, names the
+/// trash it can't read, still says it can't be undone, and keeps the button.
+test "nothing to empty offers no destructive button" {
+    provide { satchel.Live, std.Unsafe } {
+        let empty = ask_words(.Some(Summary { count: .Some(0) }))
+        assert empty == Words { title: "Nothing to Empty", body: "The $BIN is already empty." }
+        let home = std.path.OsPath.from_str("/Users/me/.Trash")
+        let refused = ask_words(.Some(Summary { count: .Some(0), problem: .Some(.NeedsAccess(home.clone())) }))
+        assert refused == Words { title: "Satchel Can't Read the $BIN", body: "$NEEDS_ACCESS.", settings: true }
+        let unreadable = ask_words(.Some(Summary { count: .Some(0), problem: .Some(.Unreadable("Satchel couldn't read “/x” (denied)")) }))
+        assert unreadable.action is .None && !unreadable.settings
+        let partly = ask_words(.Some(Summary { count: .Some(4), bytes: .Some((2048, true)), problem: .Some(.NeedsAccess(home)) }))
+        assert partly.action is .Some(_) && partly.settings
+        assert partly.body.starts_with("The 4 items Satchel can read in the $BIN (2.0 KB) will be deleted permanently. This can't be undone.")
+        assert partly.body.contains("“/Users/me/.Trash” can't be read") && partly.body.contains("Full Disk Access")
+        let one = ask_words(.Some(Summary { count: .Some(1), problem: .Some(.Unreadable("why")) }))
+        assert one.body.starts_with("The 1 item Satchel can read")
+    }
+}
+
+/// What it said, or `no: ` and what.
+priv fn note(before: Option<(u64, u64)>, hr: i32, after: Option<(u64, u64)>) -> str {
+    match (try shell_note(before, hr, after)) { .Ok(s) => s, .Err(e) => "no: ${e.say}" }
+}
+
+/// Windows: the result counts the Recycle Bin again afterwards and says what's still there.
+test "the Recycle Bin's result is counted again" {
+    assert note(.Some((3, 2048)), 0, .Some((0, 0))) == "Emptied the $BIN: deleted 3 items (2.0 KB) permanently"
+    assert note(.None, 0, .Some((0, 0))) == "Emptied the $BIN"
+    assert note(.Some((5, 1)), -2147467259, .Some((2, 1))) == "no: Emptied part of the $BIN: deleted 3 items, 2 items still in it (code 0x80004005)"
+    assert note(.None, -1, .None) == "no: Couldn't empty the $BIN (code 0xffffffff)"
+    assert note(.None, 0, .None) == "Emptied the $BIN"
+    assert note(.Some((1, 1)), 0, .Some((1, 1))) == "no: Couldn't empty the $BIN: 1 item still in it (code 0x00000000)"
+    // More in it than before: something was put there meanwhile.
+    assert note(.Some((1, 1)), 0, .Some((2, 1))).contains("2 items still in it")
+    assert from_zero(-1) == 0 && from_zero(7) == 7
+}
+
+/// Away from Windows there's no shell to ask.
+test "only Windows has a Recycle Bin of the shell's" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } { assert shell_totals() is .None && (try shell_empty()) is .Err(_) && !SHELL }
+}

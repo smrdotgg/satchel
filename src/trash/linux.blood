@@ -1,0 +1,190 @@
+/// The freedesktop.org trash (see `trash.blood`).
+namespace satchel.trash
+
+fn xdg_trash(path: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { TrashError } {
+    let home = home_trash()
+    let dev = try { satchel.fs.symlink_metadata(path)?.dev } catch { e => fail TrashError.Failed(e.say) }
+    // The home trash is for items on its own disk (the nearest folder of it that exists says
+    // which, before it's made).
+    let near = home.clone()
+    let home_dev = loop {
+        if (try satchel.fs.metadata(near)) is .Ok(m) { break Option.Some(m.dev) }
+        match satchel.fs.parent(near) { .Some(up) => near = up, .None => break .None }
+    }
+    let .Some(dir) = satchel.fs.parent(path) else { fail TrashError.Failed("no folder") }
+    trash_with(path, if home_dev == .Some(dev) { .Some(home) } else { .None }, mount_top(dir, dev), me())?
+}
+
+/// The home trash: `$XDG_DATA_HOME/Trash` (`~/.local/share/Trash` by default). A path only.
+pub fn home_trash() -> std.path.OsPath needs { satchel.Os } {
+    if std.sys.Env.var_bytes("XDG_DATA_HOME") is .Some(b) {
+        let set = std.path.OsPath.from_bytes(b)
+        if set.is_absolute() { return set.join_str("Trash") }
+    }
+    satchel.fs.home().join_str(".local/share/Trash")
+}
+
+/// The top folder of the disk holding `dir` (whose device is `dev`): the last folder up from it
+/// on the same device, links in its path resolved first.
+fn mount_top(dir: std.path.OsPath, dev: u64) -> std.path.OsPath needs { satchel.Os } {
+    let top = resolved(dir)
+    while satchel.fs.parent(top) is .Some(up) {
+        if !((try satchel.fs.metadata(up)) is .Ok(m) && m.dev == dev) { break }
+        top = up
+    }
+    top
+}
+
+/// `dir` with its links followed, or as it is when they can't be.
+priv fn resolved(dir: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } { (try satchel.fs.canonicalize(dir)).ok() ?? dir.clone() }
+
+/// [`trash`] with its choices made: `home` is the home trash when the item is on its disk, and
+/// `top` the top folder of the item's disk. Tries the home trash, then `top/.Trash/uid`, then
+/// `top/.Trash-uid`; the first that takes the item wins, and one that isn't needed isn't made.
+/// When none can, the item stays where it is: [`TrashError.NoTrash`] if a permanent delete could
+/// still remove it (its folder can be changed), else [`TrashError.Failed`].
+fn trash_with(path: std.path.OsPath, home: Option<std.path.OsPath>, top: std.path.OsPath, uid: u32) -> std.path.OsPath needs { satchel.Os } fails { TrashError } {
+    let abs = try { absolute(path)? } catch { e => fail TrashError.Failed(e.say) }
+    let .Some(name) = satchel.fs.file_name(abs) else { fail TrashError.Failed("no file name") }
+    let .Some(dir) = satchel.fs.parent(abs) else { fail TrashError.Failed("no folder") }
+    let why: Option<str> = .None
+    if home is .Some(root) {
+        match (try trash_in(root, path, abs)) {
+            .Ok(at) => return at
+            .Err(.Setup(e)) => why = .Some(e)
+            .Err(.Item(e)) => fail TrashError.Failed(e.say)
+        }
+    }
+    // In a disk's own trash, the item's path is written relative to the disk's top folder.
+    let canon = resolved(dir).join_path(name)
+    let rel = satchel.fs.strip_prefix(canon, top) ?? canon.clone()
+    for shared in [true, false] {
+        match (if shared { try admin_trash(top, uid) } else { try user_trash(top, uid) }) {
+            .Ok(.None) => {}
+            .Err(e) => why = .Some(e.say)
+            .Ok(.Some(root)) => match (try trash_in(root, path, rel)) {
+                .Ok(at) => return at
+                .Err(.Setup(e)) => why = .Some(e)
+                .Err(.Item(e)) => fail TrashError.Failed(e.say)
+            }
+        }
+    }
+    if !writable(dir) { fail TrashError.Failed("“${satchel.fs.lossy(dir)}” can't be changed (read-only, or no permission)") }
+    let more = match why { .Some(w) => " ($w)", .None => "" }
+    fail TrashError.NoTrash("“${satchel.fs.lossy(top)}” has no trash Satchel can use$more")
+}
+
+/// `p` from the root, without resolving links: a relative path is from where Satchel is now.
+priv fn absolute(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    if p.is_empty() { fail satchel.fs.IoError.of(.InvalidInput, "cannot make an empty path absolute") }
+    if p.is_absolute() { return p.clone() }
+    satchel.fs.canonicalize(std.path.OsPath.from_str("."))?.join_path(p)
+}
+
+/// How a try at one trash folder failed.
+priv enum Stage {
+    /// The trash folder couldn't be used (made, written to, or it's on another disk): the
+    /// next one may do. The item is untouched.
+    Setup(str)
+    /// Moving the item itself failed for a reason no other trash would change. Untouched.
+    Item(satchel.fs.IoError)
+}
+
+/// `top/.Trash/uid`, made if missing, when `top/.Trash` is a sticky folder (not a link), as
+/// the spec requires; `None` when there's no `.Trash`.
+priv fn admin_trash(top: std.path.OsPath, uid: u32) -> Option<std.path.OsPath> needs { satchel.Os } fails { satchel.Refused } {
+    let shared = top.join_str(".Trash")
+    let .Ok(m) = (try satchel.fs.symlink_metadata(shared)) else { return .None }
+    if !m.is_dir() { fail satchel.Refused { say: "${satchel.fs.lossy(shared)} isn't a folder" } }
+    if m.mode & STICKY == 0 { fail satchel.Refused { say: "${satchel.fs.lossy(shared)} isn't sticky, so it isn't safe to share" } }
+    .Some(own_folder(shared.join_str("$uid"), uid)?)
+}
+
+/// The mode bit of a folder in which only an item's owner may remove it (`S_ISVTX`).
+const STICKY: u32 = 0o1000
+
+/// `top/.Trash-uid`, made if missing.
+priv fn user_trash(top: std.path.OsPath, uid: u32) -> Option<std.path.OsPath> needs { satchel.Os } fails { satchel.Refused } { .Some(own_folder(top.join_str(".Trash-$uid"), uid)?) }
+
+/// Folder `p`, made (owner only) if missing; it must be a real folder, not a link, and ours.
+priv fn own_folder(p: std.path.OsPath, uid: u32) -> std.path.OsPath needs { satchel.Os } fails { satchel.Refused } {
+    let shown = satchel.fs.lossy(p)
+    try { make_private(p)? } catch { e => if e.kind != .AlreadyExists { fail satchel.Refused { say: "couldn't make $shown: ${e.say}" } } }
+    let m = try { satchel.fs.symlink_metadata(p)? } catch { e => fail satchel.Refused { say: "$shown: ${e.say}" } }
+    if !m.is_dir() { fail satchel.Refused { say: "$shown isn't a folder" } }
+    if m.uid != uid { fail satchel.Refused { say: "$shown belongs to someone else" } }
+    p.clone()
+}
+
+/// Makes folder `p`, which only this user may look into.
+priv fn make_private(p: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let c = satchel.ffi.cstr(p)?
+    if std.os.target() is .Linux | .MacOs { while (try satchel.ffi.Unix.mkdirat(std.os.AT_FDCWD, c.view_of(), 0o700)) is .Err(e) { satchel.fs.retry(e)? } }
+}
+
+/// Moves `path` into trash folder `root` (`root/files`, with its `.trashinfo` in `root/info`
+/// saying it came from `orig`).
+fn trash_in(root: std.path.OsPath, path: std.path.OsPath, orig: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { Stage } {
+    let (files, info) = (root.join_str("files"), root.join_str("info"))
+    try {
+        satchel.fs.create_dir_all(files)?
+        satchel.fs.create_dir_all(info)?
+    } catch { e => fail setup(root, e) }
+    let .Some(name) = satchel.fs.file_name(path) else { fail Stage.Setup("no file name") }
+    let name = satchel.fs.lossy(name)
+    let body = "[Trash Info]\nPath=${url_escape(orig)}\nDeletionDate=${deletion_date()}\n"
+    // Reserve a unique name by creating its .trashinfo exclusively, then move the item in
+    // without replacing anything (a stray file under that name in `files` gets the next name).
+    for n in 1..10_000 {
+        let stem = std.path.OsPath.from_str(if n == 1 { name } else { "$name.$n" })
+        let record = info.join_path(record_name(stem))
+        try { write_new(record, body)? } catch { e => if e.kind == .AlreadyExists { continue } else { fail setup(root, e) } }
+        let dest = files.join_path(stem)
+        try { satchel.noclobber.rename(path, dest)? } catch { e => {
+            let _ = try satchel.fs.remove_file(record)
+            if e.kind == .AlreadyExists { continue }
+            // On another disk after all (a bind mount): another trash may be on this one.
+            if e.kind == .CrossesDevices { fail setup(root, e) }
+            fail Stage.Item(e)
+        } }
+        return dest
+    }
+    fail Stage.Setup("${satchel.fs.lossy(root)}: no free name")
+}
+
+priv fn setup(root: std.path.OsPath, e: satchel.fs.IoError) -> Stage { .Setup("${satchel.fs.lossy(root)}: ${e.say}") }
+
+/// A new file at `p` holding `text`; `AlreadyExists` when there's one. One that couldn't be written
+/// whole is removed again.
+priv fn write_new(p: std.path.OsPath, text: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let f = satchel.fs.File.create_new(p)?
+    let wrote = try f.write_all(text)
+    f.close()
+    if wrote is .Err(e) {
+        let _ = try satchel.fs.remove_file(p)
+        fail e
+    }
+}
+
+/// A path as a record holds it: every byte that isn't a plain letter, digit or mark as `%XX`.
+pub fn url_escape(p: std.path.OsPath) -> str {
+    let out: Vec<u8> = []
+    for b in p.view_of() {
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '_' || b == '.' || b == '~' { out.push(b) } else {
+            let hex = b"0123456789ABCDEF"
+            out.push('%')
+            out.push(hex[(b >> 4).to_u64()])
+            out.push(hex[(b & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn deletion_date() -> str needs { satchel.Os } {
+    let t = satchel.fs.LocalTime.at(std.sys.Clock.wall().ns / 1_000_000)
+    let year = "${t.year}"
+    while year.len() < 4 { year = "0$year" }
+    "$year-${two(t.month)}-${two(t.day)}T${two(t.hour)}:${two(t.minute)}:${two(t.second)}"
+}
+
+priv fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }

@@ -1,0 +1,126 @@
+/// Fetching over HTTPS, by the programs that come with the system: `curl` (Windows, macOS and most
+/// Linux desktops), else `wget`. They check the server's certificate against the system's own list
+/// of authorities, and nothing here lets a connection go on without that: a setting of the user's
+/// own (`insecure` in `~/.curlrc`, `check_certificate = off` in `~/.wgetrc`) is overridden, and
+/// `curl` follows no redirect out of HTTPS.
+///
+/// A release has no signature of its own, so this check is what says a download comes from GitHub.
+namespace satchel.update
+
+/// The programs to fetch with, in the order they're tried. Tests put their own here.
+pub struct Fetcher { pub curl: str, pub wget: Option<str> }
+
+pub fn Fetcher.system() -> Fetcher {
+    if std.os.target() is .Windows { return Fetcher { curl: "curl.exe", wget: .None } }
+    Fetcher { curl: "curl", wget: .Some("wget") }
+}
+
+/// The most of an answer from GitHub that's read. Ten releases are far less.
+priv const MOST_ANSWER: u64 = 4 << 20
+
+/// How long to wait for the program before asking again whether to stop, and (for a download) how
+/// far it is. Only while a check or an update the user asked for runs.
+priv const CHECK_NS: u64 = 25_000_000
+priv const DOWNLOAD_NS: u64 = 80_000_000
+
+/// What GitHub answers at `url`.
+pub fn fetch_json(f: Fetcher, url: str, stop: satchel.Stop) -> str needs { satchel.Os } fails { satchel.Refused } {
+    if stop.now() { fail cancelled() }
+    let ua = "satchel/${current_version()}"
+    let child = start(
+        f,
+        curl_args("15", ["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: $ua", url.clone()]),
+        ["-qO-", "--timeout=15", "--https-only", "--check-certificate", "--user-agent=$ua", url.clone()],
+        .Capture,
+        "check for updates",
+    )?
+    let got = std.bytes.Bytes.new()
+    let trouble: Option<str> = .None
+    loop {
+        if stop.now() { child.abort(); fail cancelled() }
+        match (try child.read_stdout_within(mut got, CHECK_NS)) {
+            .Ok(0) => break
+            .Ok(_) => if got.len() > MOST_ANSWER { trouble = .Some("GitHub's answer is too long"); break }
+            .Err(e) => if e.kind != .TimedOut { trouble = .Some("Couldn't wait for update check: ${why(e.kind)}"); break }
+        }
+    }
+    if trouble is .Some(say) { child.abort(); fail refused(say) }
+    ended(move child, stop, CHECK_NS, "Request", { => })?
+    std.text.from_utf8_slice(got.view_of()) catch { _ => fail refused("GitHub returned non-UTF-8 data") }
+}
+
+/// Downloads `url` into the new file `dest`, saying how much has come each time it's more.
+pub fn download_file(f: Fetcher, url: str, dest: str, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.Refused } {
+    if !is_safe_download_url(url) { fail refused("Refused download URL outside github.com") }
+    if stop.now() { fail cancelled() }
+    let ua = "satchel/${current_version()}"
+    let child = start(
+        f,
+        curl_args("300", ["-H", "User-Agent: $ua", "-o", dest.clone(), url.clone()]),
+        ["-q", "--timeout=300", "--https-only", "--check-certificate", "--user-agent=$ua", "-O", dest.clone(), url.clone()],
+        .Null,
+        "download the update",
+    )?
+    let at = std.path.OsPath.from_str(dest)
+    let last = 0u64
+    ended(move child, stop, DOWNLOAD_NS, "Download", { =>
+        if (try satchel.fs.metadata(at)) is .Ok(m) && m.len != last { last = m.len; tell(last) }
+    })?
+}
+
+/// `curl`'s arguments: HTTPS alone, redirects too, the certificate checked whatever `~/.curlrc`
+/// says, and an HTTP error is a failure.
+priv fn curl_args(seconds: str, rest: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = ["--proto", "=https", "--proto-redir", "=https", "--no-insecure", "-fsSL", "--max-time", seconds.clone()]
+    for a in rest { v.push(a.clone()) }
+    v
+}
+
+/// Starts `curl`, or `wget` when there's no `curl`. No window shows on Windows.
+priv fn start(f: Fetcher, move curl: Vec<str>, move wget: Vec<str>, out: std.sys.Stream, purpose: str) -> std.sys.IoChild needs { satchel.Os } fails { satchel.Refused } {
+    launch(f.curl, move curl, out) catch { e => {
+        let .Some(other) = f.wget else { fail refused("Couldn't start ${f.curl}: ${why(e.kind)}") }
+        launch(other, move wget, out) catch { _ => fail refused("Couldn't start ${f.curl} (${why(e.kind)}) or $other to $purpose") }
+    } }
+}
+
+/// Starts `program`, found on the `PATH`, with nothing to read and what it complains of kept.
+priv fn launch(program: str, move args: Vec<str>, out: std.sys.Stream) -> std.sys.IoChild needs { satchel.Os } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+/// Waits for `child` to end, calling `look` each `every` nanoseconds and once it has; stops it when
+/// asked to. What it complained of is the failure; `what` stands in for that ("Download failed …").
+fn ended(move child: std.sys.IoChild, stop: satchel.Stop, every: u64, what: str, look: () -> ()) needs { satchel.Os } fails { satchel.Refused } {
+    loop {
+        if stop.now() { child.abort(); fail cancelled() }
+        let exit = try child.wait_within(every)
+        look()
+        match exit {
+            .Ok(.Some(_)) => break
+            .Ok(.None) => {}
+            .Err(e) => { child.abort(); fail refused("$what error: ${why(e.kind)}") }
+        }
+    }
+    let out = child.close() catch { e => fail refused("$what error: ${why(e.kind)}") }
+    if out.status is .Code { code: 0 } { return }
+    let said: str = std.text.trim(out.stderr)
+    fail refused(if !said.is_empty() { said } else {
+        match out.status { .Code { code } => "$what failed (exit status: $code)", .Signal { number } => "$what failed (signal: $number)", .Unknown => "$what failed" }
+    })
+}
+
+/// The kind of failure in words.
+priv fn why(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "it isn't there"
+        .Denied => "permission denied"
+        .Other { code } => "error $code"
+        k => "$k"
+    }
+}
+
+fn refused(say: str) -> satchel.Refused { satchel.Refused { say: say.clone() } }
+fn cancelled() -> satchel.Refused { refused("Cancelled") }

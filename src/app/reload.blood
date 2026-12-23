@@ -1,0 +1,70 @@
+/// The settings file, opened and read again while windows are open.
+namespace satchel.app
+
+/// Makes the settings file if there's none, then opens it in the default app.
+pub fn State.open_settings(mut s: State, mut app: App) needs { satchel.Os } {
+    match (try satchel.config.ensure_file(app.dirs)) {
+        .Err(e) => s.note = .Some("Settings: ${e.say}")
+        .Ok((p, took_over)) => {
+            let shown = satchel.fs.pretty_in(p, app.dirs.home)
+            if !app.opens(p) {
+                match (try satchel.fs.open_text(p)) {
+                    .Ok(pid) => satchel.host.reap(pid)
+                    .Err(e) => { s.note = .Some("Settings are in $shown (couldn't open it: ${e.say})"); return }
+                }
+            }
+            s.note = .Some(if took_over { "Opened $shown, made from ${satchel.config.OLD_FILE}, which isn't read any more" } else { "Opened $shown · run Reload Settings after saving" })
+        }
+    }
+}
+
+/// Reads the settings file again, on a worker: it's on disk, which may be slow or not a file at all, and
+/// a window never waits on a disk. The result applies when it's in.
+pub fn State.reload_settings(mut s: State, mut app: App) needs { satchel.Os } {
+    let _ = app.ask(s.lanes.settings, .Settings(SettingsAsk { file: satchel.config.path(app.dirs), home: app.dirs.home.clone() }))
+}
+
+/// A reloaded settings file. Keys apply at once; a preference applies only if the file changed it, so
+/// reloading doesn't undo ⌘. or a header click made since. A new sort applies to every tab. `say`: this
+/// is the window that reloaded them, which says so in its status bar.
+pub fn State.apply_settings(mut s: State, mut app: App, c: satchel.config.Config, say: bool) needs { satchel.Os } {
+    let (old, new) = (s.settings.clone(), c.settings.clone())
+    if new.sort.dirs_first != old.sort.dirs_first { s.set_folders_first(new.sort.dirs_first) }
+    if (new.sort.key, new.sort.desc) != (old.sort.key, old.sort.desc) { s.sort_tabs(new.sort, false) }
+    if new.show_hidden != old.show_hidden {
+        s.show_hidden = new.show_hidden
+        for p in mut s.panes { p.f.set_hidden(new.show_hidden) }
+    }
+    // New tabs take the new default view; a changed icon size applies at once.
+    if new.icon_size != old.icon_size { s.icon_size = new.icon_size }
+    // The settings' places are the default list: the user's own (sidebar.toml) stays.
+    if new.places != old.places && !s.side.custom {
+        s.places = places_for(new, app.dirs.home)
+        s.side.look_due = true
+    }
+    app.keep_history_as(new)
+    s.reveal()
+    if say { s.note = .Some(c.summary() ?? "Settings reloaded") }
+    s.keymap = c.keymap.clone()
+    s.settings = move new
+}
+
+/// Makes Satchel the default for folders, or puts the old default back, on a worker: it writes files,
+/// the registry or LaunchServices. Confirmed in the dialog first.
+pub fn State.change_default(mut s: State, mut app: App, change: satchel.handler.Change) needs { satchel.Os } {
+    let dirs = match (try satchel.handler.Dirs.from_env()) {
+        .Ok(d) => d
+        .Err(e) => { s.note = .Some(e.say.clone()); return }
+    }
+    let ask = DefaultAsk { change, dirs, settings: satchel.config.path(app.dirs), quiet: app.opened is .Some(_) }
+    s.default_req = .Some(app.ask(s.lanes.default, .Default(move ask)))
+    s.note = .Some(match change { .Make => "Making Satchel the default for folders…", .Restore => "Restoring the system default for folders…" })
+}
+
+/// A change of what opens folders.
+pub struct DefaultAsk { pub change: satchel.handler.Change, pub dirs: satchel.handler.Dirs, pub settings: Option<std.path.OsPath>, pub quiet: bool }
+
+/// Does it. What to say.
+pub fn run_default(ask: DefaultAsk) -> str needs { satchel.Os } {
+    match (try satchel.handler.run(ask.change, ask.dirs, ask.settings, ask.quiet)) { .Ok(m) => m, .Err(e) => e.say.clone() }
+}

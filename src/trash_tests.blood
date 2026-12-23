@@ -1,0 +1,251 @@
+/// Every trash here is a folder in a temp folder; none is the real one.
+namespace satchel.trash
+
+priv fn put(p: std.path.OsPath, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(p, text)? }
+
+/// The item at `p` itself is there, link or not.
+priv fn there(p: std.path.OsPath) -> bool needs { satchel.Os } { (try satchel.fs.symlink_metadata(p)) is .Ok(_) }
+
+priv fn text(p: std.path.OsPath) -> str needs { satchel.Os } { match (try satchel.fs.read_to_string(p)) { .Ok(s) => s, .Err(e) => "(${e.say})" } }
+
+priv fn in_it(p: std.path.OsPath) -> u64 needs { satchel.Os } { match (try satchel.fs.names_in(p)) { .Ok(v) => v.len(), .Err(_) => 999 } }
+
+/// Whether permissions stop this user (they don't stop root).
+priv fn is_root() -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs { return satchel.ffi.Unix.geteuid() == 0 }
+    false
+}
+
+/// Where it went, or what was said.
+priv fn went(r: Result<std.path.OsPath, TrashError>) -> str {
+    match r { .Ok(p) => p.to_str_lossy(), .Err(.NoTrash(w)) => "no trash: $w", .Err(.Failed(w)) => "failed: $w", .Err(_) => "something else" }
+}
+
+test "a file goes to the trash with its record, and putting it back leaves none" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-restore") { d =>
+            let f = satchel.fs.at(d, "a b.txt")
+            put(f, "x")?
+            let at = trash_in(satchel.fs.at(d, "Trash"), f, f)?
+            assert at == satchel.fs.at(d, "Trash/files/a b.txt")
+            assert !there(f)
+            let info = text(satchel.fs.at(d, "Trash/info/a b.txt.trashinfo"))
+            assert info.starts_with("[Trash Info]\nPath=/")
+            assert info.contains("a%20b.txt\nDeletionDate=2")
+            // `YYYY-MM-DDThh:mm:ss`, then the end.
+            let date = info[(info.find("DeletionDate=")?) + 13..]
+            assert date.len() == 20
+            assert date[4..5] == "-" && date[10..11] == "T" && date[16..17] == ":" && date[19..] == "\n"
+            satchel.fs.rename(at, f)?
+            forget(at)
+            assert !there(satchel.fs.at(d, "Trash/info/a b.txt.trashinfo"))
+            // Only a record beside a trash's `files` is ever one.
+            put(satchel.fs.at(d, "Trash/info/a b.txt.trashinfo"), "kept")?
+            forget(satchel.fs.at(d, "Trash/other/a b.txt"))
+            assert there(satchel.fs.at(d, "Trash/info/a b.txt.trashinfo"))
+        }?
+    }
+}
+
+/// A file in `Trash/files` with no `.trashinfo` (left by another app) isn't replaced.
+test "a stray file in the trash is never overwritten" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-stray") { d =>
+            satchel.fs.create_dir_all(satchel.fs.at(d, "Trash/files"))?
+            put(satchel.fs.at(d, "Trash/files/a"), "stray")?
+            put(satchel.fs.at(d, "a"), "mine")?
+            let at = trash_in(satchel.fs.at(d, "Trash"), satchel.fs.at(d, "a"), satchel.fs.at(d, "a"))?
+            assert at == satchel.fs.at(d, "Trash/files/a.2")
+            assert text(satchel.fs.at(d, "Trash/files/a")) == "stray"
+            assert text(at) == "mine"
+            assert !there(satchel.fs.at(d, "Trash/info/a.trashinfo"))
+            assert there(satchel.fs.at(d, "Trash/info/a.2.trashinfo"))
+        }?
+    }
+}
+
+/// An item that can't be moved (it's gone) leaves no record of it behind.
+test "a move that fails leaves no record" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-gone") { d =>
+            let r = try trash_with(satchel.fs.at(d, "gone"), .Some(satchel.fs.at(d, "Trash")), std.path.OsPath.from_str(d), me())
+            assert went(r).starts_with("failed: ")
+            assert in_it(satchel.fs.at(d, "Trash/info")) == 0 && in_it(satchel.fs.at(d, "Trash/files")) == 0
+        }?
+    }
+}
+
+test "the home trash comes first on its disk" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-home") { d =>
+            put(satchel.fs.at(d, "a"), "x")?
+            let at = trash_with(satchel.fs.at(d, "a"), .Some(satchel.fs.at(d, "home/Trash")), std.path.OsPath.from_str(d), me())?
+            assert at == satchel.fs.at(d, "home/Trash/files/a")
+            assert !there(satchel.fs.at(d, ".Trash-${me()}"))
+        }?
+    }
+}
+
+/// The whole way, with the home trash where the environment says: in a temp folder.
+test "the home trash is where XDG_DATA_HOME says" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-xdg") { d =>
+            put(satchel.fs.at(d, "a"), "x")?
+            let env = std.sys.EnvMap.from([("XDG_DATA_HOME", "$d/data"), ("HOME", "$d/home")])?
+            provide { std.sys.Env.Fixed(move env) } {
+                assert home_trash() == satchel.fs.at(d, "data/Trash")
+                let stop = satchel.Stop.new()
+                defer stop.release()
+                let at = trash(satchel.fs.at(d, "a"), stop)?
+                assert at == .Some(satchel.fs.at(d, "data/Trash/files/a"))
+                assert text(satchel.fs.at(d, "data/Trash/files/a")) == "x"
+                assert text(satchel.fs.at(d, "data/Trash/info/a.trashinfo")).contains("\nPath=${url_escape(satchel.fs.at(d, "a"))}\n")
+            }
+            // A relative one isn't one.
+            let env = std.sys.EnvMap.from([("XDG_DATA_HOME", "data"), ("HOME", "$d/home")])?
+            provide { std.sys.Env.Fixed(move env) } { assert home_trash() == satchel.fs.at(d, "home/.local/share/Trash") }
+        }?
+    }
+}
+
+/// On another disk: `$topdir/.Trash/$uid` when `.Trash` is sticky, with the path written
+/// relative to the disk's top folder.
+test "a disk with a sticky shared trash uses it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-sticky") { d =>
+            satchel.fs.create_dir_all(satchel.fs.at(d, "sub"))?
+            satchel.fs.create_dir(satchel.fs.at(d, ".Trash"))?
+            satchel.fs.set_mode(satchel.fs.at(d, ".Trash"), 0o1777)?
+            put(satchel.fs.at(d, "sub/a"), "x")?
+            let top = satchel.fs.canonicalize(std.path.OsPath.from_str(d))?
+            let at = trash_with(satchel.fs.at(d, "sub/a"), .None, top, me())?
+            assert at == top.join_str(".Trash/${me()}/files/a")
+            assert text(top.join_str(".Trash/${me()}/info/a.trashinfo")).contains("\nPath=sub/a\n")
+            assert satchel.fs.symlink_metadata(top.join_str(".Trash/${me()}"))?.mode & 0o777 == 0o700
+            // The one it didn't need isn't made.
+            assert !there(top.join_str(".Trash-${me()}"))
+        }?
+    }
+}
+
+/// A shared `.Trash` that isn't sticky, or is a link, is never used: `.Trash-$uid` is.
+test "an unsafe shared trash is skipped for the user's own" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        for link in [false, true] {
+            std.r#test.with_temp_dir("satchel-trash-unsafe") { d =>
+                put(satchel.fs.at(d, "a"), "x")?
+                if link {
+                    satchel.fs.create_dir(satchel.fs.at(d, "elsewhere"))?
+                    satchel.fs.set_mode(satchel.fs.at(d, "elsewhere"), 0o1777)?
+                    satchel.fs.symlink(satchel.fs.at(d, "elsewhere"), satchel.fs.at(d, ".Trash"), true)?
+                } else {
+                    satchel.fs.create_dir(satchel.fs.at(d, ".Trash"))?
+                    satchel.fs.set_mode(satchel.fs.at(d, ".Trash"), 0o777)?
+                }
+                let at = trash_with(satchel.fs.at(d, "a"), .None, std.path.OsPath.from_str(d), me())?
+                assert at == satchel.fs.at(d, ".Trash-${me()}/files/a")
+                assert satchel.fs.symlink_metadata(satchel.fs.at(d, ".Trash-${me()}"))?.mode & 0o777 == 0o700
+                // Nothing was put in the shared one.
+                assert in_it(satchel.fs.at(d, ".Trash")) == 0
+            }?
+        }
+    }
+}
+
+/// A disk where no trash can be made (its top folder can't be written, as on a disk mounted
+/// read-only at the top, or owned by someone else) leaves the item and offers a permanent
+/// delete, as long as the item's own folder can be changed; otherwise it's an error, since
+/// a delete couldn't remove it either. A `.Trash-$uid` that's a link is never followed.
+test "no usable trash offers a permanent delete and never deletes" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        // Permissions don't stop root.
+        if is_root() { return }
+        std.r#test.with_temp_dir("satchel-trash-none") { d =>
+            let top = std.path.OsPath.from_str(d)
+            satchel.fs.create_dir_all(satchel.fs.at(d, "sub"))?
+            let a = satchel.fs.at(d, "sub/a")
+            put(a, "x")?
+            satchel.fs.set_mode(top, 0o555)?
+            let r = went(try trash_with(a, .None, top, me()))
+            satchel.fs.set_mode(top, 0o755)?
+            assert r.starts_with("no trash: ") && r.contains("has no trash Satchel can use")
+            assert there(a)
+            // Its folder can't be changed either: an error, no offer.
+            satchel.fs.set_mode(satchel.fs.at(d, "sub"), 0o555)?
+            satchel.fs.set_mode(top, 0o555)?
+            let r = went(try trash_with(a, .None, top, me()))
+            satchel.fs.set_mode(satchel.fs.at(d, "sub"), 0o755)?
+            satchel.fs.set_mode(top, 0o755)?
+            assert r.starts_with("failed: ") && r.contains("can't be changed")
+            assert there(a)
+            // A link where .Trash-$uid goes: refused, not followed.
+            satchel.fs.create_dir(satchel.fs.at(d, "elsewhere"))?
+            satchel.fs.symlink(satchel.fs.at(d, "elsewhere"), satchel.fs.at(d, ".Trash-${me()}"), true)?
+            let r = went(try trash_with(a, .None, top, me()))
+            assert r.starts_with("no trash: ") && r.contains("isn't a folder")
+            assert there(a) && in_it(satchel.fs.at(d, "elsewhere")) == 0
+            // Nor is one that belongs to someone else.
+            satchel.fs.remove_file(satchel.fs.at(d, ".Trash-${me()}"))?
+            satchel.fs.create_dir(satchel.fs.at(d, ".Trash-${me() + 1}"))?
+            let r = went(try trash_with(a, .None, top, me() + 1))
+            assert r.starts_with("no trash: ") && r.contains("belongs to someone else")
+            assert there(a) && in_it(satchel.fs.at(d, ".Trash-${me() + 1}")) == 0
+        }?
+    }
+}
+
+/// A real second disk (tmpfs at /dev/shm, when the temp folder isn't on it): its top is
+/// found by device, and the home trash isn't offered for it.
+test "the top of another disk is found by device" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let shm = std.path.OsPath.from_str("/dev/shm")
+        let .Ok(s) = (try satchel.fs.metadata(shm)) else { return }
+        std.r#test.with_temp_dir("satchel-trash-top") { d =>
+            let here = std.path.OsPath.from_str(d)
+            let t = satchel.fs.metadata(here)?
+            if s.dev == t.dev { return }
+            assert satchel.fs.metadata(mount_top(here, t.dev))?.dev == t.dev
+            std.r#test.with_temp_dir_in("/dev/shm", "satchel-trash-top") { e =>
+                satchel.fs.create_dir_all(satchel.fs.at(e, "x/y"))?
+                assert mount_top(satchel.fs.at(e, "x/y"), s.dev) == shm
+                // An item there can't go to a trash here: it's left, not copied and not deleted.
+                put(satchel.fs.at(e, "x/a"), "x")?
+                let r = try trash_in(satchel.fs.at(d, "Trash"), satchel.fs.at(e, "x/a"), satchel.fs.at(e, "x/a"))
+                assert r is .Err(.Setup(_))
+                assert text(satchel.fs.at(e, "x/a")) == "x"
+                assert in_it(satchel.fs.at(d, "Trash/files")) == 0 && in_it(satchel.fs.at(d, "Trash/info")) == 0
+            }?
+        }?
+    }
+}
+
+test "a Mac's failures offer a permanent delete only for a disk with no trash" {
+    assert classify_mac("NSCocoaErrorDomain", 3328, true, "nope", .None) == .NoTrash("the disk it's on has no Trash")
+    // A write error isn't proof the disk has no Trash: macOS's own reason, and still the
+    // question.
+    assert classify_mac("NSCocoaErrorDomain", 513, true, "nope", .Some("You don't have permission to access it."))
+        == .NoTrash("macOS couldn't move it there (You don't have permission to access it)")
+    assert classify_mac("NSCocoaErrorDomain", 512, true, "nope", .None) == .NoTrash("macOS couldn't move it there (nope)")
+    assert classify_mac("NSCocoaErrorDomain", 512, true, "nope", .Some("  ")) == .NoTrash("macOS couldn't move it there (nope)")
+    // Its folder can't be changed: a delete would fail too.
+    assert classify_mac("NSCocoaErrorDomain", 3328, false, "nope", .None) == .Failed("nope")
+    // Not there any more, or another domain: just the error.
+    assert classify_mac("NSCocoaErrorDomain", 4, true, "nope", .None) == .Failed("nope")
+    assert classify_mac("NSPOSIXErrorDomain", 3328, true, "nope", .None) == .Failed("nope")
+}
+
+test "every way it can fail is said" {
+    assert TrashError.NoTrash("why").say() == "can't go to the $BIN: why"
+    assert TrashError.Failed("why").say() == "why"
+    assert TrashError.Cancelled.say() == "cancelled"
+    assert "${TrashError.DeletedForGood}" == "Windows deleted it permanently instead of putting it in the $BIN"
+}
