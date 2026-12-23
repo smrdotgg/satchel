@@ -29,6 +29,8 @@ pub enum RowStage {
     /// Let go there; `copy`: with the key that always copies (⌥, Alt) held.
     Drop { on: Option<Spot>, copy: bool }
     Cancel
+    /// It left the window: it goes on as the system's own drag.
+    Out
 }
 
 /// What a file operation changed on disk, as every window needs it.
@@ -38,4 +40,191 @@ pub struct Changed {
     pub canon: Vec<(std.path.OsPath, std.path.OsPath)>
     pub reidentified: Vec<(satchel.fs.Ident, satchel.fs.Ident)>
     pub folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>
+}
+
+/// What a drag that nothing took says.
+pub const DRAG_NOT_TAKEN: str = "Nothing took the drop. To move files into a folder in this window, cut and paste them (⌘X, ⌘V) or use split view (⌘\\)."
+
+/// Whether `a` (itself, not what a link there points to) is on the disk that holds folder `b`. False when it
+/// can't be told: a copy leaves the original where it is.
+priv fn same_disk(a: std.path.OsPath, b: std.path.OsPath) -> bool needs { satchel.Os } {
+    if std.os.target() is .Windows { return root_of(a) == root_of(b) }
+    match (try satchel.fs.symlink_metadata(a)) {
+        .Err(_) => false
+        .Ok(x) => match (try satchel.fs.metadata(b)) { .Err(_) => false, .Ok(y) => x.dev == y.dev }
+    }
+}
+
+/// What's left of `p` when nothing more can be taken off: `C:\`, `\\server\share\`.
+priv fn root_of(p: std.path.OsPath) -> std.path.OsPath {
+    let at = p.clone()
+    while satchel.fs.parent(at) is .Some(up) { at = up }
+    at
+}
+
+/// What's at window point (`x`, `y`) to take files let go there.
+fn State.spot_at(s: State, x: f32, y: f32) -> Option<Spot> {
+    if x < satchel.view.SIDEBAR_W { return .Some(.Sidebar) }
+    .Some(.List { pane: s.panes[s.active].f.id })
+}
+
+/// Files dropped on a folder: every drop, from other apps or Satchel's own rows (each of those checked
+/// against the identity its listing or the walk saw, `expect`), on any view's folder row or background, a
+/// column, or the other pane. The same disk moves, another disk copies; with `alt` it always copies. The
+/// folder goes with the identity it was listed with, and the worker refuses one put in its place since, as a
+/// paste does; one whose identity wasn't known (not read yet, or unreadable) takes nothing.
+pub fn State.drop_into(mut s: State, mut app: App, files: Vec<std.path.OsPath>, dest: satchel.ops.Dest, move expect: satchel.ops.Checks, alt: bool) needs { satchel.Os } {
+    s.drop_over(.None)
+    let going = [f.clone() for f in files if alt || satchel.fs.parent(f) != .Some(dest.path.clone())]
+    if going.is_empty() { return }
+    let copy = alt
+    for f in going { if !copy && !same_disk(f, dest.path) { copy = true } }
+    s.send_into(mut app, move going, dest, move expect, !copy, "dropped")
+}
+
+/// A row drag from pane `from` (row `i`, drawn at `version`) let go over pane `to`: into its folder, as a
+/// file drop.
+pub fn State.drop_on_pane(mut s: State, mut app: App, from: u64, i: u64, version: u64, to: u64, alt: bool) needs { satchel.Os } {
+    s.pane_drop = .None
+    let (.Some(a), .Some(b)) = (s.pane_ix(from), s.pane_ix(to)) else { return }
+    if s.panes[a].f.version != version || from == to { return }
+    if s.panes[b].f.searching() { s.note = .Some(IN_OTHER_SEARCH); return }
+    if s.panes[b].f.is_drives() { s.note = .Some("Open a folder in the other pane first"); return }
+    s.drop_rows_into(mut app, from, i, version, s.panes[b].f.dest(), alt)
+}
+
+/// Rows dragged in the window (row `i` of pane `id`, drawn at `version`) onto `dest`: into it, as a file
+/// drop, each item checked. Refused, saying so, while one shows a label.
+pub fn State.drop_rows_into(mut s: State, mut app: App, id: u64, i: u64, version: u64, dest: satchel.ops.Dest, alt: bool) needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(id) else { return }
+    if s.panes[ix].f.version != version { return }
+    if s.panes[ix].f.drag_updating(i) { s.note = .Some(UPDATING); return }
+    let (files, expect) = (s.panes[ix].f.drag_paths(i), s.panes[ix].f.drag_checks(i))
+    s.drop_into(mut app, files, dest, move expect, alt)
+}
+
+/// A drag of rows inside the window.
+fn State.on_rows(mut s: State, mut app: App, move d: RowDrag) needs { satchel.Os } {
+    let RowDrag { pane, i, version, stage } = move d
+    match move stage {
+        .Over(on) => s.rows_over(pane, move on)
+        .Cancel => s.rows_over(pane, .None)
+        .Out => {
+            s.rows_over(pane, .None)
+            let _ = s.drag_out(mut app, pane, i, version)
+        }
+        .Drop { on, copy } => {
+            s.rows_over(pane, .None)
+            match move on {
+                .Some(.Sidebar) => s.drop_rows_on_sidebar(mut app, pane, i, version)
+                .Some(.List { pane: to }) => s.drop_on_pane(mut app, pane, i, version, to, copy)
+                .Some(.Row { pane: to, os }) => if s.row_dest(to, os) is .Some(dest) { s.drop_rows_into(mut app, pane, i, version, dest, copy) }
+                .Some(.Column { dest, .. }) => s.drop_rows_into(mut app, pane, i, version, dest, copy)
+                // Let go where nothing takes it: it says how to move files.
+                .None => if !s.split() { s.note = .Some(DRAG_NOT_TAKEN) }
+            }
+        }
+    }
+}
+
+/// Lights what rows dragged from pane `id` would land in.
+priv fn State.rows_over(mut s: State, id: u64, move on: Option<Spot>) {
+    if s.drop_spot == on { return }
+    let .Some(ix) = s.pane_ix(id) else { return }
+    s.drop_over(on.clone())
+    s.pane_drop = if on is .Some(.List { pane }) && pane != id { .Some(pane) } else { .None }
+    if on is .Some(.Column { dest, name, .. }) { let _ = s.panes[ix].f.set_cols_hover(.Some((dest.path.clone(), name.clone()))) }
+}
+
+/// Lights what files held over the window would land in, and nothing else.
+priv fn State.drop_over(mut s: State, move on: Option<Spot>) {
+    for ix in 0..s.panes.len() {
+        let _ = s.panes[ix].f.set_cols_hover(.None)
+        s.panes[ix].f.drop_target = .None
+    }
+    s.pane_drop = .None
+    s.side.drop_hover = on is .Some(.Sidebar)
+    if on is .Some(.Row { pane, os }) && s.pane_ix(pane) is .Some(ix) { s.panes[ix].f.drop_target = .Some(os.clone()) }
+    s.drop_spot = move on
+}
+
+/// Where a drop on the folder's row `os` in pane `id` goes, as its listing read it; `None` when it isn't
+/// listed there, or isn't a folder.
+priv fn State.row_dest(s: State, id: u64, os: std.path.OsPath) -> Option<satchel.ops.Dest> {
+    let .Some(ix) = s.pane_ix(id) else { return .None }
+    let f = s.panes[ix].f
+    let .Some(at) = f.entry_at(os, .None) else { return .None }
+    if f.entries[at].is_dir { .Some(f.row_dest(f.entries[at])) } else { .None }
+}
+
+/// Files from another app (or Satchel's own, dragged out and back) are over `on`: what takes them lights up,
+/// and the system hears what letting go would do.
+fn State.hover_over(mut s: State, mut app: App, move on: Option<Spot>, h: satchel.host.Hover) {
+    // Over a search's list, only its folders take files; the Drives view takes none.
+    let would: Option<satchel.host.Act> = match on {
+        .None => .None
+        .Some(.Sidebar) => .Some(.Copy)
+        .Some(.List { pane }) => if s.pane_ix(pane) is .Some(ix) && !s.panes[ix].f.is_drives() { .Some(if h.act is .Copy { .Copy } else { .Move }) } else { .None }
+        .Some(_) => .Some(if h.act is .Copy { .Copy } else { .Move })
+    }
+    if s.drop_spot != on { s.drop_over(move on) }
+    app.fx.push(.Hover(would))
+}
+
+fn State.hover_left(mut s: State) { if s.drop_spot is .Some(_) { s.drop_over(.None) } }
+
+/// Files let go over `on`. Satchel's own carry what their listing knew of each, so they're checked as a drop
+/// inside the window is.
+fn State.dropped_on(mut s: State, mut app: App, move on: Option<Spot>, d: satchel.host.Drop) needs { satchel.Os } {
+    s.drop_over(.None)
+    let alt = d.mods & satchel.host.MOD_ALT != 0
+    let expect = satchel.ops.Checks {}
+    if d.own {
+        // What was dragged is known to be Satchel's, and what it was: never moved without its checks.
+        let .Some(out) = app.dragged else { return }
+        if out.files != d.files { return }
+        expect = out.expect.clone()
+    }
+    match move on {
+        .None => ()
+        .Some(.Sidebar) => s.drop_on_sidebar(mut app, d.files)
+        .Some(.List { pane }) => {
+            let .Some(ix) = s.pane_ix(pane) else { return }
+            if s.panes[ix].f.is_drives() { return }
+            // Results come from many folders: a drop needs a folder's row to land on.
+            if s.panes[ix].f.searching() { s.note = .Some("Drop onto a folder in the results, or leave the search (Esc) to drop here"); return }
+            s.drop_into(mut app, d.files, s.panes[ix].f.dest(), move expect, alt)
+        }
+        .Some(.Row { pane, os }) => if s.row_dest(pane, os) is .Some(dest) { s.drop_into(mut app, d.files, dest, move expect, alt) }
+        .Some(.Column { dest, .. }) => s.drop_into(mut app, d.files, dest, move expect, alt)
+    }
+}
+
+/// Files dragged out of a window, and what their listing knew of each, for when they come down in one.
+pub struct Dragged { pub files: Vec<std.path.OsPath>, pub expect: satchel.ops.Checks }
+
+/// Drags row `i` of pane `id` (drawn at `version`) out of the window: the whole selection if the row is in
+/// it, else the row, as listed. Nothing is read from the disk here (a slow one would freeze the window). What
+/// another app does with a drop is that app's to check. Rows showing a label don't drag until the folder is
+/// read again. False when no drag starts.
+pub fn State.drag_out(mut s: State, mut app: App, id: u64, i: u64, version: u64) -> bool {
+    let .Some(ix) = s.pane_ix(id) else { return false }
+    let f = s.panes[ix].f
+    if f.version != version || f.drag_updating(i) { return false }
+    let files = f.drag_paths(i)
+    if files.is_empty() { return false }
+    app.dragged = .Some(Dragged { files: files.clone(), expect: f.drag_checks(i) })
+    app.fx.push(.StartDrag { win: s.win, files })
+    true
+}
+
+/// A drag out of the window ended. Moved: what went is gone from here. Nothing took it: say how to move files
+/// into a folder here.
+fn State.drag_out_ended(mut s: State, mut app: App, how: Option<satchel.host.Act>) needs { satchel.Os } {
+    app.dragged = .None
+    match how {
+        .Some(.Move) => s.reload(mut app)
+        .None => s.note = .Some(DRAG_NOT_TAKEN)
+        _ => ()
+    }
 }
