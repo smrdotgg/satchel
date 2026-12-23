@@ -43,7 +43,7 @@ fn State.on_side(mut s: State, mut app: App, move m: satchel.view.SideMsg) needs
         .Place { i, t } => s.place_touched(mut app, i, t)
         .Drives => s.go_drives(mut app)
         .Trash => if s.unavailable(app, .GoTrash) is .None { s.run(mut app, .GoTrash) }
-        .TrashMenu { x, y } => s.trash_menu(mut app, x, y)
+        .TrashMenu { x, y } => s.on_menu(mut app, .Open { on: .Trash, x, y })
     }
 }
 
@@ -54,7 +54,6 @@ priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.
             s.held = .Some(Held { on: .Place { i }, x, y })
             if s.clicks.click_down(s.settings.click_on_press) { s.go_place(mut app, i) }
         }
-        .Down { x, y, button: .Right, .. } => s.sidebar_menu(mut app, i, x, y)
         .Move { x, y } => {
             let .Some(h) = s.held else { return }
             if h.on != (Grip.Place { i }) { return }
@@ -68,6 +67,7 @@ priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.
             s.move_place(mut app, i, .Dropped, d.1)
             if inside && !far(d) && !s.clicks.click_over(now) { s.go_place(mut app, i) }
         }
+        .Down { x, y, button: .Right, .. } => s.on_menu(mut app, .Open { on: .Place(i), x, y })
         .Cancel => { s.held = .None; s.move_place(mut app, i, .Cancelled, 0.0) }
         _ => ()
     }
@@ -76,7 +76,7 @@ priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.
 priv fn State.move_place(mut s: State, mut app: App, i: u64, stage: satchel.sidebar.DragStage, dy: f32) {
     if i >= s.places.len() { return }
     let did = s.side.drag_favorite_by(mut s.places, mut app.favorites, i, stage, dy)
-    if did.note is .Some(n) { s.note = .Some(n.clone()) }
+    let _ = s.after_side(mut app, did)
 }
 
 fn State.on_pane(mut s: State, mut app: App, move m: satchel.view.PaneMsg) needs { satchel.Os } {
@@ -145,7 +145,7 @@ priv fn State.tab_over(s: State, id: u64, x: f32, y: f32, d: (f32, f32)) -> Opti
 fn State.on_list(mut s: State, mut app: App, move m: satchel.view.ListMsg) needs { satchel.Os } {
     match move m {
         .Sort { pane, key } => if s.activate_id(pane) { s.set_sort(key); s.reveal() }
-        .HeaderMenu { pane, x, y } => if s.activate_id(pane) { s.header_menu(mut app, x, y) }
+        .HeaderMenu { pane, x, y } => s.on_menu(mut app, .Open { on: .Header { pane }, x, y })
         .Edge { pane, field, slack, slide } => {
             if slide is .Start && !s.activate_id(pane) { return }
             s.on_size(mut app, .Head { field, slack, pull: pull_of(slide), dx: dx_of(slide) })
@@ -162,7 +162,7 @@ priv fn State.list_event(mut s: State, mut app: App, id: u64, version: u64, grab
     let (ox, oy) = (body.x, body.y)
     match ev {
         .Down { at: p, button: .Left, .. } => s.list_down(mut app, id, version, p, ox + p.x, oy + p.y, grab, body)
-        .Down { at: p, button: .Right, .. } => if s.activate_id(id) && s.panes[s.active].f.version == version { s.context_menu(mut app, p.item, ox + p.x, oy + p.y) }
+        .Down { at: p, button: .Right, .. } => s.on_menu(mut app, .Open { on: if p.item is .Some(i) { .Row { pane: id, i, version } } else { .Space { pane: id } }, x: ox + p.x, y: oy + p.y })
         .Down { .. } => ()
         .Move(p) => if s.held is .None { s.point_at(id, p.item) } else { s.list_drag(mut app, id, ox + p.x, oy + p.y) }
         .Up { at: p, button: .Left } => s.list_up(mut app, id, p, ox + p.x, oy + p.y)

@@ -109,20 +109,26 @@ fn State.jump_text(mut s: State, app: App, text: str) needs { satchel.Os } {
     if any { s.fx.push(.Reveal { list: JUMP_LIST, row: 0 }) }
 }
 
-/// The box's keys while its field has them, before it edits: ↑↓ and Page Up/Down move, Enter goes, Esc
-/// closes.
-fn State.jump_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
-    if mods.cmd || mods.ctrl || mods.opt { return false }
-    match key {
-        .Up => s.step_jump(-1)
-        .Down => s.step_jump(1)
-        .PageUp => s.step_jump(-JUMP_PAGE)
-        .PageDown => s.step_jump(JUMP_PAGE)
-        .Enter => if s.jump is .Some(j) { s.pick_jump(mut app, j.sel()) }
-        .Escape => s.close_jump()
-        _ => return false
+/// The box's keys: ↑↓ and Page Up/Down move, Enter goes, Esc and the box's own shortcut close.
+fn State.jump_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    match s.keymap.pressed(key, mods) {
+        .Some(.Jump) => { s.close_jump(); return }
+        .Some(.Paste) => { s.paste_in_card(mut app); return }
+        _ => ()
     }
-    true
+    if mods.cmd || mods.ctrl { return }
+    if !mods.opt {
+        match key {
+            .Up => { s.step_jump(-1); return }
+            .Down => { s.step_jump(1); return }
+            .PageUp => { s.step_jump(-JUMP_PAGE); return }
+            .PageDown => { s.step_jump(JUMP_PAGE); return }
+            .Enter => { if s.jump is .Some(j) { s.pick_jump(mut app, j.sel()) }; return }
+            .Escape => { s.close_jump(); return }
+            _ => ()
+        }
+    }
+    if typed(key, mods) is .Some(text) { s.type_in_card(app, text) }
 }
 
 priv fn State.step_jump(mut s: State, by: i64) {
