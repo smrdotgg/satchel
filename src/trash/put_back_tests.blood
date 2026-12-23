@@ -1,0 +1,266 @@
+/// Every trash here is a folder in a temp folder; none is the real one.
+namespace satchel.trash
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// The place, or `no: ` and why not.
+priv fn read(text: str, top: Option<std.path.OsPath>) -> str {
+    match (try parse_info(text, top)) { .Ok(w) => w.to_str_lossy(), .Err(e) => "no: ${e.say}" }
+}
+
+priv fn refuses(text: str, top: Option<std.path.OsPath>) -> bool { read(text, top).starts_with("no: ") }
+
+/// A record's `Path=` is read from its group, URL-decoded, and a relative one is from the
+/// disk's top folder; what can't be trusted is refused, not guessed.
+test "a record says where an item came from" {
+    let top = Option.Some(p("/media/usb"))
+    assert read("[Trash Info]\nPath=/home/u/My%20Docs/a.txt\nDeletionDate=2026-11-09T10:00:00\n", .None) == "/home/u/My Docs/a.txt"
+    assert read("[Trash Info]\nPath=docs/b%25.txt\nDeletionDate=2026-11-09T10:00:00\n", top) == "/media/usb/docs/b%.txt"
+    // Relative, and no top folder to start from.
+    assert refuses("[Trash Info]\nPath=docs/b.txt\n", .None)
+    assert refuses("[Trash Info]\nPath=/home/u/../../etc/passwd\n", .None)
+    assert refuses("[Trash Info]\nPath=..\n", top) && refuses("[Trash Info]\nPath=\n", top) && refuses("[Trash Info]\nPath=a/%2E%2e/b\n", top)
+    // Only the Trash Info group counts.
+    assert refuses("[Other]\nPath=/a\n", .None)
+    assert refuses("[Trash Info]\nDeletionDate=x\n", .None) && refuses("", .None)
+    assert read("[Other]\nPath=/x\n[Trash Info]\r\nPath=/y%2\r\n", .None) == "/y%2"
+    assert read("[Trash Info]\nPath=/no/end", .None) == "/no/end"
+    // What says nothing in a path isn't a name.
+    assert read("[Trash Info]\nPath=//a/./b//\n", .None) == "/a/b"
+    assert read("[Trash Info]\nPath=./a\n", top) == "/media/usb/a"
+}
+
+/// `%00` (or a raw NUL) would put a NUL in the place to put an item back, and `%2F` hides a
+/// separator.
+test "a record with a NUL or an escaped slash is refused" {
+    for v in ["a%00b", "a\0b", "a%2F..%2Fb", "a%2fb"] { assert refuses("[Trash Info]\nPath=/$v\n", .None) }
+    assert read("[Trash Info]\nPath=/a%2Cb\n", .None) == "/a,b"
+}
+
+/// Two `Path=` lines in the group: another tool may take the other and put the item back
+/// somewhere else. It's damage, refused.
+test "a record naming two places is refused" {
+    assert refuses("[Trash Info]\nPath=/a\nPath=/b\n", .None)
+    // Another group's doesn't count.
+    assert read("[Trash Info]\nPath=/a\n[Other]\nPath=/b\n", .None) == "/a"
+}
+
+/// Any record text: never a trap, and any place it gives is a full path with no `..` and no
+/// NUL in it, inside the disk's top folder when the record is relative.
+test "any record gives a safe place or an error" {
+    let bits: Vec<str> = [
+        "[Trash Info]", "[Other]", "\n", "\r\n", "Path=", "Path =", "DeletionDate=x", "/", "..", ".", "%2E", "%2F", "%00", "%", "%4", "%zz", "%41", "a", "é"
+        " ", "\0", "~", "\\"
+    ]
+    let tops: Vec<Option<std.path.OsPath>> = [.None, .Some(p("/mnt/usb"))]
+    let bad = satchel.prop.check("trashinfo_any", 3000) { mut r =>
+        let text = if r.one_in(4) { r.string(80) } else { r.joined(bits, 30) }
+        let fine = true
+        for t in tops {
+            let .Ok(w) = (try parse_info(text, t)) else { continue }
+            if !w.is_absolute() || w.has_nul() || w.normalize() != w { fine = false }
+            if "${w.to_str_lossy()}/".contains("/../") { fine = false }
+            let relative = false
+            for line in text.split("\n") { if line.starts_with("Path=") { relative = !line.starts_with("Path=/") && !line.starts_with("Path=%"); break } }
+            if relative && t is .Some(under) && satchel.fs.strip_prefix(w, under) is .None { fine = false }
+        }
+        fine
+    }
+    assert bad is .None
+}
+
+/// What Satchel's own trash writes reads back as the same place, for any name.
+test "any path round trips through a record" {
+    let bad = satchel.prop.check("trashinfo_round_trip", 2000) { mut r =>
+        let b: Vec<u8> = []
+        for _ in 0..1 + r.below(4) {
+            b.push('/')
+            let from = b.len()
+            for c in r.bytes(12) { if c != 0 && c != '/' { b.push(c) } }
+            let name = b.view_of()[from..]
+            if name.len() == 0 || (name.len() < 3 && name[0] == '.' && name[name.len() - 1] == '.') { b.push('n') }
+        }
+        let path = std.path.OsPath.from_bytes(b)
+        (try parse_info("[Trash Info]\nPath=${url_escape(path)}\nDeletionDate=2026-11-09T10:00:00\n", .None)) == .Ok(path)
+    }
+    assert bad is .None
+}
+
+/// A record is read at most 64 KB and parsed at once: anything worse than linear in 3 MB would take
+/// hours, not seconds.
+test "a giant record is parsed quickly" {
+    provide { satchel.Live, std.Unsafe } {
+        let text = "[Trash Info]\nPath=/"
+        for _ in 0u64..1 << 20 { text.push("%41") }
+        text.push("\n")
+        let from = std.sys.Clock.now()
+        let got = parse_info(text, .None)?
+        assert got.len() == (1 << 20) + 1
+        assert std.sys.Clock.now() - from < 10_000_000_000
+    }
+}
+
+test "trashes are known by their paths" {
+    let home = p("/home/u/.local/share/Trash")
+    let known = Option.Some(home.clone())
+    let usb = p("/media/usb")
+    assert trash_of(home.join_str("files"), known) is .Some(t) && t.root == home && t.top is .None
+    assert trash_of(usb.join_str(".Trash-1000/files"), known) is .Some(t) && t.root == usb.join_str(".Trash-1000") && t.top is .Some(top) && top == usb
+    assert trash_of(usb.join_str(".Trash/1000/files"), known) is .Some(t) && t.root == usb.join_str(".Trash/1000") && t.top is .Some(top) && top == usb
+    for none in ["/media/usb/.Trash-1000/info", "/media/usb/.Trash-x/files", "/media/usb/.Trash-/files", "/home/u/files", "/files", "/"] {
+        assert trash_of(p(none), known) is .None && trash_of(p(none), .None) is .None
+    }
+}
+
+/// Any names (bytes, not just UTF-8; names that collide; names that look like records): each
+/// trashed item lands in `files/` under a name of its own, never over another, with a record
+/// beside it that Put Back reads as exactly where it came from.
+test "any name is trashed with a record that reads back" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-trash-names") { d =>
+            let home = satchel.fs.at(d, "home/Trash")
+            let bad = satchel.prop.check("trash_names", 40) { mut r =>
+                let src = satchel.fs.at(d, "src${r.below(1 << 30)}")
+                let fine = (try satchel.fs.create_dir_all(src)) is .Ok(_)
+                let made: Vec<std.path.OsPath> = []
+                for _ in 0..1 + r.below(4) {
+                    let name: Vec<u8> = []
+                    match r.below(4) {
+                        0 => name.push_str("same")
+                        1 => name.push_str("x.trashinfo")
+                        _ => for c in r.bytes(20) { if c != 0 && c != '/' { name.push(c) } }
+                    }
+                    let path = src.join(name)
+                    if name.len() == 0 || name == [46u8] || name == [46u8, 46] || satchel.fs.exists(path) { continue }
+                    if (try satchel.fs.write(path, path.view_of())) is .Err(_) { fine = false }
+                    made.push(path)
+                }
+                for from in made { if !trashed_well(home, from) { fine = false } }
+                fine
+            }
+            assert bad is .None
+        }?
+    }
+}
+
+/// Moves `from` to the trash `home` and checks what it left.
+priv fn trashed_well(home: std.path.OsPath, from: std.path.OsPath) -> bool needs { satchel.Os } {
+    let .Ok(at) = (try trash_in(home, from, from)) else { return false }
+    let .Some(name) = satchel.fs.file_name(at) else { return false }
+    let .Ok(held) = (try satchel.fs.read(at)) else { return false }
+    let .Ok(record) = (try satchel.fs.read_to_string(home.join_str("info").join_path(record_name(name)))) else { return false }
+    !satchel.fs.exists(from) && satchel.fs.parent(at) == .Some(home.join_str("files")) && held.view_of() == from.view_of()
+        && (try parse_info(record, .None)) is .Ok(back) && back == from
+}
+
+/// A trash in `root` with one file `name` in it whose record holds `text`; where the file is.
+priv fn trashed(root: std.path.OsPath, name: str, text: str) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.fs.create_dir_all(root.join_str("files"))?
+    satchel.fs.create_dir_all(root.join_str("info"))?
+    satchel.fs.write(root.join_str("files").join_str(name), "x")?
+    satchel.fs.write(root.join_str("info").join_str("$name.trashinfo"), text)?
+    root.join_str("files").join_str(name)
+}
+
+/// Where Put Back would put it, or why it won't.
+priv fn asked(at: std.path.OsPath, home: Option<std.path.OsPath>) -> str needs { satchel.Os } {
+    match move (try original(at, home)) {
+        .Ok(o) => {
+            let to = o.wanted.to_str_lossy()
+            o.close()
+            to
+        }
+        .Err(e) => "no: ${e.say}"
+    }
+}
+
+/// The record is found beside the item, read through its own folder, and removed when asked.
+test "an item's record is read where it is and removed once it's back" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-original") { d =>
+            let home = satchel.fs.at(d, "Trash")
+            let known = Option.Some(home.clone())
+            let at = trashed(home, "a", "[Trash Info]\nPath=/where/it/was\n")?
+            let o = original(at, known)?
+            assert o.wanted == p("/where/it/was")
+            assert satchel.fs.exists(home.join_str("info/a.trashinfo"))
+            let first = try o.forget()
+            // Gone already is as good.
+            let again = try o.forget()
+            o.close()
+            assert first is .Ok(_) && again is .Ok(_)
+            assert !satchel.fs.exists(home.join_str("info/a.trashinfo"))
+            assert asked(at, known) == "no: it has no record in the Trash saying where it came from"
+            // Not a trash, or not this one.
+            assert asked(at, .None) == "no: it isn't in a Trash Satchel knows"
+            assert asked(home.join_str("files/gone"), known).starts_with("no: it couldn't be read")
+        }?
+    }
+}
+
+/// A record that's a link, a folder or a pipe is never read (the last would wait for ever), nor is
+/// more than 64 KB of one.
+test "only a plain file is a record" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-record") { d =>
+            let home = satchel.fs.at(d, "Trash")
+            let known = Option.Some(home.clone())
+            let at = trashed(home, "a", "[Trash Info]\nPath=/x\n")?
+            let record = home.join_str("info/a.trashinfo")
+            satchel.fs.rename(record, satchel.fs.at(d, "real"))?
+            satchel.fs.symlink(satchel.fs.at(d, "real"), record, false)?
+            assert asked(at, known) == "no: its record in the Trash isn't a file"
+            satchel.fs.remove_file(record)?
+            satchel.fs.create_dir(record)?
+            assert asked(at, known) == "no: its record in the Trash isn't a file"
+            satchel.fs.remove_dir(record)?
+            if std.os.target() is .Linux | .MacOs { let _ = satchel.ffi.Unix.mkfifo(satchel.ffi.cstr(record)?.view_of(), 0o600)? }
+            assert asked(at, known) == "no: its record in the Trash isn't a file"
+            satchel.fs.remove_file(record)?
+            satchel.fs.write(record, [0xffu8, 0xfe])?
+            assert asked(at, known) == "no: its record in the Trash couldn't be read (it isn't text)"
+            // The place after the first 64 KB isn't seen.
+            let long = "[Trash Info]\n"
+            while long.len() < 64 * 1024 { long.push("X=1234567890\n") }
+            long.push("Path=/x\n")
+            satchel.fs.write(record, long)?
+            assert asked(at, known) == "no: its record in the Trash doesn't say where it came from"
+        }?
+    }
+}
+
+priv fn say(path: str) -> str { "[Trash Info]\nPath=$path\n" }
+
+/// A disk's trash: only this user's, only to a place on the disk, through its own folders.
+test "a disk's trash puts back only onto that disk" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-disk-trash") { d =>
+            let top = satchel.fs.canonicalize(p(d))?.join_str("usb")
+            satchel.fs.create_dir_all(top.join_str("docs/deep"))?
+            satchel.fs.create_dir_all(satchel.fs.at(d, "outside"))?
+            satchel.fs.symlink(satchel.fs.at(d, "outside"), top.join_str("out"), true)?
+            satchel.fs.write(top.join_str("docs/file"), "x")?
+            let own = top.join_str(".Trash-${me()}")
+            assert asked(trashed(own, "a", say("docs/deep/a"))?, .None) == top.join_str("docs/deep/a").to_str_lossy()
+            assert asked(trashed(own, "b", say("b"))?, .None) == top.join_str("b").to_str_lossy()
+            assert asked(trashed(own, "c", say(url_escape(top.join_str("docs/c"))))?, .None) == top.join_str("docs/c").to_str_lossy()
+            assert asked(trashed(own, "e", say("/elsewhere/e"))?, .None) == "no: its record names a place outside the disk its Trash is on"
+            assert asked(trashed(own, "f", say("."))?, .None) == "no: its record names a place outside the disk its Trash is on"
+            assert asked(trashed(own, "g", say("out/g"))?, .None).ends_with("which is a link or not a folder")
+            assert asked(trashed(own, "h", say("docs/file/h"))?, .None).ends_with("which is a link or not a folder")
+            assert asked(trashed(own, "i", say("docs/gone/deeper/i"))?, .None).ends_with("docs/gone”, isn't there any more")
+            // Another user's.
+            assert asked(trashed(top.join_str(".Trash-${me() + 1}"), "a", say("a"))?, .None) == "no: it's in another user's Trash"
+            // The shared one, only while it's sticky.
+            let shared = top.join_str(".Trash/${me()}")
+            let at = trashed(shared, "a", say("a"))?
+            assert asked(at, .None).contains("isn't a folder of yours")
+            satchel.fs.set_mode(top.join_str(".Trash"), 0o1777)?
+            assert asked(at, .None) == top.join_str("a").to_str_lossy()
+        }?
+    }
+}
