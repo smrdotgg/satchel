@@ -1,0 +1,36 @@
+/// Tab in the go-to field: completes the path from what's in its folder ([`satchel.complete`]), read on a
+/// worker and waited for a frame at most.
+namespace satchel.app
+
+/// Tab, or with `back` ⇧Tab.
+fn State.complete_path(mut s: State, mut app: App, back: bool) needs { satchel.Os } {
+    let ix = s.active
+    let (pane, was) = (s.panes[ix].f.id, s.panes[ix].f.filter.clone())
+    match move s.completer.tab(pane, was, s.show_hidden) {
+        .Set(text) => s.panes[ix].f.filter = move text
+        .Read(ask) => {
+            let req = app.ask(s.lanes.complete, .Complete(move ask))
+            let got: Option<satchel.complete.Got> = if app.wait_for(s.lanes.complete, req, s.show_wait) is .Some(.Complete(g)) { .Some(move g) } else { .None }
+            let _ = s.take_completion(s.completer.answer(pane, was, true, back, move got))
+        }
+    }
+}
+
+/// The answer to a Tab that had stopped waiting for it.
+fn State.completed_late(mut s: State, move got: satchel.complete.Got) -> bool {
+    let f = s.panes[s.active].f
+    let .Some(did) = s.completer.late(f.id, f.filter, f.path_mode(), move got) else { return false }
+    s.take_completion(did)
+}
+
+priv fn State.take_completion(mut s: State, did: satchel.complete.Did) -> bool {
+    if did.filter is .Some(text) { s.panes[s.active].f.filter = text.clone() }
+    if did.note is .Some(why) { s.note = .Some(why.clone()) }
+    did.filter is .Some(_) || did.note is .Some(_)
+}
+
+/// The names that Tab goes through, for the card under the field; `None` when there's none to show.
+pub fn State.completion(s: State) -> Option<view satchel.complete.Completion> {
+    let f = s.panes[s.active].f
+    s.completer.completion(f.id, f.filter, f.path_mode())
+}
