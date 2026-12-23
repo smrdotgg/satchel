@@ -1,0 +1,192 @@
+/// Compress and Extract Here from end to end: what they make, what they say, undoing them, and
+/// other tools' archives.
+namespace satchel.ops
+
+test "compressing then extracting gives back the same tree" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-round") { d =>
+        sample(d)?
+        let o = compress(d, ["src"])
+        assert clean(o) && rel(d, o.results) == ["src.zip"]
+        assert o.said == .Some("Compressed “src” into “src.zip”") && o.undo is .Some(_)
+        // No temporary file left.
+        assert listed(d, "") == ["src", "src.zip"]
+        // "src" is taken: the folder in it comes out as "src 2".
+        let o = extract(d, "src.zip")
+        assert clean(o) && rel(d, o.results) == ["src 2"]
+        assert o.said == .Some("Extracted “src.zip” into “src 2”")
+        assert tree_of(d, "src")? == tree_of(d, "src 2")?
+        // Modification times are kept, and the owner may still run what he could.
+        assert satchel.fs.metadata(at(d, "src 2/a.txt"))?.modified == .Some(satchel.fs.Time { secs: 1_500_000_000, nanos: 0 })
+        if is_unix() { assert satchel.fs.metadata(at(d, "src 2/run.sh"))?.mode & 0o700 == 0o700 }
+    }? }
+}
+
+test "several items make Archive.zip, and names are never reused" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-names") { d =>
+        put(d, "a.txt", "a")?
+        put(d, "b.txt", "b")?
+        assert rel(d, compress(d, ["a.txt", "b.txt"]).results) == ["Archive.zip"]
+        let o = compress(d, ["a.txt", "b.txt"])
+        assert rel(d, o.results) == ["Archive 2.zip"] && o.said == .Some("Compressed 2 items into “Archive 2.zip”")
+        put(d, "a.txt.zip", "theirs")?
+        assert rel(d, compress(d, ["a.txt"]).results) == ["a.txt 2.zip"]
+        assert text(d, "a.txt.zip") == "theirs"
+        // Two loose files extract into a folder named after the archive, beside any taken name.
+        mkdir(d, "Archive")?
+        let o = extract(d, "Archive.zip")
+        assert clean(o) && rel(d, o.results) == ["Archive 2"]
+        assert listed(d, "Archive 2") == ["a.txt", "b.txt"] && listed(d, "Archive").is_empty()
+    }? }
+}
+
+test "Compress is undone by trashing the archive, only while it's unchanged" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-undo-c") { d =>
+        put(d, "a.txt", "a")?
+        let redo = reverse(take(compress(d, ["a.txt"])))
+        assert listed(d, "") == ["a.txt"]
+        let u = reverse(move redo)
+        assert listed(d, "") == ["a.txt", "a.txt.zip"]
+        // Changed since: refused, and nothing changes.
+        edit(d, "a.txt.zip")?
+        let why = undo_refused(move u)
+        assert why.contains("Can't undo the compression") && why.contains("edited")
+        assert listed(d, "") == ["a.txt", "a.txt.zip"]
+    }? }
+}
+
+test "Extract is undone by trashing the folder, only while it's unchanged" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-undo-x") { d =>
+        sample(d)?
+        assert clean(compress(d, ["src"]))
+        satchel.fs.rename(at(d, "src"), at(d, "original"))?
+        let redo = reverse(take(extract(d, "src.zip")))
+        assert listed(d, "") == ["original", "src.zip"]
+        let u = reverse(move redo)
+        assert tree_of(d, "src")? == tree_of(d, "original")?
+        put(d, "src/sub/new.txt", "mine")?
+        assert undo_refused(move u).contains("Can't undo the extraction")
+        assert there(d, "src/sub/new.txt")
+    }? }
+}
+
+/// There's no ratio rule, only the cap, the room on the disk, and each entry held to its declared
+/// size.
+test "something very repetitive extracts" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-zeros") { d =>
+        let len = 64u64 << 20
+        {
+            let f = satchel.fs.File.create_new(at(d, "zeros.img"))?
+            defer satchel.fs.File.close(move f)
+            satchel.archive.cut(f, len)?
+        }
+        assert clean(compress(d, ["zeros.img"]))
+        satchel.fs.remove_file(at(d, "zeros.img"))?
+        assert len / satchel.fs.metadata(at(d, "zeros.img.zip"))?.len > 500
+        assert clean(extract(d, "zeros.img.zip"))
+        assert satchel.fs.metadata(at(d, "zeros.img/zeros.img"))?.len == len
+    }? }
+}
+
+test "tar and gzipped tar extract" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-tar") { d =>
+        let t = std.bytes.Bytes.new()
+        let big = satchel.archive.made.noise(300_000)
+        satchel.archive.made.tar_entry(mut t, "proj/", '5', "", "")
+        satchel.archive.made.tar_entry(mut t, "proj/src/main.rs", '0', "fn main() {}", "")
+        satchel.archive.made.tar_entry(mut t, "proj/big", '0', big, "")
+        satchel.archive.made.tar_entry(mut t, "proj/hard", '1', "", "proj/big")
+        satchel.archive.made.tar_entry(mut t, "proj/README", '2', "", "src/main.rs")
+        satchel.archive.made.tar_end(mut t)
+        satchel.fs.write(at(d, "proj.tar"), t.view_of())?
+        satchel.fs.write(at(d, "proj.tgz"), satchel.archive.made.gz(t.view_of()).view_of())?
+        for (archive, root) in [("proj.tar", "proj"), ("proj.tgz", "proj 2")] {
+            let o = extract(d, archive)
+            assert clean(o) && rel(d, o.results) == [root.clone()]
+            assert text(d, "$root/src/main.rs") == "fn main() {}"
+            assert std.bytes.eq(satchel.fs.read(at(d, "$root/big"))?.view_of(), big)
+            assert !there(d, "$root/hard") && o.notes.any { n => n.contains("hard links aren't extracted") }
+            if is_unix() { assert satchel.fs.lossy(satchel.fs.read_link(at(d, "$root/README"))?) == "src/main.rs" }
+        }
+    }? }
+}
+
+/// An empty archive (a 0-byte tar, a ZIP with no entries) says so.
+test "an empty archive makes nothing" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-empty") { d =>
+        put(d, "none.tar", "")?
+        satchel.fs.write(at(d, "none.zip"), satchel.archive.made.Raw.new().bytes().view_of())?
+        for a in ["none.tar", "none.zip"] { assert first_error(extract(d, a)).contains("it's empty") }
+        assert listed(d, "") == ["none.tar", "none.zip"]
+    }? }
+}
+
+test "names twice in an archive get free names" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-dups") { d =>
+        zip_at(d, "d.zip", [.File("x/a.txt", "one"), .File("x/a.txt", "two")])?
+        let o = extract(d, "d.zip")
+        assert clean(o) && o.notes.any { n => n.contains("got free ones") }
+        assert text(d, "x/a.txt") == "one" && text(d, "x/a 2.txt") == "two"
+    }? }
+}
+
+test "other tools read Satchel's ZIPs" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-out") { d =>
+        sample(d)?
+        assert clean(compress(d, ["src"]))
+        if satchel.archive.made.has("python3") {
+            let script = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nsys.stdout.buffer.write('\\n'.join(sorted(z.namelist())).encode())"
+            let said = satchel.archive.made.run(["python3", "-I", "-c", script, "$d/src.zip"])?
+            assert said.contains("src/sub/deeper/ünïcödé ✓.txt") && said.contains("src/empty/")
+        }
+        if satchel.archive.made.has("unzip") { let _ = satchel.archive.made.run(["unzip", "-tq", "$d/src.zip"])? }
+    }? }
+}
+
+priv const MAKE: str = """
+    import sys, os, zipfile, tarfile, io
+    d = sys.argv[1]
+    with zipfile.ZipFile(os.path.join(d, "py.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("py/", "")
+        z.writestr("py/text.txt", "hello " * 1000)
+        z.writestr(zipfile.ZipInfo("py/stored.bin", date_time=(2020, 5, 17, 12, 30, 4)), bytes(range(256)) * 10, compress_type=zipfile.ZIP_STORED)
+        z.writestr("py/ünïcödé ✓/inner.txt", "inner")
+        with z.open("py/streamed.txt", "w") as f:
+            f.write(b"data descriptor " * 100)
+    with tarfile.open(os.path.join(d, "py.tar.gz"), "w:gz", format=tarfile.PAX_FORMAT) as t:
+        def add(name, data, mtime=1500000000):
+            i = tarfile.TarInfo(name); i.size = len(data); i.mtime = mtime
+            t.addfile(i, io.BytesIO(data))
+        add("pt/a.txt", b"a")
+        add("pt/" + "long" * 40 + "/name.txt", b"long")
+        l = tarfile.TarInfo("pt/link"); l.type = tarfile.SYMTYPE; l.linkname = "a.txt"; t.addfile(l)
+    """
+
+test "Satchel reads other tools' archives" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-in") { d =>
+        if satchel.archive.made.has("python3") {
+            let _ = satchel.archive.made.run(["python3", "-I", "-c", MAKE, d.clone()])?
+            assert clean(extract(d, "py.zip"))
+            assert text(d, "py/text.txt") == "hello ".repeat(1000)
+            let bytes = satchel.fs.read(at(d, "py/stored.bin"))?
+            assert bytes.len() == 2560
+            for i in 0..2560u64 { assert bytes.view_of()[i].to_u64() == i % 256 }
+            assert text(d, "py/ünïcödé ✓/inner.txt") == "inner"
+            assert text(d, "py/streamed.txt") == "data descriptor ".repeat(100)
+            // The DOS time, read as local time, as zipfile wrote it.
+            let .Some(m) = satchel.fs.metadata(at(d, "py/stored.bin"))?.modified else { fail NotFound {} }
+            assert satchel.archive.from_dos(40 << 9 | 5 << 5 | 17, 12 << 11 | 30 << 5 | 2) == .Some(m.secs)
+            assert clean(extract(d, "py.tar.gz"))
+            assert text(d, "pt/a.txt") == "a" && text(d, "pt/${"long".repeat(40)}/name.txt") == "long"
+            assert satchel.fs.metadata(at(d, "pt/a.txt"))?.modified == .Some(satchel.fs.Time { secs: 1_500_000_000, nanos: 0 })
+            if is_unix() { assert satchel.fs.lossy(satchel.fs.read_link(at(d, "pt/link"))?) == "a.txt" }
+        }
+        // macOS's ditto, as Finder's Compress makes them (a command, no window).
+        if std.os.target() is .MacOs {
+            mkdir(d, "for-ditto")?
+            sample("$d/for-ditto")?
+            let _ = satchel.archive.made.run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "$d/for-ditto/src", "$d/ditto.zip"])?
+            assert clean(extract(d, "ditto.zip"))
+            assert tree_of(d, "src")? == tree_of(d, "for-ditto/src")?
+        }
+    }? }
+}
