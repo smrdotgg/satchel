@@ -1,0 +1,93 @@
+/// What a key costs the window's thread before anything is on its way to the screen: the key's own work, the
+/// view, and the layout, with no window and no drawing. Steadier than the bench with a window on a busy machine,
+/// since it's processor work alone; for telling two builds apart (`BENCH.md`).
+///
+/// `blood test src/frame_bench_tests.blood --release --show-output --timeout 600`
+namespace satchel.view
+
+/// A window `w` points wide on `folder` of a home folder with a big one in it: `n` items, 250 of them folders.
+priv fn big_window(n: u64, w: f32, inside: str) -> Glass needs { ui.WindowHost, satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
+    let rig = satchel.app.Rig.new("satchel-frame-bench")?
+    errdefer rig.close()
+    let names: Vec<str> = ["big/"]
+    for i in 0..n { names.push(if i < 250 { "big/folder ${padded(i, 4)}/" } else { "big/file ${padded(i - 250, 5)}.txt" }) }
+    rig.fill(names)?
+    let to = rig.path(inside)
+    rig.go(to)
+    glass_of(move rig, w, 620.0)
+}
+
+priv fn padded(i: u64, w: u64) -> str { let s = "$i"; while s.len < w { s = "0$s" }; s }
+
+/// A key, to the frame it makes.
+priv fn Glass.pressed(mut g: Glass, keys: str) -> u64 needs { ui.WindowHost, satchel.Os } {
+    let (key, mods) = satchel.app.keys_of(keys)
+    let t = std.sys.Clock.now()
+    let _ = g.rig.s.key(mut g.rig.app, key, mods)
+    g.rig.carry()
+    g.show()
+    std.sys.Clock.now() - t
+}
+
+/// "min 0.210 ms, median 0.260 ms, p95 0.400 ms"
+priv fn spread(mut times: Vec<u64>) -> str {
+    times.sort()
+    "min ${in_ms(times[0])}, median ${in_ms(times[(times.len() - 1) / 2])}, p95 ${in_ms(times[(times.len() - 1) * 95 / 100])}"
+}
+
+priv fn in_ms(ns: u64) -> str { "${ns / 1_000_000}.${padded(ns / 1000 % 1000, 3)} ms" }
+
+@tag("bench")
+test "what a key costs up to its frame" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for (w, all) in [(980.0f32, false), (1600.0, false), (1600.0, true)] {
+            let g = big_window(10_000, w, "big")?
+            if all { for f in satchel.listcols.Field.ALL { g.rig.app.cols.set_shown(f, true) } }
+            g.settle()
+            let shown = g.rig.app.cols.fit(g.pane(0).body.w, false).columns().len()
+            let times: Vec<u64> = []
+            // Down through the list, back up now and then, so rows scroll in as they would.
+            for round in 0..1200 { times.push(g.pressed(if round % 300 < 250 { "down" } else { "up" })) }
+            satchel.fs.tell("frame_cost (${w.to_u64()} pt, $shown columns after the name): a key to its frame over 10,000 items: ${spread(mut times)}")
+            g.close()
+        }
+    }
+}
+
+/// The columns' cost: ← out of the big folder (it becomes the column on the right) and → back into it, which only
+/// move listings that are on screen, and End onto a folder, whose contents are read for the column on the right.
+/// What a move costs shouldn't grow with the folder.
+@tag("bench")
+test "what a key costs in the columns" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for n in [1_000u64, 10_000, 30_000] {
+            let g = big_window(n, 980.0, "big")?
+            g.rig.s.places = [("Root", g.rig.home.clone())]
+            g.rig.run(.AsColumns)
+            g.settle()
+            let times: [Vec<u64>; 4] = [[], [], [], []]
+            for round in 0..400 {
+                times[round % 4].push(g.pressed(["left", "right", "end", "home"][round % 4]))
+                // Whatever a column reads lands before the next key, as it would between keys.
+                g.settle()
+            }
+            assert g.rig.at() == g.rig.path("big")
+            for (k, what) in [(0u64, "← out of"), (1, "→ into"), (2, "End, a read,")] { satchel.fs.tell("column_cost: $what $n: ${spread(mut times[k])}") }
+            // The list view's own frame when the same folder lands again, the read left out.
+            g.rig.run(.AsList)
+            g.settle()
+            let lands: Vec<u64> = []
+            for round in 0..40 {
+                let _ = g.pressed(if round % 2 == 0 { "left" } else { "right" })
+                while g.rig.app.desk.work() {}
+                let t = std.sys.Clock.now()
+                while g.rig.land() {}
+                g.show()
+                if round % 2 == 1 { lands.push(std.sys.Clock.now() - t) }
+                g.settle()
+            }
+            satchel.fs.tell("column_cost: list view: $n land: ${spread(mut lands)}")
+            g.close()
+        }
+    }
+}

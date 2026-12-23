@@ -40,6 +40,16 @@ pub fn Field.key(f: Field) -> str {
     match f { .Find => "batch-find", .Replace => "batch-replace", .Start => "batch-start", .Step => "batch-step" }
 }
 
+/// The field Tab goes on to, or back to: round and round, as nothing else in the dialog takes the keys.
+pub fn Field.next(f: Field, back: bool) -> Field {
+    match f {
+        .Find => if back { .Step } else { .Replace }
+        .Replace => if back { .Find } else { .Start }
+        .Start => if back { .Replace } else { .Step }
+        .Step => if back { .Start } else { .Find }
+    }
+}
+
 /// The dialog's switches.
 @derive(Copy, Eq, Show)
 pub enum Switch { Regex, MatchCase, IncludeExt }
@@ -107,6 +117,8 @@ pub enum Msg {
     Edit { field: Field, text: str }
     /// A field took the keys.
     Into(Field)
+    /// Tab in the field `from`, with Shift when `back`.
+    Tab { from: Field, back: bool }
     /// A switch was turned the other way.
     Flip(Switch)
     Case(satchel.rename.CaseMode)
@@ -194,7 +206,7 @@ pub fn read_folders(f: Folders, stop: satchel.Stop) -> Option<Read> needs { satc
         match (try satchel.fs.symlink_metadata(p)) {
             .Err(_) => { gone.push(.Some("It isn't there any more (moved or deleted)")); seen.push(.None) }
             .Ok(m) => {
-                let want = f.expect.items[i].1.clone()
+                let want = f.expect.items[i].1
                 gone.push(if want is .None {
                     .Some(if search { "It couldn't be verified when the search found it (search again to retry)" } else { "It couldn't be verified when the folder was read (press $AGAIN to read it again)" })
                 } else if satchel.fs.ident_of(p, m) != want {
