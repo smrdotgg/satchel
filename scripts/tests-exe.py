@@ -170,7 +170,9 @@ def shown(said):
     lines = said.splitlines()
     places = [i for i, line in enumerate(lines) if line.startswith(AT)]
     kept = [line for i, line in enumerate(lines) if i not in places]
-    return "\n".join([f"last assert: {lines[places[-1]][len(AT):]}"] * bool(places) + kept) + "\n"
+    if places:
+        kept.insert(0, f"last assert: {lines[places[-1]][len(AT):]}")
+    return "\n".join(kept) + "\n"
 
 
 def run(program):
