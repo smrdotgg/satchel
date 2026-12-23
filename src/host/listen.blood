@@ -12,6 +12,12 @@ pub linear enum Listen {
     OpenWith { file: std.path.OsPath }
     /// The session bus, for folders other programs ask for.
     Bus { to: satchel.incoming.FileManager }
+    /// The disk, to say which of `paths` are folders.
+    Sort { paths: Vec<std.path.OsPath>, to: satchel.incoming.Inbox }
+    /// A client of Windows' named pipe `name`, whose first instance is `first`.
+    Pipe { name: Vec<u16>, first: u64, to: satchel.incoming.Inbox }
+    /// The Satchel already running to take `bytes` off `pipe`.
+    HandOver { pipe: u64, bytes: Vec<u8> }
 }
 
 @target(os: "linux", os: "macos", os: "windows")
@@ -24,6 +30,12 @@ pub shareable extern service Listener {
     fn create_thread(security: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread";
     @target(os: "windows")
     fn close(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    fn exit_code(thread: u64, mut code: u32) -> i32 = "GetExitCodeThread";
+    @target(os: "windows")
+    fn cancel(thread: u64) -> i32 = "CancelSynchronousIo";
     @c_symbol("satchel_listener") fn entry() -> std.ffi.CFn<u64>;
 }
 
@@ -35,6 +47,42 @@ pub fn ask_open_with(file: std.path.OsPath) needs { satchel.Os } { let _ = liste
 
 /// Serves the session bus, on a thread of its own.
 pub fn serve_bus(move to: satchel.incoming.FileManager) needs { satchel.Os } { let _ = listen(.Bus { to: move to }) }
+
+/// Sorts the folders another program asked for from the files, on a thread of its own, and leaves
+/// them in the inbox.
+pub fn sort_paths(paths: Vec<std.path.OsPath>, move to: satchel.incoming.Inbox) needs { satchel.Os } {
+    let _ = listen(.Sort { paths: paths.clone(), to: move to })
+}
+
+/// Serves Windows' named pipe `name`, whose first instance is `first`, on a thread of its own.
+pub fn serve_pipe(name: Vec<u16>, first: u64, move to: satchel.incoming.Inbox) needs { satchel.Os } {
+    // With nobody to answer it, a client is better off finding no pipe.
+    if !listen(.Pipe { name: name.clone(), first, to: move to }) { close_handle(first) }
+}
+
+pub fn close_handle(handle: u64) needs { satchel.Os } { if std.os.target() is .Windows { let _ = Listener.close(handle) } }
+
+/// Gives the running Satchel at the other end of `pipe` these `bytes`, waiting `limit_ms` at most
+/// for it to say it has them. After that the thread's blocked call is cancelled, and the thread
+/// closes the pipe and ends.
+pub fn hand_over(pipe: u64, bytes: Vec<u8>, limit_ms: u32) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let arg = match move std.hot.try_box_new_shared<Listen>(.HandOver { pipe, bytes: bytes.clone() }) {
+        .Ok(at) => at
+        .Err(back) => { Listen.release(move back); close_handle(pipe); return false }
+    }
+    let thread = Listener.create_thread(0, 0, Listener.entry(), arg, 0, 0)
+    if thread == 0 {
+        Listen.release(std.hot.box_into_inner<Listen>(arg))
+        close_handle(pipe)
+        return false
+    }
+    // The thread's answer is what it ends with.
+    let code: u32 = 0
+    if Listener.wait(thread, limit_ms) == 0u32 { let _ = Listener.exit_code(thread, mut code) } else { let _ = Listener.cancel(thread) }
+    close_handle(thread)
+    code == 1u32
+}
 
 /// Starts a thread for `what`; `false` when the system has none to give.
 priv fn listen(move what: Listen) -> bool needs { satchel.Os } {
@@ -59,15 +107,27 @@ pub fn listener_main(arg: u64) -> u64 {
     if arg == 0 { return 0 }
     let what = std.hot.box_into_inner<Listen>(arg)
     provide { satchel.Live, std.Unsafe } { Listen.run(move what) }
-    0
 }
 
-priv fn Listen.run(move what: Listen) needs { satchel.Os } {
+/// What the thread ends with: 1 when it handed over what it had.
+priv fn Listen.run(move what: Listen) -> u64 needs { satchel.Os } {
     match move what {
         .Reap { pid } => { let _ = satchel.openwith.wait_for(pid) }
         .OpenWith { file } => { let shown = move file; satchel.openwith.show_dialog(shown) }
         .Bus { to } => { let bus = move to; bus.run(); bus.release() }
+        .Sort { paths, to } => {
+            let inbox = move to
+            inbox.post(satchel.incoming.classify(paths, false), .None)
+            inbox.release()
+        }
+        .Pipe { name, first, to } => {
+            let inbox = move to
+            satchel.incoming.answer_pipe(name, first, inbox)
+            inbox.release()
+        }
+        .HandOver { pipe, bytes } => { let all = move bytes; if satchel.incoming.exchange(pipe, all) { return 1 } }
     }
+    0
 }
 
 /// What a thread that never started was to wait for.
@@ -76,5 +136,8 @@ priv fn Listen.release(move what: Listen) {
         .Reap { pid } => { let _ = pid }
         .OpenWith { file } => { let _ = file }
         .Bus { to } => satchel.incoming.FileManager.release(move to)
+        .Sort { paths, to } => { let _ = paths; satchel.incoming.Inbox.release(move to) }
+        .Pipe { name, first: _, to } => { let _ = name; satchel.incoming.Inbox.release(move to) }
+        .HandOver { pipe: _, bytes } => { let _ = bytes }
     }
 }

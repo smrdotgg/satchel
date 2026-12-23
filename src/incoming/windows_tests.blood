@@ -1,0 +1,92 @@
+/// The pipe's encoding, everywhere; the pipe itself only on Windows, where these two use names of
+/// their own.
+namespace satchel.incoming
+
+test "paths survive the pipe's encoding" {
+    let paths: Vec<std.path.OsPath> = [p("C:\\Users\\me\\Documents"), p("D:\\été\\naïve 2"), p("E:\\\u{1F4C1}")]
+    let bytes = encode(paths)
+    // The extra NUL ends it.
+    assert complete(bytes)
+    assert !complete(bytes[..bytes.len() - 2])
+    assert decode(bytes) == paths
+    assert decode([]).is_empty()
+    // An empty path can't end it early.
+    let one: Vec<std.path.OsPath> = [p("C:\\")]
+    assert decode(encode([p(""), p("C:\\")])) == one
+    // An older client just closes its end, and half a unit isn't one.
+    assert decode(bytes[..bytes.len() - 4]) == paths
+    assert decode(b"C\0:\0\\\0x") == one
+    // Half of a surrogate pair is a name on Windows.
+    let odd: Vec<std.path.OsPath> = [std.path.OsPath.from_bytes(b"C:\\\xed\xa0\xbd")]
+    assert decode(encode(odd)) == odd
+}
+
+test "any bytes on the pipe are read without a trap" {
+    let bad = satchel.prop.check("pipe_any", 5000) { mut r =>
+        let b = r.bytes(60)
+        for path in decode(b) { if path.is_empty() || path.has_nul() { return false } }
+        true
+    }
+    assert bad is .None
+}
+
+test "the pipe is named for the user, in letters a pipe may have" {
+    provide { satchel.Live, std.Unsafe } {
+        let name = pipe_name("Zoë O'Neil\\x-1_a.b")
+        assert name.starts_with("\\\\.\\pipe\\gg.smr.satchel.")
+        assert name.ends_with(".ZoëONeilx-1_a.b")
+    }
+}
+
+/// A running Satchel that has the pipe but never reads (hung, or stuck on an earlier request)
+/// doesn't hold a later launch: it gives up after the deadline and opens its own window.
+test "a stalled first Satchel doesn't hold a launch" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows {
+            let name = "\\\\.\\pipe\\gg.smr.satchel.stalled.${Pipes.process()}"
+            let pipe = make(satchel.openwith.wide(name), true)
+            let began = std.sys.Clock.now()
+            assert !hand_off(name, [p("C:\\")])
+            assert std.sys.Clock.now() - began < DEADLINE.to_u64() * 3_000_000
+            satchel.host.close_handle(pipe)
+        }
+    }
+}
+
+/// The next request, waiting up to ten seconds for it.
+priv fn wait_ask(inbox: Inbox) -> Option<Ask> needs { satchel.Os } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        let got = inbox.take()
+        if got is .Some(_) { return got }
+    }
+    .None
+}
+
+/// A second Satchel's hand-off reaches the first: each folder as a request, and the first keeps
+/// serving after a client.
+test "a second Satchel hands its folders to the first" {
+    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+        if std.os.target() is .Windows {
+            let dir = std.r#test.TempDir.with_prefix("satchel-pipe")?
+            defer dir.close_quiet()
+            let a = p(dir.path())
+            let name = "\\\\.\\pipe\\gg.smr.satchel.test.${Pipes.process()}"
+            let inbox = Inbox.new(satchel.host.Bell.new())
+            serve(name, inbox.share())
+            let want: Option<Ask> = .Some(Ask { shows: [.Folder(a.clone())], token: .None })
+            // Several, back to back: none finds the pipe missing.
+            for _ in 0..7 { assert hand_off(name, [a.clone()]) }
+            for _ in 0..7 { assert wait_ask(inbox) == want }
+            // A second server for the same name doesn't start; nobody serving: no hand-off.
+            let other = Inbox.new(satchel.host.Bell.new())
+            serve(name, other.share())
+            assert hand_off(name, [a.clone()])
+            assert wait_ask(inbox) == want
+            assert other.take() is .None
+            assert !hand_off("$name.nobody", [p("C:\\")])
+            other.release()
+            inbox.release()
+        }
+    }
+}
