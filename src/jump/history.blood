@@ -1,0 +1,321 @@
+/// The history on disk and in the session. The disk half is [`Job.run`], for a worker: appends, the
+/// load with its compaction, and clear, each holding the history's lock file, so two Satchels never
+/// interleave them. The other half is [`History`], which the UI thread keeps.
+///
+/// The log is `history.log` beside the settings file: one line per event,
+/// `<unix seconds>\t<rank>\t<path>` for a visit (rank 1) or a compacted folder,
+/// `<unix seconds>\t-\t<path>` for a drop. A last line without its line break (a write cut short) is
+/// ignored, and the next append ends it with a NUL first, so it stays invalid. Paths that aren't
+/// UTF-8 or hold a line break aren't recorded.
+namespace satchel.jump
+
+/// How long opening Jump waits for the history to load before showing "Loading…", in milliseconds:
+/// one frame at 120 Hz, as the first window waits for its folder.
+pub const OPEN_WAIT: u64 = 8
+
+/// The log is compacted when it has more lines than this, down to one for each of [`KEEP`] folders.
+pub const COMPACT_AT: u64 = 10_000
+
+/// The time, in Unix seconds.
+pub fn now() -> u64 needs { std.sys.Clock } {
+    let s = std.sys.Clock.wall().ns / 1_000_000_000
+    if s < 0 { 0 } else { s.to_u64() }
+}
+
+/// Where the history lives: beside the settings file, `settings`.
+pub fn log_path(settings: std.path.OsPath) -> Option<std.path.OsPath> {
+    if satchel.fs.parent(settings) is .Some(dir) { .Some(dir.join_str("history.log")) } else { .None }
+}
+
+/// The folders `jump.exclude` names, with the case the platform's file systems have. A pattern that
+/// can't be one is left out (the settings say what's wrong with it).
+pub fn exclude_globs(patterns: Vec<str>, home: std.path.OsPath) -> Vec<satchel.pattern.Glob> {
+    let out: Vec<satchel.pattern.Glob> = []
+    for p in patterns {
+        if (try satchel.pattern.Glob.path(p, satchel.fs.lossy(home), .platform())).ok() is .Some(g) { out.push(g) }
+    }
+    out
+}
+
+/// What a load found.
+pub struct Loaded { pub agg: Frecency, pub error: Option<str> }
+
+/// Appends `lines`. A last line cut short (a crash mid-write) is first ended with a NUL, so it stays
+/// invalid: no path holds a NUL, and a line with one never parses.
+pub fn append(log: std.path.OsPath, lines: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.persist.locked<()>(log, { => try add(log, lines) })?
+}
+
+priv fn add(log: std.path.OsPath, lines: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let f = satchel.fs.File.open_how(log, satchel.fs.How { read: true, append: true, create: true })?
+    defer satchel.fs.File.close(move f)
+    let out = ""
+    if f.metadata()?.len > 0 {
+        let last: Vec<u8> = [0]
+        let _ = f.seek(-1, .End)?
+        f.read_exact(mut last)?
+        if last[0] != '\n' { out.push("\0\n") }
+    }
+    out.push(lines)
+    // In one write, so a crash can only leave the start of it.
+    f.write_all(out)?
+}
+
+/// Removes the log and any compaction's temporary files beside it (they hold the same paths).
+pub fn clear(log: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.persist.locked<()>(log, { => try wipe(log) })?
+}
+
+priv fn wipe(log: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    remove(log)?
+    let (.Some(dir), .Some(name)) = (satchel.fs.parent(log), satchel.fs.file_name(log)) else { return }
+    let start: Vec<u8> = name.view_of().to_vec()
+    start.push('.')
+    let left: Vec<std.path.OsPath> = []
+    satchel.fs.each(dir) { move e =>
+        if e.os.starts_with_bytes(start) && e.os.ends_with_bytes(".tmp") { left.push(e.os.clone()) }
+        true
+    }?
+    for n in left { remove(dir.join(n.view_of()))? }
+}
+
+/// Removes a file; one that's gone already is fine.
+priv fn remove(p: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if (try satchel.fs.remove_file(p)) is .Err(e) && e.kind != .NotFound { fail e }
+}
+
+/// Reads the whole log (however big it is: nothing is cut off), and compacts it when it's long, all
+/// under the lock so no other Satchel's append falls between the read and the rewrite.
+pub fn load(log: std.path.OsPath, home: std.path.OsPath) -> Loaded needs { satchel.Os } {
+    match move (try satchel.persist.locked<Loaded>(log, { => try read_in(log, home) })) {
+        .Ok(l) => l
+        .Err(e) => Loaded { agg: Frecency.new(home), error: .Some("Couldn't read the Jump history: ${e.say}") }
+    }
+}
+
+priv fn read_in(log: std.path.OsPath, home: std.path.OsPath) -> Loaded needs { satchel.Os } fails { satchel.fs.IoError } {
+    let r = LogReader.new(home)
+    if (try read_all(log, mut r)) is .Err(e) {
+        if e.kind == .NotFound { return Loaded { agg: Frecency.new(home), error: .None } }
+        fail e
+    }
+    let error: Option<str> = .None
+    if r.lines > COMPACT_AT && (try rewrite(log, r.agg.compacted(now()))) is .Err(e) {
+        error = .Some("Couldn't compact the Jump history: ${e.say}")
+    }
+    Loaded { agg: r.agg, error }
+}
+
+/// The file is closed again when this returns: Windows won't put another in the place of an open one.
+priv fn read_all(log: std.path.OsPath, mut r: LogReader) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let f = satchel.fs.File.open(log)?
+    defer satchel.fs.File.close(move f)
+    let buf: Vec<u8> = Vec.filled(64 * 1024, 0)
+    loop {
+        let n = f.read(mut buf)?
+        if n == 0 { return }
+        r.take(buf.view_of()[..n])
+    }
+}
+
+/// Replaces the log with `text`, through a temporary file of its own (`history.log.<random>.tmp`,
+/// which [`clear`] knows) renamed over it.
+pub fn rewrite(log: std.path.OsPath, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.persist.replace(log, text, .Plain)? }
+
+/// Something for a worker to do with the log. One at a time, in the order [`History.start`] gives
+/// them.
+@derive(Eq, Show)
+pub enum Job {
+    Append { log: std.path.OsPath, lines: str }
+    Clear { log: std.path.OsPath }
+    Load { log: std.path.OsPath, home: std.path.OsPath }
+}
+
+/// How a [`Job`] went.
+pub enum Did {
+    Appended(Result<(), str>)
+    /// `Ok` once the history is gone from the disk.
+    Cleared(Result<(), str>)
+    Loaded(Loaded)
+}
+
+pub fn Job.run(j: Job) -> Did needs { satchel.Os } {
+    match j {
+        .Append { log, lines } => .Appended(told(try append(log, lines)))
+        .Clear { log } => .Cleared(told(try clear(log)))
+        .Load { log, home } => .Loaded(load(log, home))
+    }
+}
+
+priv fn told(r: Result<(), satchel.fs.IoError>) -> Result<(), str> { match r { .Ok(_) => .Ok(()), .Err(e) => .Err(e.say.clone()) } }
+
+/// The history as the UI thread holds it: one for the app, whichever window something came from.
+///
+/// It does no disk I/O. What there is to do waits in order; after anything below that takes `mut`,
+/// ask [`History.start`] for the next job, give it to a worker, and hand its answer to
+/// [`History.done`]. The jobs need a lane of the desk that nothing else uses: an answer dropped
+/// because something newer was asked in its lane would leave the history waiting for it.
+///
+/// Nothing is read at startup: the log is loaded when Jump first opens, and the aggregate then stays
+/// for the session (it's the user's history, not a copy of the file system).
+pub struct History {
+    /// `jump.enabled`: off, nothing is recorded or read.
+    pub enabled: bool = true
+    /// `jump.exclude`: folders that aren't recorded.
+    pub exclude: Vec<satchel.pattern.Glob> = []
+    /// The log's path (`None`: kept in memory only).
+    priv log: Option<std.path.OsPath>
+    priv home: std.path.OsPath
+    /// Without a file, the log is kept here.
+    priv memory: str = ""
+    /// The aggregate, from the first time Jump opened.
+    pub agg: Option<Frecency> = .None
+    /// A load is asked for and not in yet.
+    priv loading: bool = false
+    /// Events since the load was asked for (it won't have them).
+    priv since: Vec<Event> = []
+    /// Aggregates landed, for tests and timing.
+    pub loads: u64 = 0
+    /// What went wrong with the last load (shown once in the status bar).
+    pub error: Option<str> = .None
+    /// What's still to be done with the file, oldest first, and whether a job is out.
+    priv due: Vec<Job> = []
+    priv out: bool = false
+    /// Clears not answered yet, and the answer once there are none.
+    priv clearing: u64 = 0
+    priv answer: Option<Result<(), str>> = .None
+    priv failures: satchel.persist.Failures
+    priv failed: Option<str> = .None
+}
+
+/// `home` is shown as `~`.
+pub fn History.new(log: Option<std.path.OsPath>, home: std.path.OsPath) -> History {
+    History { log: log.clone(), home: home.clone(), failures: satchel.persist.Failures.new() }
+}
+
+/// The next job for a worker, if there is one and none is out.
+pub fn History.start(mut h: History) -> Option<Job> {
+    if h.out || h.due.is_empty() { return .None }
+    h.out = true
+    (try h.due.remove(0)).ok()
+}
+
+/// Whether the file has everything there is to put in it. Quitting waits for this for up to
+/// [`satchel.persist.DRAIN_WAIT`], still handing out jobs.
+pub fn History.idle(h: History) -> bool { !h.out && h.due.is_empty() }
+
+/// The answer to the job that was out. True when it was a load, so an open box has rows to show.
+pub fn History.done(mut h: History, move d: Did) -> bool {
+    h.out = false
+    match move d {
+        .Appended(r) => {
+            let at = if h.log is .Some(p) { satchel.fs.pretty_in(p, h.home) } else { "" }
+            if h.failures.note(r, { why => "Couldn't save the Jump history ($at): $why" }) is .Some(say) { h.failed = .Some(say) }
+            false
+        }
+        .Cleared(r) => { h.wiped(r); false }
+        .Loaded(l) => {
+            // A clear since the load was asked for makes it stale.
+            if !h.loading { return false }
+            h.landed(move l)
+            true
+        }
+    }
+}
+
+priv fn History.wiped(mut h: History, r: Result<(), str>) {
+    h.clearing = h.clearing.saturating_sub(1)
+    // A later clear decides.
+    if h.clearing > 0 { return }
+    // Still on the disk: it's read again next time, rather than pretend it's gone.
+    if r is .Err(_) { h.agg = .None }
+    h.answer = .Some(r.clone())
+}
+
+priv fn History.landed(mut h: History, move l: Loaded) {
+    let Loaded { agg, error } = move l
+    for e in h.since { agg.apply(e) }
+    h.since.clear()
+    h.agg = .Some(move agg)
+    h.loading = false
+    h.loads += 1
+    h.error = move error
+}
+
+/// Sends `e` to the log, and applies it to the aggregate if one is loaded.
+priv fn History.send(mut h: History, e: Event, at: u64) {
+    if e.line(at) is .Some(line) {
+        if h.log is .Some(log) { h.write(log.clone(), line) } else { h.memory.push(line) }
+    }
+    if move std.mem.take(mut h.agg) is .Some(a) {
+        a.apply(e)
+        h.agg = .Some(move a)
+    } else if h.loading { h.since.push(e.clone()) }
+}
+
+/// `line` waits for the next append; those that wait together go in one.
+priv fn History.write(mut h: History, move log: std.path.OsPath, line: str) {
+    let lines = ""
+    let n = h.due.len()
+    if n > 0 && h.due[n - 1] is .Append { .. } && move (try h.due.pop()).ok() is .Some(.Append { lines: waiting, .. }) { lines = move waiting }
+    lines.push(line)
+    h.due.push(.Append { log: move log, lines: move lines })
+}
+
+/// A navigation landed in `path`.
+pub fn History.record(mut h: History, path: std.path.OsPath) needs { std.sys.Clock } {
+    if !h.enabled || h.excluded(path) { return }
+    let at = now()
+    h.send(.Visit { path: path.clone(), at, rank: 1.0 }, at)
+}
+
+pub fn History.excluded(h: History, path: std.path.OsPath) -> bool {
+    if h.exclude.is_empty() { return false }
+    let s = satchel.fs.lossy(path)
+    for g in h.exclude { if g.matches(s) { return true } }
+    false
+}
+
+/// `path` is gone: out of the aggregate and the log.
+pub fn History.forget(mut h: History, path: std.path.OsPath) needs { std.sys.Clock } { h.send(.Drop { path: path.clone() }, now()) }
+
+/// Forgets everything: at once in this session, and on the disk when a worker gets to it
+/// ([`History.cleared`] says how that went).
+pub fn History.clear(mut h: History) {
+    h.agg = .Some(Frecency.new(h.home))
+    h.loading = false
+    h.since.clear()
+    h.answer = .None
+    if h.log is .Some(log) {
+        h.clearing += 1
+        h.due.push(.Clear { log: log.clone() })
+    } else {
+        h.memory = ""
+        h.answer = .Some(.Ok(()))
+    }
+}
+
+/// Whether a clear is still to be answered.
+pub fn History.is_clearing(h: History) -> bool { h.clearing > 0 }
+
+/// The answer to a clear, once: `Err` when the log is still on the disk.
+pub fn History.cleared(mut h: History) -> Option<Result<(), str>> { std.mem.take(mut h.answer) }
+
+/// A write that failed since the last look (said once per run of failures).
+pub fn History.write_error(mut h: History) -> Option<str> { std.mem.take(mut h.failed) }
+
+/// Asks for the aggregate if it isn't here. True when it is; else opening Jump waits up to
+/// [`OPEN_WAIT`] for the job's answer, then shows "Loading…" until it's in.
+pub fn History.load(mut h: History) -> bool {
+    if h.agg is .Some(_) { return true }
+    if h.loading { return false }
+    h.loading = true
+    if h.log is .Some(log) {
+        h.due.push(.Load { log: log.clone(), home: h.home.clone() })
+        return false
+    }
+    h.landed(Loaded { agg: Frecency.from_log(h.memory, h.home).0, error: .None })
+    true
+}
+
+pub fn History.is_loading(h: History) -> bool { h.loading }
