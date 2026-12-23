@@ -32,7 +32,15 @@ pub fn Rig.new(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } 
     let temp = std.r#test.TempDir.with_prefix(name)?
     // Its real path: on macOS the temporary folder is reached through a link.
     let given = std.path.OsPath.from_str(temp.path())
-    let home = (try satchel.fs.canonicalize(given)).ok() ?? given
+    Rig.made((try satchel.fs.canonicalize(given)).ok() ?? given, move temp)
+}
+
+/// Another Satchel with `home`, the home folder of one that goes on (and whose test sees to it).
+pub fn Rig.again(home: std.path.OsPath, name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } {
+    Rig.made(home.clone(), std.r#test.TempDir.with_prefix(name)?)
+}
+
+priv fn Rig.made(move home: std.path.OsPath, move temp: std.r#test.TempDir) -> Rig needs { satchel.Os } {
     let dirs = satchel.config.Dirs { home: home.clone(), config: .Some(home.join_str(".config").join_str("satchel")) }
     let app = App.open(satchel.Desk.by_hand(), dirs, "tester")
     app.opened = .Some([])

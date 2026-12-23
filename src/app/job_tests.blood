@@ -1,0 +1,165 @@
+/// The one running operation, whichever windows come and go, and what quitting does to it.
+namespace satchel.app
+
+priv fn asked(move op: satchel.ops.Op) -> satchel.ops.Ask { satchel.ops.Ask { op: move op, bin: .Beside } }
+
+/// Two windows on `~/d`.
+priv fn pair(name: str, names: [str]) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    match (try rig.fill(names)) { .Ok(_) => (), .Err(e) => { rig.close(); fail e } }
+    rig.start(rig.path("d"), 5_000)
+    rig.run(.NewWindow)
+    rig.settle()
+    rig
+}
+
+/// One operation and one undo stack for the app: while a window's operation runs, no other can start one;
+/// what it came to goes to that window, once; an undo from the other window takes its note away.
+test "one operation and one undo stack for every window" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-slot", ["d/"])?
+        defer rig.close()
+        let (a, b) = (rig.s.win, rig.more[0].win)
+        assert rig.app.start_op(a, asked(.NewFolder { dir: rig.path("d") }), .None)
+        assert rig.app.busy() && rig.app.owns_op(a) && !rig.app.owns_op(b)
+        assert !rig.app.start_op(b, asked(.NewFolder { dir: rig.path("d") }), .None)
+        assert rig.app.job is .Some(j) && j.verb == satchel.ops.NEW_FOLDER && j.cancellable
+        rig.settle()
+        // Done, and it waits for its window.
+        assert rig.app.busy() && rig.app.finished_op(b) is .None
+        let got = rig.app.finished_op(a)
+        assert got is .Some(f) && f.mine && f.number == 1 && f.out.results == [rig.path("d/untitled folder")] && f.out.errors.is_empty()
+        assert !rig.app.busy() && rig.app.finished_op(a) is .None
+        assert satchel.fs.is_dir(rig.path("d/untitled folder"))
+        assert rig.app.undo.len() == 1 && rig.app.redo.is_empty()
+        // Undone from the other window.
+        rig.s.note = .Some("Made it")
+        rig.s.note_of = .Some((1, "Made it"))
+        let .Some((n, undo)) = rig.app.undo.try_pop() else { assert false; return }
+        assert rig.app.start_op(b, asked(.Undo(move undo)), .Some(n))
+        rig.settle()
+        assert rig.app.finished_op(b) is .Some(f) && f.out.refused is .None && f.number == 2
+        assert !satchel.fs.is_dir(rig.path("d/untitled folder"))
+        rig.settle()
+        assert rig.s.note is .None && rig.s.note_of is .None
+        assert rig.app.undo.is_empty() && rig.app.redo.len() == 1
+        // Redone, it can be undone again, and a new operation ends what could be redone.
+        let .Some((n, redo)) = rig.app.redo.try_pop() else { assert false; return }
+        assert rig.app.start_op(a, asked(.Undo(move redo)), .Some(n))
+        rig.settle()
+        assert rig.app.finished_op(a) is .Some(f) && f.out.refused is .None
+        assert satchel.fs.is_dir(rig.path("d/untitled folder")) && rig.app.undo.len() == 1 && rig.app.redo.is_empty()
+        let .Some((n, undo)) = rig.app.undo.try_pop() else { assert false; return }
+        assert rig.app.start_op(a, asked(.Undo(move undo)), .Some(n))
+        rig.settle()
+        let _ = rig.app.finished_op(a)
+        assert rig.app.redo.len() == 1
+        assert rig.app.start_op(a, asked(.NewFile { dir: rig.path("d") }), .None)
+        assert rig.app.redo.is_empty()
+        rig.settle()
+    }
+}
+
+/// The operation is the app's, not a window's: when its owner closes, and then the window made its owner
+/// closes too before it ever looked, the window left has what it came to, and its undo.
+test "an operation survives its owners closing one after another" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-handover", ["d/"])?
+        defer rig.close()
+        rig.run(.NewWindow)
+        rig.settle()
+        let (a, b, c) = (rig.s.win, rig.more[0].win, rig.more[1].win)
+        rig.app.focused(c)
+        assert rig.app.start_op(b, asked(.NewFolder { dir: rig.path("d") }), .None)
+        rig.shut(b)
+        assert rig.app.owns_op(c)
+        rig.settle()
+        rig.shut(c)
+        assert rig.app.owns_op(a)
+        // The window that asked has gone: the one that lands it renames nothing.
+        assert rig.app.finished_op(a) is .Some(f) && !f.mine && f.out.results.len() == 1
+        assert rig.app.undo.len() == 1 && satchel.fs.is_dir(rig.path("d/untitled folder"))
+    }
+}
+
+test "a cancelled operation still says what it did" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-cancel", ["d/", "d/f", "into/"])?
+        defer rig.close()
+        let win = rig.s.win
+        assert rig.app.start_op(win, asked(.Copy { sources: [rig.path("d/f")], dest: rig.path("into") }), .None)
+        rig.app.cancel_op()
+        assert rig.app.job is .Some(j) && j.cancelled
+        rig.settle()
+        assert rig.app.finished_op(win) is .Some(f) && f.out.cancelled && f.out.results.is_empty()
+        assert !satchel.fs.exists(rig.path("into/f")) && !rig.app.busy()
+    }
+}
+
+/// Closing the last window stops the operation. One that cleans up after itself in time records nothing.
+test "quitting stops the operation, and a clean stop records nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-job-quit-clean")?
+        defer rig.close()
+        rig.fill(["d/", "d/a/", "d/a/1", "d/a/2", "into/"])?
+        rig.start(rig.home, 5_000)
+        rig.go(rig.path("d"))
+        assert rig.app.start_op(rig.s.win, asked(.Copy { sources: [rig.path("d/a")], dest: rig.path("into") }), .None)
+        assert rig.s.leave(mut rig.app)
+        rig.app.drain()
+        assert !satchel.fs.exists(rig.path("into/a"))
+        assert rig.app.record is .Some(p) && !satchel.fs.exists(p)
+        // What was visited is written.
+        assert rig.app.saved() && satchel.fs.exists(rig.path(".config/satchel/history.log"))
+    }
+}
+
+/// A cleanup whose time runs out: what the operation left partly there is recorded, and the next launch
+/// says so, once, and only forgets it when that has been on screen.
+test "what a stopped operation leaves is recorded, and said at the next launch" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-job-quit-left")?
+        defer rig.close()
+        rig.fill(["d/", "d/a", "into/", "into/payload/"])?
+        rig.start(rig.path("d"), 5_000)
+        let left = rig.path("into/payload")
+        assert rig.app.start_op(rig.s.win, asked(.NewFolder { dir: rig.path("d") }), .None)
+        // It has made this and nothing more when Satchel quits, and never gets to clean it up.
+        let mark = satchel.ops.mark_of(left) ?? ""
+        rig.app.desk.half_made(left, mark)
+        // Its disk is stuck: no answer ever comes.
+        rig.app.cancel(rig.app.own.op)
+        rig.app.quit_wait = 0
+        assert rig.s.leave(mut rig.app)
+        rig.app.drain()
+        let .Some(file) = rig.app.record.clone() else { assert false; return }
+        assert satchel.leftovers.read(file) == [satchel.leftovers.Leftover { path: left.clone(), mark, why: satchel.leftovers.UNFINISHED }]
+
+        let next = Rig.again(rig.home, "satchel-job-next")?
+        defer next.close()
+        // A launch that ends before its first frame is shown: the record is still there.
+        next.start(rig.path("d"), 5_000)
+        assert next.s.note is .Some(n) && n.starts_with("Satchel quit during a file operation and left “payload” partly done in")
+        next.settle()
+        assert satchel.fs.exists(file)
+        next.start(rig.path("d"), 5_000)
+        assert next.s.note is .Some(n) && n.ends_with(satchel.leftovers.UNFINISHED)
+        next.on(.Shown)
+        next.settle()
+        assert !satchel.fs.exists(file)
+        next.s.show_leftover(mut next.app)
+        next.settle()
+        assert next.at() == rig.path("into") && next.cursor() == "payload" && next.s.leftover is .None && next.s.note is .None
+    }
+}
+
+test "quitting with nothing running records nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-quit-idle", ["d/"])?
+        defer rig.close()
+        rig.shut(rig.more[0].win)
+        assert rig.s.leave(mut rig.app) && rig.app.windows() == 0
+        rig.app.drain()
+        assert rig.app.record is .Some(p) && !satchel.fs.exists(p)
+    }
+}
