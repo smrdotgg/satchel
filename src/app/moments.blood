@@ -1,0 +1,30 @@
+/// When the item in the panel beside the list was made, changed and opened, as the clock on the wall had it.
+/// Only the system knows that, and drawing never asks it.
+namespace satchel.app
+
+@derive(Eq, Show, Default)
+pub struct Moments {
+    /// What was asked: when it was made, changed and opened, in milliseconds. `None` and 0 are no moment.
+    priv ms: [Option<i64>; 3] = [.None, .None, .None]
+    pub made: Option<satchel.fs.LocalTime> = .None
+    pub changed: Option<satchel.fs.LocalTime> = .None
+    pub opened: Option<satchel.fs.LocalTime> = .None
+}
+
+/// Keeps them to what the panel shows: called before each frame, and asks only when that's something else.
+pub fn State.date_panel(mut s: State) needs { satchel.Os } {
+    let ms: [Option<i64>; 3] = [.None, .None, .None]
+    if s.preview is .Some(p) {
+        if p.target is .Some(t) { ms[1] = .Some(t.mtime_ms) }
+    } else if s.info is .Some(i) {
+        let m: Option<satchel.info.Meta> = match i.meta { .Some(.Ok(m)) => .Some(m.clone()), .Some(.Err(_)) => .None, .None => i.known.clone() }
+        if m is .Some(m) { ms = [m.created, m.modified, m.accessed] }
+    }
+    if ms == s.moments.ms { return }
+    s.moments = Moments { ms, made: local(ms[0]), changed: local(ms[1]), opened: local(ms[2]) }
+}
+
+priv fn local(ms: Option<i64>) -> Option<satchel.fs.LocalTime> needs { satchel.Os } {
+    let .Some(at) = ms else { return .None }
+    if at == 0 { .None } else { .Some(satchel.fs.LocalTime.at(at)) }
+}

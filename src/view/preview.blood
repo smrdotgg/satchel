@@ -10,7 +10,7 @@ priv const LINES_PAD: f32 = 6.0
 priv const PICTURE_PAD: f32 = 24.0
 
 /// The preview in `w` by `h` points: beside the list, or a column of the column view.
-pub fn preview_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app.Preview, w: f32, h: f32, l: Look) needs { satchel.Os } {
+pub fn preview_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app.Preview, w: f32, h: f32, l: Look) {
     let .Some(t) = p.target else {
         let bg = v.style(filled(ui.Style {}, l, l.t.bg))
         let g = v.open_col("preview", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, style: bg })
@@ -19,7 +19,7 @@ pub fn preview_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: sa
         v.end(move g)
         return
     }
-    let head = PanelHead { title: t.name.clone(), meta: preview_says(p, t, s.panes[s.active].f.now), status: if p.body is .Loading { "Loading…" } else { "" }, link: p.link.clone() }
+    let head = PanelHead { title: t.name.clone(), meta: preview_says(p, t, s.moments.changed, s.panes[s.active].f.now), status: if p.body is .Loading { "Loading…" } else { "" }, link: p.link.clone() }
     let tall = std.f32.max(h - head.h(), 0.0)
     let g = open_panel(mut v, "preview", "Preview", head, w, l)
     match p.body {
@@ -45,7 +45,7 @@ pub fn preview_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: sa
 }
 
 /// What a line under its name says: its kind, what's in it, its size and when it was changed.
-priv fn preview_says(p: satchel.app.Preview, t: satchel.preview.Target, now: satchel.fs.LocalTime) -> str needs { satchel.Os } {
+priv fn preview_says(p: satchel.app.Preview, t: satchel.preview.Target, at: Option<satchel.fs.LocalTime>, now: satchel.fs.LocalTime) -> str {
     let out: str = if t.is_dir { "Folder" } else { satchel.fs.kind_of(t.name) }
     match p.body {
         .Card(c) => if c.items is .Some(n) { out.push(" · $n item${if n == 1 { "" } else { "s" }}") }
@@ -54,7 +54,7 @@ priv fn preview_says(p: satchel.app.Preview, t: satchel.preview.Target, now: sat
         _ => ()
     }
     if !t.is_dir { out.push(" · ${satchel.fs.fmt_size(t.size)}") }
-    out.push(" · ${satchel.fs.fmt_time(t.mtime_ms, now)}")
+    out.push(" · ${if at is .Some(at) { satchel.fs.fmt_local(at, now) } else { "—" }}")
     out
 }
 
