@@ -44,9 +44,13 @@ pub fn write(path: std.path.OsPath, changes: Vec<Change>, home: std.path.OsPath)
     // A link stays a link: what it points to is written.
     let target = match (try satchel.fs.canonicalize(path)) { .Ok(p) => p, .Err(_) => path.clone() }
     let name = satchel.fs.pretty_in(path, home)
-    try { satchel.persist.locked<bool, satchel.Refused>(path, || -> bool { rewrite(path, target, name, changes, home)? })? } catch {
-        satchel.Refused { say } => fail satchel.Refused { say }
-        satchel.fs.IoError { say, .. } => fail satchel.Refused { say: "can't write $name: $say" }
+    let made = try satchel.persist.locked<Result<bool, satchel.Refused>>(path, { =>
+        let r: Result<bool, satchel.Refused> = try rewrite(path, target, name, changes, home)
+        Result.Ok(move r)
+    })
+    match move made {
+        .Ok(r) => (move r)?
+        .Err(e) => fail satchel.Refused { say: "can't write $name: ${e.say}" }
     }
 }
 
