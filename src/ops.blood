@@ -1,0 +1,420 @@
+/// File operations: copy, move, trash, permanent delete, and undo. Each runs as one job of the
+/// desk in a lane of its own ([`run`]), and says how far it is, what it has half made and how it
+/// went through one callback ([`Told`]).
+///
+/// Safety rules: nothing is ever overwritten. Every move, rename and copy uses the no-replace
+/// primitives in `noclobber`, so a name taken between choosing it and using it fails instead of
+/// destroying what took it; operations then pick another free name ("name copy" in the same
+/// folder, "name 2" elsewhere), and undo leaves that item where it is. Folders can't go into
+/// themselves. Undo refuses rather than guesses: every result is fingerprinted when the operation
+/// finishes, undo checks all of them before touching anything, and checks each again right before
+/// its own step (see `ops/print.blood`).
+namespace satchel.ops
+
+/// How many free names an operation tries for one item when each is taken before it can be
+/// used (another app creating files there at the same moment).
+pub const TRIES: u64 = 32
+
+pub enum Op {
+    Copy { sources: Vec<std.path.OsPath>, dest: std.path.OsPath },
+    Move { sources: Vec<std.path.OsPath>, dest: std.path.OsPath },
+    Trash { sources: Vec<std.path.OsPath> },
+    /// Delete permanently, confirmed first in Satchel's one dialog: each item (a folder with
+    /// everything in it, links not followed) only while it's still the item the user chose,
+    /// checked right before it goes ([`Doomed`]'s `id`).
+    Delete { items: Vec<Doomed> },
+    /// Batch rename: every item gets its new name in its own folder, or none does (see
+    /// [`Worker.rename_all`]).
+    Rename { items: Vec<Renaming> },
+    /// Empty the Trash, confirmed first in Satchel's one dialog: the items its count found
+    /// (each only while it's still that item), or when the count hadn't landed, what's there
+    /// when the operation starts. Windows empties the shell's Recycle Bin.
+    EmptyTrash { items: Option<Vec<satchel.trash.Item>> },
+    /// Put items in a freedesktop.org trash's `files/` back where their `.trashinfo` says they
+    /// came from, under a free name when that's taken.
+    PutBack { items: Vec<std.path.OsPath> },
+    /// The inline rename: `from` becomes `to` in its folder, never over another item.
+    RenameOne { from: std.path.OsPath, to: std.path.OsPath },
+    /// New Folder: "untitled folder" (or a free variant) in `dir`.
+    NewFolder { dir: std.path.OsPath },
+    /// New File: an empty "untitled.txt" (or a free variant) in `dir`, made only if nothing has
+    /// the name.
+    NewFile { dir: std.path.OsPath },
+    /// Make Symbolic Link: for each item, a link beside it ("name link", free), pointing at the
+    /// item's absolute path; on Windows without the right to make one, a shortcut (`.lnk`).
+    MakeLinks { items: Vec<std.path.OsPath> },
+    /// Compress: `sources` (all in `dir`) into one new `.zip` in `dir`.
+    Compress { sources: Vec<std.path.OsPath>, dir: std.path.OsPath },
+    /// Extract Here: each archive into a new folder beside it.
+    Extract { archives: Vec<std.path.OsPath> },
+    /// Reverse an earlier operation, if the disk still looks the way it left it.
+    Undo(Undo),
+    /// `op` on items chosen from a listing or search results: each item in `expect` must still
+    /// be the object the listing or the walk found at its path (its `satchel.fs.Ident`,
+    /// edited or not); one that isn't (moved or deleted since, and maybe something else put
+    /// there) is left out and said so, and the rest go ahead.
+    Checked { expect: Checks, op: Box<Op> },
+}
+
+/// Where the items an operation was asked for were chosen, for what a refusal says.
+@derive(Copy, Eq, Show)
+pub enum Chosen {
+    /// A folder's listing: reading it again shows what's there now.
+    Listing,
+    /// Search results.
+    Search,
+}
+
+/// The items an operation was asked for, each with the identity it had when its listing or
+/// search walk read it ([`Op`]'s `Checked`); `None` when it couldn't be read then, and so can't be
+/// told from a replacement: such an item is never moved or removed (copying it is harmless).
+@derive(Eq)
+pub struct Checks {
+    pub from: Chosen = Chosen.Listing
+    pub items: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = []
+}
+
+pub fn Checks.new(from: Chosen, move items: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)>) -> Checks { Checks { from, items: move items } }
+
+/// An item to delete permanently: where it is, what it was when the user chose it (its
+/// `satchel.fs.ident`, `None` when that couldn't be read), and whether it's a folder (the
+/// dialog says "with everything in it").
+@derive(Eq)
+pub struct Doomed {
+    pub path: std.path.OsPath
+    pub id: Option<satchel.fs.Ident>
+    pub dir: bool
+}
+
+/// `path` as it is now (one lstat).
+pub fn Doomed.now(path: std.path.OsPath) -> Doomed needs { satchel.Os } {
+    match (try satchel.fs.symlink_metadata(path)) {
+        .Ok(m) => Doomed { path: path.clone(), id: satchel.fs.ident_of(path, m), dir: m.is_dir() },
+        .Err(_) => Doomed { path: path.clone(), id: .None, dir: false },
+    }
+}
+
+/// One item of a batch rename: where it is, its new name's path (in the same folder), and what
+/// it looked like when the preview was made.
+pub struct Renaming {
+    pub from: std.path.OsPath
+    pub to: std.path.OsPath
+    pub seen: Seen
+}
+
+/// Making a new folder, as the status bar says it.
+pub const NEW_FOLDER: str = "Making a New Folder"
+
+/// Emptying the Trash, as the status bar says it.
+pub const EMPTYING: str = if std.os.target() is .Windows { "Emptying the Recycle Bin" } else { "Emptying the Trash" }
+
+/// Whether Esc can stop it: everything but the Recycle Bin's emptying, which the shell does
+/// in one call.
+pub fn Op.cancellable(op: Op) -> bool { !(satchel.trash.SHELL && op is .EmptyTrash(_)) }
+
+/// The folders it changes: where items go and where they come from.
+pub fn Op.folders(op: Op) -> Vec<std.path.OsPath> {
+    let v: Vec<std.path.OsPath> = []
+    match op {
+        .Copy { dest, .. } => v.push(dest.clone()),
+        .Move { sources, dest } => {
+            v.push(dest.clone())
+            for p in sources { push_parent(mut v, p) }
+        },
+        .Trash(sources) => for p in sources { push_parent(mut v, p) },
+        .PutBack(items) => for p in items { push_parent(mut v, p) },
+        // Which trash folders it empties is known once it runs.
+        .EmptyTrash(_) => {},
+        .Delete(items) => for d in items { push_parent(mut v, d.path) },
+        .Rename(items) => for r in items { push_parent(mut v, r.from) },
+        .RenameOne { from, .. } => push_parent(mut v, from),
+        .NewFolder(dir) => v.push(dir.clone()),
+        .NewFile(dir) => v.push(dir.clone()),
+        .MakeLinks(items) => for p in items { push_parent(mut v, p) },
+        .Compress { dir, .. } => v.push(dir.clone()),
+        .Extract(archives) => for p in archives { push_parent(mut v, p) },
+        .Checked { op, .. } => return op.view().folders(),
+        .Undo(u) => for s in u.steps {
+            push_parent(mut v, s.at)
+            if s.back is .Some(back) { push_parent(mut v, back) }
+        },
+    }
+    v.sort()
+    v.dedup()
+    v
+}
+
+priv fn push_parent(mut v: Vec<std.path.OsPath>, p: std.path.OsPath) { if satchel.fs.parent(p) is .Some(d) { v.push(d) } }
+
+/// What the status bar says while it runs.
+pub fn Op.verb(op: Op) -> str {
+    match op {
+        .Copy { .. } => "Copying",
+        .Move { .. } => "Moving",
+        .Trash(_) => "Moving to Trash",
+        .Delete(_) => "Deleting",
+        .EmptyTrash(_) => EMPTYING,
+        .PutBack(_) => "Putting Back",
+        .RenameOne { .. } => "Renaming",
+        .NewFolder(_) => NEW_FOLDER,
+        .NewFile(_) => NEW_FILE,
+        .MakeLinks(_) => MAKING_LINKS,
+        .Rename(_) => "Renaming",
+        .Compress { .. } => "Compressing",
+        .Extract(_) => "Extracting",
+        .Undo(u) => if u.redo { "Redoing" } else { "Undoing" },
+        .Checked { op, .. } => op.view().verb(),
+    }
+}
+
+/// Takes out what's in `left_out`; whether anything is left.
+priv fn keep(mut v: Vec<std.path.OsPath>, left_out: Set<std.path.OsPath>) -> bool {
+    v.retain { p => !left_out.contains(p) }
+    !v.is_empty()
+}
+
+/// The operation without the items at `left_out`, and whether any are left.
+pub fn Op.without(move op: Op, left_out: Set<std.path.OsPath>) -> (Op, bool) {
+    match move op {
+        .Copy { sources, dest } => { let v = move sources; let any = keep(mut v, left_out); (.Copy { sources: move v, dest }, any) },
+        .Move { sources, dest } => { let v = move sources; let any = keep(mut v, left_out); (.Move { sources: move v, dest }, any) },
+        .Trash(sources) => { let v = move sources; let any = keep(mut v, left_out); (.Trash(move v), any) },
+        .RenameOne { from, to } => { let any = !left_out.contains(from); (.RenameOne { from, to }, any) },
+        .PutBack(items) => { let v = move items; let any = keep(mut v, left_out); (.PutBack(move v), any) },
+        .MakeLinks(items) => { let v = move items; let any = keep(mut v, left_out); (.MakeLinks(move v), any) },
+        .Delete(items) => { let v = move items; v.retain { d => !left_out.contains(d.path) }; let any = !v.is_empty(); (.Delete(move v), any) },
+        .Rename(items) => { let v = move items; v.retain { r => !left_out.contains(r.from) }; let any = !v.is_empty(); (.Rename(move v), any) },
+        .Compress { sources, dir } => { let v = move sources; let any = keep(mut v, left_out); (.Compress { sources: move v, dir }, any) },
+        .Extract(archives) => { let v = move archives; let any = keep(mut v, left_out); (.Extract(move v), any) },
+        other => (move other, true),
+    }
+}
+
+/// What an undo reverses, for its messages.
+@derive(Copy, Eq, Show)
+pub enum What {
+    Rename,
+    /// A batch rename: undone as one, through the same two-step plan.
+    BatchRename,
+    Move,
+    Copy,
+    Duplicate,
+    NewFolder,
+    NewFile,
+    /// Links Satchel made: undone by removing each (only while it's still the link made, with
+    /// the same target), redone by making it again ([`Worker.undo_links`]).
+    Link,
+    Trash,
+    /// Put Back from the Trash: undone by trashing the items again.
+    PutBack,
+    /// A `.zip` Compress made: undone by trashing it.
+    Compress,
+    /// A folder Extract Here made: undone by trashing it.
+    Extract,
+}
+
+pub fn What.noun(w: What) -> str {
+    match w {
+        .Rename => "rename",
+        .BatchRename => "batch rename",
+        .Move => "move",
+        .Copy => "copy",
+        .Duplicate => "duplicate",
+        .NewFolder => "new folder",
+        .NewFile => "new file",
+        .Link => "link",
+        .Trash => "move to Trash",
+        .PutBack => "put back",
+        .Compress => "compression",
+        .Extract => "extraction",
+    }
+}
+
+/// How far an operation is. A window keeps the last one it heard.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub bytes_total: u64 = 0
+    pub bytes_done: u64 = 0
+    pub items_total: u64 = 0
+    pub items_done: u64 = 0
+}
+
+/// What an operation tells whoever started it while it runs.
+pub enum Told {
+    /// How far it is: at most about 20 times a second.
+    Far(Progress),
+    /// It just made the item at this path (with its mark, `creation_mark`) and nothing is in it
+    /// yet: until the copy it belongs to is [`Told`]'s `Settled`, it's only partly there. What
+    /// quitting now would leave.
+    Created(std.path.OsPath, str),
+    /// That item is gone again, or has its place under another name.
+    Uncreated(std.path.OsPath),
+    /// The copy in progress is whole, or cleaned up: nothing it made is only partly there.
+    Settled,
+    /// What a failed or stopped copy's cleanup couldn't remove of what it made: where, its mark and
+    /// why. (An item that changed since Satchel made it isn't Satchel's to name.)
+    Kept(std.path.OsPath, str, str),
+    /// The rest is told only to tests, who step in there ([`Worker`]'s `watched`). Right before
+    /// each step that changes the disk, after every check: where it goes.
+    BeforeAct(std.path.OsPath),
+    /// A file or folder a copy made, right after it's made.
+    AfterMade(std.path.OsPath),
+    /// A file a copy wrote, before anything else looks at it.
+    Copied(std.path.OsPath),
+    /// A permanent delete, or a Compress or Extract, is about to remove or write this.
+    About(std.path.OsPath),
+    /// About to give an item this name: `Refuse` fails it.
+    Renaming(std.path.OsPath),
+    /// About to remove this item, one of a cross-disk move's originals or a link: `Refuse` fails it.
+    Removing(std.path.OsPath),
+    /// Cleanup is about to remove this item it made: `Refuse` fails it.
+    Unmaking(std.path.OsPath),
+    /// Where the removal of the link at this path is.
+    Unlinking(Removal, std.path.OsPath),
+}
+
+/// What whoever hears [`Told`] answers: always `Go`, but for tests that have a step fail.
+@derive(Copy, Eq)
+pub enum Say { Go, Refuse }
+
+/// How an operation went.
+pub struct Outcome {
+    /// Where each item ended up (for selecting them).
+    pub results: Vec<std.path.OsPath> = []
+    /// For an operation, how to reverse it. For an undo, what's left to undo: all of it when it
+    /// was refused, failed or cancelled before changing anything, or the items that didn't go
+    /// back. The UI puts it back on the stack, so a failed undo can be tried again and the items
+    /// that did go back are never undone twice.
+    pub undo: Option<Undo> = .None
+    /// For an undo or a redo, the steps that went, pointing back the other way: what the UI
+    /// puts on the redo stack after an undo, and on the undo stack after a redo.
+    pub inverse: Option<Undo> = .None
+    pub errors: Vec<str> = []
+    /// An undo that changed nothing because the disk changed since the operation: why.
+    pub refused: Option<str> = .None
+    pub cancelled: bool = false
+    /// Items that moved or got a new name: `(from, to)`, so panes and searches can show them
+    /// where they are now at once.
+    pub moved: Vec<(std.path.OsPath, std.path.OsPath)> = []
+    /// Items that went to the Trash, or were deleted (or are gone from where they were).
+    pub removed: Vec<std.path.OsPath> = []
+    /// Items a trash left where they were because their disk has no trash that takes them
+    /// (`satchel.trash.TrashError`'s `NoTrash`), each as it was then: the UI asks whether to delete
+    /// them permanently. `no_trash_why` is the first one's reason.
+    pub no_trash: Vec<Doomed> = []
+    pub no_trash_why: Option<str> = .None
+    /// A permanent delete stopped (cancelled or failed) inside this folder: part of it is gone.
+    pub partly: Option<std.path.OsPath> = .None
+    /// What the operation says instead of the usual message (emptying the Recycle Bin, or a
+    /// Trash Satchel isn't allowed to read).
+    pub said: Option<str> = .None
+    /// Said after the usual message: an item Put Back gave a free name, say.
+    pub notes: Vec<str> = []
+    /// Nothing to say when it goes well (the inline rename, New Folder: what changed is in
+    /// the list).
+    pub quiet: bool = false
+    /// Each of `folders` and its canonical path (links resolved), so a search through a
+    /// symlink to one of them knows them by its own paths.
+    pub canon: Vec<(std.path.OsPath, std.path.OsPath)> = []
+    /// The folders the operation may have changed, with their identities (links followed), so
+    /// the panes showing them, by any path, read them again.
+    pub folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)> = []
+    /// Where identity is told by ctime alone (`satchel.fs.Ident.by_ctime`): each identity an
+    /// item had when it was chosen, and the one Satchel's own action gave it, read right after
+    /// (renaming, moving or trashing an item changes its ctime, and its other names' too). Rows
+    /// still showing the first take the second ([`reidentified`]), so the next action on them,
+    /// before their folder is read again, doesn't take Satchel's change for a replacement.
+    pub reidentified: Vec<(satchel.fs.Ident, satchel.fs.Ident)> = []
+    /// New File and New Folder: what they made, as an identity (read right after), so the
+    /// rename starts on that item and no other row.
+    pub made: Option<satchel.fs.Ident> = .None
+    /// An undo or a redo: what it reversed, and which way (`true`: a redo), for its words
+    /// ([`undone_note`]).
+    pub undid: Option<(What, bool)> = .None
+}
+
+/// What an undo (`redo` false) or a redo of a `what` that went through for `results` says:
+/// each kind in its own words ("Moved “untitled.txt” to the Trash", "Removed 1 link", "Made
+/// “untitled.txt” again"). One item is named; more are counted.
+pub fn undone_note(what: What, redo: bool, results: [std.path.OsPath]) -> str {
+    let n = results.len
+    let s = if n == 1 { "" } else { "s" }
+    let bin = satchel.trash.BIN
+    let items = named(results, "item", "items")
+    match what {
+        .Rename | .BatchRename => if redo { "Renamed $items again" } else { "Renamed $items back" },
+        .Move => if redo { "Moved $items again" } else { "Moved $items back" },
+        // Undoing what an operation made sends it to the Trash; redoing takes it back out.
+        .Copy | .Duplicate => { let it = named(results, "copy", "copies"); if redo { "Made $it again" } else { "Moved $it to the $bin" } },
+        .NewFolder | .NewFile => if redo { "Made $items again" } else { "Moved $items to the $bin" },
+        // Links are removed for good (they hold no data) and made again.
+        .Link => if redo { "Made $n link$s again" } else { "Removed $n link$s" },
+        .Trash => if redo { "Moved $items to the $bin again" } else { "Put back $items from the $bin" },
+        .PutBack => if redo { "Put back $items again" } else { "Moved $items back to the $bin" },
+        .Compress => { let it = named(results, "archive", "archives"); if redo { "Made $it again" } else { "Moved $it to the $bin" } },
+        .Extract => { let it = named(results, "extracted folder", "extracted folders"); if redo { "Put back $it from the $bin" } else { "Moved $it to the $bin" } },
+    }
+}
+
+/// The one item in `results` by name, or how many there are.
+priv fn named(results: [std.path.OsPath], one: str, many: str) -> str {
+    if results.len == 1 { "“${name_of(results[0])}”" } else { "${results.len} $many" }
+}
+
+/// `id` as Satchel's own action left it, from an outcome's `reidentified`; `id` when it wasn't
+/// touched.
+pub fn reidentified(id: satchel.fs.Ident, pairs: [(satchel.fs.Ident, satchel.fs.Ident)]) -> satchel.fs.Ident {
+    for p in pairs { if p.0 == id { return p.1 } }
+    id
+}
+
+/// How the folder a copy or move goes into was known when the user chose it: what the operation
+/// compares with what's at its path before touching anything ([`Ask`]).
+@derive(Copy, Eq)
+pub enum DestId {
+    /// The folder's own identity, links followed (`Folder.dir_id`, a column's): a paste, a drop
+    /// on a list's or a column's background, on the other pane.
+    Folder(satchel.noclobber.DirId),
+    /// A folder row's identity as its listing read it (not following a link): a drop on a row.
+    Item(satchel.fs.Ident),
+}
+
+/// Whether the folder at `path` is still the one it was.
+pub fn DestId.holds(d: DestId, path: std.path.OsPath) -> bool needs { satchel.Os } {
+    match d {
+        .Folder(id) => satchel.noclobber.dir_id(path) == .Some(id),
+        .Item(id) => satchel.fs.ident_at(path) == .Some(id),
+    }
+}
+
+/// Where a drop goes: a folder on screen, and how its listing knew it (`None`: it didn't, as a
+/// folder whose read hasn't landed).
+@derive(Eq)
+pub struct Dest {
+    pub path: std.path.OsPath
+    pub id: Option<DestId> = .None
+}
+
+/// Which trash an operation uses.
+@derive(Copy, Eq)
+pub enum Bin {
+    /// The platform's.
+    System,
+    /// Tests: a `.trash` folder beside each item, so none fills the user's own Trash. An item
+    /// named "notrash…" stands for one on a disk with no trash: it's left alone.
+    Beside,
+}
+
+/// An operation asked for.
+///
+/// With `dest_id`, a copy, move, new file or new folder goes only into the folder the user chose
+/// as the one with that identity (a paste, asked for before the clipboard answered; a drop on a
+/// column; New File in the folder as it was listed): if the folder at its `dest` isn't that one
+/// when the operation starts (renamed away and another made at its path, or gone), it refuses
+/// before touching anything, saying "Nothing was" and the verb given with it ("pasted",
+/// "dropped").
+pub struct Ask {
+    pub op: Op
+    pub dest_id: Option<(DestId, str)> = .None
+    pub bin: Bin = Bin.System
+}
