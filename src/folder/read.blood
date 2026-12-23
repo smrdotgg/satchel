@@ -271,6 +271,40 @@ pub fn Folder.reload(mut f: Folder, req: u64, move names: Vec<std.path.OsPath>, 
     if names.is_empty() { f.request_kept(req, .Reload, rename) } else { f.request(req, f.cwd.clone(), .Reload, move names, rename) }
 }
 
+/// A file operation changed `folders` (each with its identity, when known): read again as request `req` when
+/// this folder is one of them, items of `select` in it landing selected (else the selection stays), and so are
+/// the columns that show one. On its way to another folder it keeps going there: that read is asked again only
+/// when that folder changed too, since it may have been read before the change. True when the folder has a read to
+/// send. (A search looks at its results again instead.)
+pub fn Folder.refresh(mut f: Folder, req: u64, folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>, select: Vec<std.path.OsPath>) -> bool {
+    if std.mem.take(mut f.cols) is .Some(took) {
+        let cols = move took
+        cols.reread(folders, false, mut f.spent)
+        f.cols = .Some(move cols)
+    }
+    let going = f.pending is .Some(p) && p.nav.goes()
+    let mine = find_folder(folders, f.cwd, f.dir_id)
+    // On its way elsewhere while the folder on screen changed: if that navigation fails, the folder is read again
+    // ([`Folder.reread`]), so nothing it shows (a label above all, whose actions wait for that read) is left as it
+    // was before the change.
+    if going && mine is .Some(_) { f.reread = true }
+    let at: Option<u64> = if going && f.pending is .Some(p) { find_folder(folders, p.path, .None) } else { mine }
+    let .Some(i) = at else { return false }
+    let here: Vec<std.path.OsPath> = []
+    for p in select { if p.parent() is .Some(d) && folders[i].0.eq_bytes(d) && satchel.fs.file_name(p) is .Some(n) { here.push(n) } }
+    if going && std.mem.take(mut f.pending) is .Some(g) {
+        f.request(req, g.path.clone(), g.nav, if here.is_empty() { g.select.clone() } else { here }, g.rename)
+    } else {
+        f.reload(req, here, false)
+    }
+    true
+}
+
+/// Which of `folders` is the one at `path` with identity `id`: by identity when both are known, else by path.
+priv fn find_folder(folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>, path: std.path.OsPath, id: Option<satchel.noclobber.DirId>) -> Option<u64> {
+    folders.find_index({ f => if id is .Some(a) && f.1 is .Some(b) { a == b } else { f.0 == path } })
+}
+
 /// The selection on screen, for a worker.
 pub fn Folder.kept(f: Folder) -> Kept {
     let n = f.selection.count(f.visible)
