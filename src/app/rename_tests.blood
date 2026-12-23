@@ -132,10 +132,9 @@ test "an inline rename runs on the worker" {
         defer rig.close()
         rig.pick("a.txt")
         rig.run(.Rename)
-        assert rig.s.rename is .Some(r) && r.edit == "a.txt" && r.stem == 1
+        assert rig.s.rename is .Some(r) && r.edit.value == "a.txt" && r.edit.selected() == "a"
         assert rig.fx.contains(Fx.Focus("rename"))
-        rig.on(.Rename(.Edit("b.txt")))
-        rig.on(.Rename(.Done))
+        rig.enter("b.txt")
         assert rig.s.rename is .None && rig.app.busy() && rig.has("d/a.txt") && rig.says() == "b.txt"
         rig.settle()
         assert rig.inside("d") == " b.txt" && rig.s.note is .None && rig.app.undo.len() == 1 && rig.picked() == " b.txt"
@@ -163,9 +162,8 @@ test "an inline rename runs on the worker" {
         rig.can(.Duplicate)
         rig.pick("b.txt")
         rig.run(.Rename)
-        rig.on(.Rename(.Edit("d.txt")))
-        rig.on(.Rename(.Done))
-        assert rig.s.rename is .Some(r) && r.edit == "d.txt" && rig.note() == BUSY
+        rig.enter("d.txt")
+        assert rig.s.rename is .Some(r) && r.edit.value == "d.txt" && rig.note() == BUSY
         assert rig.s.unavailable(rig.app, .NewFolder) == .Some(BUSY)
         rig.settle()
     }
@@ -311,9 +309,8 @@ test "New File starts its rename in every view" {
             assert rig.app.busy()
             rig.settle()
             assert rig.text("$here/untitled.txt") == "" && rig.has("$here/untitled.txt")
-            assert rig.s.rename is .Some(r) && r.os.eq_bytes("untitled.txt") && r.edit == "untitled.txt" && r.stem == 8 && rig.s.note is .None
-            rig.on(.Rename(.Edit("notes.md")))
-            rig.on(.Rename(.Done))
+            assert rig.s.rename is .Some(r) && r.os.eq_bytes("untitled.txt") && r.edit.value == "untitled.txt" && r.edit.selected() == "untitled" && rig.s.note is .None
+            rig.enter("notes.md")
             rig.settle()
             assert rig.has("$here/notes.md") && !rig.has("$here/untitled.txt") && rig.app.undo.len() == 2
         }
@@ -413,5 +410,26 @@ test "a rename of an item another window removed ends" {
         rig.did(.Trash)
         rig.turn_to(here)
         assert rig.s.rename is .None && rig.names() == " other"
+    }
+}
+
+/// The field shows a line break in a name as a space. Return on an untouched field renames nothing all the same.
+test "an untouched name with a line break in it stays as it is" {
+    // Windows has no such names.
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-break", ["d/", "d/a\nb.txt"])?
+        defer rig.close()
+        rig.pick("a\nb.txt")
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(r) && r.edit.value == "a b.txt" && r.edit.selected() == "a b"
+        rig.on(.Rename(.Done))
+        assert !rig.app.busy() && rig.s.rename is .None
+        rig.settle()
+        assert rig.has("d/a\nb.txt") && !rig.has("d/a b.txt")
+        rig.run(.Rename)
+        rig.enter("c.txt")
+        rig.settle()
+        assert rig.has("d/c.txt") && !rig.has("d/a\nb.txt")
     }
 }
