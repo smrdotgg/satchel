@@ -43,13 +43,14 @@ struct Win {
     rest: Option<Rest> = .None
     /// What its last frame took, with the speed log on (`window/timed.blood`).
     ticks: Option<Ticks> = .None
+    /// What was built between two keys and isn't on screen yet.
+    owed: ui.engine.FrameKind = .Idle
     /// What a screen reader was told last.
     heard: satchel.view.Heard = satchel.view.Heard.new()
 }
 
-/// Draws what changed. `false` when nothing had.
-priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
-    w.begins()
+/// Builds what changed.
+priv fn Win.build(mut w: Win, mut app: satchel.app.App) -> ui.engine.FrameKind needs { ui.WindowHost, satchel.Os } {
     let vp = w.scene.vp()
     w.state.fit([vp.w, vp.h], w.sh.ui_scale())
     // The cells on screen are known now: their thumbnails are asked for, and no others.
@@ -58,6 +59,19 @@ priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.Window
     w.state.pictures.settle(mut w.sh)
     let kind = w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })
     if w.follow_focus(app) { kind = kind.join(w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })) }
+    kind
+}
+
+/// Another key comes before what the last one did was drawn, as with fast typing. A field knows its text from
+/// what was built last: without this it would put the letter in the text as it was, and one of them is lost.
+fn Win.catch_up(mut w: Win, mut app: satchel.app.App) needs { ui.WindowHost, satchel.Os } {
+    if w.scene.wants_frame() { w.owed = w.owed.join(w.build(mut app)) }
+}
+
+/// Draws what changed. `false` when nothing had.
+priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
+    w.begins()
+    let kind = std.mem.replace(mut w.owed, .Idle).join(w.build(mut app))
     let active = w.scene.wants_frame()
     if kind is .Idle && !w.sh.has_pending_submit() { return false }
     w.built()
