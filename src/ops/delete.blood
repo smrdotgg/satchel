@@ -14,13 +14,15 @@ pub fn Worker.delete(mut w: Worker, items: [Doomed], mut out: Outcome, stop: sat
     for d in items {
         if stop.now() { break }
         w.before_act(d.path, on)
-        if w.spared(d) is .Some(why) { out.errors.push(why) } else {
-            let mounts = w.mounts()
-            let gone = w.remove_with(d.path, mounts, mut out, stop, on) { go, mut removed => try satchel.delete.remove_tree(d.path, mounts, go, mut removed) }
-            if gone { w.acted(d.path, .None, mut out) }
-        }
+        if w.spared(d) is .Some(why) { out.errors.push(why) } else { w.delete_one(d.path.clone(), mut out, stop, on) }
         w.item_done(on)
     }
+}
+
+priv fn Worker.delete_one(mut w: Worker, move path: std.path.OsPath, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    let mounts = w.mounts()
+    let gone = w.remove_with(path, mounts, mut out, stop, on) { go, mut removed => try satchel.delete.remove_tree(path, mounts, go, mut removed) }
+    if gone { w.acted(path, .None, mut out) }
 }
 
 /// Why `d` isn't deleted, checked right before it would be; `None` when it's still the item chosen.

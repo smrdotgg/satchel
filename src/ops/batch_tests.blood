@@ -1,0 +1,290 @@
+/// Batch rename.
+namespace satchel.ops
+
+/// A batch rename of `pairs` (names in `d`), fingerprinted as they are now (the preview).
+fn batch(d: str, pairs: [(str, str)]) -> Op needs { satchel.Os } {
+    let items: Vec<Renaming> = []
+    for p in pairs {
+        let seen = Seen.of(at(d, p.0))
+        assert seen is .Some(_)
+        items.push(Renaming { from: at(d, p.0), to: at(d, p.1), seen: seen ?? Seen { print: unmatchable() } })
+    }
+    .Rename(items)
+}
+
+/// A file by each name, saying which it was.
+fn files(d: str, names: [str]) needs { satchel.Os } fails { satchel.fs.IoError } { for n in names { put(d, n, "I was $n")? } }
+
+/// What's in `d`: "name: what it holds", by name.
+fn contents(d: str) -> Vec<str> needs { satchel.Os } { ["$n: ${text(d, n)}" for n in names(d, "") if n != ".trash"] }
+
+fn was(pairs: [(str, str)]) -> Vec<str> {
+    let v = ["${p.0}: I was ${p.1}" for p in pairs]
+    v.sort()
+    v
+}
+
+test "a batch rename swaps, chains and goes round" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-swap") { d =>
+            files(d, ["a", "b", "c", "x", "y", "n"])?
+            let o = go(batch(d, [("a", "b"), ("b", "a"), ("x", "y"), ("y", "z"), ("c", "n2"), ("n", "c")]))
+            assert o.errors == []
+            assert o.refused == .None
+            assert contents(d) == was([("a", "b"), ("b", "a"), ("y", "x"), ("z", "y"), ("n2", "c"), ("c", "n")])
+            assert o.results.len() == 6
+            assert o.moved.len() == 6
+        }?
+    }
+}
+
+test "three names go round" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-cycle") { d =>
+            files(d, ["1", "2", "3"])?
+            let _ = take(go(batch(d, [("1", "2"), ("2", "3"), ("3", "1")])))
+            assert contents(d) == was([("2", "1"), ("3", "2"), ("1", "3")])
+        }?
+    }
+}
+
+test "a batch rename changes the case alone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-case") { d =>
+            files(d, ["a.txt", "b.txt"])?
+            let _ = take(go(batch(d, [("a.txt", "A.txt"), ("b.txt", "B.TXT")])))
+            assert contents(d) == was([("A.txt", "a.txt"), ("B.TXT", "b.txt")])
+        }?
+    }
+}
+
+test "one undo takes back the whole batch, swaps included" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-undo") { d =>
+            files(d, ["a", "b", "c"])?
+            let u = take(go(batch(d, [("a", "b"), ("b", "a"), ("c", "d")])))
+            assert u.what == .BatchRename
+            assert u.steps.len() == 3
+            let o = go(.Undo(u))
+            assert o.errors == []
+            assert o.refused == .None
+            assert o.undo is .None
+            assert contents(d) == was([("a", "a"), ("b", "b"), ("c", "c")])
+            assert o.results.len() == 3
+        }?
+    }
+}
+
+test "a batch rename with a swap is redone and undone again" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-batch") { d =>
+            files(d, ["a", "b"])?
+            let u = take(go(batch(d, [("a", "b"), ("b", "a")])))
+            assert text(d, "a") == "I was b"
+            let redo = reverse(u)
+            assert text(d, "a") == "I was a"
+            assert redo.what == .BatchRename
+            let undo = reverse(redo)
+            assert text(d, "a") == "I was b" && text(d, "b") == "I was a"
+            let _ = reverse(undo)
+            assert text(d, "a") == "I was a"
+        }?
+    }
+}
+
+test "undoing a batch refuses as a whole when one item changed" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-undo-edit") { d =>
+            files(d, ["a", "b"])?
+            let u = take(go(batch(d, [("a", "b"), ("b", "a")])))
+            edit(d, "a")?
+            assert undo_refused(u).starts_with("Can't undo the batch rename: “a” was edited")
+            // Nothing went back.
+            assert text(d, "b") == "I was a"
+        }?
+    }
+}
+
+test "undoing a batch refuses when an old name was taken" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-undo-taken") { d =>
+            files(d, ["a"])?
+            let u = take(go(batch(d, [("a", "b")])))
+            put(d, "a", "newcomer")?
+            assert undo_refused(u).contains("“a” already exists")
+            assert text(d, "a") == "newcomer"
+        }?
+    }
+}
+
+test "a batch rename refuses items changed since the preview" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-changed") { d =>
+            files(d, ["a", "b"])?
+            let op = batch(d, [("a", "x"), ("b", "y")])
+            edit(d, "b")?
+            let o = go(op)
+            assert o.refused == .Some("Nothing was renamed: “b” was edited since the preview.")
+            assert o.undo is .None
+            assert o.results.is_empty()
+            assert names(d, "") == ["a", "b"]
+            // Replaced by another file of the same name.
+            let again = batch(d, [("a", "x")])
+            gone(at(d, "a"))
+            put(d, "a", "I was a")?
+            let why = go(again).refused ?? ""
+            assert why.contains("replaced") || why.contains("edited")
+            // A new name taken since the preview by something outside the batch.
+            let taken = batch(d, [("a", "x"), ("b", "y")])
+            put(d, "y", "newcomer")?
+            assert (go(taken).refused ?? "").contains("“y” already exists")
+            assert text(d, "y") == "newcomer"
+            assert there(d, "a") && !there(d, "x")
+        }?
+    }
+}
+
+/// The swap's temporary name goes back too: nothing is left under one.
+test "a failure midway puts every name back" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-fail") { d =>
+            files(d, ["a", "b", "c", "d"])?
+            let stuck = at(d, "d2")
+            let o = go_with(batch(d, [("a", "b"), ("b", "a"), ("c", "c2"), ("d", "d2")]), Rig {}, { t, _ => if t is .Renaming(p) && p == stuck { .Refuse } else { .Go } })
+            assert o.undo is .None
+            assert o.results.is_empty()
+            assert o.moved.is_empty()
+            assert o.errors == ["Couldn't rename “d” to “d2”: permission denied. Nothing was renamed: every item has its old name again"]
+            assert contents(d) == was([("a", "a"), ("b", "b"), ("c", "c"), ("d", "d")])
+        }?
+    }
+}
+
+test "a batch that can't be put back says where each item is" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-stuck") { d =>
+            files(d, ["a", "b"])?
+            let (stuck, old_a) = (at(d, "b2"), at(d, "a"))
+            let o = go_with(batch(d, [("a", "a2"), ("b", "b2")]), Rig {}) { t, _ =>
+                // Another app takes "a" just as it would go back.
+                if t is .BeforeAct(p) && p == old_a { assert (try satchel.fs.write(p, "newcomer")) is .Ok(_) }
+                if t is .Renaming(p) && p == stuck { .Refuse } else { .Go }
+            }
+            assert o.errors == ["Couldn't rename “b” to “b2”: permission denied. 1 of 2 items have their old names again; “a” is now “a2” in “$d” (something else took its old name)"]
+            assert contents(d) == ["a: newcomer", "a2: I was a", "b: I was b"]
+        }?
+    }
+}
+
+test "Esc midway puts every name back" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-cancel") { d =>
+            files(d, ["a", "b", "c"])?
+            let n = 0u64
+            let o = go_with(batch(d, [("a", "b"), ("b", "c"), ("c", "d")]), Rig {}) { t, stop =>
+                if t is .BeforeAct(_) {
+                    n += 1
+                    if n == 2 { stop.set() }
+                }
+                .Go
+            }
+            assert o.cancelled
+            assert o.undo is .None
+            assert o.errors == ["Cancelled. Nothing was renamed: every item has its old name again"]
+            assert contents(d) == was([("a", "a"), ("b", "b"), ("c", "c")])
+        }?
+    }
+}
+
+test "items from several folders are each renamed in their own" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-folders") { d =>
+            for sub in ["one", "two"] {
+                mkdir(d, sub)?
+                put(d, "$sub/report.txt", sub)?
+            }
+            let u = take(go(batch(d, [("one/report.txt", "one/1.txt"), ("two/report.txt", "two/1.txt")])))
+            assert text(d, "one/1.txt") == "one"
+            assert text(d, "two/1.txt") == "two"
+            undo_ok(u)
+            assert text(d, "two/report.txt") == "two"
+            // Out of its folder: refused.
+            assert (go(batch(d, [("one/report.txt", "two/x.txt")])).refused ?? "").contains("would leave its folder")
+        }?
+    }
+}
+
+/// Each is checked right before its own step.
+test "a batch never renames an item replaced midway" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-midway") { d =>
+            files(d, ["a", "b"])?
+            let o = go_with(batch(d, [("a", "a2"), ("b", "b2")]), Rig {}) { t, _ =>
+                if t is .BeforeAct(p) && p == at(d, "a2") { swap_in(at(d, "b"), "replacement") }
+                .Go
+            }
+            assert o.undo is .None
+            assert o.results.is_empty()
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("“b”") && o.errors[0].contains("while the batch was renaming")
+            assert o.errors[0].ends_with("Nothing was renamed: every item has its old name again")
+            assert text(d, "b") == "replacement"
+            assert text(d, "a") == "I was a"
+            assert !there(d, "b2") && !there(d, "a2")
+        }?
+    }
+}
+
+test "undoing a batch never moves an item edited midway" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-undo-midway") { d =>
+            files(d, ["a", "b"])?
+            let u = take(go(batch(d, [("a", "a2"), ("b", "b2")])))
+            let o = go_with(.Undo(u), Rig {}) { t, _ =>
+                if t is .BeforeAct(p) && p == at(d, "a") { assert (try edit(d, "b2")) is .Ok(_) }
+                .Go
+            }
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("“b2”") && o.errors[0].contains("while the batch was renaming")
+            // The edited item stays, the batch is put back, and the undo stays on the stack.
+            assert there(d, "b2") && !there(d, "b")
+            assert there(d, "a2") && !there(d, "a")
+            assert o.undo is .Some(_)
+        }?
+    }
+}
+
+test "putting a batch back never moves a replacement to an old name" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-batch-rollback-swap") { d =>
+            files(d, ["a", "b"])?
+            let stuck = at(d, "b2")
+            let o = go_with(batch(d, [("a", "a2"), ("b", "b2")]), Rig {}) { t, _ =>
+                // While "b" is about to be renamed (after "a" became "a2"), "a2" is replaced.
+                if t is .BeforeAct(p) && p == stuck { swap_in(at(d, "a2"), "replacement") }
+                if t is .Renaming(p) && p == stuck { .Refuse } else { .Go }
+            }
+            assert o.errors == ["Couldn't rename “b” to “b2”: permission denied. 1 of 2 items have their old names again; “a2” in “$d” changed after it was renamed (it was “a”), so it was left there"]
+            assert !there(d, "a")
+            assert text(d, "a2") == "replacement"
+            assert text(d, "b") == "I was b"
+        }?
+    }
+}
+
+/// The folder's rename would move the item from under its own step, and its undo couldn't find it.
+test "a batch refuses a folder and something inside it" {
+    provide { satchel.Live, std.Unsafe } {
+        for inner_first in [false, true] {
+            std.r#test.with_temp_dir("satchel-ops-batch-nested") { d =>
+                mkdir(d, "parent/child")?
+                put(d, "parent/child/payload", "precious")?
+                let (outer, inner) = (("parent", "renamed"), ("parent/child", "parent/newchild"))
+                let o = go(batch(d, if inner_first { [inner, outer] } else { [outer, inner] }))
+                assert (o.refused ?? "").contains("“child” is inside “parent”, which is being renamed too")
+                assert o.undo is .None
+                assert there(d, "parent/child/payload") && !there(d, "renamed")
+            }?
+        }
+    }
+}

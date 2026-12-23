@@ -1,0 +1,146 @@
+/// What the operations' tests share: a folder of their own, the operation run on this thread with
+/// a trash beside each item, and ways to step in while it runs.
+namespace satchel.ops
+
+pub fn at(d: str, name: str) -> std.path.OsPath { if name.is_empty() { std.path.OsPath.from_str(d) } else { std.path.OsPath.from_str(d).join_str(name) } }
+
+/// A file called `name` holding `text`, over what was there.
+pub fn put(d: str, name: str, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(at(d, name), text)? }
+
+pub fn mkdir(d: str, name: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.create_dir_all(at(d, name))? }
+
+/// What the file called `name` holds, or in brackets why it can't be read.
+pub fn text(d: str, name: str) -> str needs { satchel.Os } { match (try satchel.fs.read_to_string(at(d, name))) { .Ok(s) => s, .Err(e) => "(${e.say})" } }
+
+/// Whether anything is there, not following a link.
+pub fn there(d: str, name: str) -> bool needs { satchel.Os } { is_there(at(d, name)) }
+
+/// The names in the folder `name`, sorted.
+pub fn names(d: str, name: str) -> Vec<str> needs { satchel.Os } {
+    let v = (try satchel.fs.names_in(at(d, name))).ok() ?? []
+    let out = [satchel.fs.lossy(n) for n in v]
+    out.sort()
+    out
+}
+
+/// Each path as seen from `d`.
+pub fn rel(d: str, v: [std.path.OsPath]) -> Vec<str> { [match satchel.fs.strip_prefix(p, at(d, "")) { .Some(r) => satchel.fs.lossy(r), .None => satchel.fs.lossy(p) } for p in v] }
+
+pub fn paths(d: str, names: [str]) -> Vec<std.path.OsPath> { [at(d, n) for n in names] }
+
+/// How an operation is run to meet the disk at its worst.
+pub struct Rig {
+    /// Every rename is treated as crossing disks.
+    pub cross_device: bool = false
+    /// The mount table, instead of the system's (a folder a test says is a mount point).
+    pub mounts: Option<satchel.mounts.Mounts> = .None
+}
+
+/// Runs `op`, with `on` hearing of every step before it happens. `on` may press Esc.
+pub fn go_with(move op: Op, move rig: Rig, on: (Told, satchel.Stop) -> Say) -> Outcome needs { satchel.Os } {
+    let stop = satchel.Stop.new()
+    defer satchel.Stop.release(move stop)
+    let w = Worker.new(.Beside)
+    w.watched = true
+    w.cross_device = rig.cross_device
+    w.mount_table = rig.mounts
+    w.run(move op, stop, { move t => on(t, stop) })
+}
+
+pub fn go(move op: Op) -> Outcome needs { satchel.Os } { go_with(move op, Rig {}, { _, _ => .Go }) }
+
+/// Runs `op` as a window does: `run`, with a destination known since before.
+pub fn go_into(move op: Op, move dest_id: Option<(DestId, str)>) -> Outcome needs { satchel.Os } {
+    let stop = satchel.Stop.new()
+    defer satchel.Stop.release(move stop)
+    run(Ask { op: move op, dest_id, bin: .Beside }, stop, { move _ => .Go })
+}
+
+/// How to undo an operation that went cleanly.
+pub fn take(move o: Outcome) -> Undo {
+    assert o.refused == .None
+    assert o.errors == []
+    the(o.undo)
+}
+
+/// The record that must be there.
+pub fn the(u: Option<Undo>) -> Undo {
+    assert u is .Some(_)
+    u.clone() ?? Undo { what: .Move, redo: false, steps: [] }
+}
+
+/// Undoes `u`, which must go through cleanly.
+pub fn undo_ok(move u: Undo) needs { satchel.Os } {
+    let o = go(.Undo(move u))
+    assert o.refused == .None
+    assert o.errors == []
+    assert o.undo is .None
+}
+
+/// Undoes `u`, which must be refused, changing nothing, with the record handed back: the message.
+pub fn undo_refused(move u: Undo) -> str needs { satchel.Os } {
+    let steps = u.steps.len()
+    let o = go(.Undo(move u))
+    assert o.results.is_empty()
+    assert o.undo is .Some(left) && left.steps.len() == steps
+    o.refused ?? "(it wasn't refused)"
+}
+
+/// Runs the record `u` (an undo or a redo), which must go cleanly: the one that reverses it.
+pub fn reverse(move u: Undo) -> Undo needs { satchel.Os } {
+    let redo = u.redo
+    let o = go(.Undo(move u))
+    assert o.refused == .None
+    assert o.errors == []
+    assert o.undo is .None
+    let inv = the(o.inverse)
+    assert inv.redo != redo
+    inv
+}
+
+/// Sets the file's modified time `secs` past what it was.
+priv fn later(p: std.path.OsPath, secs: i64) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let t = satchel.fs.metadata(p)?.modified ?? satchel.fs.Time { secs: 0, nanos: 0 }
+    satchel.fs.set_times(p, .Some(satchel.fs.Time { secs: t.secs + secs, nanos: t.nanos }), .None)?
+}
+
+/// Changes the content (same length) and moves the time, as an editor saving would.
+pub fn edit(d: str, name: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let before = satchel.fs.metadata(at(d, name))?
+    put(d, name, "z".repeat(before.len))?
+    satchel.fs.set_times(at(d, name), before.modified, .None)?
+    // Two hours past the time it had, so an earlier [`bump`] can't have given it the same one.
+    later(at(d, name), 7200)?
+}
+
+/// Moves the time an hour on, without sleeping or depending on the clock's granularity.
+pub fn bump(d: str, name: str) needs { satchel.Os } fails { satchel.fs.IoError } { later(at(d, name), 3600)? }
+
+/// Replaces `p` with other contents the way another app's save would: the new file is made
+/// while the old one still exists (so it can't reuse its inode).
+pub fn swap_in(p: std.path.OsPath, contents: str) needs { satchel.Os } {
+    let r = try {
+        let (new, old) = (beside(p, ".incoming"), beside(p, ".original"))
+        satchel.fs.write(new, contents)?
+        satchel.fs.rename(p, old)?
+        satchel.fs.rename(new, p)?
+    }
+    assert r is .Ok(_)
+}
+
+priv fn beside(p: std.path.OsPath, end: str) -> std.path.OsPath {
+    let b = p.view_of().to_vec()
+    b.push_str(end)
+    std.path.OsPath.from_bytes(b.view_of())
+}
+
+/// Puts another app's file at `p`.
+pub fn intrude(p: std.path.OsPath) needs { satchel.Os } { assert (try satchel.fs.write(p, "intruder")) is .Ok(_) }
+
+/// Removes what's at `p`, as another app would.
+pub fn gone(p: std.path.OsPath) needs { satchel.Os } { assert (try satchel.fs.remove_file(p)) is .Ok(_) }
+
+/// Ends in `name`.
+pub fn is_called(p: std.path.OsPath, name: str) -> bool { name_of(p) == name }
+
+pub fn wait_ms(ms: u64) needs { satchel.Os } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
