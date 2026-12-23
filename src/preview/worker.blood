@@ -5,21 +5,22 @@ namespace satchel.preview
 /// running. It has no thread of its own: whoever asks also has a thread call [`Worker.run`], and
 /// however many do, one of them works and the others return at once.
 ///
-/// Each holder has a handle of its own ([`Worker.share`]).
+/// Each holder has a handle of its own ([`Worker.share`]). The window calls [`Worker.cancel`] before
+/// it lets go of its own.
 pub linear struct Worker {
-    priv slots: Shared<Mutex<Slots>>
+    slots: Shared<Mutex<Slots>>
     /// The request still wanted, which is what each read's stop looks at; 0 is none.
-    priv want: Shared<Mutex<Vec<u64>>>
+    want: Shared<Mutex<Vec<u64>>>
     /// Rung with every stop, so a read waiting for the OS's thumbnailer stops waiting at once.
-    priv bell: Shared<satchel.thumb.Bell>
+    bell: Shared<satchel.thumb.Bell>
 }
 
 /// A finished preview, for request `req`.
 pub struct Answer { pub req: u64, pub loaded: Loaded }
 
-priv struct Next { req: u64, job: Job }
+struct Next { req: u64, job: Job }
 
-priv struct Slots {
+struct Slots {
     /// The next request: replaced by a newer one before it starts, so it never runs.
     next: Option<Next> = .None
     /// The last answer, until the window takes it.
@@ -80,23 +81,35 @@ pub fn Worker.take(w: Worker) -> Option<Answer> { Shared.with_mutex(w.slots) { m
 pub fn Worker.run(w: Worker, landed: () -> ()) needs { satchel.Os } {
     let mine = false
     loop {
-        let took = Shared.with_mutex(w.slots) { mut s =>
-            if s.busy && !mine { Option<Next>.None } else {
-                s.busy = s.next is .Some(_)
-                std.mem.take(mut s.next)
-            }
+        match w.step(mine) {
+            .Over => return
+            .Stopped => {}
+            .Landed => landed()
         }
-        let .Some(n) = move took else { return }
         mine = true
-        let stop = satchel.Stop.of(w.want, 0, n.req)
-        let got = w.bell.with { b => load_with(n.job, stop, b) }
-        // Only an answer still wanted is kept (a stopped read gives none).
-        let kept = Shared.with_mutex(w.slots) { mut s =>
-            let keep = got is .Some(_) && !stop.now()
-            if keep { if std.mem.take(mut got) is .Some(loaded) { s.done = .Some(Answer { req: n.req, loaded: move loaded }) } }
-            keep
-        }
-        stop.release()
-        if kept { landed() }
     }
+}
+
+priv enum Step { Over, Stopped, Landed }
+
+/// Runs the request waiting, if there is one and nobody else is reading; `mine` is whether this
+/// thread is the one that was.
+priv fn Worker.step(w: Worker, mine: bool) -> Step needs { satchel.Os } {
+    let took = Shared.with_mutex(w.slots) { mut s =>
+        if s.busy && !mine { Option<Next>.None } else {
+            s.busy = s.next is .Some(_)
+            std.mem.take(mut s.next)
+        }
+    }
+    let .Some(n) = move took else { return .Over }
+    let stop = satchel.Stop.of(w.want, 0, n.req)
+    let got = w.bell.with { b => load_with(n.job, stop, b) }
+    // Only an answer still wanted is kept (a stopped read gives none).
+    let kept = Shared.with_mutex(w.slots) { mut s =>
+        let keep = got is .Some(_) && !stop.now()
+        if keep { if std.mem.take(mut got) is .Some(loaded) { s.done = .Some(Answer { req: n.req, loaded: move loaded }) } }
+        keep
+    }
+    stop.release()
+    if kept { .Landed } else { .Stopped }
 }
