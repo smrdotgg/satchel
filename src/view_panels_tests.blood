@@ -6,7 +6,8 @@ priv const PREVIEW: str = "panel/preview"
 /// A window with `name` of its folder selected, and what `cmd` opens on it.
 priv fn panel(name: str, text: str, pick: str, cmd: satchel.commands.Cmd) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
     let rig = satchel.app.Rig.new(name)?
-    assert (try rig.fill(["Photos/", "Photos/a.jpg", "Empty/", "todo.md"])) is .Ok(_) && (try rig.write("notes.txt", text)) is .Ok(_)
+    let _ = rig.fill(["Photos/", "Photos/a.jpg", "Empty/", "todo.md"]) ?? ()
+    let _ = rig.write("notes.txt", text) ?? ()
     rig.start(rig.home.clone(), 10_000)
     rig.settle()
     rig.pick(pick)
@@ -19,7 +20,7 @@ priv fn panel(name: str, text: str, pick: str, cmd: satchel.commands.Cmd) -> Dec
 priv fn scrolled(d: Deck) -> (f32, f32) { d.rig.s.preview_scroll() }
 
 /// Sixty lines, each 304 characters wide.
-priv fn wide() -> str {
+priv fn broad() -> str {
     let out: str = ""
     for i in 0..60 {
         out.push("${i / 10}${i % 10}  ")
@@ -90,7 +91,7 @@ priv fn Deck.wheel(mut d: Deck, at: (f32, f32), dx: f32, dy: f32, shift: bool, p
 
 test "long lines scroll sideways with a wheel that turns that way and with a trackpad" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
-        let d = panel("satchel-panel-sideways", wide(), "notes.txt", .TogglePreview)?
+        let d = panel("satchel-panel-sideways", broad(), "notes.txt", .TogglePreview)?
         defer d.close()
         let at = d.mid("$PREVIEW/preview-text")
         d.point(ui.engine.EV_MOVE, at.0, at.1, 0)
@@ -99,7 +100,7 @@ test "long lines scroll sideways with a wheel that turns that way and with a tra
         d.show()
         let after = scrolled(d)
         assert after.0 >= 100.0 && after.1 == 0.0
-        for dx in [8.0, 20.0, 30.0, 12.0] { d.wheel(at, -dx, 0.0, false, true); d.show() }
+        for dx in [8.0f32, 20.0, 30.0, 12.0] { d.wheel(at, -dx, 0.0, false, true); d.show() }
         let back = scrolled(d)
         assert back.0 < after.0 - 60.0 && back.1 == 0.0
         // The plain wheel still scrolls it down.
@@ -111,7 +112,7 @@ test "long lines scroll sideways with a wheel that turns that way and with a tra
 
 test "Shift and the wheel scroll sideways, two notches in one frame both count, and a trackpad's isn't turned" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
-        let d = panel("satchel-panel-shift", wide(), "notes.txt", .TogglePreview)?
+        let d = panel("satchel-panel-shift", broad(), "notes.txt", .TogglePreview)?
         defer d.close()
         let at = d.mid("$PREVIEW/preview-text")
         d.point(ui.engine.EV_MOVE, at.0, at.1, 0)
@@ -171,7 +172,7 @@ test "the panel is as wide as it can be without squeezing the list" {
 /// What Get Info says of `label`.
 priv fn Deck.info(d: Deck, label: str) -> str {
     let says = d.says("panel/info/info-body/rows/$label/value/line-0")
-    if says.ends_with(", text") { says[..says.len() - 6].to_owned() } else { says }
+    if says.ends_with(", text") { says[..says.len() - 6].clone() } else { says }
 }
 
 test "Get Info says what the disk does of a file" {

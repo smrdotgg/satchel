@@ -3,9 +3,9 @@ namespace satchel.view
 
 /// The panel beside the list, `w` by `h` points: the quick preview or Get Info. It draws nothing when
 /// neither is open.
-pub fn side_panel(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, w: f32, h: f32, l: Look) needs { satchel.Os } {
+pub fn side_panel(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, w: f32, h: f32, l: Look) {
     if s.preview is .Some(p) { preview_view(mut v, s, p, w, h, l) }
-    else if s.info is .Some(i) { info_view(mut v, i, renames(s), w, l) }
+    else if s.info is .Some(i) { info_view(mut v, i, s.moments, renames(s), w, l) }
 }
 
 /// How wide the panel is beside one pane, in `main` points for both; in a split it takes the other
@@ -65,7 +65,7 @@ priv const LABEL_W: f32 = 84.0
 
 /// Get Info (`src/info.blood`): the item's name, then what the disk says about it, a row each, and for a
 /// folder or several items the total as it counts.
-pub fn info_view(mut v: ui.View<satchel.app.Msg>, i: satchel.info.Info, rename: bool, w: f32, l: Look) needs { satchel.Os } {
+pub fn info_view(mut v: ui.View<satchel.app.Msg>, i: satchel.info.Info, at: satchel.app.Moments, rename: bool, w: f32, l: Look) {
     let single = i.paths.len() == 1
     // Until its details land, what the listing knows (and "…" for the rest, in the same rows, so nothing
     // moves when they come).
@@ -82,28 +82,28 @@ pub fn info_view(mut v: ui.View<satchel.app.Msg>, i: satchel.info.Info, rename: 
     let g = open_panel(mut v, "info", "Get Info", PanelHead { title: i.name.clone(), meta: kind.clone() }, w, l)
     let body = v.open_scroll("info-body", ui.Box { w: .Fill, h: .Fill })
     let rows = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: pad(10.0, 12.0) })
-    let at = InfoAt { w: w - 20.0 - LABEL_W - 10.0, l }
+    let room = InfoAt { w: w - 20.0 - LABEL_W - 10.0, l }
     if i.meta is .Some(.Err(e)) { para(mut v, "error", "Couldn't read it: ${e.say}", BODY, l.t.text_secondary, w - 20.0, l) }
-    info_line(mut v, "Kind", kind, at)
+    info_line(mut v, "Kind", kind, room)
     if i.paths.len() > 0 {
-        if single { info_line(mut v, "Where", satchel.fs.lossy(i.paths[0]), at) }
-        else if i.paths[0].parent() is .Some(p) { info_line(mut v, "In", satchel.fs.lossy_of(p), at) }
+        if single { info_line(mut v, "Where", satchel.fs.lossy(i.paths[0]), room) }
+        else if i.paths[0].parent() is .Some(p) { info_line(mut v, "In", satchel.fs.lossy_of(p), room) }
     }
     if i.total is .Some(t) {
-        info_line(mut v, "Size", t.line(), at)
-        if t.caveats() is .Some(c) { info_line(mut v, "", c, at) }
+        info_line(mut v, "Size", t.line(), room)
+        if t.caveats() is .Some(c) { info_line(mut v, "", c, room) }
     } else if meta is .Some(m) {
-        if !m.is_dir { info_line(mut v, "Size", "${satchel.fs.fmt_size(m.size)} (${satchel.info.group(m.size)} bytes)", at) }
-    } else if !single { info_line(mut v, "Size", satchel.fs.fmt_size(i.size), at) }
+        if !m.is_dir { info_line(mut v, "Size", "${satchel.fs.fmt_size(m.size)} (${satchel.info.group(m.size)} bytes)", room) }
+    } else if !single { info_line(mut v, "Size", satchel.fs.fmt_size(i.size), room) }
     if meta is .Some(m) {
-        info_line(mut v, "Created", date(m.created, loading), at)
-        info_line(mut v, "Modified", date(m.modified, loading), at)
-        info_line(mut v, "Accessed", date(m.accessed, loading), at)
-        if m.link is .Some(to) { info_line(mut v, "Link to", to, at) } else if loading && m.kind == "Link" { info_line(mut v, "Link to", "…", at) }
+        info_line(mut v, "Created", date(at.made, loading), room)
+        info_line(mut v, "Modified", date(at.changed, loading), room)
+        info_line(mut v, "Accessed", date(at.opened, loading), room)
+        if m.link is .Some(to) { info_line(mut v, "Link to", to, room) } else if loading && m.kind == "Link" { info_line(mut v, "Link to", "…", room) }
         let windows = std.os.target() is .Windows
-        later(mut v, "Permissions", m.mode, loading && !windows, at)
-        later(mut v, "Owner", m.owner, loading && !windows, at)
-        later(mut v, "Attributes", m.attrs, loading && windows, at)
+        later(mut v, "Permissions", m.mode, loading && !windows, room)
+        later(mut v, "Owner", m.owner, loading && !windows, room)
+        later(mut v, "Attributes", m.attrs, loading && windows, room)
     }
     v.end(move rows)
     v.end(move body)
@@ -135,7 +135,7 @@ priv fn later(mut v: ui.View<satchel.app.Msg>, label: str, value: Option<str>, l
     if value is .Some(x) { info_line(mut v, label, x, at) } else if loading { info_line(mut v, label, "…", at) }
 }
 
-priv fn date(ms: Option<i64>, loading: bool) -> str needs { satchel.Os } { if loading && ms is .None { "…" } else { satchel.info.fmt_date(ms) } }
+priv fn date(at: Option<satchel.fs.LocalTime>, loading: bool) -> str { if at is .Some(t) { satchel.info.fmt_moment(t) } else if loading { "…" } else { "—" } }
 
 /// "3 files, 1 folder"
 priv fn counted(files: u64, dirs: u64) -> str {
