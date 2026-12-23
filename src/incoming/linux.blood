@@ -92,11 +92,23 @@ pub struct Link { priv fd: i32 = -1, priv got: std.bytes.Bytes, priv serial: u32
 
 priv fn Link.none() -> Link { Link { got: std.bytes.Bytes.new() } }
 
+/// Where there's no bus.
+pub fn no_link() -> Link { Link.none() }
+
 pub fn Link.is_open(l: Link) -> bool { l.fd >= 0 }
 
 pub fn Link.close(mut l: Link) needs { satchel.Os } {
     if std.os.target() is .Linux { if l.fd >= 0 { let _ = satchel.openwith.Spawn.close(l.fd) } }
     l = Link.none()
+}
+
+/// Connects to the first of the bus's places that takes a call, and says nothing yet.
+fn Link.reach(bus: Bus) -> Link needs { satchel.Os } {
+    for to in places(bus.address) {
+        let l = dial(to)
+        if l.is_open() { return l }
+    }
+    Link.none()
 }
 
 /// Connects and says hello, to the first of the bus's places that answers.
@@ -120,7 +132,7 @@ priv fn dial(to: Vec<u8>) -> Link needs { satchel.Os } {
 
 /// Tells the bus who this is, which the kernel vouches for, and joins it. The bus says nothing
 /// before it's spoken to, so each answer is waited for.
-priv fn Link.greet(mut l: Link) -> bool needs { satchel.Os } {
+fn Link.greet(mut l: Link) -> bool needs { satchel.Os } {
     if !(std.os.target() is .Linux) { return false }
     let hello = std.bytes.Bytes.new()
     hello.push_byte(0u8)

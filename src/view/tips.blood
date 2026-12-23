@@ -1,0 +1,135 @@
+/// What's said beside a control while the pointer rests on it, and the shape the pointer has over one.
+///
+/// Both look at what was drawn last, so nothing here is worked out while drawing.
+namespace satchel.view
+
+/// The words, and the control they're about, in points of the window.
+@derive(Eq)
+pub struct Tip { pub says: str, pub of: ui.Rect }
+
+/// What there is to say about the control at (`x`, `y`) of the window as it was drawn in `scene`: only what
+/// can't be read off it already.
+pub fn tip_at(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, home: std.path.OsPath, x: f32, y: f32) -> Option<Tip> {
+    let window = ui.key("window")
+    if s.carded() { return card_tip(scene, s, home, x, y) }
+    let parts = window.child("parts")
+    if x < SIDEBAR_W {
+        let places = parts.child("sidebar").child("all").child("places")
+        for i in 0..satchel.sidebar.place_count(s.places, s.volumes) {
+            let row = places.child("place").index(i)
+            let .Some((name, path)) = satchel.sidebar.place_at(s.places, s.volumes, i) else { continue }
+            if i >= s.places.len() {
+                if on_part(scene, row.child("out").child("eject"), x, y) is .Some(of) { return .Some(Tip { says: eject_says(name), of }) }
+            } else if s.side.is_missing(path) && on_part(scene, row, x, y) is .Some(of) { return .Some(Tip { says: missing_says(path, home), of }) }
+        }
+        return .None
+    }
+    let at = placed(s).pane_over(x, y)?
+    let p = s.panes[s.pane_ix(at.id)?]
+    let pane = parts.child("main").child("panes").child("pane").index(at.id).child("parts")
+    if y < at.r.y + BAR_H {
+        let of = on_part(scene, pane.child("pathbar").child("crumbs").child("more"), x, y)?
+        return .Some(Tip { says: satchel.fs.pretty_in(hidden_crumb(p.f.cwd, scene, pane)?, home), of })
+    }
+    if at.tabs is .Some(r) && holds(r, x, y) {
+        let bar = pane.child("tabs")
+        if on_part(scene, bar.child("new"), x, y) is .Some(of) { return .Some(Tip { says: "New Tab", of }) }
+        let (from, to) = tab_window(p.tabs.len(), p.tab, at.r.w - TABBAR_CHROME)
+        if on_part(scene, bar.child("before"), x, y) is .Some(of) { return .Some(Tip { says: more_says(from), of }) }
+        if on_part(scene, bar.child("after"), x, y) is .Some(of) { return .Some(Tip { says: more_says(p.tabs.len() - to), of }) }
+        for j in from..to { if on_part(scene, bar.child("tab-$j"), x, y) is .Some(of) { return .Some(Tip { says: satchel.fs.pretty_in(p.tab_path(j), home), of }) } }
+        return .None
+    }
+    if p.f.is_drives() && p.f.drives is .Some(d) {
+        let (cols, _) = drive_cols(at.body.w)
+        let cards = pane.child("body").child(p.f.list_key()).child("cards")
+        for i in 0..d.visible.len() {
+            let eject = cards.index(i / cols).index(i).child("out").child("eject")
+            if on_part(scene, eject, x, y) is .Some(of) { return .Some(Tip { says: eject_says(d.items[d.visible[i]].name), of }) }
+        }
+    }
+    .None
+}
+
+/// The same on the card that's open.
+priv fn card_tip(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, home: std.path.OsPath, x: f32, y: f32) -> Option<Tip> {
+    if s.pick is .Some(_) {
+        let of = on_part(scene, named(scene, "pick-foot").child("case"), x, y)?
+        return .Some(Tip { says: if s.pick_case() is .Sensitive { "Capitals count (select.case_sensitive)" } else { "Capitals don't count (select.case_sensitive)" }, of })
+    }
+    let .Some(b) = s.batch else { return .None }
+    for (key, says) in SWITCHES { if on_part(scene, named(scene, key), x, y) is .Some(of) { return .Some(Tip { says: says.clone(), of }) } }
+    let list = named(scene, "batch-list")
+    let of = on_part(scene, list, x, y)?
+    let r = batch_rows(b.items.len(), s.card_scroll("batch-list"))
+    let i = std.num.min(((y - of.y).to_f64() + r.at).to_u64() / r.h.to_u64(), b.paths.len() - 1)
+    let row = on_part(scene, list.child("rows").index(i), x, y)?
+    .Some(Tip { says: satchel.fs.pretty_in(b.paths[i], home), of: row })
+}
+
+/// What Batch Rename's switches say: their names are cut to a sign or two.
+priv const SWITCHES: [(str, str); 3] = [
+    ("batch-regex", "Regular expression (⌥R)"), ("batch-case", "Match capitals (⌥C)")
+    ("batch-ext", "Rename the extension too (⌥E); off, only the name before it changes")
+]
+
+/// What's said of the ⏏ beside a volume.
+fn eject_says(name: str) -> str { "Eject “$name”" }
+/// Of a favorite whose folder is gone.
+fn missing_says(path: std.path.OsPath, home: std.path.OsPath) -> str { "${satchel.fs.pretty_in(path, home)} isn't there any more" }
+/// Of the tabs that don't fit at one end of the strip.
+fn more_says(n: u64) -> str { "$n more tab${if n == 1 { "" } else { "s" }}" }
+
+/// The deepest folder the path bar leaves out: the one above the first it shows.
+priv fn hidden_crumb(cwd: std.path.OsPath, scene: ui.Scene<satchel.app.Msg>, pane: ui.Id) -> Option<std.path.OsPath> {
+    let all = crumbs_of(cwd)
+    let bar = pane.child("pathbar").child("crumbs")
+    for i in 1..all.len() { if scene.rect_of(bar.child("crumb-$i")) is .Some(_) { return .Some(all[i - 1].target.clone()) } }
+    .None
+}
+
+/// Where `id` was drawn, when (`x`, `y`) is on it.
+priv fn on_part(scene: ui.Scene<satchel.app.Msg>, id: ui.Id, x: f32, y: f32) -> Option<ui.Rect> {
+    let r = scene.rect_of(id)?
+    if holds(r, x, y) { .Some(r) } else { .None }
+}
+
+/// The part called `key`, wherever it is.
+pub fn named(scene: ui.Scene<satchel.app.Msg>, key: str) -> ui.Id {
+    let decl = scene.slab.v.decl
+    for i in 0..scene.node_count() { if decl.parent[i] != ui.NO_NODE && decl.id[decl.parent[i].to_u64()].child(key) == decl.id[i] { return decl.id[i] } }
+    ui.Id.none()
+}
+
+/// The pointer's shape at (`x`, `y`) of the window: a hand over what a press does something to, two arrows
+/// over the edge of a column, and over a text field the mark that goes between letters.
+pub fn shape_at(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, cols: satchel.listcols.ListCols, x: f32, y: f32) -> ui.PointerCursor {
+    if s.head_drag is .Some(_) || s.col_resize is .Some(_) { return .ResizeEW }
+    if !s.carded() && s.held is .None && edge_at(s, cols, x, y) { return .ResizeEW }
+    let .Some(n) = scene.a11y.node(scene.hovered()) else { return .Default }
+    match n.role { .Button | .Switch => .Pointer, .TextField => .Text, _ => .Default }
+}
+
+/// Whether a column's edge is at (`x`, `y`): one of the headers', or of the column view's.
+pub fn edge_at(s: satchel.app.State, cols: satchel.listcols.ListCols, x: f32, y: f32) -> bool {
+    let .Some(at) = placed(s).pane_over(x, y) else { return false }
+    let .Some(ix) = s.pane_ix(at.id) else { return false }
+    let f = s.panes[ix].f
+    if at.head is .Some(h) && holds(h, x, y) {
+        // From the right: the name has what the others leave.
+        let left = h.right() - satchel.listcols.PAD
+        let shown = cols.fit(h.w, f.searching()).columns()
+        for k in 0..shown.len() {
+            left -= shown[shown.len() - 1 - k].1
+            if x >= left - satchel.listcols.GAP && x < left { return true }
+            left -= satchel.listcols.GAP
+        }
+        return false
+    }
+    for c in columns_at(f, s.col_w, at.body) {
+        // A file's preview has no edge of its own.
+        let last = f.cols is .Some(all) && c.k > all.active() && all.right is .None
+        if !last && holds(at.body, x, y) && x >= c.r.right() && x < c.r.right() + satchel.columns.DIVIDER { return true }
+    }
+    false
+}
