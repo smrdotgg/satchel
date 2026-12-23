@@ -104,12 +104,12 @@ pub fn Worker.copy_tree(mut w: Worker, src: std.path.OsPath, dst: std.path.OsPat
             satchel.fs.symlink(target, dst, satchel.fs.is_dir(src))?
         } catch { e => fail copy_error(e, top, dst) }
         let (print, mark) = read_back(dst)
-        created(dst, mark, on)
+        w.tell_made(dst, mark, top, on)
         made.push(Made { src: src.clone(), dst: dst.clone(), dir: false, was, made: print, mark })
     } else if m.is_dir() {
         try { satchel.fs.create_dir(dst)? } catch { e => fail copy_error(e, top, dst) }
         let (print, mark) = read_back(dst)
-        created(dst, mark, on)
+        w.tell_made(dst, mark, top, on)
         open_up(dst, m, for_move)
         made.push(Made { src: src.clone(), dst: dst.clone(), dir: true, was, made: print.clone(), mark })
         w.after_made(dst, on)
@@ -138,7 +138,7 @@ priv fn Worker.copy_file(mut w: Worker, src: std.path.OsPath, dst: std.path.OsPa
         satchel.noclobber.copy_file(src, dst, stop) { c => match c {
             .Opened(new) => {
                 mark = creation_mark(new.meta, new.id)
-                created(dst, mark, on)
+                w.tell_made(dst, mark, top, on)
             },
             .Bytes(n) => w.tick(n, on),
         } }?
