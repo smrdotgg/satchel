@@ -1,0 +1,137 @@
+/// SIGTERM, SIGINT and SIGHUP quit Satchel the way its own Quit does (a logout, `kill`, Ctrl+C in a
+/// terminal, the terminal closing), so a running operation is cancelled and what it left is
+/// recorded, and whatever is being written gets its moment.
+///
+/// The handler does only what a signal handler may: it writes the signal's number to a pipe that
+/// never blocks, and leaves `errno` as it was. A thread of its own sleeps reading that pipe, puts
+/// the three signals back to their default action, so that a second one ends the process at once if
+/// the quit doesn't, and then tells the loop. A child process gets the default handlers back when it
+/// starts, and doesn't inherit the pipe.
+///
+/// Windows has no such signals for a program with windows.
+namespace satchel.signals
+
+/// SIGTERM, SIGINT, SIGHUP.
+const SIGNALS: [i32; 3] = [15, 2, 1]
+
+/// The pipe's write end is always this descriptor. It's low enough for a Mac app, which starts with
+/// 256 of them.
+const PLACE: i32 = 250
+
+@target(os: "linux", os: "macos")
+pub shareable extern service SignalSys {
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn raise(sig: i32) -> i32 = "raise";
+    @c_symbol("satchel_on_signal") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_signals") fn thread() -> std.ffi.CFn<u64>;
+}
+
+/// All the handler may use.
+@target(os: "linux", os: "macos")
+pub shareable extern service InHandler {
+    fn write(fd: i32, from: [u8]) -> i64 = "write";
+    @target(os: "linux") fn errno_at() -> u64 = "__errno_location";
+    @target(os: "macos") fn errno_at_mac() -> u64 = "__error";
+    fn save(mut to: i32, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn restore(to: u64, mut from: i32, bytes: u64) -> u64 = "memcpy";
+}
+
+/// Whether one of them came.
+pub linear struct Quit { priv told: Shared<Mutex<i32>> }
+
+/// The signal that asked Satchel to quit, if one has.
+pub fn Quit.asked(q: Quit) -> Option<i32> {
+    let sig = Shared.with_mutex(q.told) { mut t => t }
+    if sig == 0 { .None } else { .Some(sig) }
+}
+
+pub fn Quit.release(move q: Quit) {
+    let Quit { told } = move q
+    Shared.release_mutex(move told)
+}
+
+/// What the thread that reads the pipe holds.
+priv linear struct Watch { from: i32, told: Shared<Mutex<i32>>, bell: satchel.host.Bell }
+
+priv fn Watch.release(move w: Watch) {
+    let Watch { from: _, told, bell: _ } = move w
+    Shared.release_mutex(move told)
+}
+
+/// From now on the first of the three signals rings `bell`, with [`Quit.asked`] saying which it
+/// was. Once per process; a failure leaves the default actions.
+pub fn forward(bell: satchel.host.Bell) -> Quit needs { satchel.Os } {
+    let told = Shared.new_mutex(0i32)
+    let quit = Quit { told: told.share() }
+    if std.os.target() is .Linux | .MacOs {
+        let from = try { reading_end()? } catch {
+            std.os.Errno { code } => { complain("no pipe for termination signals: ${std.os.Errno { code }.message()}"); Shared.release_mutex(move told); return move quit }
+        }
+        let arg = match move std.hot.try_box_new_shared<Watch>(Watch { from, told: move told, bell }) {
+            .Ok(at) => at
+            .Err(w) => { Watch.release(move w); return move quit }
+        }
+        let id: u64 = 0
+        if satchel.host.PThread.create(mut id, 0, SignalSys.thread(), arg) != 0 {
+            complain("no thread for termination signals")
+            Watch.release(std.hot.box_into_inner<Watch>(arg))
+            return move quit
+        }
+        let _ = satchel.host.PThread.detach(id)
+        // As the C library installs it, a system call the signal interrupts carries on.
+        for sig in SIGNALS { let _ = SignalSys.signal(sig, SignalSys.handler().raw()) }
+    } else { Shared.release_mutex(move told) }
+    move quit
+}
+
+priv fn complain(what: str) needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs { let _ = satchel.host.Posix.write(2, "satchel: $what\n") ?? 0 }
+}
+
+/// Makes the pipe, its write end at [`PLACE`].
+priv fn reading_end() -> i32 needs { satchel.Os } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { return -1 }
+    let ends: [i32; 2] = [-1, -1]
+    let _ = satchel.host.Posix.pipe(mut ends)?
+    errdefer { let _ = satchel.host.Posix.close(ends[0]) }
+    satchel.host.take_place(ends[1], PLACE)?
+    errdefer { let _ = satchel.host.Posix.close(PLACE) }
+    satchel.host.keep_from_children(ends[0])?
+    satchel.host.never_block(PLACE)?
+    ends[0]
+}
+
+/// A full pipe drops the byte: a quit is on its way already.
+@target(os: "linux", os: "macos")
+@c_fn("satchel_on_signal", signal_safe: true)
+pub fn on_signal(sig: i32) needs { InHandler } {
+    let errno: i32 = 0
+    let at = if std.os.target() is .MacOs { InHandler.errno_at_mac() } else { InHandler.errno_at() }
+    let _ = InHandler.save(mut errno, at, 4)
+    let byte: [u8; 1] = [sig.to_u8()]
+    let _ = InHandler.write(PLACE, byte)
+    let _ = InHandler.restore(at, mut errno, 4)
+}
+
+@target(os: "linux", os: "macos")
+@c_fn("satchel_signals")
+pub fn watch_main(arg: u64) -> u64 {
+    if arg == 0 { return 0 }
+    let w = std.hot.box_into_inner<Watch>(arg)
+    provide { satchel.Live, std.Unsafe } { watch(w) }
+    Watch.release(move w)
+    0
+}
+
+priv fn watch(w: Watch) needs { satchel.Os } {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let byte: [u8; 1] = [0u8]
+    loop {
+        let n = try { satchel.host.Posix.read(w.from, mut byte)? } catch { std.os.Errno { code } => { if code == 4 { continue }; return } }
+        if n != 1 { return }
+        break
+    }
+    for sig in SIGNALS { let _ = SignalSys.signal(sig, 0) }
+    Shared.with_mutex(w.told) { mut t => t = byte[0].to_i32() }
+    w.bell.ring(0)
+}

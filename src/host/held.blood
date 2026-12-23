@@ -1,0 +1,129 @@
+/// What Satchel holds out to other programs on X11, for a drag or on the clipboard, and handing it
+/// over: whole, or a piece at a time when it's more than the server takes at once.
+namespace satchel.host
+
+/// Files, or text. Its bytes are only written when somebody asks for them: a copy of a hundred
+/// thousand files that's never pasted costs nothing, and the wait is the paste's.
+struct Held {
+    files: Vec<std.path.OsPath> = []
+    text: std.bytes.Bytes
+    /// Whether a paste is to move them. A drag settles that itself, so there it's `None`.
+    cut: Option<bool> = .None
+}
+
+/// Something handed over in pieces: the next goes when the other side has taken the last.
+struct Send { to: u32, prop: u32, kind: u32, bytes: std.bytes.Bytes, at: u64 = 0 }
+
+/// Every X server takes requests twice this long.
+const PIECE: u64 = 128 * 1024
+const MOST_SENDS: u64 = 64
+
+fn Held.nothing() -> Held { Held { text: std.bytes.Bytes.new() } }
+
+fn Held.of_files(files: [std.path.OsPath]) -> Held {
+    let own: Vec<std.path.OsPath> = [f.clone() for f in files]
+    Held { files: move own, text: std.bytes.Bytes.new() }
+}
+
+fn Held.of_clip(move clip: Clip) -> Held {
+    let Clip { files, cut, text } = move clip
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_bytes(text)
+    Held { files: move files, text: move bytes, cut: .Some(cut) }
+}
+
+fn Held.is_nothing(h: Held) -> bool { h.files.len() == 0 && h.text.len() == 0 }
+
+/// The forms it can be asked for in: those file managers, desktops and text fields each look for.
+fn Held.kinds(h: Held, at: Atoms) -> Vec<u32> {
+    if h.is_nothing() { return [] }
+    let kinds: Vec<u32> = [at.utf8, at.plain, XA_STRING]
+    if h.files.len() > 0 {
+        kinds.push(at.uris)
+        if h.cut is .Some(_) { kinds.push(at.copied); kinds.push(at.kde_cut) }
+    }
+    move kinds
+}
+
+/// It in the form `kind`; `None` when it has no such form.
+fn Held.form(h: Held, at: Atoms, kind: u32) -> Option<std.bytes.Bytes> {
+    if h.is_nothing() { return .None }
+    if kind == at.utf8 || kind == at.plain || kind == XA_STRING { return .Some(if h.files.len() > 0 { as_lines(h.files) } else { h.text.clone() }) }
+    if h.files.len() == 0 { return .None }
+    if kind == at.uris { return .Some(uri_list(h.files)) }
+    let .Some(cut) = h.cut else { return .None }
+    if kind == at.copied { return .Some(copied_files(h.files, cut)) }
+    if kind == at.kde_cut { return .Some(std.bytes.Bytes.from_vec(if cut { b"1" } else { b"0" })) }
+    .None
+}
+
+/// Answers a program that asked for what `held` holds. Asked for something it doesn't, or for a
+/// thing that's gone, it says so.
+fn serve(c: u64, at: Atoms, held: Held, mut sends: Vec<Send>, e: XEvent) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let to = e.w[3]
+    let target = e.w[5]
+    // Old programs leave the property out and mean the target's own name.
+    let prop = if e.w[6] == 0 { target } else { e.w[6] }
+    let done = if target == at.multiple { serve_all(c, at, held, mut sends, to, prop) } else { hand(c, at, held, mut sends, to, target, prop) }
+    let answer: [u32; 8] = [E_ANSWER, e.w[1], to, e.w[4], target, if done { prop } else { 0u32 }, 0, 0]
+    let _ = Xcb.send(c, 0u8, to, 0, answer)
+    let _ = Xcb.flush(c)
+}
+
+/// Several targets in one request, as clipboard managers ask.
+fn serve_all(c: u64, at: Atoms, held: Held, mut sends: Vec<Send>, to: u32, prop: u32) -> bool needs { satchel.Os } {
+    let pairs = read_words(c, to, prop, false)
+    if pairs.len() < 2 || pairs.len() > 512 { return false }
+    for i in 0..pairs.len() / 2 {
+        if !hand(c, at, held, mut sends, to, pairs[i * 2], pairs[i * 2 + 1]) { pairs[i * 2 + 1] = 0 }
+    }
+    set_words(c, to, prop, at.pair, pairs)
+    true
+}
+
+fn hand(c: u64, at: Atoms, held: Held, mut sends: Vec<Send>, to: u32, target: u32, prop: u32) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || prop == 0 || held.is_nothing() { return false }
+    if target == at.targets {
+        let kinds: Vec<u32> = [at.targets, at.multiple]
+        kinds.append_copy(held.kinds(at))
+        set_words(c, to, prop, XA_ATOM, kinds)
+        return true
+    }
+    let .Some(bytes) = held.form(at, target) else { return false }
+    if bytes.len() <= PIECE {
+        let _ = Xcb.set_bytes(c, 0u8, to, prop, target, 8u8, bytes.len().to_u32(), bytes)
+        return true
+    }
+    if sends.len() >= MOST_SENDS || bytes.len() > MOST_BYTES { return false }
+    // To hear of each piece being taken, and of the other side going away.
+    let _ = Xcb.change_window(c, to, 0x800, [WATCH_PROPERTIES | WATCH_WINDOW])
+    set_words(c, to, prop, at.incr, [bytes.len().to_u32()])
+    sends.push(Send { to, prop, kind: target, bytes: move bytes })
+    true
+}
+
+/// The other side took a piece, or something else changed on a window: hands over the next one. An
+/// empty piece says that was all.
+fn send_on(c: u64, mut sends: Vec<Send>, e: XEvent) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    if e.w[4] & 0xff != 1 { return }
+    for i in 0..sends.len() {
+        if sends[i].to != e.w[1] || sends[i].prop != e.w[2] { continue }
+        let from = sends[i].at
+        let to = std.num.min(from + PIECE, sends[i].bytes.len())
+        let _ = Xcb.set_bytes(c, 0u8, sends[i].to, sends[i].prop, sends[i].kind, 8u8, (to - from).to_u32(), sends[i].bytes.view_range(from, to))
+        sends[i].at = to
+        if from == to {
+            let win = sends[i].to
+            sends.retain { s => s.to != win || s.prop != e.w[2] }
+            // Nothing more to hear of it: what else happens to that window would wake Satchel.
+            if !sends.any({ s => s.to == win }) { let _ = Xcb.change_window(c, win, 0x800, [0u32]) }
+        }
+        let _ = Xcb.flush(c)
+        return
+    }
+}
+
+/// The window `win` is gone, and whoever was reading with it.
+fn send_no_more(mut sends: Vec<Send>, win: u32) { sends.retain { s => s.to != win } }

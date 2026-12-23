@@ -7,7 +7,9 @@ namespace satchel.host
 pub shareable extern service PThread {
     fn create(mut id: u64, attr: u64, start: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create";
     fn detach(id: u64) -> i32 = "pthread_detach";
+    fn mask(how: i32, @ptr signals: [u64], before: u64) -> i32 = "pthread_sigmask";
     @c_symbol("satchel_thread") fn entry() -> std.ffi.CFn<u64>;
+    @target(os: "linux") @c_symbol("satchel_clipboard") fn clipboard_entry() -> std.ffi.CFn<u64>;
 }
 
 /// Starts a thread that serves `desk`; `false` when the system has none to give.
@@ -19,6 +21,11 @@ pub fn start(move desk: satchel.Desk) -> bool needs { satchel.Os } {
     if std.os.target() is .Linux | .MacOs {
         let id: u64 = 0
         if PThread.create(mut id, 0, PThread.entry(), arg) == 0 { let _ = PThread.detach(id); return true }
+    }
+    if std.os.target() is .Windows {
+        let id: u32 = 0
+        let h = Win32.create_thread(0, 0, Tables.thread(), arg, 0u32, mut id)
+        if h != 0 { let _ = Win32.close(h); return true }
     }
     satchel.Desk.release(std.hot.box_into_inner<satchel.Desk>(arg))
     false

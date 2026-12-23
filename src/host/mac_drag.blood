@@ -1,0 +1,177 @@
+/// Files dragged out of Satchel on macOS, and on the pasteboard.
+namespace satchel.host
+
+/// Begins dragging `files` out of `win`. AppKit takes the mouse from here on and says when it's
+/// over.
+pub fn Mac.drag(m: Mac, win: u64, files: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) || m.post == 0 || files.len() == 0 { return false }
+    let pool = pool()
+    defer drain(pool)
+    let .Some(w) = post_seen(m.post, win) else { return false }
+    let event = press_event(w)
+    if event == 0 { return false }
+    // One that AppKit never ended is over now.
+    post_ended(m.post, .None)
+    let items = picture(w, files)
+    let source = m.source()
+    std.hot.with_box_mut<Post, ()>(m.post) { mut p => { p.from = .Some(w); p.fresh = true; p.given = 0 } }
+    Cocoa.drag_items(w.view, sel(c"beginDraggingSessionWithItems:event:source:"), items, event, source) != 0
+}
+
+pub fn Mac.dragging(m: Mac) -> bool { m.post != 0 && std.hot.with_box<Post, bool>(m.post, { p => p.from is .Some(_) }) }
+
+/// The object AppKit asks about the drag, made once.
+priv fn Mac.source(m: Mac) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let had = std.hot.with_box<Post, u64>(m.post) { p => p.source }
+    if had != 0 { return had }
+    let cls = Cocoa.new_class(class(c"NSObject"), c"SatchelDragSource", 0)
+    if cls != 0 {
+        let _ = Cocoa.add_method(cls, sel(c"draggingSession:sourceOperationMaskForDraggingContext:"), Taught.drag_mask(), c"Q@:@q")
+        let _ = Cocoa.add_method(cls, sel(c"draggingSession:willBeginAtPoint:"), Taught.drag_began(), c"v@:@{CGPoint=dd}")
+        let _ = Cocoa.add_method(cls, sel(c"draggingSession:endedAtPoint:operation:"), Taught.drag_ended(), c"v@:@{CGPoint=dd}Q")
+        Cocoa.finish_class(cls)
+    }
+    let o = Cocoa.get(Cocoa.get(class(c"SatchelDragSource"), sel(c"alloc")), sel(c"init"))
+    Cocoa.attach(o, post_key(), m.post, 0)
+    std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.source = o }
+    o
+}
+
+/// The event a drag starts from: the press or the move being handled, or else one made up where
+/// the pointer is. 0 when the button is up already: AppKit would wait for its release forever.
+priv fn press_event(w: Seen) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let now = Cocoa.get(app(), sel(c"currentEvent"))
+    if now != 0 {
+        let kind = Cocoa.get(now, sel(c"type"))
+        // `NSEventTypeLeftMouseDown` and `NSEventTypeLeftMouseDragged`.
+        if (kind == 1 || kind == 6) && Cocoa.get(now, sel(c"window")) == w.win { return now }
+    }
+    if drag_left_behind(pressed()) { return 0 }
+    left_event(w.win, 6, 1.0f32)
+}
+
+/// The mouse buttons held, one bit each; the left is the first.
+priv fn pressed() -> u64 needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.get(class(c"NSEvent"), sel(c"pressedMouseButtons")) } else { 0u64 } }
+
+/// Whether a drag that has just started waits for a release that already happened: the left button
+/// isn't down any more.
+pub fn drag_left_behind(pressed: u64) -> bool { pressed & 1 == 0 }
+
+/// A left button event of `kind` at the pointer, now.
+priv fn left_event(win: u64, kind: u64, pressure: f32) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let at = Cocoa.spot(win, sel(c"mouseLocationOutsideOfEventStream"))
+    let now = Cocoa.seconds(Cocoa.get(class(c"NSProcessInfo"), sel(c"processInfo")), sel(c"systemUptime"))
+    Cocoa.mouse_event(class(c"NSEvent"), sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"), kind, at, 0, now, Cocoa.get(win, sel(c"windowNumber")), 0, 0, 1, pressure)
+}
+
+/// `NSDraggingItem`s for `files`: each a file URL, the first few with the first one's icon, a
+/// little behind one another as Finder stacks them.
+priv fn picture(w: Seen, files: [std.path.OsPath]) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let at = Cocoa.convert(w.view, sel(c"convertPoint:fromView:"), Cocoa.spot(w.win, sel(c"mouseLocationOutsideOfEventStream")), 0)
+    let icon = Cocoa.get1(Cocoa.get(class(c"NSWorkspace"), sel(c"sharedWorkspace")), sel(c"iconForFile:"), ns(files[0].view_of()))
+    if icon != 0 { Cocoa.size(icon, sel(c"setSize:"), Spot { x: 64.0, y: 64.0 }) }
+    let all = Cocoa.get1(class(c"NSMutableArray"), sel(c"arrayWithCapacity:"), files.len())
+    for i in 0..files.len() {
+        let item = file_item(files[i])
+        let _ = Cocoa.get2(item, sel(c"setString:forType:"), ns(files[i].view_of()), ns(TEXT))
+        let drawn = Cocoa.get1(Cocoa.get(class(c"NSDraggingItem"), sel(c"alloc")), sel(c"initWithPasteboardWriter:"), item)
+        let off = std.num.min(i, 4u64).to_f64() * 3.0
+        Cocoa.frame(drawn, sel(c"setDraggingFrame:contents:"), Area { x: at.x - 32.0 + off, y: at.y - 32.0 + off, w: 64.0, h: 64.0 }, if i < 5 { icon } else { 0u64 })
+        let _ = Cocoa.get1(all, sel(c"addObject:"), drawn)
+        Cocoa.release(drawn)
+    }
+    all
+}
+
+const TEXT: str = "public.utf8-plain-text"
+
+/// A pasteboard item, gone with the pool, that names `file`.
+priv fn file_item(file: std.path.OsPath) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let item = Cocoa.get(Cocoa.get(Cocoa.get(class(c"NSPasteboardItem"), sel(c"alloc")), sel(c"init")), sel(c"autorelease"))
+    let uri = std.bytes.Bytes.new()
+    push_uri(mut uri, file)
+    let _ = Cocoa.get2(item, sel(c"setString:forType:"), ns(uri), ns(FILE_URL))
+    item
+}
+
+/// A quick drag's release can come before AppKit's session has the mouse. It goes to the window as
+/// any other, and the session waits for one that already happened, eating every key until Esc. So
+/// it's given that release again, at the front of Satchel's own queue.
+fn give_release(post: u64) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) || post == 0 || !drag_left_behind(pressed()) { return }
+    let win = std.hot.with_box_mut<Post, u64>(post) { mut p =>
+        // One the window eats comes back here, so there's an end to it.
+        if p.from is .Some(w) && p.given < 4u32 { p.given += 1; w.win } else { 0u64 }
+    }
+    if win == 0 { return }
+    let e = left_event(win, 2, 0.0f32)
+    if e != 0 { let _ = Cocoa.get2(app(), sel(c"postEvent:atStart:"), e, 1) }
+}
+
+/// The window heard a release while the drag was on.
+fn Mac.give_release(m: Mac) needs { satchel.Os } { satchel.host.give_release(m.post) }
+
+/// The files a pasteboard names. None if any of them can't be read as one.
+fn board_files(board: u64) -> Vec<std.path.OsPath> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let out: Vec<std.path.OsPath> = []
+    let items = Cocoa.get(board, sel(c"pasteboardItems"))
+    if items == 0 { return [] }
+    let kind = ns(FILE_URL)
+    for i in 0..Cocoa.get(items, sel(c"count")) {
+        let said = Cocoa.get1(Cocoa.get1(items, sel(c"objectAtIndex:"), i), sel(c"stringForType:"), kind)
+        if said == 0 { continue }
+        let url = Cocoa.get1(class(c"NSURL"), sel(c"URLWithString:"), said)
+        // Finder may name a file by its number on the disk; this turns that into its path.
+        let path = if url == 0 { 0u64 } else { Cocoa.get(url, sel(c"filePathURL")) }
+        if path == 0 { return [] }
+        let .Some(name) = Cocoa.get_text(path, sel(c"fileSystemRepresentation")) else { return [] }
+        if !name.starts_with("/") { return [] }
+        out.push(std.path.OsPath.from_str(name))
+    }
+    move out
+}
+
+/// Says that the files beside it were cut. The Mac has no word of its own for that, so only
+/// another Satchel window reads it.
+const CUT: str = "gg.smr.satchel.cut"
+
+pub fn Mac.put(m: Mac, move clip: Clip) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    let pool = pool()
+    defer drain(pool)
+    let set = sel(c"setString:forType:")
+    let all = Cocoa.get(class(c"NSMutableArray"), sel(c"array"))
+    for i in 0..clip.files.len() {
+        let item = file_item(clip.files[i])
+        if i == 0 {
+            let _ = Cocoa.get2(item, set, ns(as_lines(clip.files)), ns(TEXT))
+            if clip.cut { let _ = Cocoa.get2(item, set, ns("1"), ns(CUT)) }
+        }
+        let _ = Cocoa.get1(all, sel(c"addObject:"), item)
+    }
+    let board = Cocoa.get(class(c"NSPasteboard"), sel(c"generalPasteboard"))
+    let _ = Cocoa.get(board, sel(c"clearContents"))
+    if clip.files.len() > 0 { let _ = Cocoa.yes1(board, sel(c"writeObjects:"), all) }
+    else if clip.text.len() > 0 { let _ = Cocoa.get2(board, set, ns(clip.text), ns(TEXT)) }
+}
+
+/// Reads the pasteboard. The answer comes out of [`Mac.next`] like everyone else's.
+pub fn Mac.ask(m: Mac, id: u64) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) || m.post == 0 { return }
+    let pool = pool()
+    defer drain(pool)
+    let board = Cocoa.get(class(c"NSPasteboard"), sel(c"generalPasteboard"))
+    let clip = Clip { files: board_files(board) }
+    if clip.files.len() > 0 { clip.cut = Cocoa.get1(board, sel(c"stringForType:"), ns(CUT)) != 0 }
+    else {
+        let said = Cocoa.get1(board, sel(c"stringForType:"), ns(TEXT))
+        if said != 0 { clip.text = Cocoa.get_text(said, sel(c"UTF8String")) ?? "" }
+    }
+    post_put(m.post, .Clip { id, clip: move clip })
+}
