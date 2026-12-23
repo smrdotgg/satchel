@@ -50,6 +50,8 @@ test "the last mount at a point is its source" {
 // Another stick given the same device name and number, mounted at the same place, used to pass for
 // the one picked. Its file system's UUID tells them apart.
 test "a volume's identity includes its file system's UUID" {
+    // Linux finds it through links like these; Windows asks for the volume's serial number.
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let d = std.r#test.TempDir.with_prefix("satchel-eject-uuid")?
         defer d.close_quiet()
@@ -211,7 +213,9 @@ test "macOS skips the boot alias and leftover folders" {
         VolumesEntry { name: "com.apple.TimeMachine.localsnapshots", root_link: false, mounted: true },
         VolumesEntry { name: "archive", root_link: false, mounted: true },
     ]
-    assert paths_of(from_volumes_dir(e, os("/Volumes"))) == [("archive", "/Volumes/archive", true), ("USB", "/Volumes/USB", true)]
+    let v = from_volumes_dir(e, os("/Volumes"))
+    assert [x.name.clone() for x in v] == ["archive", "USB"] && v.all({ x => x.eject })
+    assert v[0].path == os("/Volumes").join_str("archive") && v[1].path == os("/Volumes").join_str("USB")
 }
 
 test "Windows drives with types and labels" {
@@ -238,7 +242,7 @@ test "programs are found on the PATH" {
         std.sys.Fs.make_dir_all("${d.path()}/gvfs")?
         let sep = if std.os.windows() { ";" } else { ":" }
         let path = Option<std.path.OsPath>.Some(os("/nonexistent$sep${d.path()}"))
-        assert find_program("udisksctl", path) == .Some(os("${d.path()}/udisksctl"))
+        assert find_program("udisksctl", path) == .Some(os(d.path()).join_str("udisksctl"))
         assert find_program("gio", path) is .None && find_program("gvfs", path) is .None && find_program("gio", .None) is .None
     }
 }

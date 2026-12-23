@@ -470,6 +470,21 @@ test "home as a squiggle" {
     assert is_under(path("/a/b"), path("/a")) && is_under(path("/a"), path("/a/")) && !is_under(path("/ab"), path("/a")) && is_under(path("/x"), path("/"))
 }
 
+/// Windows takes `/` too, but a folder typed with it is the same one, so it's the same path.
+test "a path typed with / is written with \\ on Windows" {
+    if !std.os.windows() {
+        assert native(path("a/b\\c")) == path("a/b\\c")
+        return
+    }
+    let h = path(r"C:\Users\ann")
+    assert native(path("C:/a/b c")) == path(r"C:\a\b c") && native(path("//nas/share/x")) == path(r"\\nas\share\x")
+    for typed in ["~/Documents/Work", r"~\Documents\Work", "C:/Users/ann/Documents/Work", r"C:\Users/ann\Documents/Work"] {
+        assert expand_in(typed, h) == path(r"C:\Users\ann\Documents\Work")
+    }
+    assert expand_in("~", h) == h && expand_in("~/", h) == h && expand_in("~bob", h) == path("~bob")
+    assert pretty_in(path(r"C:\Users\ann\Documents\Work"), h) == r"~\Documents\Work" && pretty_in(path(r"D:\x"), h) == r"D:\x"
+}
+
 test "the places that are there" {
     provide { satchel.Live, std.Unsafe } {
         std.r#test.with_temp_dir("satchel-home") { d =>
@@ -530,3 +545,16 @@ test "Windows' listing with file ids agrees with the older one" {
         }?
     }
 }
+
+/// The real path of the temporary folder `d`, which macOS reaches through a link. As it is on
+/// Windows, where the real one is in the long form (`\\?\C:\…`), as no path a user has is.
+pub fn real(d: str) -> std.path.OsPath needs { satchel.Os } {
+    let given = std.path.OsPath.from_str(d)
+    if std.os.windows() { given } else { (try canonicalize(given)).ok() ?? given }
+}
+
+/// `name` in the folder `d`, with the system's own separator for each `/` in it.
+pub fn inside(d: std.path.OsPath, name: str) -> std.path.OsPath { native(d.join_str(name)) }
+
+/// `p` as text, with `/` between its names on every system.
+pub fn slashed(p: std.path.OsPath) -> str { if std.os.windows() { lossy(p).replace("\\", "/") } else { lossy(p) } }

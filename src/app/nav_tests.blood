@@ -60,7 +60,7 @@ test "a start folder that isn't one is said, and so is a settings file with a mi
         rig.set("{\"general\": {\"start_folder\": \"~/nowhere\"}}")?
         let boot = Boot { dirs: rig.app.dirs.clone(), user: "tester", cwd: .Some(rig.path("d")) }
         let got = read_start(boot)
-        assert got.note == .Some("Settings: start_folder ~/nowhere isn't a folder")
+        assert got.note == .Some("Settings: start_folder ${rig.told("nowhere")} isn't a folder")
         if !(std.os.target() is .Windows) { assert got.start == rig.path("d") }
         // The command line comes first, then the settings.
         boot.args = [rig.path("gone"), rig.path("d")]
@@ -241,7 +241,7 @@ test "a folder that isn't there is said, and the one on screen is read again" {
         rig.s.reload(mut rig.app)
         rig.go(rig.path("d/nowhere"))
         assert rig.at() == rig.path("d") && rig.names() == " a new"
-        assert rig.s.note is .Some(n) && n.starts_with("~/d/nowhere: ") && rig.s.alert == rig.s.note
+        assert rig.s.note is .Some(n) && n.starts_with("${rig.told("d/nowhere")}: ") && rig.s.alert == rig.s.note
         // Going somewhere takes the note away.
         rig.key("backspace")
         rig.settle()
@@ -314,11 +314,13 @@ test "a path typed in the go-to field" {
         rig.start(rig.path("a"), LONG)
         rig.can(.GoTo)
         for _ in 0..2 { rig.key("backspace") }
-        assert rig.s.panes[0].f.filter == "~/"
+        assert rig.s.panes[0].f.filter == (if std.os.windows() { r"~\" } else { "~/" })
         rig.type("b")
         rig.key("enter")
         rig.settle()
-        assert rig.at() == rig.path("b") && rig.names() == " sp  g0" && !rig.s.panes[0].f.goto
+        // Windows makes no name that ends in a space.
+        let spaced = if std.os.windows() { "sp" } else { "sp " }
+        assert rig.at() == rig.path("b") && rig.names() == " $spaced g0" && !rig.s.panes[0].f.goto
         // A name can end in a space: what was typed comes first, then the same without it.
         assert typed_targets(" ~/b/sp ", rig.home) == [rig.path("b/sp "), rig.path("b/sp")]
         assert typed_targets("~/b", rig.home) == [rig.path("b")]
