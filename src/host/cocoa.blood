@@ -1,0 +1,95 @@
+/// The parts of macOS Satchel talks to itself. Objects, classes and selectors are plain addresses
+/// here; [`sel`] and [`class`] look the last two up by name.
+///
+/// A message is a C call whose shape depends on the method, so `objc_msgSend` is declared once for
+/// each shape used. A record goes by `move`, or a pointer to it would.
+namespace satchel.host
+
+@derive(Copy)
+@repr(C)
+pub struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+@derive(Copy)
+@repr(C)
+pub struct Area { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+@target(os: "macos")
+pub shareable extern service Cocoa {
+    @c_symbol("NSApp") fn app_slot() -> std.ffi.Ptr<u64>;
+    fn class_named(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn class_of(of: u64) -> u64 = "object_getClass";
+    fn new_class(from: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair";
+    fn finish_class(cls: u64) = "objc_registerClassPair";
+    fn add_method(cls: u64, sel: u64, f: std.ffi.CFn<u64>, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn attach(to: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject";
+    fn attached(to: u64, key: u64) -> u64 = "objc_getAssociatedObject";
+    fn pool() -> u64 = "objc_autoreleasePoolPush";
+    fn drain(pool: u64) = "objc_autoreleasePoolPop";
+    fn retain(of: u64) -> u64 = "objc_retain";
+    fn release(of: u64) = "objc_release";
+
+    fn get(o: u64, s: u64) -> u64 = "objc_msgSend";
+    fn get1(o: u64, s: u64, a: u64) -> u64 = "objc_msgSend";
+    fn get2(o: u64, s: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
+    fn get3(o: u64, s: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend";
+    fn get_text(o: u64, s: u64) -> Option<str> = "objc_msgSend";
+    fn with_bytes(o: u64, s: u64, text: [u8], encoding: u64) -> u64 = "objc_msgSend";
+    fn yes(o: u64, s: u64) -> u8 = "objc_msgSend";
+    fn yes1(o: u64, s: u64, a: u64) -> u8 = "objc_msgSend";
+    fn after(o: u64, s: u64, seconds: f64) -> u64 = "objc_msgSend";
+    fn seconds(o: u64, s: u64) -> f64 = "objc_msgSend";
+    fn spot(o: u64, s: u64) -> Spot = "objc_msgSend";
+    fn convert(o: u64, s: u64, move at: Spot, from: u64) -> Spot = "objc_msgSend";
+    fn next_event(o: u64, s: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64 = "objc_msgSend";
+    fn frame(o: u64, s: u64, move area: Area, picture: u64) = "objc_msgSend";
+    fn size(o: u64, s: u64, move size: Spot) = "objc_msgSend";
+    fn mouse_event(o: u64, s: u64, kind: u64, move at: Spot, flags: u64, time: f64, window: u64, context: u64, number: u64, clicks: u64, pressure: f32) -> u64 = "objc_msgSend";
+    fn drag_items(o: u64, s: u64, items: u64, event: u64, source: u64) -> u64 = "objc_msgSend";
+    fn plain_event(o: u64, s: u64, kind: u64, move at: Spot, flags: u64, time: f64, window: u64, context: u64, sub: i16, a: u64, b: u64) -> u64 = "objc_msgSend";
+}
+
+/// The kernel's own counter, and the time it takes a limit in.
+@target(os: "macos")
+pub shareable extern service Dispatch {
+    fn semaphore(start: i64) -> u64 = "dispatch_semaphore_create";
+    fn signal(of: u64) -> i64 = "dispatch_semaphore_signal";
+    fn wait(of: u64, until: u64) -> i64 = "dispatch_semaphore_wait";
+    fn time(from: u64, ns: i64) -> u64 = "dispatch_time";
+}
+
+/// `DISPATCH_TIME_NOW` and `DISPATCH_TIME_FOREVER`.
+const NOW: u64 = 0
+const EVER: u64 = 0xffff_ffff_ffff_ffff
+
+fn sel(name: std.ffi.CStr) -> u64 needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.selector(name) } else { 0u64 } }
+fn class(name: std.ffi.CStr) -> u64 needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.class_named(name) } else { 0u64 } }
+
+/// A pool for what AppKit hands out until [`drain`] ends it.
+fn pool() -> u64 needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.pool() } else { 0u64 } }
+fn drain(pool: u64) needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.drain(pool) } }
+
+/// `text` as an `NSString`, gone with the pool around it. 0 when it isn't UTF-8.
+fn ns(text: [u8]) -> u64 needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        let o = Cocoa.with_bytes(Cocoa.get(class(c"NSString"), sel(c"alloc")), sel(c"initWithBytes:length:encoding:"), text, 4)
+        return if o == 0 { 0u64 } else { Cocoa.get(o, sel(c"autorelease")) }
+    }
+    0
+}
+
+/// `NSApp`, which `ui` makes with its first window; 0 before that. (Asking for the shared one would
+/// make it here, on whatever thread this is.)
+fn app() -> u64 needs { satchel.Os } { if std.os.target() is .MacOs { Cocoa.app_slot().read() } else { 0u64 } }
+
+/// Ends AppKit's wait for an event, from any thread: AppKit takes posted events from all of them.
+fn nudge() needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        if app() == 0 { return }
+        let pool = pool()
+        defer drain(pool)
+        // `NSEventTypeApplicationDefined`.
+        let e = Cocoa.plain_event(class(c"NSEvent"), sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"), 15, Spot {}, 0, 0.0, 0, 0, 0i16, 0, 0)
+        if e != 0 { let _ = Cocoa.get2(app(), sel(c"postEvent:atStart:"), e, 0) }
+    }
+}

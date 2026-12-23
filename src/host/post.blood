@@ -1,0 +1,79 @@
+/// What the loop shares with the functions macOS and Windows call: a box, since those are called with
+/// nothing but the window or object they're about, which carries the box's number. They're called on
+/// the thread that owns the windows, so nobody waits for the other.
+namespace satchel.host
+
+struct Post {
+    inbox: std.VecDeque<Happening> = std.VecDeque.new()
+    wins: Vec<Seen> = []
+    /// What dropping here would do, as the window last said.
+    would: Option<Act> = .None
+    /// The last that was said of a drag that's over a window.
+    over: Option<Hover> = .None
+    /// The object AppKit asks about Satchel's own drags.
+    source: u64 = 0
+    /// The window a drag of Satchel's own began in, while it's on.
+    from: Option<Seen> = .None
+    /// It began since the loop last looked.
+    fresh: bool = false
+    /// The releases it was given again.
+    given: u32 = 0
+}
+
+/// A window as the system and `ui` each know it; `view` is the part `ui` draws in, on macOS.
+@derive(Copy)
+struct Seen { win: u64, view: u64 = 0, ui: u64 }
+
+fn post_pending(post: u64) -> bool { post != 0 && std.hot.with_box<Post, bool>(post, { p => p.inbox.len() > 0 || p.fresh }) }
+
+fn post_next(post: u64) -> Option<Happening> { if post == 0 { .None } else { std.hot.with_box_mut<Post, Option<Happening>>(post, { mut p => p.inbox.pop_front() }) } }
+
+fn post_put(post: u64, move what: Happening) {
+    let it: Option<Happening> = .Some(move what)
+    std.hot.with_box_mut<Post, ()>(post) { mut p => if std.mem.take(mut it) is .Some(h) { p.inbox.push_back(move h) } }
+}
+
+fn post_seen(post: u64, win: u64) -> Option<Seen> {
+    std.hot.with_box<Post, Option<Seen>>(post) { p =>
+        let found: Option<Seen> = .None
+        for w in p.wins { if w.win == win { found = .Some(w) } }
+        found
+    }
+}
+
+/// A drag is at `now`. Answers what the window said last, and whether this is news: what it says of
+/// this place reaches the next call, and the system goes on calling while the drag is there.
+fn post_hover(post: u64, now: Hover, entered: bool) -> (Option<Act>, bool) {
+    std.hot.with_box_mut<Post, (Option<Act>, bool)>(post) { mut p =>
+        if entered { p.would = .Some(now.act); p.over = .None }
+        let moved = !(p.over is .Some(was) && was == now)
+        if moved {
+            // Only the last place matters, and Windows holds the loop through a drag of our own.
+            if p.inbox.back() is .Some(.Hover(h)) && h.win == now.win { let _ = p.inbox.pop_back() }
+            p.over = .Some(now)
+            p.inbox.push_back(.Hover(now))
+        }
+        (p.would, moved)
+    }
+}
+
+/// The drag isn't over the window any more. Answers what a drop there would have done.
+fn post_left(post: u64) -> Option<Act> {
+    std.hot.with_box_mut<Post, Option<Act>>(post) { mut p =>
+        let would = if p.over is .Some(_) { p.would } else { .None }
+        if p.over is .Some(h) { p.inbox.push_back(.Left(h.win)) }
+        p.over = .None
+        would
+    }
+}
+
+/// Satchel's own drag is over.
+fn post_ended(post: u64, act: Option<Act>) needs { satchel.Os } {
+    if post == 0 { return }
+    let host = std.hot.with_box_mut<Post, u64>(post) { mut p =>
+        if std.mem.take(mut p.from) is .Some(w) { p.fresh = false; p.inbox.push_back(.Ended(act)); w.ui } else { 0u64 }
+    }
+    if host == 0 { return }
+    // The system had the button's release: `ui` hears of one outside the window, which clicks nothing.
+    let _ = satchel.WakeSys.post(host, ui.engine.EV_UP.to_u64(), 0, -16, -16)
+}

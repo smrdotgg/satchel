@@ -58,19 +58,18 @@ struct Win {
     sh: ui.Window
     scene: ui.Scene<Msg>
     state: State
-    /// The connection to wait on, and the X window behind it; -1 and 0 where there's none.
-    fd: i32 = -1
-    xid: u32 = 0
+    /// What the system calls the window; 0 where nobody asked.
+    win: u64 = 0
 }
 
 priv const BATCH: u64 = 32
 
-fn open(state: State, x: satchel.host.X11) -> Option<Win> needs { ui.WindowHost, Os } {
-    let before = satchel.host.sockets()
+fn open(state: State, mut h: satchel.host.Host) -> Option<Win> needs { ui.WindowHost, Os } {
+    h.expect()
     let sh = ui.Window.open(720.0, 480.0, "Satchel", .Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return .None }
-    let fd = satchel.host.connection(before)
-    .Some(Win { sh: move sh, scene: ui.Scene.new<Msg>(720.0, 480.0), state: state.clone(), fd })
+    let win = h.adopt(sh.host_handle())
+    .Some(Win { sh: move sh, scene: ui.Scene.new<Msg>(720.0, 480.0), state: state.clone(), win })
 }
 
 /// Draws the window if anything changed.
@@ -93,55 +92,45 @@ fn pump(mut w: Win, mut ev: [ui.engine.HostEvent], mut busy: bool) -> bool needs
     true
 }
 
-/// Gives `ui` the right and middle clicks its own host dropped.
-fn extras(x: satchel.host.X11, wins: Vec<Win>, mut busy: bool) needs { ui.WindowHost, Os } {
-    while x.next() is .Some(e) {
+/// What `ui`'s own host leaves out: other buttons, drags, the clipboard.
+fn extras(mut h: satchel.host.Host, mut wins: Vec<Win>, mut busy: bool) needs { ui.WindowHost, Os } {
+    while h.next() is .Some(what) {
         busy = true
-        let which: u32 = if e.button == 3u8 { 1u32 } else if e.button == 2u8 { 2u32 } else { continue }
-        for w in wins {
-            if w.xid != e.win { continue }
-            let scale = w.sh.ui_scale()
-            let _ = w.sh.post_event(if e.down { ui.engine.EV_DOWN } else { ui.engine.EV_UP }, which << ui.engine.BUTTON_SHIFT, (e.x.to_f32() / scale * 16.0).to_i32(), (e.y.to_f32() / scale * 16.0).to_i32())
+        match what {
+            .Press(p) => for w in wins { if w.win == p.win { let _ = p.feed(w.sh.host_handle(), w.sh.ui_scale()) } }
+            _ => ()
         }
     }
 }
 
-fn turn(desk: Desk, x: satchel.host.X11, mut wins: Vec<Win>, mut ev: [ui.engine.HostEvent], mut grabbed: bool) -> bool needs { ui.WindowHost, Os } {
+fn turn(desk: Desk, quit: satchel.signals.Quit, mut h: satchel.host.Host, mut wins: Vec<Win>, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, Os } {
     while desk.take() is .Some(got) {
         let Done { lane, req: _, answer } = move got
         if lane < wins.len() { land(mut wins[lane].state, move answer); wins[lane].scene.invalidate() }
     }
     for w in mut wins { show(mut w) }
-    if !grabbed {
-        grabbed = true
-        let ids = x.windows()
-        for i in 0..wins.len() { if i < ids.len() { wins[i].xid = ids[i]; x.grab(ids[i]) } }
-    }
     let busy = false
-    extras(x, wins, mut busy)
+    extras(mut h, mut wins, mut busy)
     for w in mut wins { if !pump(mut w, mut ev, mut busy) { return false } }
-    if !busy {
-        let fds: Vec<i32> = [w.fd for w in wins]
-        fds.push(x.fd())
-        satchel.host.wait(desk.bell, fds, -1)
-    }
-    true
+    if !busy { h.wait(desk.bell, -1) }
+    quit.asked() is .None
 }
 
 pub fn main() -> u8 {
     provide { Live, std.Unsafe, ui.WindowHost } {
         let desk = Desk.new()
-        let x = satchel.host.X11.open()
+        let h = satchel.host.Host.open()
         let wins: Vec<Win> = []
         while std.sys.Env.arg(wins.len()) is .Some(dir) {
             desk.ask(wins.len(), 1, .List { dir: dir.clone() })
-            if open(State { dir: move dir }, x) is .Some(w) { wins.push(move w) } else { break }
+            if open(State { dir: move dir }, mut h) is .Some(w) { wins.push(move w) } else { break }
         }
+        let quit = satchel.signals.forward(desk.bell)
         let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
-        let grabbed = false
-        while turn(desk, x, mut wins, mut ev, mut grabbed) {}
+        while turn(desk, quit, mut h, mut wins, mut ev) {}
         for w in mut wins { w.sh.close() }
-        x.close()
+        (move h).close()
+        quit.release()
         Desk.release(move desk)
         0
     }
