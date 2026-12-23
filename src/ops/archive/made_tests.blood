@@ -1,0 +1,105 @@
+/// What the tests of Compress and Extract share: trees to pack, ZIPs with whatever names they're
+/// given, and what came out of them.
+namespace satchel.ops
+
+/// Names in the folder `name`, the test trash's own left out.
+pub fn listed(d: str, name: str) -> Vec<str> needs { satchel.Os } {
+    let v = names(d, name)
+    v.retain { n => n != ".trash" }
+    v
+}
+
+/// Everything under the folder `name`: each path below it, and what it is (a folder, a file's size
+/// and checksum, a link's target), sorted.
+pub fn tree_of(d: str, name: str) -> Vec<str> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let v: Vec<str> = []
+    walk_into(at(d, name), "", mut v)?
+    v.sort()
+    v
+}
+
+priv fn walk_into(dir: std.path.OsPath, rel: str, mut v: Vec<str>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    for n in satchel.fs.names_in(dir)? {
+        let p = dir.join_path(n)
+        let r = if rel.is_empty() { satchel.fs.lossy(n) } else { "$rel/${satchel.fs.lossy(n)}" }
+        let m = satchel.fs.symlink_metadata(p)?
+        match m.file_type {
+            .Link => v.push("$r: link → ${satchel.fs.lossy(satchel.fs.read_link(p)?)}")
+            .Folder => { v.push("$r: folder"); walk_into(p, r, mut v)? }
+            _ => { let b = satchel.fs.read(p)?; v.push("$r: ${b.len()} bytes, crc ${std.hash.crc32(b.view_of())}") }
+        }
+    }
+}
+
+pub fn is_unix() -> bool { !(std.os.target() is .Windows) }
+
+/// It went through cleanly.
+pub fn clean(o: Outcome) -> bool {
+    assert o.refused == .None
+    assert o.errors == []
+    true
+}
+
+/// Its first error, and nothing that came of it.
+pub fn first_error(o: Outcome) -> str {
+    assert o.results.is_empty() && o.undo is .None
+    if o.errors.is_empty() { "(no error: ${o.said ?? ""})" } else { o.errors[0].clone() }
+}
+
+pub fn compress(d: str, names: [str]) -> Outcome needs { satchel.Os } { go(.Compress { sources: paths(d, names), dir: at(d, "") }) }
+
+pub fn extract(d: str, name: str) -> Outcome needs { satchel.Os } { go(.Extract(paths(d, [name.clone()]))) }
+
+/// A folder `src` of mixed things: text, an incompressible file past the in-memory size, an empty
+/// folder, a Unicode name, and (Unix) a link and an executable.
+pub fn sample(d: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "src/sub/deeper")?
+    mkdir(d, "src/empty")?
+    put(d, "src/a.txt", "hello ".repeat(1000))?
+    satchel.fs.write(at(d, "src/sub/b.bin"), satchel.archive.made.noise(2 << 20))?
+    put(d, "src/sub/deeper/ünïcödé ✓.txt", "unicode")?
+    satchel.fs.write(at(d, "src/photo.jpg"), satchel.archive.made.noise(5000))?
+    if is_unix() {
+        satchel.fs.symlink(std.path.OsPath.from_str("a.txt"), at(d, "src/link"), false)?
+        put(d, "src/run.sh", "#!/bin/sh\n")?
+        satchel.fs.set_mode(at(d, "src/run.sh"), 0o755)?
+    }
+    satchel.fs.set_times(at(d, "src/a.txt"), .Some(satchel.fs.Time { secs: 1_500_000_000, nanos: 0 }), .None)?
+}
+
+/// What goes into a ZIP: a file's name and text (and its permission bits), a folder (its name ends
+/// with a `/`), or a link's name and target.
+pub enum In { File(str, str), Bits(str, u32), Dir(str), Link(str, str) }
+
+/// A ZIP made by Satchel's writer with whatever names it's given.
+pub fn zip_at(d: str, name: str, items: Vec<In>) needs { satchel.Os } fails { satchel.fs.IoError, satchel.archive.Error } {
+    let to = satchel.fs.File.create_new(at(d, name))?
+    defer satchel.fs.File.close(move to)
+    let z = satchel.archive.zip.Writer.new(6)
+    // Its files' data goes through one beside it, gone again after.
+    let scratch = at(d, "$name.scratch")
+    for it in items {
+        match it {
+            .Dir(n) => z.dir(to, n, true, .None, 0o755)?
+            .Link(n, target) => z.link(to, n, true, target, .None)?
+            .File(n, text) => add_text(mut z, to, scratch, n, text, 0o644)?
+            .Bits(n, mode) => add_text(mut z, to, scratch, n, "x", mode)?
+        }
+    }
+    z.finish(to)?
+    let _ = try satchel.fs.remove_file(scratch)
+}
+
+priv fn add_text(mut z: satchel.archive.zip.Writer, to: satchel.fs.File, scratch: std.path.OsPath, name: str, text: str, mode: u32) needs { satchel.Os } fails { satchel.fs.IoError, satchel.archive.Error } {
+    satchel.fs.write(scratch, text)?
+    let f = satchel.fs.File.open(scratch)?
+    defer satchel.fs.File.close(move f)
+    z.file(to, name, true, f, text.len(), .None, mode, true, { _ => true })?
+}
+
+/// Text nothing compresses.
+pub fn noisy(n: u64) -> str {
+    let s: str = ""
+    for b in satchel.archive.made.noise(n) { s.push(if b & 1 == 0 { "a" } else { "b" }) }
+    s
+}

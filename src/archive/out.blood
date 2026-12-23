@@ -1,0 +1,318 @@
+/// Writing an archive's entries into the folder Extract made, never following a link and never
+/// replacing anything. On Unix every folder is opened relative to its open parent with
+/// `O_NOFOLLOW` (`dirfd.blood`), and files are created in it with `O_CREAT | O_EXCL | O_NOFOLLOW`:
+/// a link in the way, whoever made it, is refused, never followed. A name the archive has twice
+/// (or twice to a disk that ignores case) gets a free one ("name 2.txt"). On Windows the same by
+/// path: `CREATE_NEW` fails on anything at the name, links included, and Satchel makes no links
+/// there.
+///
+/// Everything made is recorded ([`Out.made`]) as the handle that made it knows it, for the
+/// identity-checked cleanup of a cancelled or failed extraction (`satchel.ops`).
+///
+/// Whoever writes gives `created` to each call: it's told of each item the moment it's created
+/// (its path, its metadata and identity, from its handle where there is one), before anything is
+/// written to it, so the leftovers record names what an extraction cut short by quitting left.
+namespace satchel.archive.out
+
+/// Something an extraction made: where, whether it's a folder, and what it was right after
+/// (its metadata and identity, from its handle where there is one).
+pub struct Made {
+    pub path: std.path.OsPath
+    pub dir: bool
+    pub meta: satchel.fs.Meta
+    pub id: Option<(u64, u64)>
+}
+
+/// A file just created, to write: [`Out.done`] or [`Out.abandon`] takes it back.
+pub linear struct NewFile {
+    pub file: satchel.fs.File
+    pub path: std.path.OsPath
+    /// The name was taken (the archive has it twice): this is the free one it got.
+    pub renamed: bool
+}
+
+/// The folder an extraction writes into, and what it has made there. [`Out.close`] ends it.
+pub linear struct Out {
+    priv root: std.path.OsPath
+    /// Unix: the open folders, from the root down to the last one written in.
+    priv open: Vec<satchel.fs.File>
+    /// The folders below the root down to that one, by name.
+    priv names: Vec<str>
+    pub made: Vec<Made>
+}
+
+/// How many free names a taken name tries ("name 2" to "name 100").
+priv const TRIES: u64 = 100
+
+/// "stem n.ext" for name `name` (the extension kept for files).
+priv fn variant(name: str, n: u64, keep_ext: bool) -> str {
+    let dot: u64 = 0
+    if keep_ext { for i in 0..name.len() { if name.byte(i) == '.' { dot = i } } }
+    if dot > 0 { "${name[0..dot]} $n${name[dot..]}" } else { "$name $n" }
+}
+
+priv fn failed(e: satchel.fs.IoError) -> satchel.archive.Error { satchel.archive.Error.Io(e.clone()) }
+
+priv fn not_a_folder(at: std.path.OsPath) -> satchel.archive.Error {
+    satchel.archive.Error.Corrupt("“${satchel.fs.lossy(at)}” is both a file and a folder in it (or a link has its name)")
+}
+
+priv fn replaced() -> satchel.archive.Error { failed(satchel.fs.IoError.of(.Other, "the folder it was extracting into was replaced")) }
+
+priv fn all_taken(name: str) -> satchel.archive.Error { failed(satchel.fs.IoError.of(.AlreadyExists, "every free name for “$name” was taken")) }
+
+/// `name` ready for the system.
+priv fn cname(name: str) -> std.bytes.Bytes fails { satchel.archive.Error } {
+    try { satchel.ffi.cstr_of(name)? } catch { _ => fail satchel.archive.Error.Refused("a name has a NUL character") }
+}
+
+/// Unix's mode for a new file: the archive's bits for its owner (read always), the rest from
+/// the default (0666, or 0777 when the owner may run it, less the umask). Never setuid,
+/// setgid or sticky.
+priv fn file_mode(mode: Option<u32>) -> u32 {
+    if mode is .Some(m) { (m & 0o700) | 0o400 | (if m & 0o100 != 0 { 0o077 } else { 0o066 }) } else { 0o666 }
+}
+
+/// The folder at `root`, just made by the caller and known by `id`: opened without following a
+/// link, and refused if it isn't that folder.
+pub fn Out.new(root: std.path.OsPath, id: (u64, u64)) -> Out needs { satchel.Os } fails { satchel.archive.Error } {
+    if std.os.target() is .Windows {
+        if !((try satchel.fs.symlink_metadata(root)) is .Ok(m) && satchel.noclobber.file_id(m) == .Some(id)) { fail replaced() }
+        return Out { root: root.clone(), open: [], names: [], made: [] }
+    }
+    let f = satchel.dirfd.open_dir(satchel.dirfd.CWD, root, false) catch { e => fail failed(e) }
+    errdefer satchel.fs.File.close(move f)
+    let m = f.metadata() catch { e => fail failed(e) }
+    if satchel.dirfd.node(m) != id { fail replaced() }
+    let open: Vec<satchel.fs.File> = []
+    open.push(move f)
+    Out { root: root.clone(), open: move open, names: [], made: [] }
+}
+
+/// Lets go of the folders: everything it made.
+pub fn Out.close(move o: Out) -> Vec<Made> needs { satchel.Os } {
+    let Out { root: _, open, names: _, made } = move o
+    close_all(move open)
+    made
+}
+
+priv fn close_all(move files: Vec<satchel.fs.File>) needs { satchel.Os } { for f in move files { f.close() } }
+
+priv fn Out.path(o: Out, rel: [str]) -> std.path.OsPath {
+    let p = o.root.clone()
+    for r in rel { p.push_str(r) }
+    p
+}
+
+/// Unix: the open folder last gone into.
+priv fn Out.here(o: Out) -> i32 { o.open[o.open.len() - 1].fd() }
+
+/// Records an item as made and tells of it.
+priv fn Out.record(mut o: Out, path: std.path.OsPath, move m: satchel.fs.Meta, dir: bool, created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) {
+    let id = satchel.noclobber.file_id(m)
+    created(path, m, id)
+    o.made.push(Made { path: path.clone(), dir, meta: m, id })
+}
+
+/// Goes into the folders `dirs` below the root (making them as needed), each without following a
+/// link.
+priv fn Out.enter(mut o: Out, dirs: [str], created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
+    let k: u64 = 0
+    while k < dirs.len() && k < o.names.len() && o.names[k] == dirs[k] { k += 1 }
+    o.names.truncate(k)
+    while o.open.len() > k + 1 { if move o.open.try_pop() is .Some(f) { f.close() } }
+    for i in k..dirs.len() {
+        o.down(dirs[..i + 1], created)?
+        o.names.push(dirs[i].clone())
+    }
+}
+
+/// Goes into the folder `dirs` from the one that holds it.
+priv fn Out.down(mut o: Out, dirs: [str], created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
+    let path = o.path(dirs)
+    if std.os.target() is .Windows {
+        let fresh = try { satchel.fs.create_dir(path)?; true } catch { e => if e.kind == .AlreadyExists { false } else { fail failed(e) } }
+        let m = satchel.fs.symlink_metadata(path) catch { e => fail failed(e) }
+        // A link to a folder isn't one.
+        if fresh { o.record(path, move m, true, created) } else if !m.is_dir() { fail not_a_folder(path) }
+        return
+    }
+    let parent = o.here()
+    let name = dirs[dirs.len() - 1]
+    let fresh = make_dir(parent, cname(name)?)?
+    let at = std.path.OsPath.from_str(name)
+    let f = satchel.dirfd.open_dir(parent, at, false) catch { e => {
+        // Made but not opened: still recorded, so the cleanup removes it.
+        if fresh && (try satchel.dirfd.stat_at_raw(parent, at)) is .Ok(m) { o.record(path, m, true, created) }
+        fail if e.kind is .NotADirectory | .FilesystemLoop { not_a_folder(path) } else { failed(e) }
+    } }
+    errdefer satchel.fs.File.close(move f)
+    if fresh { o.record(path, f.metadata() catch { e => fail failed(e) }, true, created) }
+    o.open.push(move f)
+}
+
+/// Makes the folder `name` in the open folder `dir`; false when something is there.
+priv fn make_dir(dir: i32, name: std.bytes.Bytes) -> bool needs { satchel.Os } fails { satchel.archive.Error } {
+    if std.os.target() is .Linux | .MacOs {
+        while (try satchel.ffi.Unix.mkdirat(dir, name.view_of(), 0o777)) is .Err(e) {
+            if e.code == std.os.EEXIST { return false }
+            satchel.fs.retry(e) catch { e => fail failed(e) }
+        }
+    }
+    true
+}
+
+/// The folder `rel` (and those above it).
+pub fn Out.dir(mut o: Out, rel: Vec<str>, created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) needs { satchel.Os } fails { satchel.archive.Error } { o.enter(rel, created)? }
+
+/// A new file at `rel` with `mode`'s owner bits ([`file_mode`]), under a free name if it's taken.
+pub fn Out.file(mut o: Out, rel: Vec<str>, mode: Option<u32>, created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) -> NewFile needs { satchel.Os } fails { satchel.archive.Error } {
+    let name = rel[rel.len() - 1].clone()
+    let dirs = rel[..rel.len() - 1]
+    o.enter(dirs, created)?
+    let folder = o.path(dirs)
+    for n in 1..=TRIES {
+        let own = if n == 1 { name.clone() } else { variant(name, n, true) }
+        let path = folder.join_str(own)
+        let file = o.create(path, own, mode) catch {
+            satchel.archive.Error.Io(e) if e.kind == .AlreadyExists => continue
+            e => fail e
+        }
+        if (try file.metadata()) is .Ok(m) { created(path, m, satchel.noclobber.file_id(m)) }
+        return NewFile { file: move file, path, renamed: n > 1 }
+    }
+    fail all_taken(name)
+}
+
+/// Makes the file `name` in the folder gone into (at `path`), refusing whatever is there.
+priv fn Out.create(o: Out, path: std.path.OsPath, name: str, mode: Option<u32>) -> satchel.fs.File needs { satchel.Os } fails { satchel.archive.Error } {
+    if std.os.target() is .Windows { return satchel.fs.File.create_new(path) catch { e => fail failed(e) } }
+    let c = cname(name)?
+    satchel.fs.File.open_at(o.here(), c.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), file_mode(mode)) catch { e => fail failed(e) }
+}
+
+/// A symbolic link at `rel` to `target` (checked by [`satchel.archive.plan`]), under a free name if
+/// it's taken; whether it got one. Refused when the target's path, walked from the link's
+/// folder without following anything, meets a link this extraction didn't make (another
+/// app's, put there while it ran). Unix: Satchel makes no links on Windows (the plan leaves
+/// them out).
+pub fn Out.link(mut o: Out, rel: Vec<str>, target: str, mtime: Option<i64>, created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) -> bool needs { satchel.Os } fails { satchel.archive.Error } {
+    if std.os.target() is .Windows { fail satchel.archive.Error.Unsupported("links aren't made on Windows") }
+    let name = rel[rel.len() - 1].clone()
+    let dirs = rel[..rel.len() - 1]
+    o.enter(dirs, created)?
+    let dir = o.here()
+    if o.foreign(dir, target) is .Some(part) {
+        fail satchel.archive.Error.Refused("the link “${std.text.join(rel, "/")}” goes through “$part”, a link this archive didn't make")
+    }
+    let to = cname(target)?
+    for n in 1..=TRIES {
+        let own = if n == 1 { name.clone() } else { variant(name, n, false) }
+        let c = cname(own)?
+        if !make_link(to, dir, c)? { continue }
+        if mtime is .Some(t) { link_time(dir, c, t) }
+        let m = satchel.dirfd.stat_at_raw(dir, std.path.OsPath.from_str(own)) catch { e => fail failed(e) }
+        o.record(o.path(dirs).join_str(own), move m, false, created)
+        return n > 1
+    }
+    fail all_taken(name)
+}
+
+/// Makes the link `name` in the open folder `dir`; false when something is there.
+priv fn make_link(target: std.bytes.Bytes, dir: i32, name: std.bytes.Bytes) -> bool needs { satchel.Os } fails { satchel.archive.Error } {
+    if std.os.target() is .Linux | .MacOs {
+        while (try satchel.ffi.Unix.symlinkat(target.view_of(), dir, name.view_of())) is .Err(e) {
+            if e.code == std.os.EEXIST { return false }
+            satchel.fs.retry(e) catch { e => fail failed(e) }
+        }
+    }
+    true
+}
+
+/// Stamps the link itself. A disk that keeps no times for links is fine.
+priv fn link_time(dir: i32, name: std.bytes.Bytes, t: i64) needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs {
+        let times = std.os.FileTimes { access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT }, modified: std.os.Timespec { sec: t, nsec: 0 } }
+        let _ = try satchel.ffi.Unix.utimensat(dir, name.view_of(), times, std.os.AT_SYMLINK_NOFOLLOW)
+    }
+}
+
+/// Walks `target` from the open folder `dir` (`..` up, names down, never following a link): the
+/// part that is a link this extraction didn't make. `None` when it ends, meets something missing
+/// or a file, or reaches a link it did make (itself checked the same way).
+priv fn Out.foreign(o: Out, dir: i32, target: str) -> Option<str> needs { satchel.Os } {
+    let parts = std.text.split(target, "/")
+    parts.retain { p => p != "" && p != "." }
+    // The last one is where the link points, not what it goes through.
+    let _ = parts.try_pop()
+    let at = dir
+    let held: Vec<satchel.fs.File> = []
+    defer close_all(move held)
+    for part in parts {
+        let name = std.path.OsPath.from_str(part)
+        if part != ".." {
+            let .Ok(m) = (try satchel.dirfd.stat_at_raw(at, name)) else { return .None }
+            if m.is_symlink() {
+                let id = satchel.dirfd.node(m)
+                let ours = o.made.any { made => !made.dir && made.id == .Some(id) && made.meta.is_symlink() }
+                return if ours { .None } else { .Some(part.clone()) }
+            }
+            if !m.is_dir() { return .None }
+        }
+        let .Ok(next) = (try satchel.dirfd.open_dir(at, name, false)) else { return .None }
+        at = next.fd()
+        held.push(move next)
+        if held.len() > 1 { if move held.try_remove(0) is .Some(up) { up.close() } }
+    }
+    .None
+}
+
+/// Sets the modified time of folder `rel` (the root when empty).
+pub fn Out.dir_time(mut o: Out, rel: Vec<str>, t: i64, created: (std.path.OsPath, satchel.fs.Meta, Option<(u64, u64)>) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
+    o.enter(rel, created)?
+    let when = satchel.fs.Time { secs: t, nanos: 0 }
+    try {
+        if std.os.target() is .Windows { win_dir_time(o.path(rel), when)? } else { o.open[o.open.len() - 1].set_times(.Some(when), .None)? }
+    } catch { e => fail failed(e) }
+}
+
+/// Windows: stamps the folder at `p`, never what a link there leads to.
+priv fn win_dir_time(p: std.path.OsPath, t: satchel.fs.Time) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(p)?
+        // FILE_WRITE_ATTRIBUTES, shared with everyone, OPEN_EXISTING, and the flags that open a
+        // folder (BACKUP_SEMANTICS) and a link itself (OPEN_REPARSE_POINT).
+        let h = satchel.ffi.Win.create_file(w.view_of(), 0x100, 7, .None, 3, 0x0220_0000, 0)
+        if h == satchel.ffi.NO_HANDLE { fail satchel.fs.IoError.last_win() }
+        defer { let _ = satchel.ffi.Win.close(h) }
+        let n = t.to_filetime()
+        let stamp = satchel.ffi.FileTime { lo: (n & 0xffff_ffff).to_u32(), hi: (n >> 32).to_u32() }
+        if satchel.ffi.Win.set_file_time(h, .None, .None, .Some(stamp)) == 0 { fail satchel.fs.IoError.last_win() }
+    }
+}
+
+/// A file written whole: its time set, and recorded as made (by its handle).
+pub fn Out.done(mut o: Out, move nf: NewFile, mtime: Option<i64>) needs { satchel.Os } fails { satchel.archive.Error } {
+    let stamped: Result<(), satchel.fs.IoError> = if mtime is .Some(t) { try nf.file.set_times(.Some(satchel.fs.Time { secs: t, nanos: 0 }), .None) } else { .Ok(()) }
+    let kept = o.keep(move nf)
+    // Recorded either way: one that couldn't be stamped is for the cleanup.
+    if stamped is .Err(e) { fail failed(e) }
+    if kept is .Err(e) { fail failed(e) }
+}
+
+/// Records a file that was created but not finished (a failure or a cancel midway), so the
+/// cleanup removes it.
+pub fn Out.abandon(mut o: Out, move nf: NewFile) needs { satchel.Os } { let _ = o.keep(move nf) }
+
+priv fn Out.keep(mut o: Out, move nf: NewFile) -> Result<(), satchel.fs.IoError> needs { satchel.Os } {
+    let NewFile { file, path, renamed: _ } = move nf
+    defer satchel.fs.File.close(move file)
+    match (try file.metadata()) {
+        .Ok(m) => {
+            let id = satchel.noclobber.file_id(m)
+            o.made.push(Made { path, dir: false, meta: m, id })
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}

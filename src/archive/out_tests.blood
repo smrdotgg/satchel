@@ -1,0 +1,144 @@
+namespace satchel.archive.out
+
+priv fn at(d: str, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d).join_str(name) }
+
+/// Makes the folder `name` in `d` and opens it to extract into.
+priv fn into(d: str, name: str) -> Out needs { satchel.Os } fails { satchel.fs.IoError, satchel.archive.Error } {
+    let root = at(d, name)
+    satchel.fs.create_dir(root)?
+    let .Some(id) = satchel.noclobber.file_id(satchel.fs.symlink_metadata(root)?) else { fail satchel.archive.Error.Cancelled }
+    Out.new(root, id)?
+}
+
+/// Writes a whole file.
+priv fn put(mut o: Out, rel: Vec<str>, mode: Option<u32>, text: str) -> bool needs { satchel.Os } fails { satchel.fs.IoError, satchel.archive.Error } {
+    let nf = o.file(rel, mode, { _, _, _ => })?
+    let renamed = nf.renamed
+    let wrote = try nf.file.write_all(text)
+    o.done(move nf, .Some(1_500_000_000))?
+    if wrote is .Err(e) { fail e }
+    renamed
+}
+
+/// What a refusal says; empty when there wasn't one.
+priv fn why<T>(r: Result<T, satchel.archive.Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.say() } }
+
+/// Why no file could be made at `rel`; empty when one was.
+priv fn no_file(mut o: Out, rel: Vec<str>) -> str needs { satchel.Os } {
+    match move (try o.file(rel, .None, { _, _, _ => })) { .Ok(nf) => { o.abandon(move nf); "" }, .Err(e) => e.say() }
+}
+
+/// Why the folder at `root` isn't one to write into; empty when it is.
+priv fn no_root(root: std.path.OsPath, id: (u64, u64)) -> str needs { satchel.Os } {
+    match move (try Out.new(root, id)) { .Ok(o) => { done(move o); "" }, .Err(e) => e.say() }
+}
+
+priv fn done(move o: Out) needs { satchel.Os } { let _ = o.close() }
+
+test "files, folders and links are made with their times, and recorded" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-out-made") { d =>
+            let o = into(d, "r")?
+            defer done(move o)
+            assert !put(mut o, ["a", "b", "f.txt"], .Some(0o755), "one")?
+            assert !put(mut o, ["a", "g"], .None, "two")?
+            assert !o.link(["a", "l"], "b/f.txt", .Some(1_400_000_000), { _, _, _ => })?
+            o.dir_time(["a", "b"], 1_300_000_000, { _, _, _ => })?
+            o.dir_time([], 1_200_000_000, { _, _, _ => })?
+            assert o.made.map({ m => m.path.to_str_lossy() }) == ["$d/r/a", "$d/r/a/b", "$d/r/a/b/f.txt", "$d/r/a/g", "$d/r/a/l"]
+            assert o.made.map({ m => m.dir }) == [true, true, false, false, false]
+            // Each as it is on the disk now.
+            for m in o.made { assert satchel.noclobber.file_id(satchel.fs.symlink_metadata(m.path)?) == m.id && m.id is .Some(_) }
+            assert satchel.fs.read_to_string(at(d, "r/a/l"))? == "one"
+            for (name, secs) in [("r/a/b/f.txt", 1_500_000_000i64), ("r/a/l", 1_400_000_000), ("r/a/b", 1_300_000_000), ("r", 1_200_000_000)] {
+                assert satchel.fs.symlink_metadata(at(d, name))?.modified == .Some(satchel.fs.Time { secs, nanos: 0 })
+            }
+        }?
+    }
+}
+
+test "a taken name gets a free one, and what had it stays" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-out-taken") { d =>
+            let o = into(d, "r")?
+            defer done(move o)
+            assert !put(mut o, ["a.b.txt"], .None, "one")?
+            assert put(mut o, ["a.b.txt"], .None, "two")?
+            assert !put(mut o, [".env"], .None, "one")?
+            assert put(mut o, [".env"], .None, "two")?
+            assert satchel.fs.read_to_string(at(d, "r/a.b.txt"))? == "one"
+            assert satchel.fs.read_to_string(at(d, "r/a.b 2.txt"))? == "two"
+            // A leading dot isn't an extension's.
+            assert satchel.fs.read_to_string(at(d, "r/.env 2"))? == "two"
+            // A file has the folder's name.
+            assert why(try o.dir(["a.b.txt", "x"], { _, _, _ => })).contains("is both a file and a folder in it")
+            if !(std.os.target() is .Windows) {
+                assert o.link(["a.b.txt"], ".env", .None, { _, _, _ => })?
+                assert satchel.fs.read_link(at(d, "r/a.b.txt 2"))?.to_str_lossy() == ".env"
+            }
+        }?
+    }
+}
+
+test "a link in the way is never followed" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-out-links") { d =>
+            satchel.fs.create_dir(at(d, "theirs"))?
+            let o = into(d, "r")?
+            defer done(move o)
+            // To a folder, where a folder goes; and leading nowhere, where a file goes.
+            satchel.fs.symlink(at(d, "theirs"), at(d, "r/sub"), true)?
+            satchel.fs.symlink(at(d, "theirs/new"), at(d, "r/f"), false)?
+            assert no_file(mut o, ["sub", "x"]).contains("“$d/r/sub” is both")
+            assert put(mut o, ["f"], .None, "mine")?
+            assert satchel.fs.read_to_string(at(d, "r/f 2"))? == "mine"
+            assert satchel.fs.names_in(at(d, "theirs"))?.len() == 0
+            // A link through one somebody else put there is refused, however it gets to it.
+            for target in ["sub/x", "./sub/x", "in/../sub/x"] {
+                o.dir(["in"], { _, _, _ => })?
+                assert why(try o.link(["l"], target, .None, { _, _, _ => })) == "the link “l” goes through “sub”, a link this archive didn't make"
+            }
+            assert why(try o.link(["in", "l"], "../sub/x", .None, { _, _, _ => })).contains("“in/l” goes through “sub”")
+            // To it, and through one of our own, is fine.
+            assert !o.link(["to"], "sub", .None, { _, _, _ => })?
+            assert !o.link(["ours"], "in", .None, { _, _, _ => })?
+            assert !o.link(["via"], "ours/x", .None, { _, _, _ => })?
+        }?
+    }
+}
+
+test "only the folder that was made is written into" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-out-root") { d =>
+            satchel.fs.create_dir(at(d, "r"))?
+            let .Some(id) = satchel.noclobber.file_id(satchel.fs.symlink_metadata(at(d, "r"))?) else { assert false; return }
+            // Kept, so the next one can't have its identity.
+            satchel.fs.rename(at(d, "r"), at(d, "moved"))?
+            satchel.fs.create_dir(at(d, "r"))?
+            assert no_root(at(d, "r"), id) == "the folder it was extracting into was replaced"
+            if !(std.os.target() is .Windows) {
+                satchel.fs.symlink(at(d, "moved"), at(d, "link"), true)?
+                assert no_root(at(d, "link"), id) != ""
+            }
+        }?
+    }
+}
+
+test "each item is told of before anything is in it, and an abandoned one is recorded" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-out-told") { d =>
+            let o = into(d, "r")?
+            defer done(move o)
+            let told: Vec<str> = []
+            let nf = o.file(["s", "f"], .None, { p, m, id => told.push("${satchel.fs.lossy(p)[d.len()..]} ${m.is_dir()} ${id is .Some(_)}") })?
+            let wrote = try nf.file.write_all("half")
+            o.abandon(move nf)
+            assert wrote is .Ok(_)
+            let sep: str = if std.os.target() is .Windows { "\\" } else { "/" }
+            assert told == ["${sep}r${sep}s true true", "${sep}r${sep}s${sep}f false true"]
+            assert o.made.len() == 2 && !o.made[1].dir && o.made[1].meta.len == 4
+        }?
+    }
+}

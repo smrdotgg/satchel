@@ -2,8 +2,9 @@
 # The version main releases a commit as, worked out from git's history alone:
 #
 #   scripts/version.sh           # prints it: 0.1.0-alpha.12
-#   scripts/version.sh --stamp   # also writes it into Cargo.toml and Cargo.lock (CI, before it
-#                                # builds the packages; never committed)
+#   scripts/version.sh --stamp   # also writes it into Cargo.toml, Cargo.lock and
+#                                # src/update/version.blood (CI, before it builds the packages;
+#                                # never committed)
 #
 # The commit that last changed `version` in Cargo.toml is released as exactly that version, and
 # each commit on main after it adds one to the last number: 0.1.0-alpha.10, 0.1.0-alpha.11, …, or
@@ -56,5 +57,13 @@ if [ "${1:-}" = --stamp ]; then
 		cat "$f.stamped" >"$f"
 		rm "$f.stamped"
 	done
+	# What the app says it is, and compares releases with (Blood reads nothing at build time).
+	f=src/update/version.blood
+	awk -v v="$version" '
+		/^pub const VERSION: str = "/ { $0 = "pub const VERSION: str = \"" v "\""; done = 1 }
+		{ print }
+		END { exit !done }' "$f" >"$f.stamped"
+	cat "$f.stamped" >"$f"
+	rm "$f.stamped"
 fi
 echo "$version"
