@@ -1,0 +1,63 @@
+/// Versions, and which of two is newer.
+namespace satchel.update
+
+/// Parsed Semantic Version (`major.minor.patch[-pre.1.2]`), ignoring `+build` metadata per
+/// SemVer 2.0.0.
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: Vec<PreId>
+}
+
+/// One part of a pre-release: a number is older than any text, numbers compare as numbers
+/// (`alpha.9` before `alpha.10`), text byte by byte.
+@derive(Eq, Ord, Show)
+pub enum PreId { Num(u64), Text(str) }
+
+impl std.Ord for SemVer {
+    fn cmp(a: SemVer, b: SemVer) -> Ordering {
+        for p in [(a.major, b.major), (a.minor, b.minor), (a.patch, b.patch)] {
+            let c = p.0.cmp(p.1)
+            if c != .Equal { return c }
+        }
+        // A release without pre-release identifiers has higher precedence than one with them.
+        if a.pre.is_empty() || b.pre.is_empty() { return a.pre.is_empty().cmp(b.pre.is_empty()) }
+        for i in 0..std.num.min<u64>(a.pre.len(), b.pre.len()) {
+            let c = a.pre[i].cmp(b.pre[i])
+            if c != .Equal { return c }
+        }
+        a.pre.len().cmp(b.pre.len())
+    }
+    fn unordered(v: SemVer) -> bool { false }
+}
+
+/// Parses `"v0.1.0-alpha.8"` or `"0.2.3+meta"`. Returns `None` for non-version tags.
+pub fn SemVer.parse(raw: str) -> Option<SemVer> {
+    let t = std.text.trim(raw)
+    let from: u64 = if t.starts_with("v") || t.starts_with("V") { 1 } else { 0 }
+    let b: [u8] = t
+    let end = std.bytes.find_byte(b, from, b.len, '+')
+    let dash = std.bytes.find_byte(b, from, end, '-')
+    let pre: Vec<PreId> = []
+    if dash < end {
+        if dash + 1 == end { return .None }
+        for id in dotted(t, dash + 1, end) { pre.push(if number(id) is .Some(n) { .Num(n) } else { .Text(id.clone()) }) }
+    }
+    let parts = dotted(t, from, dash)
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let major = number(parts[0])?
+    let minor = number(parts[1])?
+    let patch = if parts.len() == 3 { number(parts[2])? } else { 0 }
+    .Some(SemVer { major, minor, patch, pre })
+}
+
+/// What's between the dots from `a` to `b`.
+priv fn dotted(s: str, a: u64, b: u64) -> Vec<str> {
+    let own: str = s[a..b].clone()
+    [p.clone() for p in own.split(".")]
+}
+
+/// `s` as a number, when it's one and fits.
+priv fn number(s: str) -> Option<u64> { let n: Option<u64> = try std.text.parse_u64(s); n }

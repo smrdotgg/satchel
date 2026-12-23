@@ -1,0 +1,195 @@
+/// Compress's reading side: every item it was given into the ZIP, each folder walked without
+/// following a link or going onto another disk.
+namespace satchel.ops
+
+/// Extensions of formats that are already compressed: stored as they are, since deflate would
+/// spend time to save next to nothing.
+priv const PACKED: [str; 46] = [
+    "zip", "gz", "tgz", "bz2", "xz", "zst", "lz4", "7z", "rar", "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", "mp3",
+    "m4a", "aac", "ogg", "opus", "flac", "mp4", "m4v", "mov", "mkv", "webm", "avi", "docx", "xlsx", "pptx", "odt", "ods", "odp", "pages",
+    "numbers", "key", "epub", "jar", "apk", "ipa", "dmg", "woff", "woff2",
+]
+
+priv fn deflates(name: [u8]) -> bool {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return true }
+    let ext = name[dot + 1..]
+    !PACKED.any { p => is_ext(ext, p) }
+}
+
+/// Whether `ext` is `known`, in any case.
+priv fn is_ext(ext: [u8], known: [u8]) -> bool {
+    if ext.len != known.len { return false }
+    for i in 0..ext.len { if std.text.ascii_lower(ext[i]) != known[i] { return false } }
+    true
+}
+
+/// Total bytes of the files Compress will read under `p`: no links followed, no other disk.
+fn size_of(p: std.path.OsPath, fence: satchel.mounts.Fence, stop: satchel.Stop) -> u64 needs { satchel.Os } {
+    if stop.now() { return 0 }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(p)) else { return 0 }
+    if m.is_file() { return m.len }
+    let sum = 0u64
+    if m.is_dir() && !fence.crosses(p, m) && (try satchel.fs.names_in(p)) is .Ok(names) {
+        for n in names { sum = sum.saturating_add(size_of(p.join_path(n), fence, stop)) }
+    }
+    sum
+}
+
+/// Writes every item of `sources` into a ZIP in `file`, and finishes it.
+fn Worker.write_zip(mut w: Worker, file: satchel.fs.File, sources: Vec<std.path.OsPath>, mounts: satchel.mounts.Mounts, mut left: Left, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.archive.Error } {
+    let z = satchel.archive.zip.Writer.new(LEVEL)
+    for src in sources {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        // Checked again right before it's read.
+        if w.changed(src) is .Some(why) { fail other(why) }
+        let .Some(top) = satchel.fs.file_name(src) else { fail other("no file name") }
+        let fence = satchel.mounts.Fence.below(src, mounts)
+        let name = stored_name(top)
+        if std.os.target() is .Windows { w.add_by_path(mut z, file, src, name, fence, mut left, stop, on)? } else { w.add_item(mut z, file, src, name, fence, mut left, stop, on)? }
+        w.p.items_done += 1
+    }
+    z.finish(file)?
+}
+
+priv fn other(why: str) -> satchel.archive.Error { .Io(satchel.fs.IoError.of(.Other, why)) }
+
+/// A name's bytes as the archive stores them (Unix: as they are; Windows: UTF-8).
+priv fn stored_name(n: std.path.OsPath) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if std.os.target() is .Windows { v.push_str(satchel.fs.lossy(n)) } else { v.push_bytes(n.view_of()) }
+    v
+}
+
+/// `name` in the folder `dir`, both as the archive stores them.
+priv fn stored_below(dir: [u8], name: std.path.OsPath) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(dir)
+    v.push('/')
+    v.push_bytes(stored_name(name))
+    v
+}
+
+/// A folder's name as the archive stores it, ending with a `/`.
+priv fn stored_dir(name: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(name)
+    v.push('/')
+    v
+}
+
+priv fn is_text(name: [u8]) -> bool { (try std.bytes.validate_utf8(name)) is .Ok(_) }
+
+/// When it was last changed, in whole seconds.
+priv fn stamp(m: satchel.fs.Meta) -> Option<i64> { if m.modified is .Some(t) { .Some(t.secs) } else { .None } }
+
+/// `f`'s data (`m` says what it is) into the archive, ticking the progress and stopping when asked.
+priv fn Worker.add_file(mut w: Worker, mut z: satchel.archive.zip.Writer, to: satchel.fs.File, name: [u8], f: satchel.fs.File, m: satchel.fs.Meta, perm: u32, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.archive.Error } {
+    w.cancel_hook(std.path.OsPath.from_bytes(name), on)
+    z.file(to, name, is_text(name), f, m.len, stamp(m), perm, deflates(name), { k =>
+        w.tick(k, on)
+        !stop.now()
+    })?
+}
+
+/// Unix: opens `name` in the open folder `dir` (or a path, with [`satchel.dirfd.CWD`]) to read:
+/// never a link, and never waiting on a FIFO put there since it was looked at.
+priv fn open_no_follow(dir: i32, name: std.path.OsPath) -> satchel.fs.File needs { satchel.Os } fails { satchel.fs.IoError } {
+    let c = satchel.ffi.cstr(name)?
+    satchel.fs.File.open_at(dir, c.view_of(), std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
+}
+
+/// Unix: the item `src` that was asked for, named `name` in the archive.
+priv fn Worker.add_item(mut w: Worker, mut z: satchel.archive.zip.Writer, to: satchel.fs.File, src: std.path.OsPath, name: [u8], fence: satchel.mounts.Fence, mut left: Left, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.archive.Error } {
+    let m = satchel.fs.symlink_metadata(src) catch { e => fail .Io(e) }
+    match m.file_type {
+        .Folder => {
+            let fd = satchel.dirfd.open_dir(satchel.dirfd.CWD, src, false) catch { e => fail .Io(e) }
+            defer satchel.fs.File.close(move fd)
+            if !satchel.dirfd.same(fd.metadata() catch { e => fail .Io(e) }, m) { left.changed.push(src.clone()); return }
+            z.dir(to, stored_dir(name), is_text(name), stamp(m), m.mode)?
+            w.add_dir(mut z, to, fd, src, name, fence, mut left, stop, on)?
+        }
+        .File => {
+            let f = open_no_follow(satchel.dirfd.CWD, src) catch { e => fail .Io(e) }
+            defer satchel.fs.File.close(move f)
+            let now = f.metadata() catch { e => fail .Io(e) }
+            if !now.is_file() || !satchel.dirfd.same(now, m) { left.changed.push(src.clone()); return }
+            w.add_file(mut z, to, name, f, now, now.mode, stop, on)?
+        }
+        .Link => {
+            let target = satchel.fs.read_link(src) catch { e => fail .Io(e) }
+            z.link(to, name, is_text(name), target.view_of(), stamp(m))?
+        }
+        _ => left.special.push(src.clone())
+    }
+}
+
+/// Unix: everything in the open folder `fd` (at `path`, named `name` in the archive), in name
+/// order, each entry looked at and opened relative to it without following a link.
+priv fn Worker.add_dir(mut w: Worker, mut z: satchel.archive.zip.Writer, to: satchel.fs.File, fd: satchel.fs.File, path: std.path.OsPath, name: [u8], fence: satchel.mounts.Fence, mut left: Left, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.archive.Error } {
+    let names = satchel.dirfd.names(fd) catch { e => fail .Io(e) }
+    names.sort()
+    for n in names {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        let child = path.join_path(n)
+        let m = satchel.dirfd.stat_at(fd, n) catch { e => {
+            // Gone since the folder was read.
+            if e.kind == .NotFound { continue }
+            fail at_child(child, e)
+        } }
+        let entry = stored_below(name, n)
+        match m.file_type {
+            .Folder => {
+                if fence.crosses_dev(child, .Some(m.dev), true) { left.mounts.push(child); continue }
+                let sub = satchel.dirfd.open_dir(fd.fd(), n, false) catch { e => {
+                    if e.kind is .FilesystemLoop | .NotADirectory | .NotFound { left.changed.push(child); continue }
+                    fail at_child(child, e)
+                } }
+                defer satchel.fs.File.close(move sub)
+                if !satchel.dirfd.same(sub.metadata() catch { e => fail .Io(e) }, m) { left.changed.push(child); continue }
+                z.dir(to, stored_dir(entry), is_text(entry), stamp(m), m.mode)?
+                w.add_dir(mut z, to, sub, child, entry, fence, mut left, stop, on)?
+            }
+            .File => {
+                let f = open_no_follow(fd.fd(), n) catch { e => {
+                    if e.kind is .FilesystemLoop | .NotFound { left.changed.push(child); continue }
+                    fail at_child(child, e)
+                } }
+                defer satchel.fs.File.close(move f)
+                let now = f.metadata() catch { e => fail .Io(e) }
+                if !now.is_file() || !satchel.dirfd.same(now, m) { left.changed.push(child); continue }
+                w.add_file(mut z, to, entry, f, now, m.mode, stop, on)?
+            }
+            .Link => {
+                let target = satchel.dirfd.read_link_at(fd, n) catch { e => fail .Io(e) }
+                z.link(to, entry, is_text(entry), target.view_of(), stamp(m))?
+            }
+            _ => left.special.push(child)
+        }
+    }
+}
+
+priv fn at_child(child: std.path.OsPath, e: satchel.fs.IoError) -> satchel.archive.Error { .Io(e.about("“${satchel.fs.lossy(child)}”")) }
+
+/// Windows: the item at `src` and, for a folder, everything in it, by path. Links are left out.
+priv fn Worker.add_by_path(mut w: Worker, mut z: satchel.archive.zip.Writer, to: satchel.fs.File, src: std.path.OsPath, name: [u8], fence: satchel.mounts.Fence, mut left: Left, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.archive.Error } {
+    if stop.now() { fail satchel.archive.Error.Cancelled }
+    let m = satchel.fs.symlink_metadata(src) catch { e => fail .Io(e) }
+    match m.file_type {
+        .Link => left.links.push(src.clone())
+        .Folder => {
+            if fence.crosses(src, m) { left.mounts.push(src.clone()); return }
+            z.dir(to, stored_dir(name), is_text(name), stamp(m), 0o755)?
+            let names = satchel.fs.names_in(src) catch { e => fail .Io(e) }
+            names.sort()
+            for n in names { w.add_by_path(mut z, to, src.join_path(n), stored_below(name, n), fence, mut left, stop, on)? }
+        }
+        .File => {
+            let f = satchel.fs.File.open(src) catch { e => fail .Io(e) }
+            defer satchel.fs.File.close(move f)
+            let now = f.metadata() catch { e => fail .Io(e) }
+            w.add_file(mut z, to, name, f, now, if m.readonly() { 0o444 } else { 0o644 }, stop, on)?
+        }
+        _ => left.special.push(src.clone())
+    }
+}

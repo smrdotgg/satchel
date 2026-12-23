@@ -1,0 +1,230 @@
+/// Every part of the look on one page, for comparing with the app: `gallery light|dark [page]`.
+namespace satchel.gallery
+
+enum Msg { Text(str), Ev(satchel.view.ListEv), Did }
+
+struct Page {
+    dark: bool = true
+    page: str = "parts"
+    faces: satchel.view.Faces
+    text: str = ""
+    at: f64 = 0.0
+    hover: Option<u64> = .None
+    frames: u64 = 0
+}
+
+fn named(i: u64) -> str {
+    let names = ["Documents", "Pictures", "holiday-2024-in-the-mountains-with-everyone-final-version-2.jpg", "notes.md", "song.mp3", "main.rs", "archive.tar.gz", "report.pdf", "clip.mp4", ".hidden"]
+    if i < names.len { names[i].clone() } else { "file-$i.txt" }
+}
+
+fn entry(i: u64) -> satchel.fs.Entry { satchel.fs.Entry.test(named(i), i % 10 < 2) }
+
+fn title(mut v: ui.View<Msg>, key: str, text: str, l: satchel.view.Look) { satchel.view.word(mut v, key, text, satchel.view.SMALL, l.t.text_secondary, l) }
+
+fn draw(s: Page, mut v: ui.View<Msg>) {
+    let l = satchel.view.look(s.dark, true, s.faces)
+    let bg = v.style(satchel.view.filled(ui.Style {}, l, l.t.bg))
+    let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill, style: bg })
+    match s.page {
+        "list" => list(s, mut v, l)
+        "grid" => grid(s, mut v, l, false)
+        "tiles" => grid(s, mut v, l, true)
+        "dialog" => { parts(s, mut v, l); ask(mut v, l) }
+        "menu" => { parts(s, mut v, l); menu(mut v, l) }
+        _ => parts(s, mut v, l)
+    }
+    v.end(move root)
+}
+
+fn parts(s: Page, mut v: ui.View<Msg>, l: satchel.view.Look) {
+    let g = v.open_row("cols", ui.Box { w: .Fill, h: .Fill, gap: 24.0, pad: satchel.view.pad(20.0, 16.0) })
+    let left = v.open_col("left", ui.Box { w: .Fixed(420.0), h: .Hug, gap: 12.0 })
+    title(mut v, "t1", "Buttons", l)
+    let b = v.open_row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
+    satchel.view.button(mut v, "plain", "Cancel", satchel.view.Button {}, l, .Did)
+    satchel.view.button(mut v, "primary", "Rename", satchel.view.Button { tone: .Primary, focused: true }, l, .Did)
+    satchel.view.button(mut v, "danger", "Delete", satchel.view.Button { tone: .Danger, focused: true }, l, .Did)
+    satchel.view.button(mut v, "off", "Undo", satchel.view.Button { enabled: false }, l, .Did)
+    v.end(move b)
+    let b = v.open_row("glyphs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center })
+    satchel.view.glyph_button(mut v, "back", "‹", "Back", satchel.view.Glyph { color: l.t.text }, l, .Did)
+    satchel.view.glyph_button(mut v, "fwd", "›", "Forward", satchel.view.Glyph { color: l.t.text, enabled: false }, l, .Did)
+    satchel.view.glyph_button(mut v, "up", "↑", "Up", satchel.view.Glyph { color: l.t.text }, l, .Did)
+    satchel.view.view_button(mut v, "list", .List, "List", true, l, .Did)
+    satchel.view.view_button(mut v, "icons", .Icons, "Icons", false, l, .Did)
+    satchel.view.view_button(mut v, "columns", .Columns, "Columns", false, l, .Did)
+    satchel.view.view_button(mut v, "tiles", .Tiles, "Tiles", false, l, .Did)
+    v.end(move b)
+    title(mut v, "t2", "Switches and choices", l)
+    satchel.view.switch_row(mut v, "sw1", "Folders first", "Folders come before files, whatever the order", true, true, 420.0, l, .Did)
+    satchel.view.switch_row(mut v, "sw2", "Show hidden files", "", false, false, 420.0, l, .Did)
+    satchel.view.choice_row(mut v, "ch", "Appearance", "", false, 420.0, 180.0, l, { mut v, move l =>
+        satchel.view.choice(mut v, "auto", "System", true, 10.0, l, .Did)
+        satchel.view.choice(mut v, "light", "Light", false, 10.0, l, .Did)
+        satchel.view.choice(mut v, "dark", "Dark", false, 10.0, l, .Did)
+    })
+    let b = v.open_row("chips", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
+    satchel.view.chip(mut v, "re", ".*", "Regular expression", true, 32.0, l, .Did)
+    satchel.view.chip(mut v, "aa", "Aa", "Match case", false, 32.0, l, .Did)
+    satchel.view.checkbox(mut v, "c1", "Do this for all", true, l, .Did)
+    satchel.view.checkbox(mut v, "c2", "Extension too", false, l, .Did)
+    v.end(move b)
+    title(mut v, "t3", "Fields", l)
+    satchel.view.labelled(mut v, "find", "Find", satchel.view.BATCH_LABEL_W, l, { mut v =>
+        satchel.view.field(mut v, "f", "Find", "Text to find", s.text, satchel.view.Field {}, l, { move t => .Text(move t) })
+    })
+    satchel.view.field(mut v, "f2", "Name", "Name", "holiday.jpg", satchel.view.Field {}, l, { move t => .Text(move t) })
+    title(mut v, "t4", "Bars", l)
+    satchel.view.usage_bar(mut v, "u1", .Some(0.62), false, 300.0, l)
+    satchel.view.usage_bar(mut v, "u2", .Some(0.95), true, 300.0, l)
+    satchel.view.progress_line(mut v, "p", 0.4, 300.0, l)
+    satchel.view.hr(mut v, "hr", l)
+    v.end(move left)
+    let right = v.open_col("right", ui.Box { w: .Fixed(420.0), h: .Hug, gap: 10.0 })
+    title(mut v, "t5", "Icons", l)
+    let r = v.open_row("icons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
+    for i in 0..5 { satchel.view.type_icon(mut v, "i$i", entry(i), 64.0, l) }
+    v.end(move r)
+    let r = v.open_row("icons2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
+    for i in 5..9 { satchel.view.type_icon(mut v, "i$i", entry(i), 64.0, l) }
+    satchel.view.type_icon(mut v, "app", satchel.fs.Entry.test("Satchel.app", true), 64.0, l)
+    v.end(move r)
+    let r = v.open_stack("drives", ui.Box { w: .Fill, h: .Fixed(44.0) })
+    satchel.view.paint_drive_icon(mut v, .Fixed, false, 0.0, 0.0, l)
+    satchel.view.paint_drive_icon(mut v, .Removable, false, 60.0, 0.0, l)
+    satchel.view.paint_drive_icon(mut v, .Optical, false, 120.0, 0.0, l)
+    satchel.view.paint_drive_icon(mut v, .Network, true, 180.0, 0.0, l)
+    v.end(move r)
+    title(mut v, "t6", "Rows", l)
+    satchel.view.pick_row(mut v, "p1", "Projects", "⌘1", true, satchel.view.PLACE_ROW, satchel.view.place_shade(true, false, l), l, .Did)
+    satchel.view.pick_row(mut v, "p2", "Gone", "", false, satchel.view.PLACE_ROW, satchel.view.place_shade(false, true, l), l, .Did)
+    satchel.view.pick_row(mut v, "p3", "New Folder", "Ctrl+Shift+N", true, satchel.view.PALETTE_ROW, satchel.view.palette_shade(true, true, l), l, .Did)
+    satchel.view.pick_row(mut v, "p4", "Paste", "Ctrl+V", false, satchel.view.PALETTE_ROW, satchel.view.palette_shade(false, false, l), l, .Did)
+    satchel.view.pick_row(mut v, "p5", "~/projects/satchel", "", false, satchel.view.COMPLETION_ROW, satchel.view.palette_shade(false, true, l), l, .Did)
+    let r = v.open_row("slide", ui.Box { w: .Fill, h: .Fixed(120.0) })
+    let p = satchel.view.open_panel(mut v, "panel", "Get Info", "holiday-2024-in-the-mountains-with-everyone.jpg", "Image · JPG", 260.0, l)
+    v.end(move p)
+    satchel.view.splitter(mut v, "split", "Size column width", 80.0, 12.0, 12.0, l, { _ => .Did })
+    satchel.view.scroll_bar(mut v, "bar", 120.0, 900.0, 200.0, .None, l, { _ => .Did })
+    v.end(move r)
+    v.end(move right)
+    v.end(move g)
+}
+
+fn ask(mut v: ui.View<Msg>, l: satchel.view.Look) {
+    satchel.view.dialog(mut v, "ask", "Delete 3 items for good?", "They won't go to the trash, and this can't be undone.", 420.0, l, .Did, { mut v, move l =>
+        satchel.view.buttons(mut v, "buttons", { mut v =>
+            satchel.view.button(mut v, "no", "Cancel", satchel.view.Button {}, l, .Did)
+            satchel.view.button(mut v, "yes", "Delete", satchel.view.Button { tone: .Danger, focused: true, on_release: true }, l, .Did)
+        })
+    })
+}
+
+fn menu(mut v: ui.View<Msg>, l: satchel.view.Look) {
+    let rows: [satchel.view.MenuRow; 6] = [
+        .Act { title: "Open", keys: "Enter", on: true, checked: .None }
+        .Act { title: "Open With…", keys: "", on: true, checked: .None }
+        .Separator
+        .Act { title: "Paste", keys: "Ctrl+V", on: false, checked: .None }
+        .Act { title: "Folders First", keys: "", on: true, checked: .Some(true) }
+        .Act { title: "Move to Trash", keys: "Delete", on: true, checked: .None }
+    ]
+    satchel.view.menu(mut v, "menu", rows, 500.0, 200.0, [v.width(), v.height()], .Some(0), l, .Did, { _ => .Did })
+}
+
+const COUNT: u64 = 100000
+
+fn rows_of(s: Page, h: f32) -> satchel.view.Rows { satchel.view.Rows.new(COUNT, satchel.view.ROW_H, h, s.at) }
+
+fn list(s: Page, mut v: ui.View<Msg>, l: satchel.view.Look) {
+    let names = satchel.view.advances(mut v, l, satchel.view.BODY)
+    let (w, r) = (v.width(), rows_of(s, v.height()))
+    satchel.view.list_view(mut v, "list", "Files in here", r, { mut v, i =>
+        let selected = i == 2 || i == 3
+        let cols: [satchel.view.Col; 3] = [satchel.view.Col { text: "Text", w: 90.0 }, satchel.view.Col { text: "${i % 900} KB", w: 70.0, end: true }, satchel.view.Col { text: "Dec 22, 14:0${i % 10}", w: 130.0 }]
+        satchel.view.file_row(mut v, i, satchel.view.FileRow {
+            name: named(i), folder: i < 2, link: i == 4, hidden: i == 9
+            mark: satchel.view.Mark { selected, focused: i != 3, cursor: i == 5, odd: i % 2 == 1, drop: i == 1, hover: s.hover == .Some(i) }
+        }, cols, "${named(i)}, Text", w, names, l)
+    }, { mut v =>
+        if s.at == 0.0 { satchel.view.band_mark(mut v, ui.Rect.new(300.0, 200.0, 180.0, 90.0), l) }
+    }, { e => .Some(Msg.Ev(e)) })
+}
+
+fn grid(s: Page, mut v: ui.View<Msg>, l: satchel.view.Look, tiles: bool) {
+    let size = satchel.grid.IconSize.Medium
+    let g = if tiles { satchel.grid.Geom.tiles(v.width()) } else { satchel.grid.Geom.new(size, v.width()) }
+    let c = satchel.view.Cells { g, n: COUNT, view: v.height(), at: s.at }
+    let small = satchel.view.advances(mut v, l, satchel.view.SMALL)
+    let names = satchel.view.advances(mut v, l, satchel.view.BODY)
+    satchel.view.grid_view(mut v, "grid", "Files in here", c, { mut v, i =>
+        let b = c.rect(i)
+        let f = satchel.view.FileCell { name: named(i), mark: satchel.view.Mark { selected: i == 2 || i == 3, focused: i != 3, cursor: i == 5, hover: s.hover == .Some(i) } }
+        if tiles { satchel.view.tile_cell(mut v, i, f, entry(i), .Icon, 48.0, "12 KB · Dec 22", named(i), b.w, b.h, names, l) }
+        else { satchel.view.icon_cell(mut v, i, f, entry(i), .Icon, 64.0, named(i), b.w, b.h, small, l) }
+    }, { _ => () }, { e => .Some(Msg.Ev(e)) })
+}
+
+fn on(mut s: Page, move msg: Msg, h: f32) {
+    match move msg {
+        .Text(t) => s.text = move t
+        .Ev(e) => match e {
+            .Wheel { at: _, dx: _, dy, precise: _ } => s.at = rows_of(s, h).by(dy).at
+            .Move(at) => s.hover = at.item
+            .Leave => s.hover = .None
+            _ => ()
+        }
+        .Did => ()
+    }
+}
+
+/// Scrolls the list from top to bottom in 600 steps and says how long the frames took to build.
+fn measure(mut s: Page) needs { std.sys.Stdio } {
+    let shell = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 980.0, 620.0)
+    satchel.view.calm(mut w)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let took: Vec<u64> = []
+    let step = rows_of(s, 620.0).height() / 600.0
+    for i in 0..600 {
+        s.at = step * i.to_f64() + 7.0
+        w.invalidate()
+        let t0 = std.perf.now_ns()
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        took.push(std.perf.now_ns() - t0)
+    }
+    took.sort()
+    std.sys.Stdio.eprintln("${s.page}: ${w.node_count()} nodes; median ${took[300] / 1000} us, 99% ${took[594] / 1000} us, worst ${took[599] / 1000} us")
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost } {
+    let dark = !(std.sys.Env.arg(0) is .Some(a) && a == "light")
+    let page = std.sys.Env.arg(1) ?? "parts"
+    if page == "measure" {
+        measure(mut Page { dark, page: "list", faces: satchel.view.Faces.system() })
+        measure(mut Page { dark, page: "grid", faces: satchel.view.Faces.system() })
+        return 0
+    }
+    let (w, h): (f32, f32) = (980.0, 620.0)
+    let sh = ui.Window.open(w, h, "Gallery", if dark { .Dark } else { .Light }, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 1 }
+    let faces = satchel.view.Faces.load(mut sh, (if std.sys.Env.var("GALLERY_EXE") is .Some(p) { .Some(std.path.OsPath.from_str(p)) } else { .None }))
+    let s = Page { dark, page, faces }
+    let scene = ui.Scene.new<Msg>(w, h)
+    satchel.view.calm(mut scene)
+    let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
+    loop {
+        let kind = scene.step_host_with(s, mut sh, draw)
+        let active = scene.wants_frame()
+        if !(kind is .Idle) || sh.has_pending_submit() { let _ = sh.present(mut scene, kind, active) }
+        let n = sh.poll_window(20, mut ev, mut scene, ui.OutlineText {})
+        for i in 0..n {
+            if !sh.route_event_with(ev[i], mut scene, mut s, draw, { mut a, move m, move c => on(mut a, move m, h); c }) { return 0 }
+            scene.invalidate()
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { provide { satchel.Live, std.Unsafe, ui.WindowHost } { run() } }

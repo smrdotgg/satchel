@@ -1,0 +1,61 @@
+/// Cold-start probes' clock: how long since the OS created this process, and the line each
+/// probe appends to `SATCHEL_TIMING_FILE`.
+///
+/// The line is `<name> <ms> from=<process|main> epoch_us=<µs>`: `ms` is from the process's
+/// creation (Windows: `GetProcessTimes`, which counts the loader, DLL imports and everything
+/// before `main`) to the first frame, or from `main` where the OS doesn't say when the process
+/// was created to the microsecond (Linux and macOS: a launcher subtracts its own spawn time from
+/// `epoch_us`, the first frame on the wall clock, as `scripts/bench.sh` does).
+namespace satchel.coldstart
+
+pub shareable extern service Launch {
+    /// Always the same handle, which needs no closing.
+    @target(os: "windows") fn this_process() -> u64 = "GetCurrentProcess";
+    @target(os: "windows") fn process_times(h: u64, mut created: satchel.ffi.FileTime, mut exited: satchel.ffi.FileTime, mut kernel: satchel.ffi.FileTime, mut user: satchel.ffi.FileTime) -> i32 = "GetProcessTimes";
+    @target(os: "windows") fn std_handle(which: u32) -> Option<satchel.ffi.Null> = "GetStdHandle";
+}
+
+/// Milliseconds from the process's creation to now, where the OS keeps it precisely.
+pub fn since_process_created() -> Option<f64> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let zero = satchel.ffi.FileTime { lo: 0, hi: 0 }
+        let (created, exited, kernel, user) = (zero, zero, zero, zero)
+        if Launch.process_times(Launch.this_process(), mut created, mut exited, mut kernel, mut user) == 0 { return .None }
+        let at = satchel.fs.Time.from_filetime((created.hi.to_u64() << 32) | created.lo.to_u64())
+        let now = std.sys.Clock.wall().ns
+        return .Some((now - (at.secs * 1_000_000_000 + at.nanos.to_i64())).to_f64() / 1e6)
+    }
+    .None
+}
+
+/// Microseconds since 1970 now.
+pub fn epoch_us() -> u64 needs { satchel.Os } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1000 }
+}
+
+/// The probe's line for a first frame now: from the process's creation, else from `main` (when it
+/// started, by `std.sys.Clock.now`).
+pub fn line(name: str, main: u64) -> str needs { satchel.Os } {
+    let (ms, from) = match since_process_created() { .Some(ms) => (ms, "process"), .None => ((std.sys.Clock.now() - main).to_f64() / 1e6, "main") }
+    "$name ${satchel.timing.fixed(ms, 2)} from=$from epoch_us=${epoch_us()}"
+}
+
+/// `line` on stderr, in one write. A release build on Windows has none, so it's dropped there.
+pub fn err(line: str) needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let got = 0u32
+        // STD_ERROR_HANDLE
+        let _ = satchel.ffi.Win.write(Launch.std_handle(0xffff_fff4), "$line\n", line.len.to_u32() + 1, mut got, .None)
+    } else {
+        let _ = try satchel.ffi.Unix.write(2, "$line\n")
+    }
+}
+
+/// Appends `line` to `path`. A probe has no console to report a failure on, so it's dropped.
+pub fn append(path: std.path.OsPath, line: str) needs { satchel.Os } {
+    let .Ok(f) = (try satchel.fs.File.open_how(path, satchel.fs.How { append: true, create: true })) else { return }
+    // In one write, so lines of two programs never mix.
+    let _ = try f.write_all("$line\n")
+    (move f).close()
+}

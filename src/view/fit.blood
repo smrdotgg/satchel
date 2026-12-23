@@ -1,0 +1,160 @@
+/// Text cut to fit: names in the middle, paths at the front, to whole folders.
+///
+/// `ui` cuts a text that's too long at its end. A file's name says as much at its end as at its
+/// start, and a path says more, so those are cut here before they're drawn. Widths come from the
+/// characters' own advances ([`Advances`]), so a name that scrolls into view needs no measuring of its
+/// own.
+namespace satchel.view
+
+/// What a cut path shows for its start: an ellipsis and a separator (the path's own, `/` or `\`,
+/// the same length).
+priv const CUT: str = "…/"
+/// "…"
+priv const DOTS: std.text.Char = 0x2026
+
+priv fn is_sep(c: u32) -> bool { c == '/' || c == '\\' }
+
+/// `path` cut to its trailing folders that fit in `room` points, after "…/", and how many of its
+/// bytes were cut from the front (0: it fits whole). At least the last folder stays; when that one
+/// alone is too long, whoever draws it cuts it.
+pub fn fit_path_with(path: str, room: f32, adv: |std.text.Char| -> f32) -> (str, u64) {
+    // Kerning and rounding can make a text a little wider than its advances add up to.
+    let room = room * 0.97
+    let whole: f32 = 0.0
+    for c in path.chars() { whole += adv(c) }
+    if whole <= room { return (path.clone(), 0) }
+    let budget = room - adv(DOTS) - adv(47)
+    // From the end, the widest run of whole trailing folders that fits.
+    let w: f32 = 0.0
+    let cut: Option<u64> = .None
+    let at = path.len
+    while at > 0 {
+        let end = at
+        at -= 1
+        while !path.is_char_boundary(at) { at -= 1 }
+        let c = std.text.decode_char(path, at).c
+        if is_sep(c) && end < path.len {
+            if w > budget && cut is .Some(_) { break }
+            cut = .Some(end)
+        }
+        w += adv(c)
+    }
+    match cut {
+        .Some(at) => ("…${path[at - 1..at]}${path[at..path.len]}", at)
+        .None => (path.clone(), 0)
+    }
+}
+
+/// Byte ranges into a path moved to where they are once its first `cut` bytes became "…/": those in
+/// the cut part go, and one across the cut keeps its visible part.
+pub fn shift_marks(marks: [(u64, u64)], cut: u64) -> Vec<(u64, u64)> {
+    if cut == 0 { return [m for m in marks] }
+    let out: Vec<(u64, u64)> = []
+    for (a, b) in marks { if b > cut { out.push((std.num.max(a, cut) - cut + CUT.len, b - cut + CUT.len)) } }
+    out
+}
+
+/// `text` with its middle replaced by "…" when it's wider than `room` points: as many whole
+/// characters as fit, half of them from each end, and no space beside the ellipsis. `None` when it
+/// fits as it is.
+pub fn fit_middle_with(text: str, room: f32, adv: |std.text.Char| -> f32) -> Option<str> {
+    let whole: f32 = 0.0
+    for c in text.chars() { whole += adv(c) }
+    if whole <= room + 0.5 { return .None }
+    // Where each character a person sees ends, and how wide the text is up to there.
+    let ends: Vec<(u64, f32)> = [(0, 0.0)]
+    let at: u64 = 0
+    let x: f32 = 0.0
+    while at < text.len {
+        let next = std.text.next_grapheme(text, at)
+        for c in text[at..next].chars() { x += adv(c) }
+        ends.push((next, x))
+        at = next
+    }
+    let n = ends.len() - 1
+    let budget = room + 0.5 - adv(DOTS)
+    let (lo, hi): (u64, u64) = (0, n)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let (head, tail) = (mid - mid / 2, mid / 2)
+        if ends[head].1 + x - ends[n - tail].1 <= budget { lo = mid } else { hi = mid - 1 }
+    }
+    let (head, tail) = (lo - lo / 2, n - lo / 2)
+    while head > 0 && blank(text[ends[head - 1].0..ends[head].0]) { head -= 1 }
+    while tail < n && blank(text[ends[tail].0..ends[tail + 1].0]) { tail += 1 }
+    .Some("${text[0..ends[head].0]}…${text[ends[tail].0..text.len]}")
+}
+
+priv fn blank(s: str) -> bool { std.text.trim(s).len == 0 }
+
+/// How wide each character is in one text style, in points: printable ASCII as the font says, and
+/// anything else as wide as the widest of those, which errs on the safe side.
+pub struct Advances { priv ascii: [f32; 95], priv other: f32 }
+
+/// The advances of `t`. `ui` keeps each once it has asked the font for it, so after the first frame
+/// this is 95 look-ups: get them once for a list, not for each of its rows.
+pub fn advances<Msg>(mut v: ui.View<Msg>, l: Look, t: TextStyle) -> Advances {
+    let font = l.font(t, .Left)
+    let a = Advances { ascii: [0.0; 95], other: 0.0 }
+    for i in 0..95 {
+        let one: [u8; 1] = [(32 + i).to_u8()]
+        let w = v.measure_bytes(one, font)
+        a.ascii[i] = w
+        a.other = std.f32.max(a.other, w)
+    }
+    a
+}
+
+pub fn Advances.of(a: Advances, c: std.text.Char) -> f32 { if c >= ' ' && c <= '~' { a.ascii[c.to_u64() - 32] } else { a.other } }
+
+/// How wide `s` is, from its characters.
+pub fn Advances.width(a: Advances, s: str) -> f32 {
+    let w: f32 = 0.0
+    for c in s.chars() { w += a.of(c) }
+    w
+}
+
+/// `path` cut to fit `room` points: see [`fit_path_with`].
+pub fn Advances.fit_path(a: Advances, path: str, room: f32) -> (str, u64) { fit_path_with(path, room, { c => a.of(c) }) }
+
+/// `text` cut in its middle to fit `room` points: see [`fit_middle_with`].
+pub fn Advances.fit_middle(a: Advances, text: str, room: f32) -> Option<str> { fit_middle_with(text, room, { c => a.of(c) }) }
+
+/// Where `text` breaks into lines of `room` points: see [`wrap_with`].
+pub fn Advances.wrap(a: Advances, text: str, room: f32) -> Vec<(u64, u64)> { wrap_with(text, room, { c => a.of(c) }) }
+
+/// Where each line of `text` starts and ends when none may be wider than `room`: broken at spaces, and
+/// inside a word only when that alone is too long.
+pub fn wrap_with(text: str, room: f32, adv: |std.text.Char| -> f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    // The last space on this line, and how wide the line is up to after it.
+    let space: Option<(u64, f32)> = .None
+    let w: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        let next = at + c.len
+        if c.c == '\n' {
+            out.push((start, at))
+            start = next
+            space = .None
+            w = 0.0
+            at = next
+            continue
+        }
+        let cw = adv(c.c)
+        if c.c != ' ' && w + cw > room && at > start {
+            match space {
+                .Some((sp, upto)) => { out.push((start, sp)); start = sp + 1; w -= upto }
+                .None => { out.push((start, at)); start = at; w = 0.0 }
+            }
+            space = .None
+        }
+        w += cw
+        if c.c == ' ' { space = .Some((at, w)) }
+        at = next
+    }
+    out.push((start, text.len))
+    out
+}

@@ -1,0 +1,203 @@
+/// The window's look: every colour for light and dark, the sizes the views share, and the text
+/// styles with the fonts behind them.
+///
+/// Colours are written in OKLCH and kept as `ui.Color` (linear light, straight alpha). Their alphas
+/// are for blending the way the web does, in sRGB's own steps; `ui` blends in linear light, where the
+/// same white over dark is much brighter. So a see-through colour is laid over what's behind it here
+/// ([`over`]), and what's drawn is opaque: a [`Look`] knows the surface it draws on.
+namespace satchel.view
+
+/// OKLCH with an alpha, as linear sRGB cut to what a screen shows. `h` is in degrees.
+pub fn oklcha(l: f32, c: f32, h: f32, a: f32) -> ui.Color {
+    let (s, co) = std.f32.sin_cos(h * std.f32.PI / 180.0)
+    let (aa, bb) = (c * co, c * s)
+    let x = l + 0.396_337_78 * aa + 0.215_803_76 * bb
+    let y = l - 0.105_561_346 * aa - 0.063_854_17 * bb
+    let z = l - 0.089_484_18 * aa - 1.291_485_5 * bb
+    let (x, y, z) = (x * x * x, y * y * y, z * z * z)
+    ui.Color {
+        r: unit(4.076_741_7 * x - 3.307_711_6 * y + 0.230_969_94 * z)
+        g: unit(-1.268_438 * x + 2.609_757_4 * y - 0.341_319_38 * z)
+        b: unit(-0.004_196_086_3 * x - 0.703_418_6 * y + 1.707_614_7 * z)
+        a: unit(a)
+    }
+}
+
+pub fn oklch(l: f32, c: f32, h: f32) -> ui.Color { oklcha(l, c, h, 1.0) }
+
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+/// Linear light as sRGB's steps, and back.
+priv fn steps(x: f32) -> f32 { if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+priv fn light(x: f32) -> f32 { if x <= 0.040_45 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+
+/// `top` laid over `under`, both with their alphas.
+pub fn over(top: ui.Color, under: ui.Color) -> ui.Color {
+    if !(top.a > 0.0) { return under }
+    if top.a >= 1.0 || !(under.a > 0.0) { return top }
+    let k = under.a * (1.0 - top.a)
+    let a = top.a + k
+    ui.Color {
+        r: light((steps(top.r) * top.a + steps(under.r) * k) / a)
+        g: light((steps(top.g) * top.a + steps(under.g) * k) / a)
+        b: light((steps(top.b) * top.a + steps(under.b) * k) / a)
+        a
+    }
+}
+
+/// Colours by what they're for.
+@derive(Copy, Eq)
+pub struct Theme {
+    pub bg: ui.Color
+    pub card: ui.Color
+    pub card_border: ui.Color
+    pub text: ui.Color
+    pub text_secondary: ui.Color
+    pub separator: ui.Color
+    pub control_track: ui.Color
+    pub control_off: ui.Color
+    pub knob: ui.Color
+    pub hover: ui.Color
+    pub press: ui.Color
+    pub shadow: ui.Color
+}
+
+/// White laid over dark, and near-black over light.
+priv fn white(a: f32) -> ui.Color { oklcha(1.0, 0.0, 0.0, a) }
+priv fn ink(a: f32) -> ui.Color { oklcha(0.2, 0.01, 265.0, a) }
+
+pub fn theme(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            bg: oklch(0.185, 0.004, 265.0)
+            card: oklch(0.232, 0.005, 265.0)
+            card_border: white(0.05)
+            text: oklch(0.955, 0.003, 265.0)
+            text_secondary: oklch(0.72, 0.008, 265.0)
+            separator: white(0.055)
+            control_track: white(0.05)
+            control_off: white(0.085)
+            knob: oklch(0.985, 0.0, 0.0)
+            hover: white(0.016)
+            press: white(0.03)
+            shadow: oklcha(0.0, 0.0, 0.0, 0.42)
+        }
+    } else {
+        Theme {
+            bg: oklch(0.958, 0.004, 265.0)
+            card: oklch(1.0, 0.0, 0.0)
+            card_border: oklcha(0.0, 0.0, 0.0, 0.1)
+            text: oklch(0.225, 0.006, 265.0)
+            text_secondary: oklch(0.5, 0.01, 265.0)
+            separator: oklcha(0.0, 0.0, 0.0, 0.13)
+            control_track: ink(0.13)
+            control_off: ink(0.24)
+            knob: oklch(1.0, 0.0, 0.0)
+            hover: ink(0.07)
+            press: ink(0.12)
+            shadow: oklcha(0.2, 0.02, 265.0, 0.16)
+        }
+    }
+}
+
+/// The one accent: selection, focus, links, what's on.
+pub fn accent(dark: bool) -> ui.Color { oklch(if dark { 0.66 } else { 0.6 }, 0.17, 256.0) }
+
+/// What deletes for good.
+pub fn red() -> ui.Color { oklch(0.60, 0.19, 27.0) }
+
+pub const WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+pub const CLEAR: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+/// A font by its job; [`Faces`] says which of the window's fonts does it.
+@derive(Copy, Eq, Show)
+pub enum Face { Regular, Medium, SemiBold, Tabular, Code }
+
+/// A size and a font. Lines are 1.25 times the size high.
+@derive(Copy, Eq, Show)
+pub struct TextStyle { pub size: f32, pub face: Face }
+
+pub fn TextStyle.line(t: TextStyle) -> f32 { t.size * 1.25 }
+
+pub const BODY: TextStyle = TextStyle { size: 13.0, face: .Regular }
+pub const SMALL: TextStyle = TextStyle { size: 11.5, face: .Medium }
+/// Sizes, dates and counts: every digit is as wide as the next, so they line up in a column.
+pub const NUM: TextStyle = TextStyle { size: 12.0, face: .Tabular }
+pub const CRUMB: TextStyle = TextStyle { size: 13.0, face: .Medium }
+/// What's typed to filter or go to a folder.
+pub const MONO: TextStyle = TextStyle { size: 12.0, face: .Regular }
+pub const TAB: TextStyle = TextStyle { size: 12.0, face: .Medium }
+/// The text preview, in the platform's own monospaced font.
+pub const CODE: TextStyle = TextStyle { size: 12.0, face: .Code }
+pub const BUTTON: TextStyle = TextStyle { size: 13.0, face: .Medium }
+/// A panel's title.
+pub const PANEL: TextStyle = TextStyle { size: 13.0, face: .SemiBold }
+/// A dialog's title.
+pub const TITLE: TextStyle = TextStyle { size: 15.0, face: .SemiBold }
+/// The field of the palette and of the other cards that open over the window.
+pub const PROMPT: TextStyle = TextStyle { size: 15.0, face: .Regular }
+/// The path bar's ‹ › ↑.
+pub const NAV: TextStyle = TextStyle { size: 16.0, face: .Medium }
+
+pub const ROW_H: f32 = 24.0
+/// The top band's height: the path bar, and on macOS the sidebar's strip for the window's buttons.
+pub const BAR_H: f32 = 38.0
+pub const SIDEBAR_W: f32 = 168.0
+pub const TABS_H: f32 = 30.0
+pub const STATUS_H: f32 = 28.0
+/// How far a dragged row travels before letting go over the other pane drops there.
+pub const DRAG_START: f32 = 6.0
+/// The window's size when it first opens.
+pub const WINDOW: [f32; 2] = [980.0, 620.0]
+
+/// Everything a part needs to draw itself.
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    pub t: Theme
+    pub accent: ui.Color
+    /// Text on the accent colour.
+    pub sel_text: ui.Color
+    pub sidebar: ui.Color
+    /// Every other row of a list.
+    pub stripe: ui.Color
+    /// Clicks act as the button goes down (`src/click.blood`), so controls hear it.
+    pub press: bool
+    pub faces: Faces
+    /// What's behind what's drawn: the window's own colour, or a card's, a row's, a button's.
+    pub on: ui.Color
+}
+
+/// The look of what's drawn on `fill`, itself on this.
+pub fn Look.over(l: Look, fill: ui.Color) -> Look { Look { on: satchel.view.over(fill, l.on), ..l } }
+
+/// `c` as it shows here. Nothing at all stays nothing.
+pub fn Look.flat(l: Look, c: ui.Color) -> ui.Color { if c.a > 0.0 { over(c, l.on) } else { CLEAR } }
+
+/// `c` still see-through, for what lies over more than one surface: as strong over this one as it
+/// should be, and near it over the rest.
+pub fn Look.veil(l: Look, c: ui.Color) -> ui.Color {
+    let (top, under, both) = (grey_of(c), grey_of(l.on), grey_of(over(c, l.on)))
+    if (top - under).abs() < 0.001 { return c }
+    c.with_alpha(unit((both - under) / (top - under)))
+}
+
+priv fn grey_of(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+pub fn look(dark: bool, press: bool, faces: Faces) -> Look {
+    let t = theme(dark)
+    Look {
+        dark
+        t
+        accent: accent(dark)
+        sel_text: WHITE
+        sidebar: if dark { t.card } else { t.control_track }
+        stripe: t.text.with_alpha(if dark { 0.022 } else { 0.028 })
+        press
+        faces
+        on: t.bg
+    }
+}
+
+/// `t` in the font this window has for it, set from `align`.
+pub fn Look.font(l: Look, t: TextStyle, align: ui.TextAlign) -> ui.Font { ui.Font.aligned(t.size, l.faces.slot(t.face), align) }
