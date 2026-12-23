@@ -1,0 +1,323 @@
+namespace satchel.search
+
+/// A search and its results, as a folder holds them, with a desk by hand.
+priv struct Found { s: Search, root: std.path.OsPath, entries: Vec<satchel.fs.Entry>, req: u64 }
+
+priv fn begun(desk: satchel.Desk, root: std.path.OsPath, query: str) -> Found needs { satchel.Os } {
+    let f = Found { s: Search.new(query, [0, 1, 2, 3, 4]), root: root.clone(), entries: [], req: 0 }
+    f.again(desk, query)
+    f
+}
+
+/// Another query, in place of the one there.
+priv fn Found.again(mut f: Found, desk: satchel.Desk, query: str) needs { satchel.Os } {
+    f.s.edit = query.clone()
+    f.req += 1
+    f.entries.clear()
+    let _ = f.s.restart(desk, f.req, f.root, false, false)
+}
+
+/// What the desk has to say, as frames would take it, until nothing's left to do.
+priv fn Found.settle(mut f: Found, desk: satchel.Desk) needs { satchel.Os } {
+    loop {
+        let worked = desk.work()
+        let landed = false
+        while desk.take() is .Some(got) {
+            landed = true
+            if got.last { desk.settle(got.lane, got.req) }
+            if move got.answer is .Search(.Rechecked(.Some(r))) {
+                let carry = satchel.marked.Bits.new()
+                let _ = f.s.apply_recheck(move r, mut f.entries, mut carry)
+            }
+        }
+        let p = f.s.poll(desk, f.root, mut f.entries)
+        let _ = f.s.take_in(f.entries.len())
+        if p.verify {
+            f.req += 1
+            let _ = f.s.request_recheck(desk, f.req, f.root, f.entries, false)
+        }
+        if !worked && !landed && !p.changed { return }
+    }
+}
+
+/// As a file operation that changed `folders`, and put items at `landed`, has it look again.
+priv fn Found.recheck(mut f: Found, desk: satchel.Desk, folders: [std.path.OsPath], landed: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    f.req += 1
+    let any = f.s.recheck_results(desk, f.req, f.root, f.entries, false, folders, landed)
+    f.settle(desk)
+    any
+}
+
+priv fn Found.names(f: Found) -> Vec<str> {
+    let out: Vec<str> = [satchel.fs.lossy(e.os) for e in f.entries]
+    out.sort()
+    out
+}
+
+/// Runs `body` on a temp folder holding `files`, with a desk by hand.
+priv fn with_tree(files: Vec<str>, body: (std.path.OsPath, satchel.Desk) -> () fails E) needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError, E } {
+    std.r#test.with_temp_dir("satchel-recheck") { d =>
+        make(d, files)?
+        let desk = satchel.Desk.by_hand()
+        defer satchel.Desk.release(move desk)
+        body(std.path.OsPath.from_str(d), desk)?
+    }?
+}
+
+test "a search streams its results and reports counts" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["a.txt", "sub/b.txt", "sub/deeper/c.txt", "sub/other.md"]) { root, desk =>
+            let f = begun(desk, root, "")
+            assert !f.s.walking() && f.s.status(root, 0).starts_with("Search names in ")
+            f.again(desk, ".txt")
+            assert f.s.walking() && f.s.status(root, 0) == "Searching… 0 found in 0 items"
+            f.settle(desk)
+            assert !f.s.walking() && f.names() == ["a.txt", "sub/b.txt", "sub/deeper/c.txt"]
+            assert f.s.upto == 3
+            let line = f.s.status(root, f.entries.len())
+            assert line.starts_with("3 found in 6 items · ") && (line.ends_with(" ms") || line.ends_with(" s"))
+            // Nothing is kept: the same search walks again.
+            let g = f.s.generation
+            f.again(desk, ".txt")
+            assert f.s.generation == g + 1 && f.s.walking()
+            f.settle(desk)
+            assert f.entries.len() == 3
+        }?
+    }
+}
+
+test "the status says what went wrong and what was left out" {
+    provide { satchel.Live, std.Unsafe } {
+        let root = std.path.OsPath.from_str("/a")
+        let s = Search.new("hit", [])
+        s.query = "hit"
+        s.unreadable = 2
+        s.took = .Some(1800)
+        assert s.status(root, 0) == "0 found in 0 items · 1.8 s · 2 folders couldn't be read"
+        s.unreadable = 1
+        s.took = .Some(12_400)
+        assert s.status(root, 0) == "0 found in 0 items · 12 s · 1 folder couldn't be read"
+        s.unreadable = 0
+        s.capped = true
+        s.took = .Some(300)
+        s.visited = 1_234_567
+        assert s.status(root, 100_000) == "100,000 found in 1,234,567 items · 300 ms · stopped at 100,000 results"
+        s.stopped = true
+        assert s.status(root, 1).starts_with("Stopped · 1 found in ")
+        s.bad = .Some("no such glob")
+        assert s.status(root, 1) == "no such glob"
+        s.error = .Some("Permission denied")
+        assert s.status(root, 1) == "Couldn't search /a: Permission denied"
+        assert count(0) == "0" && count(999) == "999" && count(1000) == "1,000" && count(1_234_567) == "1,234,567"
+    }
+}
+
+/// While a walk goes on the list grows only to [`LIVE_ROWS`]; the rest join when it ends, or when
+/// Esc stops it.
+test "the list grows only so far while the walk goes on" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["seed"]) { root, desk =>
+            let f = begun(desk, root, "hit")
+            assert f.s.take_in(700) == .Some((0, 700))
+            assert f.s.take_in(1400) == .Some((700, LIVE_ROWS))
+            assert f.s.take_in(2100) is .None
+            assert f.s.upto == LIVE_ROWS
+            let line = f.s.status(root, 2100)
+            assert line.contains("2,100 found") && line.ends_with("showing the first 1,000 until it's done")
+            // Esc stops it: everything found joins the list.
+            assert f.s.stop(desk) && !f.s.stop(desk)
+            assert f.s.take_in(2100) == .Some((LIVE_ROWS, 2100))
+            let after = f.s.status(root, 2100)
+            assert after.starts_with("Stopped · ") && !after.contains("showing the first")
+        }?
+    }
+}
+
+/// A new query, Esc and leaving each stop the walk: nothing of it comes any more.
+test "a stopped search takes nothing in" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["s${i % 6}/f$i" for i in 0..60]) { root, desk =>
+            let f = begun(desk, root, "f")
+            f.again(desk, "f1")
+            f.settle(desk)
+            // The new query's results only: f1, f10…f19.
+            assert f.entries.len() == 11
+            f.again(desk, "f")
+            f.s.stop_all(desk)
+            f.settle(desk)
+            assert f.entries.is_empty() && !f.s.walking()
+            assert desk.waiting() == 0
+        }?
+    }
+}
+
+/// After an operation in a folder: a result that's gone drops, one that changed shows it, those
+/// further down go with the folder they were in, and what landed joins if it matches.
+test "a recheck drops what's gone and takes in what landed" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["hit-1", "hit-2", "hit-3", "deep/er/hit-4", "deep/er/hit-5", "stays/hit-6"]) { root, desk =>
+            let f = begun(desk, root, "hit")
+            f.settle(desk)
+            assert f.entries.len() == 6
+            satchel.fs.remove_file(root.join_str("hit-1"))?
+            satchel.fs.write(root.join_str("hit-2"), "longer than it was before")?
+            satchel.fs.rename(root.join_str("deep"), root.join_str("away"))?
+            satchel.fs.write(root.join_str("hit-new"), "x")?
+            satchel.fs.write(root.join_str("other"), "x")?
+            satchel.fs.write(root.join_str(".hit-hidden"), "x")?
+            let landed: Vec<std.path.OsPath> = [root.join_str(n) for n in ["hit-new", "other", ".hit-hidden", "hit-missing"]]
+            assert f.recheck(desk, [root.clone()], landed)
+            assert f.names() == ["hit-2", "hit-3", "hit-new", "stays/hit-6"]
+            for e in f.entries {
+                if e.name == "hit-2" { assert e.size == 25 }
+                if e.name == "hit-new" { assert e.size == 1 && e.id is .Some(_) && e.key.starts_with("r") }
+            }
+            assert f.s.upto == 4
+            // Nothing it could touch: nothing to ask.
+            assert !f.recheck(desk, [root.join_str("nowhere")], [])
+        }?
+    }
+}
+
+/// The selection goes with the results it's on.
+test "a recheck keeps the selection on its items" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["hit-a", "hit-b", "hit-c"]) { root, desk =>
+            let f = begun(desk, root, "hit")
+            f.settle(desk)
+            let gone = f.entries[0].name.clone()
+            let kept = f.entries[2].name.clone()
+            satchel.fs.remove_file(root.join_str(gone))?
+            f.req += 1
+            assert f.s.recheck_results(desk, f.req, root, f.entries, false, [root.clone()], [])
+            assert desk.work()
+            let carry = satchel.marked.Bits.new()
+            carry.set(0)
+            carry.set(2)
+            let landed = false
+            while desk.take() is .Some(got) {
+                if move got.answer is .Search(.Rechecked(.Some(r))) { landed = f.s.apply_recheck(move r, mut f.entries, mut carry) }
+            }
+            assert landed && f.entries.len() == 2
+            assert carry.count() == 1 && carry.get(1) && f.entries[1].name == kept
+        }?
+    }
+}
+
+/// A result replaced by another item of its name isn't the one found; one edited in place is.
+test "a recheck knows a newcomer from the item found" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["a/report-1", "a/report-2"]) { root, desk =>
+            let f = begun(desk, root, "report")
+            f.settle(desk)
+            // Made beside it before the first goes, so it can't be given that one's place on the disk.
+            satchel.fs.write(root.join_str("a/aside"), "SOMEONE ELSE'S FILE")?
+            satchel.fs.remove_file(root.join_str("a/report-1"))?
+            satchel.fs.rename(root.join_str("a/aside"), root.join_str("a/report-1"))?
+            satchel.fs.write(root.join_str("a/report-2"), "edited since the walk, and longer")?
+            assert f.recheck(desk, [root.join_str("a")], [])
+            assert f.names() == ["a/report-2"] && f.entries[0].size == 33
+        }?
+    }
+}
+
+/// It stops where it is when its lane wants something else, or nothing.
+test "a recheck stops when it's told" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["hit-$i" for i in 0..30]) { root, desk =>
+            let f = begun(desk, root, "hit")
+            f.settle(desk)
+            f.s.pending.folders.push(root.clone())
+            let c = f.s.checking(root, f.entries, false)
+            assert c is .Some(_)
+            if c is .Some(c) {
+                assert c.look.len() == 30
+                let stop = satchel.Stop.new()
+                let looks = 0u64
+                let r = recheck(c, stop) { _ => looks += 1; stop.set() }
+                stop.release()
+                assert r is .None && looks == 1
+            }
+            // A new query takes its lane away.
+            assert f.s.request_recheck(desk, 90, root, f.entries, false)
+            f.again(desk, "other")
+            f.settle(desk)
+            assert f.entries.is_empty() && desk.waiting() == 0
+        }?
+    }
+}
+
+/// An answer about an older walk's results is dropped.
+test "a recheck of an older walk changes nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["hit"]) { root, desk =>
+            let f = begun(desk, root, "hit")
+            f.settle(desk)
+            let old = Recheck { generation: f.s.generation - 1, asked: 1, gone: Set.new(), changed: std.Map.new(), added: [], moved: std.Map.new() }
+            let _ = old.gone.insert(f.entries[0].key.clone())
+            let carry = satchel.marked.Bits.new()
+            assert !f.s.apply_recheck(move old, mut f.entries, mut carry)
+            assert f.entries.len() == 1
+        }?
+    }
+}
+
+/// Results of a folder read before it was renamed arrive after, under the old path: they're found
+/// by identity where the rename put them.
+test "results read before a rename land under the new path" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["hit-dir/hit.txt"]) { root, desk =>
+            let f = begun(desk, root, "hit")
+            // The walk has read it all, and the window has taken nothing yet.
+            while desk.work() {}
+            let (from, to) = (root.join_str("hit-dir"), root.join_str("hit-moved"))
+            satchel.fs.rename(from, to)?
+            let inside = f.s.note_moves(root, [(from.clone(), to.clone())], [], [])
+            assert inside == [(from.clone(), to.clone())]
+            // Another item takes the old path meanwhile.
+            satchel.fs.create_dir(from)?
+            satchel.fs.write(from.join_str("hit.txt"), "a newcomer")?
+            f.settle(desk)
+            assert f.names() == ["hit-moved", "hit-moved/hit.txt"]
+            for e in f.entries { assert e.name == (if e.is_dir { "hit-moved" } else { "hit.txt" }) }
+            assert f.s.changes.is_empty()
+        }?
+    }
+}
+
+/// A result read before it was trashed doesn't come back as a row for an item that's gone.
+test "results read before a trash stay gone" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["sub/hit.txt", "keep.txt"]) { root, desk =>
+            let f = begun(desk, root, "*.txt")
+            while desk.work() {}
+            satchel.fs.remove_file(root.join_str("sub/hit.txt"))?
+            assert f.s.note_moves(root, [], [root.join_str("sub/hit.txt")], []).is_empty()
+            f.settle(desk)
+            assert f.names() == ["keep.txt"]
+        }?
+    }
+}
+
+/// A search through a link to a folder, and a change made through the folder's real path.
+@target(os: "linux", os: "macos")
+test "a change made through another path reaches the search" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree(["real/hit-dir/hit.txt", "real/other.txt"]) { d, desk =>
+            let (real, alias) = (d.join_str("real"), d.join_str("alias"))
+            satchel.fs.symlink(real, alias, true)?
+            let f = begun(desk, alias, "hit")
+            f.settle(desk)
+            assert f.names() == ["hit-dir", "hit-dir/hit.txt"]
+            let canon = [(real.clone(), satchel.fs.canonicalize(real)?)]
+            assert f.s.root_based(alias, real.join_str("hit-dir"), canon) == .Some(alias.join_str("hit-dir"))
+            assert f.s.root_based(alias, real, canon) == .Some(alias.clone())
+            assert f.s.root_based(alias, alias.join_str("x"), []) == .Some(alias.join_str("x"))
+            assert f.s.root_based(alias, real.join_str("hit-dir"), []) is .None
+            assert f.s.root_based(alias, d.join_str("elsewhere"), [(d.clone(), satchel.fs.canonicalize(d)?)]) is .None
+            // Renamed there: where the results are now, as this search spells it.
+            let moved = f.s.note_moves(alias, [(real.join_str("hit-dir"), real.join_str("hit-moved"))], [], canon)
+            assert moved == [(alias.join_str("hit-dir"), alias.join_str("hit-moved"))]
+        }?
+    }
+}
