@@ -1,0 +1,133 @@
+/// Which commands act on files, why one can't run right now, and running one. What each does is in the
+/// files beside this one (`acts`, `asking`, `batching`, `clipboard`, `eject`, `opening`, `rename`).
+namespace satchel.app
+
+/// Whether `cmd` is one of these.
+fn acting(cmd: satchel.commands.Cmd) -> bool {
+    cmd is .Trash | .Delete | .EmptyTrash | .PutBack | .Duplicate | .Compress | .Extract | .CopyToOther | .MoveToOther
+        | .Copy | .Cut | .Paste | .PasteMove | .CopyPath | .Undo | .Redo | .Cancel | .Rename | .BatchRename | .NewFolder | .NewFile
+        | .MakeLink | .OpenWith | .Eject | .ColumnOptions
+}
+
+/// Whether `cmd` acts on the selected items (opens, moves, copies, renames or reads them): refused while one
+/// of them shows a label ([`satchel.folder.Folder.updating`]).
+fn on_items(cmd: satchel.commands.Cmd) -> bool {
+    cmd is .Trash | .Delete | .Duplicate | .Compress | .Extract | .CopyToOther | .MoveToOther | .PutBack | .Open | .Into | .Copy | .Cut
+        | .Rename | .BatchRename | .OpenWith | .MakeLink | .ShowOriginal | .Reveal | .CopyPath | .SidebarAdd | .OpenInNewWindow
+}
+
+/// The first of `whys` there is.
+priv fn first_of(whys: [Option<str>]) -> Option<str> {
+    for w in whys { if w is .Some(why) { return .Some(why.clone()) } }
+    .None
+}
+
+/// Why one of them can't run right now ([`State.unavailable`]).
+fn State.act_unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Option<str> {
+    let f = s.panes[s.active].f
+    let nothing = f.selected_row() is .None
+    // File operations run one at a time, in the whole app ([`State.start`]).
+    let busy = app.busy()
+    let working = no(busy, s.busy_why(app))
+    let pick = no(nothing, "Select an item first")
+    match cmd {
+        .Undo => return first_of([working, no(app.undo.is_empty(), "Nothing to undo")])
+        .Redo => return first_of([working, no(app.redo.is_empty(), "Nothing to redo")])
+        .Cancel => return first_of([no(!busy, "No file operation is running"), no(!app.owns_op(s.win), "The file operation is running in another window: cancel it there")])
+        .EmptyTrash => return working
+        .Eject => {
+            let none = if f.is_drives() { "This drive can't be ejected" } else { "This folder isn't on a volume that can be ejected" }
+            return first_of([
+                no(s.ejecting is .Some(_), "Already ejecting a volume"), no(busy, "Wait for the file operation to finish, then eject")
+                no(s.volume_meant() is .None, none)
+            ])
+        }
+        _ => ()
+    }
+    if f.is_drives() { return if cmd is .CopyPath { no(f.selected_drive() is .None, "Select a drive first") } else { .Some("Open a drive first") } }
+    let searching = f.searching()
+    match cmd {
+        .Trash | .Delete | .MakeLink => first_of([working, pick])
+        .PutBack => first_of([
+            no(std.os.target() is .MacOs, "macOS has no public way for apps to put items back: use Put Back in Finder")
+            no(std.os.target() is .Windows, "Restore items from the Recycle Bin in Explorer: Windows doesn't let Satchel list it")
+            working, no(searching, "Leave the search first (Esc)"), no(!s.puts_back_here(), "Put Back works on items in the Trash: Go to Trash first"), pick
+        ])
+        // A duplicate goes beside its original, and an archive beside its items, so all of them must be in
+        // one folder.
+        .Duplicate => first_of([working, pick, no(searching && one_folder(f.target_paths()) is .None, "Duplicate items from one folder at a time")])
+        .Compress => first_of([no(busy, BUSY), pick, no(searching && one_folder(f.target_paths()) is .None, "Compress items from one folder at a time")])
+        .Extract => first_of([
+            no(busy, BUSY), no(nothing, "Select an archive first")
+            no(f.targets().any({ i => f.entries[i].is_dir || !satchel.archive.is_archive(f.entries[i].name) }), "Select .zip, .tar or .tar.gz archives")
+        ])
+        .CopyToOther | .MoveToOther => {
+            let .Some(o) = s.other() else { return .Some(NOT_SPLIT) }
+            first_of([
+                working, pick, no(o.searching(), IN_OTHER_SEARCH), no(o.is_drives(), "Open a folder in the other pane first")
+                no(o.shows(f.cwd, f.dir_id), "Both panes show the same folder")
+            ])
+        }
+        // Paste always shows as available otherwise: what the clipboard holds is only known by reading it.
+        // Pasting nothing says so.
+        .Paste | .PasteMove => first_of([working, no(searching, "Leave the search (Esc) to paste into this folder")])
+        .NewFolder => first_of([working, no(searching, "Leave the search (Esc) to make a folder here")])
+        .NewFile => first_of([working, no(searching, "Leave the search (Esc) to make a file here")])
+        .Copy | .Cut | .Rename | .BatchRename => pick
+        .OpenWith => no(!f.targets().any({ i => !f.entries[i].is_dir }), "Select a file first")
+        _ => .None
+    }
+}
+
+/// Whether the folder on screen holds trashed items Put Back can restore (Linux), by its path alone.
+priv fn State.puts_back_here(s: State) -> bool {
+    let home: Option<std.path.OsPath> = if s.trash_place is .Some(p) { satchel.fs.parent(p) } else { .None }
+    std.os.target() is .Linux && satchel.trash.trash_of(s.panes[s.active].f.cwd, home) is .Some(_)
+}
+
+/// Runs one of them.
+fn State.run_acting(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    match cmd {
+        .Copy => s.copy_selected(mut app, false)
+        .Cut => s.copy_selected(mut app, true)
+        .Paste => s.paste(mut app, false)
+        .PasteMove => s.paste(mut app, true)
+        .CopyPath => s.copy_path()
+        .Duplicate => s.duplicate(mut app)
+        // Two or more: Batch Rename.
+        .Rename => if s.panes[s.active].f.selection.marked.len() > 1 { s.open_batch(mut app) } else { s.start_rename() }
+        .BatchRename => s.open_batch(mut app)
+        .NewFolder => s.new_folder(mut app)
+        .NewFile => s.new_file(mut app)
+        .MakeLink => s.make_links(mut app)
+        .Compress => s.compress_selected(mut app)
+        .Extract => s.extract_selected(mut app)
+        .Trash => s.trash_selected(mut app)
+        .PutBack => s.put_back_selected(mut app)
+        .EmptyTrash => s.empty_trash(mut app)
+        .CopyToOther => s.send_to_other_pane(mut app, false)
+        .MoveToOther => s.send_to_other_pane(mut app, true)
+        .Undo => s.undo_last(mut app)
+        .Redo => s.redo_last(mut app)
+        .Cancel => if app.owns_op(s.win) { s.cancel_job(mut app) }
+        .OpenWith => s.open_open_with(mut app)
+        .Eject => if s.volume_meant() is .Some(v) { s.eject(mut app, v) }
+        .ColumnOptions => s.column_options(mut app)
+        // A delete runs from its dialog alone ([`State.answer`]), on the items that named.
+        _ => ()
+    }
+}
+
+/// A key while a dialog that acts on files, a menu or the inline rename is open: it's theirs, whatever it
+/// is. False when none has it.
+fn State.dialog_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    if s.asking is .Some(_) { s.ask_key(mut app, key, mods); return true }
+    if s.menu is .Some(_) { s.menu_key(mut app, key, mods); return true }
+    // Keys come here while the rename's field hasn't the keyboard (a click elsewhere took it): Esc still
+    // cancels and Enter still commits, so the field never stays on screen with no way out.
+    if s.rename is .Some(_) {
+        match key { .Escape => s.cancel_rename(), .Enter => s.commit_rename(mut app), _ => () }
+        return true
+    }
+    false
+}

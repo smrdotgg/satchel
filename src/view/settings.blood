@@ -1,27 +1,42 @@
 /// The Settings page: a row per setting, with a switch or its choices on the right.
 namespace satchel.view
 
+priv const SETTINGS_W: f32 = 480.0
+
 /// `at` is the row the keys act on.
-pub fn settings_view(mut v: ui.View<satchel.app.Msg>, s: satchel.config.Settings, at: u64, l: Look) {
+pub fn settings_view(mut v: ui.View<satchel.app.Msg>, s: satchel.config.Settings, at: u64, win: f32, l: Look) {
     // The page hears the button go down even with clicks set to act on the release, so the switch
     // that sets that is one control before and after its own click.
-    let c = open_card(mut v, "settings", "Settings", 480.0, Look { press: true, ..l })
+    let c = open_card(mut v, "settings", "Settings", SETTINGS_W, Look { press: true, ..l })
     let l = c.look
+    let w = card_w(SETTINGS_W, win) - 16.0
     let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: pad(16.0, 0.0) })
     line(mut v, "title", "Settings", TITLE, l.t.text, l)
     v.end(move head)
     hr(mut v, "head-line", l)
-    let rows = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, pad: pad(8.0, 8.0) })
+    let rows = v.open_col("settings-rows", ui.Box { w: .Fill, h: .Hug, pad: pad(8.0, 8.0) })
     let prefs = satchel.settings.Pref.ALL
-    for i in 0..prefs.len() {
-        let p = prefs[i]
-        let key = p.id().1
-        let detail = p.detail() ?? ""
-        match p.get(s) {
-            .On(on) => switch_row(mut v, key, p.title(), detail, on, i == at, 462.0, l, .Box(.Set(p, .On(!on))))
-            .Choice(_) => ()
-        }
-    }
+    for i in 0..prefs.len() { pref_row(mut v, prefs[i], prefs[i].get(s), i == at, w, l) }
     v.end(move rows)
+    hr(mut v, "foot-line", l)
+    let foot = v.open_row("settings-buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(16.0, 12.0) })
+    button(mut v, "settings-file", "Open ${satchel.config.FILE}", Button {}, l, .Box(.OpenSettings))
+    gap(mut v, "gap")
+    button(mut v, "settings-done", "Done", Button { tone: .Primary }, l, .Box(.Close(.Settings)))
+    v.end(move foot)
     close_card(mut v, move c, .Box(.Close(.Settings)))
+}
+
+/// What a setting's row, or the control on it, is keyed by.
+fn pref_key(p: satchel.settings.Pref) -> str { "pref-${p.id().1}" }
+
+priv fn pref_row(mut v: ui.View<satchel.app.Msg>, p: satchel.settings.Pref, now: satchel.settings.Value, at: bool, w: f32, l: Look) {
+    let (key, detail) = (pref_key(p), p.detail() ?? "")
+    match now {
+        .On(on) => switch_row(mut v, key, p.title(), detail, on, at, w, l, .Box(.Set(p, .On(!on))))
+        .Choice(k) => choice_row(mut v, key, p.title(), detail, at, w, l, { mut v, move l =>
+            let names = p.choices()
+            for i in 0..names.len() { choice(mut v, "$key-$i", names[i], i == k, 10.0, l, .Box(.Set(p, .Choice(i)))) }
+        })
+    }
 }

@@ -1,0 +1,89 @@
+/// Copy, cut, paste and Copy Path. The clipboard answers a paste a turn or more later, to that request
+/// alone: where it goes and whether it moves are fixed when it's asked for.
+namespace satchel.app
+
+/// ⌘C / ⌘X: files on the system clipboard (other file managers paste them), their paths as text.
+pub fn State.copy_selected(mut s: State, mut app: App, cut: bool) {
+    let paths = s.target_paths()
+    if paths.is_empty() { return }
+    let n = paths.len()
+    let name = satchel.ops.name_of(paths[0])
+    s.note = .Some(if cut {
+        if n == 1 { "Cut $name — paste to move it" } else { "Cut $n items — paste to move them" }
+    } else if n == 1 { "Copied $name" } else { "Copied $n items" })
+    app.fx.push(.PutClip(satchel.host.Clip { files: paths.clone(), cut, text: lines(paths) }))
+    app.clip = .Some(Clip { paths: move paths, cut, expect: s.panes[s.active].f.target_checks() })
+}
+
+/// A path on each line.
+priv fn lines(paths: Vec<std.path.OsPath>) -> str {
+    let out = ""
+    for i in 0..paths.len() {
+        if i > 0 { out.push("\n") }
+        out.push(satchel.fs.lossy(paths[i]))
+    }
+    out
+}
+
+/// ⌘⇧C: the selected paths as text; with nothing selected, the folder on screen's.
+pub fn State.copy_path(mut s: State) {
+    let f = s.panes[s.active].f
+    if f.is_drives() {
+        if f.selected_drive() is .Some(d) { s.copy_text(satchel.fs.lossy(d.path)) }
+        return
+    }
+    let paths = f.target_paths()
+    s.copy_text(if paths.is_empty() { satchel.fs.lossy(f.cwd) } else { lines(paths) })
+}
+
+fn State.copy_text(mut s: State, text: str) {
+    s.note = .Some("Copied $text")
+    s.fx.push(.Clipboard(text.clone()))
+}
+
+/// ⌘V, or ⌥⌘V, which moves (`mv`): asks for the clipboard.
+pub fn State.paste(mut s: State, mut app: App, mv: bool) {
+    let f = s.panes[s.active].f
+    let id = app.next_request()
+    s.paste_reqs.push(PasteReq { id, dest: f.cwd.clone(), dest_id: f.dir_id, mv })
+    app.fx.push(.AskClip { win: s.win, id })
+}
+
+/// The clipboard's answer to paste request `id`.
+fn State.paste_reply(mut s: State, mut app: App, id: u64, clip: satchel.host.Clip) needs { satchel.Os } {
+    let .Some(i) = s.paste_reqs.find_index({ r => r.id == id }) else { return }
+    if s.paste_reqs.try_remove(i) is .Some(req) { s.paste_with(mut app, req, clip) }
+}
+
+/// Files from the clipboard (or absolute paths in its text) go into the folder the paste was asked for in,
+/// even if another pane is active by the time the clipboard answers (or that folder isn't on screen any
+/// more: it's where the user said, and the paste is undoable), but only while it's still that folder: one
+/// put in its place since is refused. A paste of what was cut, or ⌥⌘V, moves.
+priv fn State.paste_with(mut s: State, mut app: App, req: PasteReq, clip: satchel.host.Clip) needs { satchel.Os } {
+    let files = clip.files.clone()
+    if files.is_empty() { files = paths_in(clip.text) }
+    if files.is_empty() && clip.text.is_empty() && app.clip is .Some(c) { files = c.paths.clone() }
+    if files.is_empty() {
+        s.note = .Some("Nothing to paste: copy some files first")
+        return
+    }
+    let (cut, expect) = (false, satchel.ops.Checks {})
+    if app.clip is .Some(c) && c.paths == files {
+        cut = c.cut
+        expect = c.expect.clone()
+    }
+    let dest = req.dest.clone()
+    let op: satchel.ops.Op = if req.mv || cut { .Move { sources: move files, dest } } else { .Copy { sources: move files, dest } }
+    let into: Option<(satchel.ops.DestId, str)> = if req.dest_id is .Some(d) { .Some((.Folder(d), "pasted")) } else { .None }
+    if s.start_into(mut app, checked(move op, move expect), into) && cut { app.clip = .None }
+}
+
+/// The lines of `text` that are absolute paths of things that are there.
+priv fn paths_in(text: str) -> Vec<std.path.OsPath> needs { satchel.Os } {
+    let out: Vec<std.path.OsPath> = []
+    for line in text.lines() {
+        let p = std.path.OsPath.from_str(satchel.words.trim(line))
+        if p.is_absolute() && (try satchel.fs.symlink_metadata(p)) is .Ok(_) { out.push(p) }
+    }
+    out
+}

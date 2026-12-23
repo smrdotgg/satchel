@@ -29,16 +29,25 @@ struct Win {
     shown: bool = false
     /// It has been told to close.
     closing: bool = false
+    /// What the state asked for the keys to go to, not done yet: the field or list with a key, or none.
+    focus: Option<Option<str>> = .None
+    /// The window's own field that has the keys.
+    typing_in: Option<str> = .None
+    /// The pointer's shape over it.
+    cursor: ui.PointerCursor = .Default
     /// What its last frame took, with the speed log on (`window/timed.blood`).
     ticks: Option<Ticks> = .None
 }
 
 /// Draws what changed. `false` when nothing had.
-priv fn Win.draw(mut w: Win) -> bool needs { ui.WindowHost, satchel.Os } {
+priv fn Win.draw(mut w: Win, app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
     // Decoded pictures become the window's here, and those nobody shows any more leave it.
     w.state.pictures.settle(mut w.sh)
     w.begins()
-    let kind = w.scene.step_host_with(w.state, mut w.sh, plain)
+    let vp = w.scene.vp()
+    w.state.fit([vp.w, vp.h], w.sh.ui_scale())
+    let kind = w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })
+    if w.follow_focus(app) { kind = kind.join(w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })) }
     let active = w.scene.wants_frame()
     if kind is .Idle && !w.sh.has_pending_submit() { return false }
     w.built()
@@ -48,12 +57,12 @@ priv fn Win.draw(mut w: Win) -> bool needs { ui.WindowHost, satchel.Os } {
 }
 
 /// Lets `ui` have `ev`; what the views make of it goes in `said`. `false` when the window is to close.
-priv fn Win.route(mut w: Win, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
-    route(mut w.sh, mut w.scene, w.state, ev, mut said)
+priv fn Win.route(mut w: Win, app: satchel.app.App, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+    route(mut w.sh, mut w.scene, w.state, app, ev, mut said)
 }
 
-priv fn route(mut sh: ui.Window, mut scene: ui.Scene<satchel.app.Msg>, state: satchel.app.State, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
-    sh.route_event_with(ev, mut scene, mut said, { _, mut v => plain(state, mut v) }, { mut a, move m, move c => a.push(move m); c })
+priv fn route(mut sh: ui.Window, mut scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+    sh.route_event_with(ev, mut scene, mut said, { _, mut v => satchel.view.window_view(mut v, s, app) }, { mut a, move m, move c => a.push(move m); c })
 }
 
 /// What the loop holds.
@@ -120,7 +129,10 @@ priv fn open(mut host: satchel.host.Host, size: [f32; 2]) -> ui.Window needs { u
 /// `state`'s window is `sh`.
 priv fn Shell.add(mut s: Shell, move sh: ui.Window, move state: satchel.app.State, size: [f32; 2]) needs { ui.WindowHost, satchel.Os } {
     let native = s.host.adopt(sh.host_handle())
-    s.wins.push(Win { sh: move sh, scene: ui.Scene.new<satchel.app.Msg>(size[0], size[1]), state: move state, native })
+    state.faces = satchel.view.Faces.load(mut sh, (try satchel.update.current_exe()).ok())
+    let scene = ui.Scene.new<satchel.app.Msg>(size[0], size[1])
+    satchel.view.calm(mut scene)
+    s.wins.push(Win { sh: move sh, scene: move scene, state: move state, native })
 }
 
 /// Once round: `false` when Satchel is to end.
@@ -199,16 +211,14 @@ fn Shell.settle(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
 
 /// Does what window `i` wants done to itself.
 priv fn Shell.window_does(mut s: Shell, i: u64, move fx: satchel.app.Fx) needs { ui.WindowHost, satchel.Os } {
+    let asked = fx.clone()
     match move fx {
         .Title(t) => { let _ = s.wins[i].sh.set_title(t) }
         .Clipboard(text) => s.host.put(satchel.host.Clip { text: move text })
         .Close => s.wins[i].closing = true
-        // The views' own: there's no list and no field to do it to yet.
-        .Focus(_) => ()
-        .Blur => ()
-        .ScrollTo { .. } => ()
-        .Reveal { .. } => ()
-        .ScrollPage { .. } => ()
+        .Focus(key) => s.wins[i].focus = .Some(.Some(move key))
+        .Blur => s.wins[i].focus = .Some(.None)
+        .ScrollTo { .. } | .Reveal { .. } | .ScrollPage { .. } => { s.fit(i); s.wins[i].state.scroll_as_asked(asked) }
     }
 }
 
@@ -272,7 +282,7 @@ priv fn Shell.end(move s: Shell) needs { ui.WindowHost, satchel.Os } {
 
 /// Draws window `i` if anything changed.
 priv fn Shell.show(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
-    if !s.wins[i].draw() || s.wins[i].shown { return }
+    if !s.wins[i].draw(s.app) || s.wins[i].shown { return }
     s.wins[i].shown = true
     if s.watch is .None {
         let before = std.mem.replace(mut s.watch, .Some(satchel.volumes.watch(s.app.desk.bell, s.wins[i].native)))
@@ -298,30 +308,16 @@ priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool 
             s.tell(i, .Focus(true))
         }
         if ev[k].kind == ui.engine.EV_BLUR { s.tell(i, .Focus(false)) }
-        // A key goes to the field that has the keys, else to Satchel; one it has no use for is ui's.
-        if s.wins[i].scene.focused().is_none() && s.key(i, ev[k]) { continue }
+        if s.key(i, ev[k]) { continue }
         let said: Vec<satchel.app.Msg> = []
-        let open = s.wins[i].route(ev[k], mut said)
+        let seen = s.seen(i, ev[k])
+        let open = s.wins[i].route(s.app, seen, mut said)
+        if s.wins[i].into_search() is .Some(id) { said.push(.Pane(.InSearch(id))) }
         for m in move said { s.tell(i, move m) }
         if !open { s.tell(i, .Close); break }
     }
     s.key_done()
     n > 0
-}
-
-/// A key pressed in window `i` while no field there has the keys. True when Satchel used it.
-priv fn Shell.key(mut s: Shell, i: u64, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost, satchel.Os } {
-    if !(ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT) { return false }
-    let took = false
-    match s.wins[i].sh.event_input(ev, 0.0, 0.0) {
-        .Some(.Key { key, mods }) => took = s.wins[i].state.key(mut s.app, key, mods)
-        .Some(.Commit { text, .. }) => for ch in text.chars() {
-            if s.wins[i].state.key(mut s.app, if ch == ' ' { .Space } else { .Char { ch } }, ui.Mods {}) { took = true }
-        }
-        _ => ()
-    }
-    if took { s.wins[i].scene.invalidate() }
-    took
 }
 
 /// What `ui`'s own host leaves out: other buttons, drags, the clipboard.
@@ -354,23 +350,3 @@ priv fn Shell.happenings(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os
 
 /// The window the system calls `native`.
 priv fn Shell.at(s: Shell, native: u64) -> Option<u64> { s.wins.find_index { w => w.native == native } }
-
-/// How tall a row is, in points.
-priv const ROW: f32 = 24.0
-
-/// The window as a plain list: the folder's path, its names and the status bar's note.
-fn plain(s: satchel.app.State, mut v: ui.View<satchel.app.Msg>) {
-    let dim = v.style(ui.Style { color: .Some(ui.Color.srgb(140u8, 140u8, 140u8, 1.0)) })
-    v.col("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        let f = s.panes[s.active].f
-        v.text("path", satchel.fs.lossy(f.cwd), dim)
-        v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            for i in 0..f.visible.len() {
-                let bg = v.style(ui.Style { bg: if f.is_selected(i) { .Some(ui.Color.srgb(40u8, 90u8, 200u8, 1.0)) } else { .None } })
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), style: bg }) { mut v => v.label(f.entries[f.visible.at(i)].name) }
-            }
-        }
-        if f.search is .Some(q) { v.text("search", "Search: ${q.edit} (${f.entries.len()} found)", dim) }
-        v.text("note", s.note ?? "", dim)
-    }
-}

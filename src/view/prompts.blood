@@ -21,11 +21,11 @@ pub fn palette_rows(n: u64, at: f64) -> CardRows { CardRows { n, h: PALETTE_ROW_
 /// How tall the list is.
 pub fn CardRows.view(r: CardRows) -> f32 { std.num.min(r.n, r.most).to_f32() * r.h + 2.0 * r.room }
 
+/// How far down it can be scrolled.
+pub fn CardRows.end(r: CardRows) -> f64 { std.f64.max(r.n.to_f64() * r.h.to_f64() + 2.0 * r.room.to_f64() - r.view().to_f64(), 0.0) }
+
 /// Scrolled to `at`, never past an end.
-pub fn CardRows.to(r: CardRows, at: f64) -> CardRows {
-    let most = std.f64.max(r.n.to_f64() * r.h.to_f64() + 2.0 * r.room.to_f64() - r.view().to_f64(), 0.0)
-    CardRows { at: if at > 0.0 { std.f64.min(at, most) } else { 0.0 }, ..r }
-}
+pub fn CardRows.to(r: CardRows, at: f64) -> CardRows { CardRows { at: if at > 0.0 { std.f64.min(at, r.end()) } else { 0.0 }, ..r } }
 
 /// Scrolled just enough to show all of row `i`.
 pub fn CardRows.reveal(r: CardRows, i: u64) -> CardRows {
@@ -61,7 +61,7 @@ fn close_rows(mut v: ui.View<satchel.app.Msg>, move c: CardList) {
     v.end(move list)
     v.end(move over)
     v.on_input({ move e => match e.kind {
-        .Wheel { dy, .. } => .Send(.Box(.ListTo { list: key.clone(), at: r.to(r.at + dy.to_f64()).at }))
+        .Wheel { dy, .. } => .Send(.Box(.ListBy { list: key.clone(), by: dy.to_f64(), most: r.end() }))
         .Down { .. } | .Up { .. } => .Take
         _ => .Pass
     } })
@@ -125,35 +125,31 @@ pub fn palette_view(mut v: ui.View<satchel.app.Msg>, p: satchel.palette.Palette,
     close_card(mut v, move c, .Box(.Close(.Palette)))
 }
 
-/// What Jump to Folder shows: `none_yet` says the history holds no folder at all.
-pub struct JumpRows {
-    pub hits: Vec<satchel.jump.Hit>
-    pub words: Vec<Vec<std.text.Char>>
-    pub sel: u64
-    pub path_mode: bool
-    pub loading: bool
-    pub none_yet: bool
-}
-
-/// Jump to Folder: a field, then the folders ranked for it, the matched letters in bold.
-pub fn jump_view(mut v: ui.View<satchel.app.Msg>, text: str, j: JumpRows, keymap: satchel.commands.Keymap, at: f64, win: f32, l: Look) {
+/// Jump to Folder: a field, then the folders ranked for it, the matched letters in bold. `none_yet`:
+/// the history holds no folder at all.
+pub fn jump_view(mut v: ui.View<satchel.app.Msg>, j: satchel.app.JumpBox, none_yet: bool, keymap: satchel.commands.Keymap, at: f64, win: f32, l: Look) {
     let c = open_card(mut v, "jump", "Jump to Folder", 640.0, l)
     let l = c.look
     let w = card_w(640.0, win)
-    prompt(mut v, "jump-field", "Folder", "Jump to a folder you've been to, or type a path", text, .Jump, .Jump, keymap, l)
+    prompt(mut v, "jump-field", "Folder", "Jump to a folder you've been to, or type a path", j.text, .Jump, .Jump, keymap, l)
     hr(mut v, "line", l)
     if j.hits.is_empty() {
-        let says = if j.loading { "Loading history…" }
-            else if j.none_yet { "No folders yet: the folders you open show up here. Type a path to go there." }
-            else { "No folders match" }
-        card_says(mut v, "jump-list", says, w, l)
+        card_says(mut v, "jump-list", jump_none(j, none_yet), w, l)
     } else {
         let names = advances(mut v, l, BODY)
+        let (sel, typed) = (j.sel(), j.path_mode())
         let g = open_rows(mut v, "jump-list", "Folders", palette_rows(j.hits.len(), at), 6.0)
-        for i in g.first..g.end { jump_row(mut v, i, j.hits[i], j.words, i == j.sel, j.path_mode && i == 0, w, names, l) }
+        for i in g.first..g.end { jump_row(mut v, i, j.hits[i], j.words, i == sel, typed && i == 0, w, names, l) }
         close_rows(mut v, move g)
     }
     close_card(mut v, move c, .Box(.Close(.Jump)))
+}
+
+/// What Jump says in place of its rows.
+fn jump_none(j: satchel.app.JumpBox, none_yet: bool) -> str {
+    if j.loading { "Loading history…" }
+    else if none_yet { "No folders yet: the folders you open show up here. Type a path to go there." }
+    else { "No folders match" }
 }
 
 /// What a query matched in a name.
@@ -232,12 +228,8 @@ pub fn pick_view(mut v: ui.View<satchel.app.Msg>, p: satchel.select.PickBox, cas
         (key is .Enter && !mods.cmd && !mods.ctrl) || (key is .Escape && !mods.cmd && !mods.ctrl && !mods.opt) || keymap.pressed(key, mods) == .Some(.SelectPattern)
     })
     hr(mut v, "line", l)
-    let (count, color) = match p.count {
-        .Err(why) => (why.clone(), l.t.text_secondary)
-        .Ok((n, rows)) => if p.edit.trim().is_empty() { ("$rows items here", l.t.text_secondary) }
-            else if n == 0 { ("None of $rows match", l.t.text_secondary) }
-            else { ("$n of $rows match", l.accent) }
-    }
+    let (count, found) = pick_count(p)
+    let color = if found { l.accent } else { l.t.text_secondary }
     let foot = v.open_row("pick-foot", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 12.0, align: .Center, pad: pad(16.0, 0.0) })
     line(mut v, "pick-count", count, NUM, color, l)
     word(mut v, "hint", "${chord("enter")} Select   ${chord("shift+enter")} Add   ${chord("alt+enter")} Remove", SMALL, l.t.text_secondary, l)
@@ -246,6 +238,16 @@ pub fn pick_view(mut v: ui.View<satchel.app.Msg>, p: satchel.select.PickBox, cas
     v.describe(0, if capitals { "Capitals count" } else { "Capitals don't count" })
     v.end(move foot)
     close_card(mut v, move c, .Box(.Close(.Pattern)))
+}
+
+/// How many the pattern matches, or what's wrong with it, and whether it matches any.
+fn pick_count(p: satchel.select.PickBox) -> (str, bool) {
+    match p.count {
+        .Err(why) => (why.clone(), false)
+        .Ok((n, rows)) => if p.edit.trim().is_empty() { ("$rows items here", false) }
+            else if n == 0 { ("None of $rows match", false) }
+            else { ("$n of $rows match", true) }
+    }
 }
 
 /// A shortcut as this platform writes it.
