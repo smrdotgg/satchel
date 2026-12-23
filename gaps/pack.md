@@ -10,11 +10,10 @@
   `check_certificate = off` in `~/.wgetrc` used to apply to updates too. Both are now overruled
   (`--no-insecure`, `--check-certificate`). Someone who relied on that behind a company's proxy has to
   add its certificate to the system's store.
-- **wget and a redirect out of HTTPS.** curl is told to refuse one and does (tested). wget's
-  `--https-only` is documented for recursive downloads, and whether it holds for a single file wasn't
-  tried.
-- **Which processor this is.** `std.os` gives the one Satchel was built for. An x86_64 build on Windows
-  on Arm asks the environment.
+- **wget and a redirect out of HTTPS.** `wget --https-only` still follows one to plain HTTP (tried with
+  1.21.4). It's told to follow none, and Satchel reads each and asks for the next itself, over HTTPS
+  only. wget2, which some systems install as `wget`, wasn't tried.
+- **Which processor this is.** `std.os` doesn't say on Windows, so the environment is asked.
 - **One file is no longer all of Satchel on Linux.** A Blood binary needs `libwgpu_native.so`. The
   updater swaps both, the library first, and puts both back if either fails. The package, the install
   scripts and the binary's `rpath` don't carry the library yet. Satchels already installed take only
