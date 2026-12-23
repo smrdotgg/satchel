@@ -1,0 +1,138 @@
+/// What `ui` leaves out on Wayland. How Satchel comes to hear of it is in `wl.blood`.
+namespace satchel.host
+
+pub linear struct Wayland {
+    priv post: u64
+    /// Every connection there has been. `ui` may still pass one an event on its way out, so they're
+    /// kept to the end.
+    priv lines: Vec<u64> = []
+    /// Something was asked of a compositor since `ui` last sent what's waiting.
+    priv unsent: bool = false
+}
+
+pub fn Wayland.open() -> Wayland needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || WlHeard.listen().is_null() || WlHeard.let_go().is_null() { return Wayland { post: 0 } }
+    open_slot()
+    Wayland { post: std.hot.box_new<Post>(Post {}) }
+}
+
+/// A window is about to open.
+pub fn Wayland.expect(mut w: Wayland) needs { satchel.Os } { if w.post != 0 { let _ = take_slot(); fill_slot(OPENING) } }
+
+/// Takes on the window `ui` just opened, if it's on Wayland; 0 if it isn't.
+pub fn Wayland.adopt(mut w: Wayland, ui: u64) -> u64 needs { satchel.Os } {
+    if w.post == 0 { return 0 }
+    let line = take_slot()
+    if line <= OPENING { return 0 }
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.post = w.post }
+    std.hot.with_box_mut<Post, ()>(w.post) { mut p => p.wins.push(Seen { win: line, ui }) }
+    w.lines.push(line)
+    line
+}
+
+/// Lets go of a window that's about to close.
+pub fn Wayland.forget(mut w: Wayland, ui: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || w.post == 0 { return }
+    let gone = std.hot.with_box_mut<Post, Vec<u64>>(w.post) { mut p =>
+        let gone: Vec<u64> = [s.win for s in p.wins if s.ui == ui]
+        p.wins.retain { s => s.ui != ui }
+        gone
+    }
+    for line in gone {
+        drag_is_over(line, false)
+        visit_left(line)
+        let (pointer, keyboard, manager) = std.hot.with_box_mut<Line, (u64, u64, u64)>(line) { mut l =>
+            let had = (l.pointer, l.keyboard, l.manager)
+            l.pointer = 0
+            l.keyboard = 0
+            l.manager = 0
+            l.post = 0
+            l.key = 0
+            l.mods = 0
+            had
+        }
+        if pointer != 0 { end_input(pointer, 1) }
+        if keyboard != 0 { end_input(keyboard, 0) }
+        if manager != 0 { Wl.end(manager) }
+    }
+}
+
+/// The lists being read.
+pub fn Wayland.fds(w: Wayland) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for line in w.lines {
+        let from = std.hot.with_box<Line, i32>(line) { l => l.visit.from }
+        if from >= 0 { out.push(from) }
+    }
+    out
+}
+
+pub fn Wayland.next(mut w: Wayland) -> Option<Happening> needs { satchel.Os } {
+    if w.post == 0 { return .None }
+    for line in w.lines { if std.hot.with_box<Line, bool>(line, { l => l.visit.from >= 0 }) { read_list(line) } }
+    post_next(w.post)
+}
+
+/// Whether the loop should turn again before it waits.
+pub fn Wayland.pending(mut w: Wayland) -> bool { std.mem.replace(mut w.unsent, false) || post_pending(w.post) }
+
+/// `limit_ms`, or less while a key is held. On Wayland each program repeats keys by itself, and `ui`
+/// does it when it's asked for events. (On X11 the server repeats them.)
+pub fn Wayland.limit(w: Wayland, limit_ms: i32) -> i32 needs { satchel.Os } {
+    let limit = limit_ms
+    for line in w.lines {
+        let (key, since, rate, delay) = std.hot.with_box<Line, (u32, u64, i32, i32)>(line) { l => (l.key, l.key_ns, l.rate, l.delay) }
+        if key == 0 { continue }
+        let next = repeat_in((std.sys.Clock.now() - since) / 1_000_000, rate, delay)
+        if next >= 0 && (limit < 0 || next < limit) { limit = next }
+    }
+    limit
+}
+
+pub fn Wayland.hover(mut w: Wayland, would: Option<Act>) needs { satchel.Os } {
+    if w.post == 0 { return }
+    std.hot.with_box_mut<Post, ()>(w.post) { mut p => p.would = would }
+    let yes = would is .Some(_)
+    for line in w.lines {
+        if std.hot.with_box<Line, bool>(line, { l => l.visit.offer != 0 && l.visit.dropped is .None && l.visit.welcome != yes }) {
+            welcome(line, yes)
+            w.unsent = true
+        }
+    }
+}
+
+/// The modifier keys held, if a window here has the keyboard.
+pub fn Wayland.mods(w: Wayland) -> u32 {
+    let mods: u32 = 0
+    for line in w.lines { mods = mods | std.hot.with_box<Line, u32>(line, { l => l.mods }) }
+    mods
+}
+
+/// Whether `ui`'s windows are on Wayland.
+pub fn Wayland.windows(w: Wayland) -> bool { w.lines.len() > 0 }
+
+/// Whether `win` is a window of this one's.
+pub fn Wayland.has(w: Wayland, win: u64) -> bool { w.lines.contains(win) }
+
+pub fn Wayland.drag(mut w: Wayland, win: u64, files: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    if w.post == 0 || files.len() == 0 || w.dragging() { return false }
+    let .Some(seen) = post_seen(w.post, win) else { return false }
+    if !drag_from(win, files) { return false }
+    std.hot.with_box_mut<Post, ()>(w.post) { mut p => p.from = .Some(seen) }
+    w.unsent = true
+    true
+}
+
+pub fn Wayland.dragging(w: Wayland) -> bool { w.post != 0 && std.hot.with_box<Post, bool>(w.post, { p => p.from is .Some(_) }) }
+
+pub fn Wayland.close(move w: Wayland) needs { satchel.Os } {
+    let Wayland { post, lines, unsent: _ } = move w
+    if post == 0 { return }
+    close_slot()
+    for line in lines {
+        visit_left(line)
+        let l = std.hot.box_into_inner<Line>(line)
+        if std.os.target() is .Linux { Wl.free(l.tables) }
+    }
+    let _ = std.hot.box_into_inner<Post>(post)
+}
