@@ -1,9 +1,10 @@
 /// The window's look: every colour for light and dark, the sizes the views share, and the text
 /// styles with the fonts behind them.
 ///
-/// Colours are written in OKLCH and kept as `ui.Color` (linear light, straight alpha). The alphas
-/// are for blending in linear light, which is how `ui` blends: white over dark is much lower, and
-/// black over light much higher, than the same look written for the web.
+/// Colours are written in OKLCH and kept as `ui.Color` (linear light, straight alpha). Their alphas
+/// are for blending the way the web does, in sRGB's own steps; `ui` blends in linear light, where the
+/// same white over dark is much brighter. So a see-through colour is laid over what's behind it here
+/// ([`over`]), and what's drawn is opaque: a [`Look`] knows the surface it draws on.
 namespace satchel.view
 
 /// OKLCH with an alpha, as linear sRGB cut to what a screen shows. `h` is in degrees.
@@ -25,6 +26,24 @@ pub fn oklcha(l: f32, c: f32, h: f32, a: f32) -> ui.Color {
 pub fn oklch(l: f32, c: f32, h: f32) -> ui.Color { oklcha(l, c, h, 1.0) }
 
 priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+/// Linear light as sRGB's steps, and back.
+priv fn steps(x: f32) -> f32 { if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+priv fn light(x: f32) -> f32 { if x <= 0.040_45 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+
+/// `top` laid over `under`, both with their alphas.
+pub fn over(top: ui.Color, under: ui.Color) -> ui.Color {
+    if !(top.a > 0.0) { return under }
+    if top.a >= 1.0 || !(under.a > 0.0) { return top }
+    let k = under.a * (1.0 - top.a)
+    let a = top.a + k
+    ui.Color {
+        r: light((steps(top.r) * top.a + steps(under.r) * k) / a)
+        g: light((steps(top.g) * top.a + steps(under.g) * k) / a)
+        b: light((steps(top.b) * top.a + steps(under.b) * k) / a)
+        a
+    }
+}
 
 /// Colours by what they're for.
 @derive(Copy, Eq)
@@ -145,7 +164,25 @@ pub struct Look {
     /// Clicks act as the button goes down (`src/click.blood`), so controls hear it.
     pub press: bool
     pub faces: Faces
+    /// What's behind what's drawn: the window's own colour, or a card's, a row's, a button's.
+    pub on: ui.Color
 }
+
+/// The look of what's drawn on `fill`, itself on this.
+pub fn Look.over(l: Look, fill: ui.Color) -> Look { Look { on: satchel.view.over(fill, l.on), ..l } }
+
+/// `c` as it shows here. Nothing at all stays nothing.
+pub fn Look.flat(l: Look, c: ui.Color) -> ui.Color { if c.a > 0.0 { over(c, l.on) } else { CLEAR } }
+
+/// `c` still see-through, for what lies over more than one surface: as strong over this one as it
+/// should be, and near it over the rest.
+pub fn Look.veil(l: Look, c: ui.Color) -> ui.Color {
+    let (top, under, both) = (grey_of(c), grey_of(l.on), grey_of(over(c, l.on)))
+    if (top - under).abs() < 0.001 { return c }
+    c.with_alpha(unit((both - under) / (top - under)))
+}
+
+priv fn grey_of(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
 
 pub fn look(dark: bool, press: bool, faces: Faces) -> Look {
     let t = theme(dark)
@@ -158,6 +195,7 @@ pub fn look(dark: bool, press: bool, faces: Faces) -> Look {
         stripe: t.text.with_alpha(if dark { 0.022 } else { 0.028 })
         press
         faces
+        on: t.bg
     }
 }
 
