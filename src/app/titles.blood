@@ -1,0 +1,34 @@
+/// What commands are called right now, as the palette, the menus and their check marks have it.
+namespace satchel.app
+
+/// `cmd`'s title: what running it would do now.
+pub fn State.title(s: State, app: App, cmd: satchel.commands.Cmd) -> str {
+    let f = s.panes[s.active].f
+    match cmd {
+        .Hidden => if s.show_hidden { "Hide Hidden Files" } else { "Show Hidden Files" }
+        .FoldersFirst => if s.folders_first { "Turn Off Folders First" } else { "Turn On Folders First" }
+        .Split => if s.split() { "Close Split View" } else { "Split View" }
+        .Rename => if f.selection.marked.len() > 1 { satchel.commands.Cmd.BatchRename.title() } else { cmd.title() }
+        .Compress => {
+            // Only how many there are: the palette asks for every title on every key.
+            let n = f.selection.count(f.visible)
+            if n == 0 { cmd.title() } else if n > 1 { "Compress $n Items" } else if f.selected() is .Some(e) { "Compress “${e.name}”" } else { cmd.title() }
+        }
+        .Eject => {
+            if f.selected_drive() is .Some(d) && d.eject { return "Eject “${d.name}”" }
+            if satchel.volumes.volume_here(s.volumes, f.cwd) is .Some(i) { "Eject “${s.volumes[i].name}”" } else { cmd.title() }
+        }
+        _ => {
+            if satchel.listcols.Field.of_cmd(cmd) is .Some(c) { return "${if app.cols.shown(c) { "Hide" } else { "Show" }} the ${c.title()} Column" }
+            if cmd.place() is .Some(i) && satchel.sidebar.place_at(s.places, s.volumes, i) is .Some((name, _)) { return "Go to $name" }
+            cmd.title()
+        }
+    }
+}
+
+/// Whether `cmd` is on, for a check beside it in a menu: a column shown, Folders First. `None` for a command
+/// that isn't turned on and off.
+pub fn State.checked(s: State, app: App, cmd: satchel.commands.Cmd) -> Option<bool> {
+    if cmd is .FoldersFirst { return .Some(s.folders_first) }
+    if satchel.listcols.Field.of_cmd(cmd) is .Some(c) { .Some(app.cols.shown(c)) } else { .None }
+}

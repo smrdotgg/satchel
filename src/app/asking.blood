@@ -1,0 +1,151 @@
+/// The confirmation dialog, from the window's side: what each command that asks says, the Trash's count
+/// under Empty Trash's, its keys, and what its buttons do. The dialog itself is `satchel.confirm`.
+namespace satchel.app
+
+/// What `cmd` asks, with what's here filled in.
+priv fn State.words_for(s: State, app: App, cmd: satchel.commands.Cmd) -> satchel.confirm.Ask needs { satchel.Os } {
+    let (title, body, action) = match cmd {
+        .ClearJump => {
+            let what = match app.history.agg {
+                .Some(a) => if a.len() == 1 { "the folder you've been to" } else { "the ${satchel.search.count(a.len())} folders you've been to" }
+                .None => "every folder you've been to"
+            }
+            ("Clear Jump History?", "Jump to Folder forgets $what. This can't be undone.", "Clear History")
+        }
+        .Delete => return satchel.confirm.Ask.delete(s.panes[s.active].f.doomed(), .None)
+        .EmptyTrash => {
+            let a = satchel.confirm.Ask { cmd, title: "", body: "" }
+            a.say(satchel.trash.ask_words(s.trash_count))
+            return a
+        }
+        .MakeDefault => ("Make Satchel the Default for Folders?", satchel.confirm.MAKE_DEFAULT, "Make Default")
+        .RestoreDefault => ("Restore the System Default for Folders?", satchel.confirm.RESTORE_DEFAULT, "Restore")
+        // Not one that asks (`satchel.commands.Cmd.asks`).
+        _ => ("${cmd.title().replace("…", "")}?", "This can't be undone.", "Continue")
+    }
+    satchel.confirm.Ask { cmd, title, body, action: .Some(action) }
+}
+
+/// Opens the dialog for `cmd`, which asks first, instead of running it.
+pub fn State.ask(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    s.end_count(app)
+    let a = s.words_for(app, cmd)
+    s.ask_with(mut app, move a)
+    // Empty Trash: what's in it is counted on a worker; the dialog is already up and says the count when it
+    // lands ([`State.land_count`]).
+    if cmd is .EmptyTrash {
+        s.trash_count = .Some(satchel.trash.Summary {})
+        let _ = app.ask(s.lanes.count, .Count(app.trashes()))
+    }
+}
+
+/// Opens the dialog asking `a`.
+pub fn State.ask_with(mut s: State, mut app: App, move a: satchel.confirm.Ask) needs { satchel.Os } {
+    s.close_overlays(mut app)
+    s.end_rename()
+    // A search field lets go of the keys: they're the dialog's now.
+    s.focus_results(s.active)
+    s.asking = .Some(move a)
+}
+
+/// The Trash's next count, while Empty Trash's dialog is open: its words follow what's found. True when
+/// they changed.
+fn State.land_count(mut s: State, move got: Option<satchel.trash.Counted>) -> bool needs { satchel.Os } {
+    let .Some(found) = move got else { return false }
+    if !(s.asking is .Some(a) && a.cmd is .EmptyTrash) { return false }
+    let .Some(took) = std.mem.take(mut s.trash_count) else { return false }
+    let sum = move took
+    sum.add(move found)
+    s.trash_count = .Some(move sum)
+    if std.mem.take(mut s.asking) is .Some(took) {
+        let a = move took
+        a.say(satchel.trash.ask_words(s.trash_count))
+        s.asking = .Some(move a)
+    }
+    true
+}
+
+/// The Trash's count stops, and what it found goes: once its dialog has closed.
+fn State.end_count(mut s: State, app: App) {
+    if s.trash_count is .None { return }
+    s.trash_count = .None
+    app.cancel(s.lanes.count)
+}
+
+/// Closes the dialog; with `yes`, runs what it asked about (if it can still run, and the dialog had an
+/// action button: an informing one runs nothing).
+pub fn State.answer(mut s: State, mut app: App, yes: bool) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.asking) else { return }
+    let a = move took
+    if yes && a.action is .Some(_) { s.confirmed(mut app, move a) }
+    // Its count stops (Empty Trash took what it found, if it ran).
+    s.end_count(app)
+}
+
+priv fn State.confirmed(mut s: State, mut app: App, move a: satchel.confirm.Ask) needs { satchel.Os } {
+    if a.cmd != .Delete {
+        match s.unavailable(app, a.cmd) {
+            .Some(why) => s.note = .Some(why)
+            .None => s.run_now(mut app, a.cmd)
+        }
+        return
+    }
+    // A delete deletes what the dialog named, whatever is selected now.
+    if app.busy() { s.note = .Some(s.busy_why(app)); return }
+    // One shows a label since the dialog opened: it waits for the folder to be read again (the worker checks
+    // each item's identity right before deleting).
+    if s.any_labelled([d.path.clone() for d in a.items]) { s.note = .Some(UPDATING); return }
+    if !a.items.is_empty() { let _ = s.start(mut app, .Delete { items: a.items.clone() }) }
+}
+
+/// "Open Privacy Settings": opens Full Disk Access's pane in System Settings and closes the dialog (Satchel
+/// must be opened again once access is given, as the dialog says).
+pub fn State.open_privacy_settings(mut s: State, mut app: App) needs { satchel.Os } {
+    if !(s.asking is .Some(a) && a.settings) { return }
+    if !app.opens(std.path.OsPath.from_str(satchel.confirm.PRIVACY_SETTINGS)) {
+        match (try satchel.fs.open_url(satchel.confirm.PRIVACY_SETTINGS)) {
+            .Ok(pid) => satchel.host.reap(pid)
+            .Err(e) => s.note = .Some("Couldn't open System Settings (${e.say})")
+        }
+    }
+    s.answer(mut app, false)
+}
+
+/// Presses the dialog's button `b`.
+pub fn State.press(mut s: State, mut app: App, b: satchel.confirm.Button) needs { satchel.Os } {
+    match b {
+        .Settings => s.open_privacy_settings(mut app)
+        .Cancel => s.answer(mut app, false)
+        .Action => s.answer(mut app, true)
+    }
+}
+
+/// The dialog's keys: it takes every key while it's open.
+fn State.ask_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    let steps = !mods.cmd && !mods.ctrl
+    let .Some(took) = std.mem.take(mut s.asking) else { return }
+    let a = move took
+    if steps && key is .Tab { a.step(mods.shift) }
+    if steps && key is .Left | .Right { a.step(key is .Left) }
+    let focus = a.focus
+    s.asking = .Some(move a)
+    if key is .Escape { s.answer(mut app, false) }
+    if plain && key is .Enter | .Space { s.press(mut app, focus) }
+}
+
+/// Closes whatever is open over the panes, or beside them asking for something.
+pub fn State.close_overlays(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_dialogs(mut app)
+    s.palette = .None
+    s.pick = .None
+    s.prefs = .None
+}
+
+/// The dialogs that act on files, and the menu.
+fn State.close_dialogs(mut s: State, mut app: App) needs { satchel.Os } {
+    s.asking = .None
+    s.close_menu()
+    s.close_batch(mut app)
+    s.close_open_with(app)
+}
