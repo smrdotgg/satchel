@@ -1,0 +1,130 @@
+/// Nothing here runs the system's own openers: only scripts written to a temporary folder.
+namespace satchel.fs
+
+/// PATH's value for these folders in `d`.
+priv fn path_of(d: str, dirs: [str]) -> Option<std.bytes.Bytes> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..dirs.len {
+        if i > 0 { b.push_byte(':') }
+        b.push_bytes(at(d, dirs[i]).view_of())
+    }
+    .Some(b)
+}
+
+priv fn xdg(d: str) -> Opener { Opener { program: at(d, "a/xdg-open"), before: [] } }
+
+priv fn gio(d: str) -> Opener { Opener { program: at(d, "b/gio"), before: ["open", "--"] } }
+
+/// A script called `name` that writes what it was given into `argv` beside it.
+priv fn tool(dir: std.path.OsPath, name: str, mode: u32) needs { satchel.Os } fails { IoError } {
+    let p = dir.join_str(name)
+    write(p, r#"#!/bin/sh
+printf '%s\n' "$0" "$@" > "$(dirname "$0")/argv"
+"#)?
+    set_mode(p, mode)?
+}
+
+/// Runs what [`spawn_opener`] finds on `path_var` for `p`, and waits for it. Whether it went well.
+priv fn ran(p: std.path.OsPath, path_var: Option<std.bytes.Bytes>) -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs {
+        // A file just written can be "busy" for a moment while another test's thread forks.
+        for _ in 0..50 {
+            match (try spawn_opener(p, path_var)) {
+                .Ok(pid) => {
+                    let status = -1i32
+                    loop {
+                        match (try satchel.ffi.Unix.waitpid(pid, mut status, 0)) { .Ok(_) => return status == 0, .Err(e) => if e.code != std.os.EINTR { return false } }
+                    }
+                },
+                .Err(e) => if e.say.contains("busy") { std.time.sleep(std.time.millis(20)) } else { return false },
+            }
+        }
+    }
+    false
+}
+
+priv fn refusal(r: Result<i32, satchel.Refused>) -> str { match r { .Ok(_) => "", .Err(e) => e.say.clone() } }
+
+/// On a Linux without `xdg-open` (but with `gio`), opening a file still works. The openers are
+/// tried in order on a fake PATH: `xdg-open`, then `gio open`, and with neither a message naming
+/// both. A relative PATH folder and a file that can't run are passed over.
+test "Linux opens with xdg-open, then gio" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-openers") { d =>
+            let (a, b) = (at(d, "a"), at(d, "b"))
+            for x in ["a", "b", "none"] { create_dir(at(d, x))? }
+            tool(b, "gio", 0o755)?
+            // gio when there's no xdg-open.
+            assert openers(path_of(d, ["none", "b"])) == [gio(d)]
+            // An xdg-open that can't run is passed over.
+            tool(a, "xdg-open", 0o644)?
+            assert openers(path_of(d, ["a", "b"])) == [gio(d)]
+            // xdg-open first.
+            set_mode(a.join_str("xdg-open"), 0o755)?
+            assert openers(path_of(d, ["a", "b"])) == [xdg(d), gio(d)]
+            assert openers(path_of(d, ["b", "a"])) == [xdg(d), gio(d)]
+            // A relative PATH folder is never searched.
+            let relative = std.bytes.Bytes.new()
+            relative.push_str("a:$d/none")
+            assert openers(.Some(relative)).is_empty()
+            assert refusal(try spawn_opener(path("/x"), path_of(d, ["none"]))) == NO_OPENER
+            assert NO_OPENER.contains("xdg-open") && NO_OPENER.contains("gio")
+            assert refusal(try spawn_opener(path("/x"), .None)) == NO_OPENER
+
+            // The path reaches gio as one argument of its own, untouched by any shell.
+            let odd = at(d, r"a b; $(touch pwned) 'q'.txt")
+            assert ran(odd, path_of(d, ["none", "b"]))
+            assert read_to_string(b.join_str("argv"))? == "${lossy(gio(d).program)}\nopen\n--\n${lossy(odd)}\n"
+            assert !exists(at(d, "pwned")) && !exists(b.join_str("pwned"))
+            assert !exists(a.join_str("argv"))
+            assert ran(odd, path_of(d, ["a", "b"]))
+            assert read_to_string(a.join_str("argv"))? == "${lossy(xdg(d).program)}\n${lossy(odd)}\n"
+
+            // Nor does a name that isn't text change on its way.
+            let bytes = at(d, "x").join([0xffu8, 'y'])
+            assert ran(bytes, path_of(d, ["a"]))
+            assert std.bytes.rfind(read(a.join_str("argv"))?.view_of(), bytes.view_of()) is .Some(_)
+
+            // One that won't start says why, and the next is tried.
+            write(a.join_str("xdg-open"), "#!/no/such/shell\n")?
+            assert refusal(try spawn_opener(odd, path_of(d, ["a"]))) == "${lossy(xdg(d).program)}: No such file or directory (os error 2)"
+            remove_file(b.join_str("argv"))?
+            assert ran(odd, path_of(d, ["a", "b"])) && exists(b.join_str("argv"))
+        }?
+    }
+}
+
+/// What an opened app does with its signals is its own business: one Satchel ignores isn't
+/// ignored there.
+test "a started program has its signals as they are by default" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-signals") { d =>
+            std.sys.Process.ignore_sigpipe()
+            let dir = std.path.OsPath.from_str(d)
+            write(dir.join_str("xdg-open"), r#"#!/bin/sh
+grep -E '^Sig(Blk|Ign)' /proc/self/status > "$1"
+"#)?
+            set_mode(dir.join_str("xdg-open"), 0o755)?
+            assert ran(dir.join_str("out"), path_of(d, ["."]))
+            for line in read_to_string(dir.join_str("out"))?.lines() {
+                let hex: [u8] = line[line.len() - 16..]
+                // SIGPIPE: bit 12 of the last sixteen digits.
+                assert std.bytes.find_byte_opt("02468ace", hex[12]) is .Some(_)
+                if line.starts_with("SigBlk") { assert std.bytes.eq(hex, "0000000000000000") }
+            }
+        }?
+    }
+}
+
+test "a URL of macOS' own is opened only there" {
+    if std.os.target() is .MacOs { return }
+    provide { satchel.Live, std.Unsafe } { assert refusal(try open_url("x-apple.systempreferences:x")) == "x-apple.systempreferences:x opens only on macOS" }
+}
+
+test "a Windows path is one argument" {
+    assert std.bytes.eq(quoted(path("C:\\a b\\c.txt")).view_of(), "\"C:\\a b\\c.txt\"")
+    // The backslash at its end isn't taken for part of the closing quote.
+    assert std.bytes.eq(quoted(path("C:\\")).view_of(), "\"C:\\\\\"")
+}
