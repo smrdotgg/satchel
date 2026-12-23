@@ -18,6 +18,27 @@ Everything here is worked around in `src/host/`; nothing in `pkg/` is touched.
   when a text field is pasted into. Satchel holds files and text itself and serves them from a thread, so
   that a field in Satchel can paste what Satchel copied.
 
+## Linux on Wayland (tested on a small compositor written for it, never on GNOME, KDE or sway)
+
+- **The connection.** `ui` keeps its display to itself. Every listener it adds goes through
+  `wl_proxy_add_listener`, so Satchel's binary has a function of that name that passes each call on and
+  learns `ui`'s seat and data device from it (`src/host/wl.blood`). The graphics driver's calls come by
+  there too and are left alone. If `ui` ever adds its listeners another way, these features go quiet
+  and nothing else changes.
+- **Buttons, sideways wheel, modifiers.** From a pointer and a keyboard of Satchel's own on `ui`'s seat.
+  Nothing to notice.
+- **Held keys.** `ui` repeats them only from a wait with a timeout, and Satchel's has none. While a key is
+  held the wait ends in time for its next repeat; otherwise it never does.
+- **Drops.** `ui` turns every drag away; Satchel's answer comes right after and stands. `ui`'s data device
+  is of a version that knows only copies, so the pointer shows a copy whatever Shift says, and the
+  program the files come from hears of a copy. What Satchel does with them is its own choice.
+- **Drags out.** Copy and move both work. There's no picture of the files under the pointer.
+- **Files on the clipboard** still go through X11, so through XWayland. Desktops pass them on to
+  Wayland programs only at times (KDE only while an X11 window is active, as far as we know), and with
+  no XWayland they stay inside Satchel. The parts for doing it properly are here (a source, and reading
+  an offer), but a text field in Satchel couldn't paste what Satchel copied: `ui` waits for the answer on
+  the thread that has to give it.
+
 ## macOS (compiled, never run)
 
 - **Buttons, drops, drags out.** `ui`'s view answers none of AppKit's messages for them. Satchel
@@ -58,7 +79,7 @@ Everything here is worked around in `src/host/`; nothing in `pkg/` is touched.
 ## Signals (Linux and macOS)
 
 - **What a handler can reach.** Blood has no variables outside functions, so a signal handler can't
-  look up the pipe it writes to. Satchel puts the pipe's end at descriptor 250, if that's free when
+  look up the pipe it writes to. (Wayland's listeners have the same trouble, and use 251.) Satchel puts the pipe's end at descriptor 250, if that's free when
   it starts; if it isn't, it says so and the signals keep their default action. Nothing to notice.
 - **`std.sys.Signals`** wasn't used: it blocks the signals on one thread only, and the others would
   still end the program.

@@ -14,16 +14,12 @@ namespace satchel.signals
 /// SIGTERM, SIGINT, SIGHUP.
 const SIGNALS: [i32; 3] = [15, 2, 1]
 
-/// The pipe's write end is always this descriptor: a handler is handed nothing, and there's no
-/// variable it could look at. It's low enough for a Mac app, which starts with 256 of them.
+/// The pipe's write end is always this descriptor. It's low enough for a Mac app, which starts with
+/// 256 of them.
 const PLACE: i32 = 250
 
 @target(os: "linux", os: "macos")
 pub shareable extern service SignalSys {
-    fn pipe(mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
-    fn control(fd: i32, what: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
-    fn put_at(fd: i32, place: i32) -> i32 fails { std.os.Errno } = "dup2";
-    fn close(fd: i32) -> i32 = "close";
     fn signal(sig: i32, handler: u64) -> u64 = "signal";
     fn raise(sig: i32) -> i32 = "raise";
     @c_symbol("satchel_on_signal") fn handler() -> std.ffi.CFn<u64>;
@@ -95,19 +91,13 @@ priv fn complain(what: str) needs { satchel.Os } {
 /// Makes the pipe, its write end at [`PLACE`].
 priv fn reading_end() -> i32 needs { satchel.Os } fails { std.os.Errno } {
     if !(std.os.target() is .Linux | .MacOs) { return -1 }
-    // Taking the place of a descriptor somebody has would break them silently.
-    if (SignalSys.control(PLACE, 1, 0) ?? -1) != -1 { fail std.os.Errno { code: 17 } }
     let ends: [i32; 2] = [-1, -1]
-    let _ = SignalSys.pipe(mut ends)?
-    errdefer { let _ = SignalSys.close(ends[0]) }
-    let there = try SignalSys.put_at(ends[1], PLACE)
-    let _ = SignalSys.close(ends[1])
-    let _ = there?
-    errdefer { let _ = SignalSys.close(PLACE) }
-    // Close both when another program starts, and never wait for room.
-    let _ = SignalSys.control(ends[0], 2, 1)?
-    let _ = SignalSys.control(PLACE, 2, 1)?
-    let _ = SignalSys.control(PLACE, 4, SignalSys.control(PLACE, 3, 0)? | (if std.os.target() is .MacOs { 0x4 } else { 0x800 }))?
+    let _ = satchel.host.Posix.pipe(mut ends)?
+    errdefer { let _ = satchel.host.Posix.close(ends[0]) }
+    satchel.host.take_place(ends[1], PLACE)?
+    errdefer { let _ = satchel.host.Posix.close(PLACE) }
+    satchel.host.keep_from_children(ends[0])?
+    satchel.host.never_block(PLACE)?
     ends[0]
 }
 

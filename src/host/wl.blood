@@ -1,0 +1,413 @@
+/// How Satchel hears of `ui`'s own Wayland objects.
+///
+/// `ui` keeps its connection to itself, but every listener it adds goes through one function of
+/// libwayland, and a program's own function comes before a library's of the same name. So Satchel has
+/// a `wl_proxy_add_listener`, which passes every call on, and for three kinds of object puts itself
+/// in between: the registry, the seat and the data device. It then makes a pointer and a keyboard of
+/// its own on `ui`'s seat, and hears drags through `ui`'s data device: a second one would be a gamble,
+/// since some compositors tell only one of a program's.
+///
+/// Everything here runs on the thread that owns the windows, from inside `ui`'s own dispatch.
+namespace satchel.host
+
+@target(os: "linux")
+pub shareable extern service Wl {
+    fn class(p: u64) -> u64 = "wl_proxy_get_class";
+    fn version(p: u64) -> u32 = "wl_proxy_get_version";
+    fn call(p: u64, op: u32, makes: u64, version: u32, flags: u32, @ptr args: [u64]) -> u64 = "wl_proxy_marshal_array_flags";
+    fn listen(p: u64, table: u64, data: u64) -> i32 = "wl_proxy_add_listener";
+    fn end(p: u64) = "wl_proxy_destroy";
+    /// Has `ui` let go of the files that were dropped on `line`.
+    fn let_go(line: u64) = "satchel_wl_let_go";
+    fn find(from: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn memory(n: u64, each: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    @c_symbol("wl_pointer_interface") fn pointer_kind() -> std.ffi.CFn<u64>;
+    @c_symbol("wl_keyboard_interface") fn keyboard_kind() -> std.ffi.CFn<u64>;
+    @c_symbol("wl_data_device_manager_interface") fn manager_kind() -> std.ffi.CFn<u64>;
+    @c_symbol("wl_data_source_interface") fn source_kind() -> std.ffi.CFn<u64>;
+}
+
+/// The addresses of what libwayland calls.
+@target(os: "linux")
+pub shareable extern service WlHeard {
+    @c_symbol("wl_proxy_add_listener") fn listen() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_let_go") fn let_go() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_nothing") fn nothing() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_global") fn global() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_global_gone") fn global_gone() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_caps") fn caps() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_seat_name") fn seat_name() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_offer") fn offer() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_enter") fn enter() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_leave") fn leave() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_motion") fn motion() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_drop") fn drop() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_selection") fn selection() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_mime") fn mime() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_offer_actions") fn offer_actions() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_offer_action") fn offer_action() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_pointer_in") fn pointer_in() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_pointer_moved") fn pointer_moved() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_button") fn button() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_axis") fn axis() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_axis_source") fn axis_source() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_keymap") fn keymap() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_keyboard_left") fn keyboard_left() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_key") fn key() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_repeat") fn repeat() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_modifiers") fn modifiers() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_send") fn send() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_cancelled") fn cancelled() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_finished") fn finished() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_action") fn action() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_writer") fn writer() -> std.ffi.CFn<u64>;
+}
+
+/// Calls of the listeners `ui` meant to add.
+@target(os: "linux")
+priv shareable extern service Passed {
+    @indirect fn listen(f: u64, p: u64, table: u64, data: u64) -> i32;
+    @indirect fn global(f: u64, data: u64, p: u64, name: u32, kind: u64, version: u32);
+    @indirect fn word(f: u64, data: u64, p: u64, a: u32);
+    @indirect fn object(f: u64, data: u64, p: u64, a: u64);
+    @indirect fn plain(f: u64, data: u64, p: u64);
+    @indirect fn enter(f: u64, data: u64, p: u64, serial: u32, surface: u64, x: i32, y: i32, offer: u64);
+    @indirect fn motion(f: u64, data: u64, p: u64, time: u32, x: i32, y: i32);
+}
+
+/// A listener `ui` meant to add: its table, and what it's called with.
+@derive(Copy)
+struct Meant { table: u64 = 0, data: u64 = 0 }
+
+/// One window's connection. libwayland calls Satchel's listeners with the number of the box it's in.
+struct Line {
+    /// The loop's box; 0 until the window is open.
+    post: u64 = 0
+    /// Memory that holds Satchel's own tables.
+    tables: u64 = 0
+    registry: u64 = 0
+    seat: u64 = 0
+    device: u64 = 0
+    /// The data device manager's number in the registry, and Satchel's own one: `ui`'s is of a version
+    /// that can't say a drag may move.
+    manager_name: u32 = 0
+    manager: u64 = 0
+    of_registry: Meant = Meant {}
+    of_seat: Meant = Meant {}
+    of_device: Meant = Meant {}
+    of_offers: Meant = Meant {}
+    pointer: u64 = 0
+    keyboard: u64 = 0
+    surface: u64 = 0
+    /// Of the last press, which is what lets a drag begin.
+    serial: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    mods: u32 = 0
+    /// The key that's down, 0 for none, and since when; how many times a second it repeats, and after
+    /// how many milliseconds.
+    key: u32 = 0
+    key_ns: u64 = 0
+    rate: i32 = 25
+    delay: i32 = 400
+    /// Sideways wheel not yet passed on, and how much of it is a step.
+    turned: i32 = 0
+    step: i32 = NOTCH
+    /// The offer that came last, and whether it has files.
+    newest: u64 = 0
+    newest_files: bool = false
+    visit: Visitor = Visitor {}
+    out: Outgoing = Outgoing {}
+}
+
+/// Files held over the window, or dropped on it and still being read.
+struct Visitor {
+    offer: u64 = 0
+    serial: u32 = 0
+    /// What the compositor was told last.
+    welcome: bool = false
+    /// Where the list is read from; -1 once it's all here.
+    from: i32 = -1
+    list: Vec<u8> = []
+    dropped: Option<Hover> = .None
+}
+
+/// A drag of Satchel's own.
+struct Outgoing { source: u64 = 0, files: Vec<std.path.OsPath> = [], act: Act = .Copy }
+
+/// A wheel's notch, and as much of a finger's way as `ui` scrolls for one, in 256ths.
+const NOTCH: i32 = 2560
+const FINGER: i32 = 6144
+
+/// Which connection is being set up, or heard from: what `ui` adds a listener to meanwhile is on it.
+/// It's an event counter, which holds one number, at a descriptor [`listen_instead`] can know.
+priv const SLOT: i32 = 251
+
+/// In the slot, for a window that's about to open: the next registry is its own. The graphics driver
+/// has registries too, and is left alone.
+const OPENING: u64 = 1
+
+/// Makes the slot. Without it everything is passed on and nothing is heard.
+fn open_slot() needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        // `EFD_CLOEXEC | EFD_NONBLOCK`.
+        let fd = Posix.eventfd(0, 0x80800) ?? -1
+        if fd >= 0 { let _ = try take_place(fd, SLOT) }
+    }
+}
+
+fn close_slot() needs { satchel.Os } { if std.os.target() is .Linux { let _ = Posix.close(SLOT) } }
+
+/// Empties the slot, and answers what was in it.
+fn take_slot() -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let into: [u8; 8] = [0u8; 8]
+    if (Posix.read(SLOT, mut into) ?? 0) != 8 { return 0 }
+    let line: u64 = 0
+    for i in 0..8 { line = line | (into[i].to_u64() << (i * 8)) }
+    line
+}
+
+fn fill_slot(line: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || line == 0 { return }
+    let from: Vec<u8> = [(line >> (i * 8)).to_u8() for i in 0..8]
+    let _ = Posix.write(SLOT, from) ?? 0
+}
+
+/// Whether the C string at `at` is `name`.
+fn is_named(at: u64, name: [u8]) -> bool needs { std.Unsafe } {
+    if at == 0 { return false }
+    let from = std.ffi.Ptr.from_raw<u8>(at)
+    for i in 0..name.len() { if from.read_at(i) != name[i] { return false } }
+    from.read_at(name.len()) == 0
+}
+
+/// The `n`th function of a table; 0 when `ui` meant none.
+priv fn meant(m: Meant, n: u64) -> u64 needs { std.Unsafe } { if m.table == 0 { 0u64 } else { std.ffi.Ptr.from_raw<u64>(m.table).read_at(n) } }
+
+/// Where each table starts in a line's memory.
+priv const OF_REGISTRY: u64 = 0
+priv const OF_SEAT: u64 = 2
+priv const OF_DEVICE: u64 = 4
+priv const OF_OFFER: u64 = 10
+const OF_POINTER: u64 = 13
+const OF_KEYBOARD: u64 = 22
+const OF_SOURCE: u64 = 28
+priv const ALL_TABLES: u64 = 34
+
+priv fn new_line() -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let at = Wl.memory(ALL_TABLES, 8)
+    if at == 0 { return 0 }
+    let none = WlHeard.nothing().raw()
+    let all: Vec<u64> = [WlHeard.global().raw(), WlHeard.global_gone().raw()]
+    all.append_copy([WlHeard.caps().raw(), WlHeard.seat_name().raw()])
+    all.append_copy([WlHeard.offer().raw(), WlHeard.enter().raw(), WlHeard.leave().raw(), WlHeard.motion().raw(), WlHeard.drop().raw(), WlHeard.selection().raw()])
+    all.append_copy([WlHeard.mime().raw(), WlHeard.offer_actions().raw(), WlHeard.offer_action().raw()])
+    // Enter, leave, motion, button, axis, frame, axis source, axis stop, axis discrete.
+    all.append_copy([WlHeard.pointer_in().raw(), none, WlHeard.pointer_moved().raw(), WlHeard.button().raw(), WlHeard.axis().raw(), none, WlHeard.axis_source().raw(), none, none])
+    // Keymap, enter, leave, key, modifiers, repeat.
+    all.append_copy([WlHeard.keymap().raw(), none, WlHeard.keyboard_left().raw(), WlHeard.key().raw(), WlHeard.modifiers().raw(), WlHeard.repeat().raw()])
+    // Target, send, cancelled, dropped, finished, action.
+    all.append_copy([none, WlHeard.send().raw(), WlHeard.cancelled().raw(), none, WlHeard.finished().raw(), WlHeard.action().raw()])
+    let to = std.ffi.MutPtr.from_raw<u64>(at)
+    for i in 0..ALL_TABLES { to.write_at(i, all[i]) }
+    std.hot.box_new<Line>(Line { tables: at })
+}
+
+fn table_of(line: u64, which: u64) -> u64 { std.hot.with_box<Line, u64>(line, { l => l.tables }) + which * 8 }
+
+/// What `ui` calls in place of libwayland's own.
+@target(os: "linux")
+@c_fn("wl_proxy_add_listener")
+pub fn listen_instead(proxy: u64, table: u64, data: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        // `RTLD_NEXT`: the one after this.
+        let real = Wl.find(0xffff_ffff_ffff_ffff, c"wl_proxy_add_listener")
+        if real == 0 { return -1 }
+        let kind = Wl.class(proxy)
+        let which = if is_named(kind, "wl_registry") { OF_REGISTRY } else if is_named(kind, "wl_seat") { OF_SEAT } else if is_named(kind, "wl_data_device") { OF_DEVICE } else if is_named(kind, "wl_data_offer") { OF_OFFER } else { ALL_TABLES }
+        // The driver's threads come by here as well.
+        let line = if which == ALL_TABLES || Posix.thread() != Posix.getpid() { 0u64 } else { take_slot() }
+        if which == OF_REGISTRY {
+            if line == OPENING { line = new_line() } else { fill_slot(line); line = 0 }
+        }
+        if line <= OPENING { return provide { Passed } { Passed.listen(real, proxy, table, data) } }
+        fill_slot(line)
+        std.hot.with_box_mut<Line, ()>(line) { mut l =>
+            let m = Meant { table, data }
+            match which {
+                0 => { l.registry = proxy; l.of_registry = m }
+                2 => { l.seat = proxy; l.of_seat = m }
+                4 => { l.device = proxy; l.of_device = m }
+                _ => l.of_offers = m
+            }
+        }
+        let ours = table_of(line, which)
+        provide { Passed } { Passed.listen(real, proxy, ours, line) }
+    }
+}
+
+/// For what nobody needs to hear.
+@target(os: "linux")
+@c_fn("satchel_wl_nothing")
+pub fn heard_nothing() {}
+
+@target(os: "linux")
+@c_fn("satchel_wl_global")
+pub fn heard_global(line: u64, registry: u64, name: u32, kind: u64, version: u32) {
+    provide { satchel.Live, std.Unsafe } {
+        // The first version in which a drag says what it may do.
+        if version >= 3 && is_named(kind, "wl_data_device_manager") { std.hot.with_box_mut<Line, ()>(line) { mut l => l.manager_name = name } }
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_registry }
+        let f = meant(m, 0)
+        let was = take_slot()
+        fill_slot(line)
+        provide { Passed } { if f != 0 { Passed.global(f, m.data, registry, name, kind, version) } }
+        let _ = take_slot()
+        fill_slot(was)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_global_gone")
+pub fn heard_global_gone(line: u64, registry: u64, name: u32) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_registry }
+        let f = meant(m, 1)
+        provide { Passed } { if f != 0 { Passed.word(f, m.data, registry, name) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_caps")
+pub fn heard_caps(line: u64, seat: u64, caps: u32) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_seat }
+        let f = meant(m, 0)
+        provide { Passed } { if f != 0 { Passed.word(f, m.data, seat, caps) } }
+        have_inputs(line, seat, caps)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_seat_name")
+pub fn heard_seat_name(line: u64, seat: u64, name: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_seat }
+        let f = meant(m, 1)
+        provide { Passed } { if f != 0 { Passed.object(f, m.data, seat, name) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_offer")
+pub fn heard_offer(line: u64, device: u64, offer: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box_mut<Line, Meant>(line) { mut l => l.newest = offer; l.newest_files = false; l.of_device }
+        let f = meant(m, 0)
+        let was = take_slot()
+        fill_slot(line)
+        provide { Passed } { if f != 0 { Passed.object(f, m.data, device, offer) } }
+        let _ = take_slot()
+        fill_slot(was)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_mime")
+pub fn heard_mime(line: u64, offer: u64, mime: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let files = is_named(mime, "text/uri-list")
+        let m = std.hot.with_box_mut<Line, Meant>(line) { mut l => if files && l.newest == offer { l.newest_files = true }; l.of_offers }
+        let f = meant(m, 0)
+        provide { Passed } { if f != 0 { Passed.object(f, m.data, offer, mime) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_offer_actions")
+pub fn heard_offer_actions(line: u64, offer: u64, actions: u32) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_offers }
+        let f = meant(m, 1)
+        provide { Passed } { if f != 0 { Passed.word(f, m.data, offer, actions) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_offer_action")
+pub fn heard_offer_action(line: u64, offer: u64, action: u32) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_offers }
+        let f = meant(m, 2)
+        provide { Passed } { if f != 0 { Passed.word(f, m.data, offer, action) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_enter")
+pub fn heard_enter(line: u64, device: u64, serial: u32, surface: u64, x: i32, y: i32, offer: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_device }
+        let f = meant(m, 1)
+        // `ui` turns every drag away, and keeps the offer. Satchel's answer comes after, and stands.
+        provide { Passed } { if f != 0 { Passed.enter(f, m.data, device, serial, surface, x, y, offer) } }
+        visited(line, serial, x, y, offer)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_motion")
+pub fn heard_motion(line: u64, device: u64, time: u32, x: i32, y: i32) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_device }
+        let f = meant(m, 3)
+        provide { Passed } { if f != 0 { Passed.motion(f, m.data, device, time, x, y) } }
+        visit_moved(line, x, y)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_leave")
+pub fn heard_leave(line: u64, device: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        // `ui` ends the offer here, and with it the reading: not while a dropped list is on its way.
+        if std.hot.with_box<Line, bool>(line, { l => l.visit.dropped is .Some(_) }) { return }
+        visit_left(line)
+        Wl.let_go(line)
+    }
+}
+
+/// Ends the offer the way `ui` does, by telling it that the drag has left.
+@target(os: "linux")
+@c_fn("satchel_wl_let_go")
+pub fn let_go(line: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let (m, device) = std.hot.with_box<Line, (Meant, u64)>(line) { l => (l.of_device, l.device) }
+        let f = meant(m, 2)
+        provide { Passed } { if f != 0 { Passed.plain(f, m.data, device) } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_drop")
+pub fn heard_drop(line: u64, device: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_device }
+        let f = meant(m, 4)
+        provide { Passed } { if f != 0 { Passed.plain(f, m.data, device) } }
+        visit_dropped(line)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_selection")
+pub fn heard_selection(line: u64, device: u64, offer: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let m = std.hot.with_box<Line, Meant>(line) { l => l.of_device }
+        let f = meant(m, 5)
+        provide { Passed } { if f != 0 { Passed.object(f, m.data, device, offer) } }
+    }
+}
