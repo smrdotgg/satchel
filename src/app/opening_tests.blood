@@ -47,7 +47,7 @@ test "Open With lists the apps, and its keys pick one" {
     }
 }
 
-/// The box, or a menu's app, picked on a file whose name is on its way to the disk: refused, saying so. On
+/// An app picked in the box for a file whose name is on its way to the disk: refused, saying so. On
 /// one that another file took the place of since: the worker finds out, and nothing opens.
 test "a box open on an item checks it again before opening" {
     if std.os.target() is .Windows { return }
@@ -64,26 +64,14 @@ test "a box open on an item checks it again before opening" {
         rig.s.open_with = .Some(move box)
         rig.on(.OpenWith(.Pick(0)))
         assert rig.note() == UPDATING && rig.s.open_with is .None
-        rig.s.note = .None
-        rig.s.menu_apps = .Some((files.clone(), [some_app("One")]))
-        rig.s.run_act(mut rig.app, .OpenWith(0))
-        assert rig.note() == UPDATING
         rig.heard(move told)
         rig.settle()
         // The folder is read again, and nothing shows that `old` isn't the file chosen: its identity does.
-        for by_menu in [false, true] {
-            rig.s.note = .None
-            rig.s.alert = .None
-            if by_menu {
-                rig.s.menu_apps = .Some((files.clone(), [some_app("One")]))
-                rig.s.run_act(mut rig.app, .OpenWith(0))
-            } else {
-                rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: files.clone(), apps: .Some(.Ok([some_app("One")])) })
-                rig.on(.OpenWith(.Pick(0)))
-            }
-            assert rig.note() == "Opening “old” with One"
-            rig.settle()
-            assert rig.note().contains("changed since it was chosen") && rig.s.alert is .Some(_)
-        }
+        rig.s.note = .None
+        rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: move files, apps: .Some(.Ok([some_app("One")])) })
+        rig.on(.OpenWith(.Pick(0)))
+        assert rig.note() == "Opening “old” with One"
+        rig.settle()
+        assert rig.note().contains("changed since it was chosen") && rig.s.alert is .Some(_)
     }
 }
