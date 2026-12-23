@@ -1,0 +1,238 @@
+/// Waiting for the OS's thumbnailer, and what's done with its pixels. The thumbnailers themselves
+/// need macOS or Windows: those tests are skipped elsewhere.
+namespace satchel.thumb
+
+/// Where a pretend OS keeps the place for its answer until it has one.
+priv fn keep(at: Shared<Mutex<Option<Reply>>>, move r: Reply) {
+    let mine: Option<Reply> = .Some(move r)
+    Shared.with_mutex(at) { mut o => std.mem.swap(mut o, mut mine) }
+    if move mine is .Some(r) { r.drop() }
+}
+
+priv fn kept(at: Shared<Mutex<Option<Reply>>>) -> Option<Reply> {
+    let none: Option<Reply> = .None
+    Shared.with_mutex(at) { mut o => std.mem.swap(mut o, mut none) }
+    move none
+}
+
+priv fn empty(at: Shared<Mutex<Option<Reply>>>) -> bool { Shared.with_mutex(at) { mut o => o is .None } }
+
+priv fn forget(move at: Shared<Mutex<Option<Reply>>>) { Shared.release_mutex_with(move at) { move o => if move o is .Some(r) { r.drop() } } }
+
+/// Waits (briefly) until the request is made, then a little longer: the wait is on.
+priv fn asked(at: Shared<Mutex<Option<Reply>>>) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while empty(at) && std.sys.Clock.now() < until { std.time.sleep(std.time.millis(1)) }
+    std.time.sleep(std.time.millis(20))
+}
+
+/// An answer that comes before any stop is what the wait returns.
+test "a wait returns the answer" {
+    provide { satchel.Live, std.Unsafe, std.tasks.PoolTasks } {
+        let (stop, bell) = (satchel.Stop.new(), Bell.new())
+        let at = Shared.new_mutex(Option<Reply>.None)
+        let got = scope {
+            let os = fork {
+                asked(at)
+                match move kept(at) { .Some(r) => r.give(7), .None => false }
+            }
+            let got = wait(stop, bell, OS_LIMIT, { move r => keep(at, move r); true })
+            assert os.join_ok()
+            got
+        }
+        assert got == .Answer(7)
+        forget(move at)
+        bell.close()
+        stop.release()
+    }
+}
+
+/// A stop rung mid-flight ends the wait at once; the answer that comes afterwards is the caller's to
+/// let go of.
+test "a stop mid-flight ends the wait and the late answer is given back" {
+    provide { satchel.Live, std.Unsafe, std.tasks.PoolTasks } {
+        let want: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let (stop, bell) = (satchel.Stop.of(want, 0, 1), Bell.new())
+        let at = Shared.new_mutex(Option<Reply>.None)
+        let (got, took) = scope {
+            let os = fork {
+                asked(at)
+                let told = std.sys.Clock.now()
+                Shared.with_mutex(want) { mut w => w[0] = 0 }
+                bell.ring()
+                told
+            }
+            let got = wait(stop, bell, OS_LIMIT, { move r => keep(at, move r); true })
+            let now = std.sys.Clock.now()
+            (got, now - os.join_ok())
+        }
+        assert got == .Stopped(.None)
+        assert took < 500_000_000
+        match move kept(at) { .Some(late) => assert !late.give(7), .None => assert false }
+        forget(move at)
+        bell.close()
+        stop.release()
+        Shared.release_mutex(move want)
+    }
+}
+
+test "a wait gives up at its limit, and on a request that isn't made" {
+    provide { satchel.Live, std.Unsafe } {
+        let (stop, bell) = (satchel.Stop.new(), Bell.new())
+        let at = Shared.new_mutex(Option<Reply>.None)
+        let from = std.sys.Clock.now()
+        assert wait(stop, bell, 40, { move r => keep(at, move r); true }) == .Failed(.None)
+        let took = std.sys.Clock.now() - from
+        assert took >= 40_000_000 && took < 5_000_000_000
+        assert wait(stop, bell, OS_LIMIT, { move r => r.drop(); false }) == .Failed(.None)
+        // An answer and a stop at once: stopped, and the answer comes with it.
+        stop.set()
+        assert wait(stop, bell, OS_LIMIT, { move r => r.give(9) }) == .Stopped(.Some(9))
+        forget(move at)
+        bell.close()
+        stop.release()
+    }
+}
+
+/// Rings nobody waited for don't end a later wait early, and one is never missed.
+test "a ring before the wait is kept" {
+    provide { satchel.Live, std.Unsafe } {
+        let bell = Bell.new()
+        for _ in 0..100 { bell.ring() }
+        let looks = 0u64
+        assert !bell.wait_until(30, { => looks += 1; false })
+        assert looks >= 2
+        bell.close()
+    }
+}
+
+test "unpremultiplying" {
+    let px: Vec<u8> = [100, 50, 0, 128, 10, 20, 30, 255, 5, 5, 5, 0]
+    unpremultiply(mut px)
+    assert px == [199, 100, 0, 128, 10, 20, 30, 255, 5, 5, 5, 0]
+    // A colour over its alpha can't be: it stays a colour.
+    let odd: Vec<u8> = [200, 0, 0, 100]
+    unpremultiply(mut odd)
+    assert odd == [255, 0, 0, 100]
+}
+
+/// What Windows' GDI gives: blue first, premultiplied if any pixel has alpha, opaque if none does.
+test "a shell bitmap becomes straight RGBA" {
+    let plain = from_bgra([1u8, 2, 3, 0, 4, 5, 6, 0], 2, 1, [10u32, 10u32])
+    assert plain == Rgba { w: 2, h: 1, px: [3, 2, 1, 255, 6, 5, 4, 255] }
+    let clear = from_bgra([0u8, 50, 100, 128, 0, 0, 0, 0], 2, 1, [10u32, 10u32])
+    assert clear == Rgba { w: 2, h: 1, px: [199, 100, 0, 128, 0, 0, 0, 0] }
+    // More than was asked for is shrunk.
+    let big = from_bgra([10u8, 20, 30, 255, 30, 40, 50, 255], 2, 1, [1u32, 1u32])
+    assert big == Rgba { w: 1, h: 1, px: [40, 30, 20, 255] }
+}
+
+test "Windows only shows what the shell has cached" { assert !UNCANCELLABLE_WINDOWS_THUMBNAILS }
+
+/// A one-page PDF: a blue band and a word.
+priv fn pdf() -> Vec<u8> {
+    let content = "0 0 1 rg 72 480 468 240 re f 0 g BT /F1 64 Tf 72 360 Td (Satchel) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    let out: Vec<u8> = []
+    out.push_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    let at: Vec<u64> = []
+    for i in 0..objs.len() {
+        at.push(out.len())
+        out.push_str("${i + 1} 0 obj\n${objs[i]}\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ${objs.len() + 1}\n0000000000 65535 f \n")
+    for a in at {
+        let n = "$a"
+        for _ in n.len()..10 { out.push('0') }
+        out.push_str("$n 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objs.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    out
+}
+
+/// Quick Look thumbnails a generated PDF: non-empty RGBA, fitted, with the page's blue band. A
+/// broken one is answered within the limit, and a file it has nothing for gives nothing, not an icon.
+test "Quick Look thumbnails a PDF" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let (stop, bell) = (satchel.Stop.new(), Bell.new())
+        defer { bell.close(); stop.release() }
+        std.sys.Fs.write(d.join("page.pdf")?, pdf())?
+        let page = thumbnail(std.path.OsPath.from_str(d.join("page.pdf")?), [400u32, 400u32], stop, bell)
+        assert page is .Some(.Image(_))
+        if page is .Some(.Image(p)) {
+            assert p.w > 0 && p.h > 0 && p.w <= 400 && p.h <= 400
+            assert p.px.len() == p.w.to_u64() * p.h.to_u64() * 4
+            let blue = false
+            for i in 0..p.px.len() / 4 { blue = blue || (p.px[i * 4 + 2] > 200 && p.px[i * 4] < 80) }
+            assert blue
+        }
+        let broken: Vec<u8> = Vec.filled(200_000, 'A')
+        broken.copy_from_slice(0, b"%PDF-1.4\n", 0, 9)
+        std.sys.Fs.write(d.join("broken.pdf")?, broken)?
+        let from = std.sys.Clock.now()
+        assert thumbnail(std.path.OsPath.from_str(d.join("broken.pdf")?), [400u32, 400u32], stop, bell) is .Some(_)
+        assert std.sys.Clock.now() - from < (OS_LIMIT + 2000) * 1_000_000
+        std.sys.Fs.write(d.join("junk.satcheljunk")?, [0u8, 1, 2, 3, 255, 254, 0, 9])?
+        assert thumbnail(std.path.OsPath.from_str(d.join("junk.satcheljunk")?), [400u32, 400u32], stop, bell) == .Some(.Nothing)
+    }
+}
+
+/// A Quick Look request stopped while it runs ends at once (or had already answered).
+test "Quick Look requests are stopped" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { satchel.Live, std.Unsafe, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let want: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let (stop, bell) = (satchel.Stop.of(want, 0, 1), Bell.new())
+        defer { bell.close(); stop.release(); Shared.release_mutex(move want) }
+        std.sys.Fs.write(d.join("page.pdf")?, pdf())?
+        let page = std.path.OsPath.from_str(d.join("page.pdf")?)
+        let from = std.sys.Clock.now()
+        let got = scope {
+            let ui = fork {
+                std.time.sleep(std.time.millis(1))
+                Shared.with_mutex(want) { mut w => w[0] = 0 }
+                bell.ring()
+            }
+            let got = thumbnail(page, [2000u32, 2000u32], stop, bell)
+            ui.join_ok()
+            got
+        }
+        assert got is .Some(.Stopped) | .Some(.Image(_))
+        assert std.sys.Clock.now() - from < 2_000_000_000
+    }
+}
+
+/// The shell makes a thumbnail of a picture when it may, from a path with either slash, and what it
+/// has cached never runs a handler.
+test "the Windows shell gives thumbnails" {
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let px: Vec<u8> = Vec.filled(640 * 480 * 4, 200)
+        for i in 0..px.len() / 4 { px[i * 4 + 3] = 255 }
+        let png = try { image.png_encode(image.Image { w: 640, h: 480, pixels: px })? } catch { _ => return }
+        let at = d.join("pic.png")?
+        std.sys.Fs.write(at, png)?
+        let _ = get(std.path.OsPath.from_str(at), [256u32, 256u32], .CacheOnly)
+        let full = get(std.path.OsPath.from_str(at), [256u32, 256u32], .Generate)
+        assert full is .Some(_)
+        if full is .Some(p) {
+            assert p.w > 0 && p.h > 0 && p.w <= 256 && p.h <= 256
+            assert p.px.len() == p.w.to_u64() * p.h.to_u64() * 4 && p.px[3] == 255
+        }
+        assert get(std.path.OsPath.from_str(at.replace("\\", "/")), [256u32, 256u32], .Generate) is .Some(_)
+    }
+}

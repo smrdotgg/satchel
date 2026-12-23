@@ -1,0 +1,59 @@
+/// JPEG: from a block's coefficients to its samples, at 8, 4, 2 or 1 a side. The smaller ones use
+/// only the coefficients of that many rows and columns, the coarse part of the block: most of a big
+/// photo's pixels are never made. Arithmetic wraps: broken coefficients give wrong samples, nothing
+/// else.
+namespace satchel.preview
+
+/// The block at `base` in `coefs`, into `px` at column `x` and row `y`. There has to be room for it.
+@inline
+@overflow(wrap)
+fn put_block(coefs: [i16], base: u64, quant: [i32], scale: u64, mut px: Vec<u8>, stride: u64, x: u64, y: u64) {
+    let at = y * stride + x
+    match scale {
+        8 => image.jpeg.idct_block_q32(coefs, base, quant, 8, .Pillow, mut px, stride, x.to_u32(), y.to_u32())
+        4 => block4(coefs, base, quant, mut px, at, stride)
+        2 => {
+            let (a, b) = (coefs[base].to_i32() * quant[0], coefs[base + 1].to_i32() * quant[1])
+            let (c, d) = (coefs[base + 8].to_i32() * quant[8], coefs[base + 9].to_i32() * quant[9])
+            // Rounded, and moved up by 128.
+            let (top, bottom) = (a + c + 1028, a - c + 1028)
+            px[at] = clamped((top + b + d) >> 3)
+            px[at + 1] = clamped((top - b - d) >> 3)
+            px[at + stride] = clamped((bottom + b - d) >> 3)
+            px[at + stride + 1] = clamped((bottom - b + d) >> 3)
+        }
+        _ => px[at] = clamped((coefs[base].to_i32() * quant[0] + 1024) >> 3)
+    }
+}
+
+@inline
+@overflow(wrap)
+fn clamped(v: i32) -> u8 { (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8() }
+
+/// Columns, then rows. The constants have 12 binary places, the columns are kept with 2.
+@overflow(wrap)
+priv fn block4(coefs: [i16], base: u64, quant: [i32], mut px: Vec<u8>, at: u64, stride: u64) {
+    let w = [0i32; 16]
+    for i in 0..4u64 {
+        let (a, b) = (coefs[base + i].to_i32() * quant[i], coefs[base + 8 + i].to_i32() * quant[8 + i])
+        let (c, d) = (coefs[base + 16 + i].to_i32() * quant[16 + i], coefs[base + 24 + i].to_i32() * quant[24 + i])
+        let (outer, inner, p) = ((a + c) << 2, (a - c) << 2, (b + d) * 2217)
+        let (t, u) = ((p - d * 7567 + 512) >> 10, (p + b * 3135 + 512) >> 10)
+        w[i] = outer + u
+        w[i + 4] = inner + t
+        w[i + 8] = inner - t
+        w[i + 12] = outer - u
+    }
+    for y in 0..4u64 {
+        let (a, b, c, d) = (w[y * 4], w[y * 4 + 1], w[y * 4 + 2], w[y * 4 + 3])
+        // Half of the last place, for rounding, and 128 above it.
+        let middle = (1i32 << 16) + (128i32 << 17)
+        let (outer, inner, p) = (((a + c) << 12) + middle, ((a - c) << 12) + middle, (b + d) * 2217)
+        let (t, u) = (p - d * 7567, p + b * 3135)
+        let to = at + y * stride
+        px[to] = clamped((outer + u) >> 17)
+        px[to + 1] = clamped((inner + t) >> 17)
+        px[to + 2] = clamped((inner - t) >> 17)
+        px[to + 3] = clamped((outer - u) >> 17)
+    }
+}

@@ -1,0 +1,140 @@
+/// Windows: the shell's thumbnails, through `IShellItemImageFactory`. Its table of functions follows
+/// `shobjidl_core.h`: `IUnknown`'s three, then `GetImage`.
+namespace satchel.thumb
+
+/// `BITMAP`.
+@derive(Copy)
+@repr(C)
+pub struct Bitmap { kind: i32 = 0, w: i32 = 0, h: i32 = 0, row: i32 = 0, planes: u16 = 0, bits: u16 = 0, at: u64 = 0 }
+
+@target(os: "windows")
+pub shareable extern service Shell {
+    fn com_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
+    fn com_end() = "CoUninitialize";
+    fn item(@ptr path: [u16], bind: u64, @ptr kind: [u64], mut out: u64) -> i32 = "SHCreateItemFromParsingName";
+    fn describe(bitmap: u64, size: i32, mut into: Bitmap) -> i32 = "GetObjectW";
+    fn canvas(like: u64) -> u64 = "CreateCompatibleDC";
+    fn rows(canvas: u64, bitmap: u64, from: u32, n: u32, @ptr mut into: [u8], @ptr mut how: [u32], colours: u32) -> i32 = "GetDIBits";
+    fn end_canvas(canvas: u64) -> i32 = "DeleteDC";
+    fn delete(bitmap: u64) -> i32 = "DeleteObject";
+    /// Its `GetImage`, then its `Release`: the bitmap, 0 when it has none. `size` is a `SIZE`, whose
+    /// two halves travel as one number.
+    fn image(factory: u64, size: u64, flags: i32) -> u64 = "satchel_shell_image";
+    /// A call by name alone leaves it out of the program; naming its address keeps it in.
+    @c_symbol("satchel_shell_image") fn image_at() -> std.ffi.CFn<u64>;
+}
+
+/// Calls into the shell's object. They go through an address, which Blood only lets a function
+/// provide for itself, not get from its caller: so [`shell_image`] is a root of its own, called by
+/// its C name.
+@target(os: "windows")
+priv shareable extern service ShellItem {
+    @indirect fn image(f: u64, this: u64, size: u64, flags: i32, mut out: u64) -> i32;
+    @indirect fn release(f: u64, this: u64) -> u32;
+}
+
+/// [`Shell.image`].
+@target(os: "windows")
+@c_fn("satchel_shell_image")
+pub fn shell_image(factory: u64, size: u64, flags: i32) -> u64 {
+    provide { std.Unsafe } {
+        provide { ShellItem } {
+            let table = std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(factory).read())
+            let bitmap = 0u64
+            let said = ShellItem.image(table.read_at(3), factory, size, flags, mut bitmap)
+            let _ = ShellItem.release(table.read_at(2), factory)
+            if said < 0 { 0 } else { bitmap }
+        }
+    }
+}
+
+/// `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`: a single-threaded apartment, as the shell wants.
+priv const APARTMENT: u32 = 2 | 4
+/// `bcc18b79-ba16-442f-80c4-8a59c30c463b`.
+priv const IMAGE_FACTORY: [u64; 2] = [0x442f_ba16_bcc1_8b79, 0x3b46_0cc3_598a_c480]
+priv const THUMBNAIL_ONLY: i32 = 0x8
+priv const IN_CACHE_ONLY: i32 = 0x10
+
+/// Which of the shell's two ways to ask.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    /// Only what the thumbnail cache already holds: never runs a thumbnail handler.
+    CacheOnly
+    /// Runs the file type's thumbnail handler if the cache has nothing: can't be cancelled.
+    Generate
+}
+
+fn shell(path: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop, generate: bool) -> Thumb needs { satchel.Os } {
+    if get(path, fit, .CacheOnly) is .Some(px) { return .Image(px) }
+    if stop.now() { return .Stopped }
+    if !generate { return .Nothing }
+    let got = get(path, fit, .Generate)
+    if stop.now() { return .Stopped }
+    match move got { .Some(px) => .Image(move px), .None => .Nothing }
+}
+
+/// One `GetImage` call: the thumbnail fitted to `fit`, or `None` when the shell has none.
+pub fn get(path: std.path.OsPath, fit: [u32; 2], ask: Ask) -> Option<Rgba> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let wide: Vec<u16> = try { std.utf16.wtf8_to_utf16(path.view_of())? } catch { std.Malformed { .. } => return .None }
+        // The shell's parser takes only backslashes, and a path typed or joined with `/` has some.
+        for i in 0..wide.len() {
+            if wide[i] == 0 { return .None }
+            if wide[i] == 47 { wide[i] = 92 }
+        }
+        wide.push(0)
+        // Ended again below: this thread may do anything next.
+        let com = Shell.com_start(0, APARTMENT) >= 0
+        defer { if com { Shell.com_end() } }
+        let factory = 0u64
+        if Shell.item(wide.view_of(), 0, IMAGE_FACTORY, mut factory) < 0 || factory == 0 || Shell.image_at().raw() == 0 { return .None }
+        let size = side(fit[0]) | (side(fit[1]) << 32)
+        let bitmap = Shell.image(factory, size, THUMBNAIL_ONLY | (if ask is .CacheOnly { IN_CACHE_ONLY } else { 0 }))
+        if bitmap == 0 { return .None }
+        defer { let _ = Shell.delete(bitmap) }
+        return pixels_of(bitmap, fit)
+    }
+    .None
+}
+
+/// A side of the box asked for, as the shell takes it: 1 at least, and no more than an `i32` holds.
+priv fn side(n: u32) -> u64 { std.num.min<u64>(std.num.max<u64>(n.to_u64(), 1), 0x7fff_ffff) }
+
+/// The bitmap's pixels as straight-alpha RGBA, top row first, shrunk to `fit` if the shell gave more.
+priv fn pixels_of(bitmap: u64, fit: [u32; 2]) -> Option<Rgba> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let b = Bitmap {}
+        if Shell.describe(bitmap, 32, mut b) == 0 { return .None }
+        let (w, h) = (b.w.to_i64().abs().to_u64(), b.h.to_i64().abs().to_u64())
+        if w == 0 || h == 0 || w > satchel.preview.MAX_SIDE || h > satchel.preview.MAX_SIDE { return .None }
+        // A `BITMAPINFO`: 32 bits a pixel, uncompressed. The height is negative: the top row first.
+        let how: [u32; 11] = [40, w.to_u32(), (0x1_0000_0000 - h).to_u32(), 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0]
+        let px = Vec.zeroed_u8(w * h * 4)
+        let canvas = Shell.canvas(0)
+        let rows = Shell.rows(canvas, bitmap, 0, h.to_u32(), mut px, mut how, 0)
+        let _ = Shell.end_canvas(canvas)
+        if rows.to_i64() != h.to_i64() { return .None }
+        return .Some(from_bgra(move px, w.to_u32(), h.to_u32(), fit))
+    }
+    .None
+}
+
+/// What GDI gives as straight-alpha RGBA, shrunk to `fit`. It's BGRA, premultiplied when it has alpha
+/// at all; a bitmap with no alpha says 0 everywhere.
+fn from_bgra(move px: Vec<u8>, w: u32, h: u32, fit: [u32; 2]) -> Rgba {
+    let opaque = true
+    for i in 0..px.len() / 4 { if px[i * 4 + 3] != 0 { opaque = false; break } }
+    for i in 0..px.len() / 4 {
+        let (b, r) = (px[i * 4], px[i * 4 + 2])
+        px[i * 4] = r
+        px[i * 4 + 2] = b
+        if opaque { px[i * 4 + 3] = 255 }
+    }
+    if !opaque { unpremultiply(mut px) }
+    let (dw, dh) = satchel.preview.fit_size(w, h, fit)
+    if dw == w && dh == h { return Rgba { w, h, px: move px } }
+    let s = satchel.preview.Shrink.new(w, h, dw, dh)
+    let row = w.to_u64() * 4
+    for y in 0..h { s.row(y, px.view_of()[y.to_u64() * row..(y.to_u64() + 1) * row], 4) }
+    Rgba { w: dw, h: dh, px: s.finish() }
+}

@@ -1,0 +1,126 @@
+/// Waiting for an answer the OS gives on a thread of its own, or for a stop, without polling.
+namespace satchel.thumb
+
+/// The longest the preview waits for the OS's thumbnailer, in milliseconds: then the request is
+/// cancelled and the panel shows the card. Quick Look's own generators give up on a broken file
+/// well before this; it bounds one that hangs.
+pub const OS_LIMIT: u64 = 10_000
+
+/// Wakes the thread waiting for an OS answer or a stop. Whoever changes what the waiter looks at (an
+/// answer, a stop) does so first, then rings; a ring nobody waits for yet ends the next wait, so
+/// none is missed. One thread at a time waits on it.
+///
+/// Windows has nothing to wait for (the shell answers in the call), so there it does nothing.
+@derive(Copy)
+pub struct Bell { priv at: i64 = -1 }
+
+@target(os: "linux", os: "macos")
+pub shareable extern service BellSys {
+    @target(os: "linux") fn close(fd: i32) -> i32 = "close";
+    @target(os: "macos") fn semaphore(start: i64) -> i64 = "dispatch_semaphore_create";
+    @target(os: "macos") fn signal(of: i64) -> i64 = "dispatch_semaphore_signal";
+    @target(os: "macos") fn wait(of: i64, until: u64) -> i64 = "dispatch_semaphore_wait";
+    @target(os: "macos") fn time(from: u64, ns: i64) -> u64 = "dispatch_time";
+    @target(os: "macos") fn release(of: i64) = "dispatch_release";
+}
+
+/// What waiting takes.
+pub bundle Waits = { satchel.host.Posix, std.sys.Clock.Live, BellSys }
+
+/// `EFD_CLOEXEC | EFD_NONBLOCK`.
+priv const EVENTFD_FLAGS: i32 = 0x80800
+
+pub fn Bell.new() -> Bell needs { Waits } {
+    if std.os.target() is .Linux { return Bell { at: (satchel.host.Posix.eventfd(0, EVENTFD_FLAGS) ?? -1).to_i64() } }
+    if std.os.target() is .MacOs { return Bell { at: BellSys.semaphore(0) } }
+    Bell {}
+}
+
+pub fn Bell.ring(b: Bell) needs { Waits } {
+    if std.os.target() is .Linux {
+        let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let _ = satchel.host.Posix.write(b.at.to_i32(), one) ?? 0
+    }
+    if std.os.target() is .MacOs { let _ = BellSys.signal(b.at) }
+}
+
+/// Gives it back to the system. Nobody may ring it or wait on it after.
+pub fn Bell.close(b: Bell) needs { Waits } {
+    if std.os.target() is .Linux { let _ = BellSys.close(b.at.to_i32()) }
+    if std.os.target() is .MacOs { BellSys.release(b.at) }
+}
+
+/// Sleeps in the kernel until the next ring, at most `ms`.
+priv fn Bell.sleep(b: Bell, ms: u64) needs { Waits } {
+    if std.os.target() is .Linux {
+        let one: [satchel.host.PollFd; 1] = [satchel.host.PollFd { fd: b.at.to_i32() }]
+        let _ = satchel.host.Posix.poll(mut one, ms.to_i32()) ?? 0
+        let into: [u8; 8] = [0u8; 8]
+        let _ = satchel.host.Posix.read(b.at.to_i32(), mut into) ?? 0
+    }
+    if std.os.target() is .MacOs { let _ = BellSys.wait(b.at, BellSys.time(0, ms.to_i64() * 1_000_000)) }
+}
+
+/// Returns once `done()` is true (true) or `limit` milliseconds have passed (false).
+pub fn Bell.wait_until(b: Bell, limit: u64, done: () -> bool) -> bool needs { Waits } {
+    let until = std.sys.Clock.now() + limit * 1_000_000
+    loop {
+        if done() { return true }
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        b.sleep((until - now) / 1_000_000 + 1)
+    }
+}
+
+/// How a wait ended. The two that aren't an answer hold one that came all the same: the caller
+/// cancels the request, and lets go of what that stands for.
+@derive(Copy, Eq, Show)
+pub enum Waited {
+    Answer(u64)
+    Stopped(Option<u64>)
+    /// The request couldn't be made, or didn't answer within its limit.
+    Failed(Option<u64>)
+}
+
+/// Where the answer goes: held by the waiter and by what the OS calls when it has one. An answer is
+/// one word: what it stands for is the caller's to let go of.
+pub linear struct Reply { priv slot: Shared<Mutex<Slot>>, priv bell: Bell }
+
+@derive(Copy)
+priv struct Slot { answer: Option<u64> = .None, gone: bool = false }
+
+/// Hands over the answer, from any thread. False when nobody waits for it any more: then it's still
+/// the caller's.
+pub fn Reply.give(move r: Reply, answer: u64) -> bool needs { Waits } {
+    let Reply { slot, bell } = move r
+    let taken = Shared.with_mutex(slot) { mut s =>
+        if !s.gone { s.answer = .Some(answer) }
+        !s.gone
+    }
+    // The bell outlives every wait on it.
+    if taken { bell.ring() }
+    Shared.release_mutex(move slot)
+    taken
+}
+
+/// For a request that couldn't be made: nothing will come.
+pub fn Reply.drop(move r: Reply) {
+    let Reply { slot, bell: _ } = move r
+    Shared.release_mutex(move slot)
+}
+
+/// Starts an asynchronous OS request with `start` (which gets the place for its answer, and says
+/// whether it was made) and waits for the answer or a stop, at most `limit` milliseconds. An answer
+/// that comes after the wait stays with whoever brings it ([`Reply.give`]).
+pub fn wait(stop: satchel.Stop, bell: Bell, limit: u64, start: (move Reply) -> bool) -> Waited needs { Waits } {
+    let slot = Shared.new_mutex(Slot {})
+    let made = start(Reply { slot: slot.share(), bell })
+    let answered = made && bell.wait_until(limit, { => stop.now() || Shared.with_mutex(slot, { mut s => s.answer is .Some(_) }) })
+    let got = Shared.with_mutex(slot) { mut s =>
+        s.gone = true
+        s.answer
+    }
+    Shared.release_mutex(move slot)
+    if made && stop.now() { return .Stopped(got) }
+    match got { .Some(n) if answered => .Answer(n), _ => .Failed(got) }
+}

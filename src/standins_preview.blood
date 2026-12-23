@@ -1,0 +1,57 @@
+/// What the preview calls from the file model, just enough of it to build and test the preview
+/// alone. Delete this file once the real ones are in.
+namespace satchel.fs
+
+pub fn fmt_size(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let v = n.to_f64() / 1000.0
+    let u = 0u64
+    while v >= 1000.0 && u < 4 {
+        v /= 1000.0
+        u += 1
+    }
+    let s = std.text.fmt_f64_fixed_ties_even(v, if v < 10.0 { 1 } else { 0 })
+    "$s ${UNITS[u]}"
+}
+
+priv const UNITS: [str; 5] = ["KB", "MB", "GB", "TB", "PB"]
+
+pub fn pretty(p: std.path.OsPath) -> str { p.display_safe() }
+
+/// The extension of a lowercased name.
+pub fn ext(lower: str) -> view str {
+    let dot = loop (i: u64 = lower.len()) {
+        if i == 0 { break 0 }
+        if lower.byte(i - 1) == '.' { break i - 1 }
+        continue(i - 1)
+    }
+    if dot == 0 { "" } else { lower[dot + 1..] }
+}
+
+pub struct IoError { pub say: str }
+
+pub struct Entry { pub os: std.path.OsPath, pub name: str, pub is_dir: bool, pub is_link: bool, pub size: u64, pub mtime_ms: i64 }
+
+pub fn Entry.test(name: str, is_dir: bool) -> Entry { Entry { os: std.path.OsPath.from_str(name), name: name.clone(), is_dir, is_link: false, size: 0, mtime_ms: 0 } }
+
+/// Only ever a folder here, read when it's opened: its "descriptor" is how many names it holds.
+pub linear struct File { holds: i32 }
+
+pub fn File.fd(f: File) -> i32 { f.holds }
+
+pub fn File.close(move f: File) needs { satchel.Os } { let File { holds: _ } = move f }
+
+pub fn folder(p: std.path.OsPath) -> File needs { satchel.Os } fails { IoError } {
+    try { File { holds: std.sys.Fs.list_lossless(p.to_str_lossy())?.entries.len().to_i32() } } catch { std.sys.IoError { kind, .. } => fail IoError { say: satchel.preview.reason(kind) } }
+}
+
+pub fn read_link(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { IoError } {
+    try { std.path.OsPath.from_str(std.sys.Fs.read_link(p.to_str_lossy())?) } catch { std.sys.IoError { kind, .. } => fail IoError { say: satchel.preview.reason(kind) } }
+}
+
+pub fn each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+    let got = try { std.sys.Fs.list(path.to_str_lossy())? } catch { std.sys.IoError { kind, .. } => fail IoError { say: satchel.preview.reason(kind) } }
+    for e in got { if !f(Entry.test(e.name, e.kind is .Dir)) { return } }
+}
+
+pub fn lower(s: str) -> str { std.text.lower(s) }

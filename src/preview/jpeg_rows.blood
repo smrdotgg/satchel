@@ -1,0 +1,183 @@
+/// JPEG: from decoded planes to the picture shown. Rows are made one at a time: the smaller colour
+/// planes are widened, the colours converted, and the row goes into the shrinker.
+namespace satchel.preview
+
+/// How a file's planes stand for colours.
+@derive(Copy, Eq)
+enum Colors { Gray, Rgb, YCbCr, Cmyk, Ycck }
+
+/// The usual rules, as every program has them: the planes' names first, then what the metadata says.
+priv fn Jpeg.colors(j: Jpeg) -> Colors fails { Halt } {
+    if j.planes.len() == 1 { return .Gray }
+    if j.planes.len() == 3 {
+        if j.process is .Lossless { return .Rgb }
+        let (a, b, c) = (j.planes[0].id, j.planes[1].id, j.planes[2].id)
+        if a == 1 && b == 2 && c == 3 { return .YCbCr }
+        if a == 82 && b == 71 && c == 66 { return .Rgb }
+        if (a == 1 && b == 34 && c == 35) || (a == 114 && b == 103 && c == 98) { fail Halt.Bad("its wide color space isn't supported") }
+        return if !j.jfif && j.adobe is .Some(0) { .Rgb } else { .YCbCr }
+    }
+    if j.process is .Lossless { return .Cmyk }
+    match j.adobe {
+        .None | .Some(0) => .Cmyk
+        .Some(2) => .Ycck
+        .Some(_) => fail Halt.Bad("its color transform doesn't match its channels")
+    }
+}
+
+/// The picture, once every scan was read. What a progressive file didn't get to is shown as far as it
+/// came.
+fn Jpeg.finish(mut j: Jpeg, s: Source, fit: [u32; 2]) -> Decoded fails { Halt } {
+    for i in 0..j.planes.len() { if j.process is .Progressive && j.planes[i].done != ALL { j.transform(i, s)? } }
+    let (most_h, most_v) = (1u64, 1u64)
+    for p in j.planes {
+        if p.px.is_empty() { fail Halt.Bad("a color channel is missing") }
+        most_h = std.num.max<u64>(most_h, p.h)
+        most_v = std.num.max<u64>(most_v, p.v)
+    }
+    let colors = j.colors()?
+    let (w, h) = (up(j.w * j.scale, 8), up(j.h * j.scale, 8))
+    let want = if j.turn > 4 { [fit[1], fit[0]] } else { fit }
+    let (dw, dh) = fit_size(w.to_u32(), h.to_u32(), want)
+    let out = Shrink.new(w.to_u32(), h.to_u32(), dw, dh)
+    // Each plane's row at the full width; widening may write up to three samples past it.
+    let lines = Vec.from_fn(j.planes.len()) { _ => Vec.zeroed_u8(w + 4) }
+    let row = Vec.zeroed_u8(w * 3)
+    for y in 0..h {
+        if y % 16 == 0 { s.check()? }
+        for i in 0..j.planes.len() { j.planes[i].line(most_h, most_v, j.scale, w, h, y, mut lines[i]) }
+        match colors {
+            .Gray => out.row(y.to_u32(), lines[0].view_of()[0..w], 1)
+            .Rgb => from_rgb(lines[0], lines[1], lines[2], mut row)
+            .YCbCr => from_ycbcr(lines[0], lines[1], lines[2], mut row)
+            .Cmyk => {
+                from_rgb(lines[0], lines[1], lines[2], mut row)
+                for i in 0..row.len() { row[i] = 255 - row[i] }
+                darken(mut row, lines[3])
+            }
+            .Ycck => {
+                from_ycbcr(lines[0], lines[1], lines[2], mut row)
+                darken(mut row, lines[3])
+            }
+        }
+        if !(colors is .Gray) { out.row(y.to_u32(), row, 3) }
+    }
+    let rgba = oriented(out.done(), j.turn)
+    let (w, h) = if j.turn > 4 { (j.h, j.w) } else { (j.w, j.h) }
+    picture(.Jpeg, w.to_u32(), h.to_u32(), move rgba)
+}
+
+/// Row `y` of the picture (`w` × `h` as decoded) in this plane, widened to the full width. Planes of
+/// half the size are blended with their neighbours, as other programs do, others repeated.
+priv fn Plane.line(p: Plane, most_h: u64, most_v: u64, scale: u64, w: u64, h: u64, y: u64, mut out: Vec<u8>) {
+    let stride = p.across * scale
+    let (h1, v1) = (p.h == most_h || w == 1, p.v == most_v || h == 1)
+    let (h2, v2) = (p.h * 2 == most_h, p.v * 2 == most_v)
+    if !((h1 || h2) && (v1 || v2)) {
+        let from = std.num.min<u64>(y / (most_v / p.v), p.rows - 1) * stride
+        spread(p.px.view_of()[from..from + p.w], most_h / p.h, mut out)
+        return
+    }
+    if v1 {
+        let row = p.px.view_of()[y * stride..y * stride + p.w]
+        if h1 { out.copy_from_slice(0, p.px, y * stride, w) } else { widen(row, mut out) }
+        return
+    }
+    // Its nearest row counts three times, the next one on the other side of this row once.
+    let near = y / 2
+    let far = if y % 2 == 1 { std.num.min<u64>(near + 1, p.rows - 1) } else if near > 0 { near - 1 } else { 0 }
+    let (a, b) = (p.px.view_of()[near * stride..near * stride + p.w], p.px.view_of()[far * stride..far * stride + p.w])
+    if h1 { blend(a, b, w, mut out) } else { widen_blend(a, b, mut out) }
+}
+
+@overflow(wrap)
+priv fn spread(row: [u8], times: u64, mut out: [u8]) {
+    let at = 0u64
+    for v in row {
+        for _ in 0..times {
+            if at < out.len() { out[at] = v }
+            at += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn blend(near: [u8], far: [u8], n: u64, mut out: [u8]) {
+    for i in 0..n { out[i] = ((3 * near[i].to_u32() + far[i].to_u32() + 2) >> 2).to_u8() }
+}
+
+@overflow(wrap)
+priv fn widen(row: [u8], mut out: [u8]) {
+    let last = row.len() - 1
+    out[0] = row[0]
+    for i in 0..last {
+        let (a, b) = (row[i].to_u32(), row[i + 1].to_u32())
+        out[i * 2 + 1] = ((3 * a + b + 2) >> 2).to_u8()
+        out[i * 2 + 2] = ((3 * b + a + 2) >> 2).to_u8()
+    }
+    out[last * 2 + 1] = row[last]
+}
+
+@overflow(wrap)
+priv fn widen_blend(near: [u8], far: [u8], mut out: [u8]) {
+    let last = near.len() - 1
+    let a = 3 * near[0].to_u32() + far[0].to_u32()
+    out[0] = ((a + 2) >> 2).to_u8()
+    for i in 0..last {
+        let b = 3 * near[i + 1].to_u32() + far[i + 1].to_u32()
+        out[i * 2 + 1] = ((3 * a + b + 8) >> 4).to_u8()
+        out[i * 2 + 2] = ((3 * b + a + 8) >> 4).to_u8()
+        a = b
+    }
+    out[last * 2 + 1] = ((a + 2) >> 2).to_u8()
+}
+
+@overflow(wrap)
+priv fn from_rgb(r: [u8], g: [u8], b: [u8], mut row: [u8]) {
+    for x in 0..row.len() / 3 {
+        row[x * 3] = r[x]
+        row[x * 3 + 1] = g[x]
+        row[x * 3 + 2] = b[x]
+    }
+}
+
+/// In whole numbers of 1/2^20.
+@overflow(wrap)
+priv fn from_ycbcr(luma: [u8], blue: [u8], red: [u8], mut row: [u8]) {
+    for x in 0..row.len() / 3 {
+        let y = (luma[x].to_i32() << 20) + (1i32 << 19)
+        let (cb, cr) = (blue[x].to_i32() - 128, red[x].to_i32() - 128)
+        row[x * 3] = clamped((y + 1470104 * cr) >> 20)
+        row[x * 3 + 1] = clamped((y - 360857 * cb - 748830 * cr) >> 20)
+        row[x * 3 + 2] = clamped((y + 1858077 * cb) >> 20)
+    }
+}
+
+/// Print colours: each is taken down by how much black there is. The inks are taken as the format
+/// says, 255 for all of it, but Adobe's programs write them the other way round, and their files
+/// come out in the wrong colours.
+@overflow(wrap)
+priv fn darken(mut row: [u8], black: [u8]) {
+    for x in 0..row.len() / 3 {
+        let k = 255 - black[x].to_u32()
+        for c in 0..3u64 { row[x * 3 + c] = (row[x * 3 + c].to_u32() * k / 255).to_u8() }
+    }
+}
+
+/// The picture turned and mirrored as EXIF orientation `how` (1 to 8) says.
+fn oriented(move p: satchel.thumb.Rgba, how: u32) -> satchel.thumb.Rgba {
+    if how < 2 || how > 8 { return move p }
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let (nw, nh) = if how > 4 { (h, w) } else { (w, h) }
+    let out = Vec.zeroed_u8(nw * nh * 4)
+    for y in 0..nh {
+        for x in 0..nw {
+            // The source pixel that goes here.
+            let (sx, sy) = if how > 4 { (y, x) } else { (x, y) }
+            if how == 2 || how == 3 || how == 7 || how == 8 { sx = w - 1 - sx }
+            if how == 3 || how == 4 || how == 6 || how == 7 { sy = h - 1 - sy }
+            out.copy_from_slice((y * nw + x) * 4, p.px, (sy * w + sx) * 4, 4)
+        }
+    }
+    satchel.thumb.Rgba { w: nw.to_u32(), h: nh.to_u32(), px: out }
+}

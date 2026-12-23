@@ -1,0 +1,385 @@
+/// Images: telling them apart, the size limits, shrinking, each format's decoder, and files that
+/// are broken or lie.
+namespace satchel.preview
+
+/// `assert`, saying which of several it was.
+fn holds(ok: bool, what: str) needs { std.r#test.Asserts } { if !ok { std.r#test.fail_msg(what) } }
+
+const BIG: [u32; 2] = [100_000, 100_000]
+
+/// Decodes bytes nobody stops.
+priv fn tried(b: Vec<u8>, fit: [u32; 2]) -> Outcome needs { std.sys.Fs } {
+    let stop = satchel.Stop.new()
+    defer stop.release()
+    decode_bytes(b.clone(), fit, stop)
+}
+
+/// Why they were refused; "" when they weren't.
+priv fn refused(b: Vec<u8>) -> str needs { std.sys.Fs } { match tried(b, DEFAULT_FIT) { .Refused(why) => why, _ => "" } }
+
+priv fn at(d: Decoded, x: u64, y: u64) -> [u8; 4] {
+    let i = (y * d.rgba.w.to_u64() + x) * 4
+    [d.rgba.px[i], d.rgba.px[i + 1], d.rgba.px[i + 2], d.rgba.px[i + 3]]
+}
+
+test "images are told by their first bytes" {
+    assert sniff_image(b"\x89PNG\r\n\x1a\n....") == .Some(.Png)
+    assert sniff_image([0xFFu8, 0xD8, 0xFF, 0xE0]) == .Some(.Jpeg)
+    assert sniff_image(b"GIF89a..") == .Some(.Gif)
+    assert sniff_image(b"RIFF\0\0\0\0WEBPVP8 ") == .Some(.Webp)
+    assert sniff_image(b"BM\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") == .Some(.Bmp)
+    // Too short for a BMP header.
+    assert sniff_image(b"BM") == .None
+    assert sniff_image(b"RIFF\0\0\0\0WAVEfmt ") == .None
+    assert sniff_image(b"plain text") == .None
+    assert sniff_image(b"") == .None
+}
+
+test "size limits and fitting" {
+    assert too_big(4000, 3000, false) == .None
+    // 100 MP exactly is allowed.
+    assert too_big(10_000, 10_000, false) == .None
+    assert too_big(10_001, 10_000, false) is .Some(why) && why.contains("100 megapixels")
+    // 24 MP decoded whole is the limit.
+    assert too_big(8000, 7000, true) is .Some(_)
+    assert too_big(5000, 5000, true) is .Some(_)
+    assert too_big(6000, 4000, true) == .None
+    assert too_big(0xFFFF_FFFF, 0xFFFF_FFFF, false) is .Some(_)
+    assert too_big(65_535, 1, false) == .None
+    assert too_big(65_536, 1, false) is .Some(_)
+    assert too_big(1, 70_000, true) is .Some(_)
+    assert fit_size(4000, 3000, [1000u32, 1000u32]) == (1000, 750)
+    assert fit_size(3000, 4000, [1000u32, 500u32]) == (375, 500)
+    // Never larger.
+    assert fit_size(16, 16, [1000u32, 1000u32]) == (16, 16)
+    assert fit_size(100_000, 1, [100u32, 100u32]) == (100, 1)
+}
+
+test "shrinking averages boxes weighted by alpha" {
+    // 4 × 2 → 2 × 1: each output pixel averages a 2 × 2 box.
+    let s = Shrink.new(4, 2, 2, 1)
+    for y in 0u32..2 { s.row(y, [0u8, 0, 0, 255, 100, 100, 100, 255, 10, 20, 30, 255, 255, 0, 0, 0], 4) }
+    // Transparent pixels don't darken the colour: they only thin the alpha.
+    assert s.finish() == [50, 50, 50, 255, 10, 20, 30, 127]
+    // Gray rows widen to RGBA.
+    let g = Shrink.new(2, 1, 2, 1)
+    g.row(0, [7u8, 9], 1)
+    assert g.finish() == [7, 7, 7, 255, 9, 9, 9, 255]
+}
+
+/// A PNG claiming 20,000 × 20,000 (400 MP) is refused from its header: nothing allocated. So is one
+/// whose row and column map alone would take a gigabyte, though it's under the pixel limit.
+test "a huge image is refused from its header" {
+    provide { std.sys.SystemFs } {
+        let why = refused(png_header(20_000, 20_000))
+        assert why.starts_with(TOO_LARGE) && why.contains("400 megapixels")
+        let wide = refused(png_header(99_999_999, 1))
+        assert wide.starts_with(TOO_LARGE) && wide.contains("wider or taller")
+        assert refused(png_header(0, 5)).contains("no pixels")
+        assert refused(a_black_gif(60_000, 60_000).view_of()[0..900].to_vec()).starts_with(TOO_LARGE)
+    }
+}
+
+test "every format decodes shrunk to the panel" {
+    provide { std.sys.SystemFs } {
+        for (name, format, bytes) in every_image() {
+            let got = tried(bytes, [200u32, 200u32])
+            holds(got is .Shown(_), name)
+            if got is .Shown(d) {
+                holds(d.picture == Picture { width: 640, height: 480, format, shown: [200, 150] }, name)
+                assert d.rgba.w == 200 && d.rgba.h == 150 && d.rgba.px.len() == 200 * 150 * 4
+                // The gradient survives: dark on the left, bright on the right.
+                holds(at(d, 0, 75)[0] < 20 && at(d, 199, 75)[0] > 230, name)
+                assert at(d, 100, 100)[3] == 255
+            }
+            // Whole, it's its own size.
+            holds(tried(bytes, BIG) is .Shown(d) && d.picture.shown == [640, 480] && at(d, 639, 0)[0] > 250, name)
+        }
+        // A small image keeps its size.
+        assert tried(a_jpeg(30, 20, gradient(30, 20), false), [200u32, 200u32]) is .Shown(d) && d.picture.shown == [30, 20]
+        assert tried(a_lossy_webp(), [200u32, 200u32]) is .Shown(d) && d.picture.shown == [64, 48] && at(d, 1, 20)[0] < 30 && at(d, 62, 20)[0] > 220
+    }
+}
+
+/// What isn't lossy gives back every pixel.
+test "lossless formats give the exact pixels" {
+    provide { std.sys.SystemFs } {
+        let px = noise(37, 23, 5)
+        assert tried(a_png(37, 23, px.clone()), BIG) is .Shown(d) && d.rgba.px == px
+        assert tried(a_bmp(37, 23, px.clone()), BIG) is .Shown(d) && d.rgba.px == px
+        assert tried(a_webp(), BIG) is .Shown(d) && d.rgba.px == gradient(640, 480)
+        // An animation shows its first frame.
+        assert tried(a_moving_webp(), BIG) is .Shown(d) && d.picture.shown == [8, 6] && at(d, 7, 5) == [255, 0, 0, 255]
+    }
+}
+
+test "lossless JPEGs decode, deep ones and ones in parts too" {
+    provide { std.sys.SystemFs } {
+        let want: Vec<u8> = []
+        for g in [0u8, 40, 90, 255, 10, 60, 200, 130, 250, 3, 77, 128] { want.push_bytes([g, g, g, 255]) }
+        assert tried(a_lossless_jpeg(), BIG) is .Shown(d) && d.rgba.px == want
+        assert tried(a_deep_jpeg(), BIG) is .Shown(d) && d.rgba.px == [0, 0, 255, 255, 62, 0, 0, 255, 255, 0, 255, 255, 128, 250, 0, 255, 1, 187, 255, 255, 18, 125, 0, 255]
+    }
+}
+
+/// Streamed or interlaced, a frame smaller than its canvas lands where it says, the rest
+/// transparent.
+test "GIF frames land on their canvas" {
+    provide { std.sys.SystemFs } {
+        let want = Vec.zeroed_u8(80 * 60 * 4)
+        for y in 0..30 {
+            for x in 0..40 {
+                let g = gray(x, y, 40, 7)
+                let i = ((10 + y) * 80 + 20 + x) * 4
+                want[i] = g
+                want[i + 1] = g
+                want[i + 2] = g
+                want[i + 3] = 255
+            }
+        }
+        for interlaced in [false, true] {
+            let got = tried(a_gif(80, 60, Put { w: 40, h: 30, left: 20, top: 10 }, 7, interlaced), BIG)
+            holds(got is .Shown(d) && d.picture.shown == [80, 60] && d.rgba.px == want, "interlaced $interlaced")
+        }
+    }
+}
+
+/// GIFs whose canvas or first frame is zero pixels wide (34 bytes each): an error, not a crash.
+test "a GIF with no width says so" {
+    provide { std.sys.SystemFs } {
+        let canvas: Vec<u8> = b"GIF89a\0\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x01L\0;".to_vec()
+        let frame: Vec<u8> = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\0\0\x01\0\0\x02\x01L\0;".to_vec()
+        assert canvas.len() == 34 && frame.len() == 34
+        assert refused(canvas).contains("no pixels")
+        assert refused(frame).starts_with("Couldn't decode this GIF")
+    }
+}
+
+/// `body` as the metadata segment `kind`, put right after a JPEG's first marker.
+priv fn with_segment(jpg: Vec<u8>, kind: u8, body: [u8], times: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(jpg.view_of()[0..2])
+    for _ in 0..times {
+        out.push(0xFF)
+        out.push(kind)
+        out.push(((body.len + 2) >> 8).to_u8())
+        out.push(((body.len + 2) & 255).to_u8())
+        out.push_bytes(body)
+    }
+    out.push_bytes(jpg.view_of()[2..])
+    out
+}
+
+/// Thousands of ICC profile segments are only there to be read through.
+test "a JPEG full of metadata is refused before decoding" {
+    provide { std.sys.SystemFs } {
+        let jpg = a_jpeg(16, 16, gradient(16, 16), false)
+        let part = Vec.zeroed_u8(0xFFFD)
+        part.copy_from_slice(0, b"ICC_PROFILE\0\x01\x01", 0, 14)
+        // 300 of 64 KB each: 19 MB.
+        let why = refused(with_segment(jpg, 0xE2, part, 300))
+        assert why.starts_with(TOO_LARGE) && why.contains("metadata")
+        // A few segments are fine.
+        assert tried(with_segment(jpg, 0xE2, part, 3), DEFAULT_FIT) is .Shown(d) && d.picture.shown == [16, 16]
+        // The size in the frame header is checked before anything is decoded.
+        let huge = jpg.clone()
+        let sof = 0u64
+        while !(huge[sof] == 0xFF && huge[sof + 1] == 0xC0) { sof += 1 }
+        for i in 5..9 { huge[sof + i] = 0xFF }
+        assert refused(huge).starts_with(TOO_LARGE)
+    }
+}
+
+/// A JPEG whose EXIF says "rotate 90°" shows turned: 40 × 20 stored, 20 × 40 shown.
+test "a JPEG's EXIF orientation is respected" {
+    provide { std.sys.SystemFs } {
+        let jpg = a_jpeg(40, 20, gradient(40, 20), false)
+        // "Exif", a little-endian TIFF header, and one entry: Orientation (0x0112) = 6.
+        let turned = with_segment(jpg, 0xE1, b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0", 1)
+        let got = tried(turned, [100u32, 100u32])
+        assert got is .Shown(d) && d.picture.width == 20 && d.picture.height == 40 && d.picture.shown == [20, 40]
+        // A quarter turn clockwise: what was on the left is on top.
+        assert got is .Shown(d) && at(d, 10, 1)[0] < 30 && at(d, 10, 38)[0] > 220
+        // An EXIF that makes no sense is as good as none.
+        assert tried(with_segment(jpg, 0xE1, b"Exif\0\0II*\0\xff\xff\xff\xff", 1), BIG) is .Shown(d) && d.picture.shown == [40, 20]
+    }
+}
+
+priv fn riff(name: str, body: [u8], canvas: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"RIFF\0\0\0\0WEBP")
+    // A canvas of 1 × 1: each side is stored less one.
+    if canvas { out.push_bytes(b"VP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0") }
+    out.push_str(name)
+    let n = body.len.to_u32()
+    for i in 0u32..4 { out.push(((n >> (i * 8)) & 255).to_u8()) }
+    out.push_bytes(body)
+    let all = (out.len() - 8).to_u32()
+    for i in 0..4 { out[4 + i] = ((all >> (i.to_u32() * 8)) & 255).to_u8() }
+    out
+}
+
+/// A lossy WebP's header (a key frame) of `w` × `h`, with no picture after it.
+priv fn lossy_header(w: u64, h: u64, canvas: bool) -> Vec<u8> {
+    let b = Vec.zeroed_u8(74)
+    b.copy_from_slice(0, [0x10u8, 0x02, 0x00, 0x9d, 0x01, 0x2a, (w & 255).to_u8(), (w >> 8).to_u8(), (h & 255).to_u8(), (h >> 8).to_u8()], 0, 10)
+    riff("VP8 ", b, canvas)
+}
+
+/// A lossless one's: 14 bits for each side, less one.
+priv fn lossless_header(w: u64, h: u64) -> Vec<u8> {
+    let bits = (w - 1) | ((h - 1) << 14)
+    let b = Vec.zeroed_u8(69)
+    b[0] = 0x2f
+    for i in 0..4 { b[1 + i] = ((bits >> (i * 8)) & 255).to_u8() }
+    riff("VP8L", b, false)
+}
+
+/// WebP can't be stopped once it starts decoding, so it's held to 4 MP (the exception in
+/// NORTHSTAR.md), lossy and lossless alike, checked from the header before decoding.
+test "WebP is held to 4 megapixels" {
+    provide { std.sys.SystemFs } {
+        for file in [lossy_header(2400, 1700, false), lossless_header(2400, 1700)] {
+            let why = refused(file)
+            holds(why.starts_with(TOO_LARGE) && why.contains("4.08 megapixels (the limit is 4 for WebP"), why)
+        }
+        // At the limit, it gets past the size check (to the decoder, which finds no data).
+        for file in [lossy_header(2309, 1732, false), lossless_header(2309, 1732)] {
+            let got = tried(file, DEFAULT_FIT)
+            assert got is .Shown(_) || (got is .Refused(why) && !why.starts_with(TOO_LARGE))
+        }
+        // A 1 × 1 canvas around a 16,000 × 16,000 picture is told from the picture's own header.
+        assert refused(lossy_header(16_000, 16_000, true)).starts_with(TOO_LARGE)
+    }
+}
+
+test "a corrupt image says so" {
+    provide { std.sys.SystemFs } {
+        assert refused(b"\x89PNG\r\n\x1a\nthis is not a png at all".to_vec()).starts_with("Couldn't decode this PNG")
+        assert refused([0xFFu8, 0xD8, 0xFF, 0xE0, 0, 16]).starts_with("Couldn't decode this JPEG")
+        assert refused(b"GIF89a".to_vec()).starts_with("Couldn't decode this GIF")
+        assert refused(b"RIFF\x04\0\0\0WEBP".to_vec()).starts_with("Couldn't decode this WebP")
+        let bmp: Vec<u8> = Vec.filled(60, 255)
+        bmp[0] = 'B'
+        bmp[1] = 'M'
+        assert refused(bmp).starts_with("Couldn't decode this BMP")
+    }
+}
+
+/// Small files that between them use every way each format has of keeping its pixels.
+priv fn small_images() -> Vec<Vec<u8>> {
+    let packed: Vec<u8> = Vec.filled(6 * 20, 0x5a)
+    [
+        a_png(21, 17, noise(21, 17, 1))
+        png_with(40, 20, 1, 0, true, std.compress.deflate.deflate_zlib(packed))
+        a_jpeg(40, 30, gradient(40, 30), true)
+        a_jpeg(33, 9, noise(33, 9, 2), false)
+        with_segment(a_jpeg(20, 10, gradient(20, 10), false), 0xE1, b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0", 1)
+        a_flat_jpeg(200, 100)
+        a_lossless_jpeg()
+        a_deep_jpeg()
+        a_gif(30, 20, Put { w: 25, h: 15, left: 3, top: 4 }, 3, true)
+        a_black_gif(90, 50)
+        a_bmp(19, 13, noise(19, 13, 3))
+        a_lossy_webp()
+        a_moving_webp()
+        lossless_header(9, 9)
+    ]
+}
+
+/// Whether what a broken file came to is an answer the panel can show.
+priv fn sound(o: Outcome, fit: [u32; 2]) -> bool {
+    match o {
+        .Shown(d) => {
+            let (w, h) = (d.rgba.w, d.rgba.h)
+            w >= 1 && h >= 1 && w <= fit[0] && h <= fit[1] && d.rgba.px.len() == w.to_u64() * h.to_u64() * 4
+        }
+        .Refused(why) => why.len() > 0
+        .Stopped => false
+    }
+}
+
+/// Cut anywhere, a file is shown as far as it goes or refused in words.
+test "images cut short never crash" {
+    provide { std.sys.SystemFs } {
+        for whole in small_images() {
+            for n in 0..whole.len() {
+                let got = tried(whole.view_of()[0..n].to_vec(), [16u32, 16u32])
+                assert sound(got, [16u32, 16u32])
+            }
+        }
+    }
+}
+
+/// Bytes changed anywhere: an answer every time. The decoders have run over millions of these; this
+/// is a few thousand of each to keep it so.
+test "broken images never crash" {
+    provide { std.sys.SystemFs } {
+        let whole = small_images()
+        let failed = satchel.prop.check("preview_broken_images", 30_000) { mut r =>
+            let fit = if r.one_in(3) { BIG } else { [16u32, 16u32] }
+            let one = r.below(whole.len())
+            sound(tried(broken(whole[one], mut r), fit), fit)
+        }
+        assert failed == .None
+    }
+}
+
+/// Any bytes at all after a format's first ones.
+test "made-up images never crash" {
+    provide { std.sys.SystemFs } {
+        let failed = satchel.prop.check("preview_made_up_images", 20_000) { mut r =>
+            let b: Vec<u8> = []
+            match r.below(6) {
+                0 => b.push_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
+                1 => b.push_bytes(b"\xFF\xD8\xFF")
+                2 => b.push_bytes(b"GIF89a")
+                3 => b.push_bytes(b"RIFF\xff\0\0\0WEBPVP8 ")
+                4 => b.push_bytes(b"RIFF\xff\0\0\0WEBPVP8L")
+                _ => b.push_bytes(b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0")
+            }
+            b.push_bytes(r.bytes(200))
+            while b.len() < 26 { b.push(0) }
+            sound(tried(b, [16u32, 16u32]), [16u32, 16u32])
+        }
+        assert failed == .None
+    }
+}
+
+test "a decode told to stop before it starts gives nothing" {
+    provide { std.sys.SystemFs } {
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        stop.set()
+        for (name, _, bytes) in every_image() { holds(decode_bytes(bytes.clone(), DEFAULT_FIT, stop) is .Stopped, name) }
+    }
+}
+
+/// A 24 MP picture that's a few KB on disk is mostly work between reads: a stop is seen between rows
+/// too, wherever in the decode it comes.
+test "a stop ends a big decode at once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (name, file) in [("PNG", a_black_png(6000, 4000)), ("JPEG", a_flat_jpeg(6000, 4000)), ("GIF", a_black_gif(6000, 4000))] {
+            assert file.len() < 200_000
+            for ms in [2i64, 25] {
+                let want: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+                let stop = satchel.Stop.of(want, 0, 1)
+                let (got, after) = scope {
+                    let ui = fork {
+                        std.time.sleep(std.time.millis(ms))
+                        Shared.with_mutex(want) { mut w => w[0] = 0 }
+                        std.sys.Clock.now()
+                    }
+                    let got = decode_bytes(file.clone(), [1000u32, 1000u32], stop)
+                    let ended = std.sys.Clock.now()
+                    (got, ended.saturating_sub(ui.join_ok()) / 1_000_000)
+                }
+                holds(got is .Stopped, name)
+                // It's a few milliseconds; the rest is for a busy machine.
+                holds(after < 250, "$name went on for $after ms")
+                stop.release()
+                Shared.release_mutex(move want)
+            }
+        }
+    }
+}
