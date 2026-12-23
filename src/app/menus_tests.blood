@@ -1,0 +1,158 @@
+/// The menu: what's in it, its keys, and that what it does is done to what it was opened on.
+namespace satchel.app
+
+/// The favorites, by name, a space before each.
+priv fn favorites_of(r: Rig) -> str {
+    let out = ""
+    for p in r.s.places { out.push(" "); out.push(satchel.ops.name_of(p.1)) }
+    out
+}
+
+/// The highlighted row.
+priv fn lit(r: Rig) -> Option<u64> { if r.s.menu is .Some(m) { m.sel } else { .None } }
+
+/// The commands for what was clicked, from the table every command is in; what can't run is off.
+test "the menu lists what can be done to a row, and to the folder" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-menu-items", ["d/", "d/a.txt", "d/b.txt", "d/sub/"])?
+        defer rig.close()
+        rig.menu_on(.Some("a.txt"))
+        assert rig.s.menu is .Some(m) && m.x == 300.0 && m.y == 200.0 && m.sel is .None
+        assert rig.menu_titles() == [
+            "Open", "Open With…", satchel.commands.REVEAL, "—"
+            "Get Info", "Rename…", "Duplicate", "Make Symbolic Link", "Compress “a.txt”", "Move to ${satchel.trash.BIN}", "—"
+            "Copy", "Cut", "Paste", "Copy Path", "—"
+            "Add to Sidebar (off)", "New Folder", "New File", "Undo (off)"
+        ]
+        let keys = rig.s.keymap.label(.Copy)
+        assert keys != "" && rig.s.menu is .Some(m) && m.items.any({ it => it is .Act { act: .Cmd(.Copy), keys: k, .. } && k == keys })
+        // On empty space, what needs a row is off, and the folder here can go in the sidebar.
+        rig.menu_on(.None)
+        let t = rig.menu_titles()
+        for n in ["Move to ${satchel.trash.BIN} (off)", "Open With… (off)", "Copy (off)", "Add to Sidebar", "Paste", "New Folder"] { assert t.contains(n) }
+        // A folder opens in a window of its own; several rows say how many they are.
+        rig.menu_on(.Some("sub"))
+        assert rig.menu_titles().contains("Open in New Window") && rig.menu_titles().contains("Add to Sidebar")
+        rig.pick_all(["a.txt", "b.txt"])
+        rig.menu_on(.Some("b.txt"))
+        assert rig.picked() == " a.txt b.txt"
+        for n in ["Batch Rename… (2 items)", "Duplicate (2 items)", "Copy (2 items)", "Move to ${satchel.trash.BIN} (2 items)"] { assert rig.menu_titles().contains(n) }
+        // On a row outside the selection, that row alone.
+        rig.menu_on(.Some("sub"))
+        assert rig.picked() == " sub"
+    }
+}
+
+/// ↓ from nothing highlights the first item, ↑ wraps, what can't run and separators are passed over, a
+/// letter jumps, Enter runs and Esc closes; every other key stays in it.
+test "the menu is driven by the keyboard" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-menu-keys", ["d/", "d/a.txt", "d/b.txt"])?
+        defer rig.close()
+        rig.menu_on(.Some("a.txt"))
+        assert rig.key("down") && lit(rig) == .Some(0)
+        // To New File, past the Undo that can't run.
+        assert rig.key("up") && lit(rig) == .Some(18)
+        assert rig.key("down") && lit(rig) == .Some(0)
+        for _ in 0..3 { assert rig.key("down") }
+        assert lit(rig) == .Some(4)
+        for want in [8u64, 11, 12] {
+            rig.type("c")
+            assert lit(rig) == .Some(want)
+        }
+        // Copy Path, whatever the letter's case.
+        rig.type("C")
+        assert lit(rig) == .Some(14)
+        assert rig.key("end") && lit(rig) == .Some(18)
+        assert rig.key("home") && lit(rig) == .Some(0)
+        assert rig.key("pagedown") && rig.cursor() == "a.txt" && rig.s.menu is .Some(_)
+        assert rig.key("escape") && rig.s.menu is .None
+        // Enter runs what's highlighted, and nothing when nothing is.
+        rig.menu_on(.Some("a.txt"))
+        assert rig.key("enter") && rig.s.menu is .Some(_) && !rig.app.busy()
+        rig.on(.Menu(.Over(6)))
+        assert rig.key("enter") && rig.s.menu is .None && rig.app.owns_op(rig.s.win)
+        rig.settle()
+        assert rig.has("d/a copy.txt")
+    }
+}
+
+test "a menu row that can't run only closes the menu" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-menu-off", ["d/", "d/a.txt"])?
+        defer rig.close()
+        rig.menu_on(.Some("a.txt"))
+        rig.choose("Undo (off)")
+        assert rig.s.menu is .None && !rig.app.busy() && rig.s.note is .None
+        // The pointer never highlights one, and a click outside closes it.
+        rig.menu_on(.Some("a.txt"))
+        rig.on(.Menu(.Over(19)))
+        assert lit(rig) is .None
+        rig.on(.Menu(.Away))
+        assert rig.s.menu is .None && rig.has("d/a.txt")
+    }
+}
+
+test "a menu row's id says what it does" {
+    for a in [satchel.menu.Act.Cmd(.Copy), .Place(.Remove, 3), .Place(.Eject, 12), .OpenWith(2), .Drive(.CopyPath)] { assert satchel.menu.Act.from_id(a.id()) == .Some(a) }
+    for id in ["side.nope:1", "side.open:", "openwith:x", "openwith:", "drive.nope"] { assert satchel.menu.Act.from_id(id) is .None }
+}
+
+/// A favorite's menu: open it, take it out, or move it, as far as the ends.
+test "a favorite's menu edits the sidebar" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-menu-side", ["d/", "d/x/", "d/y/"])?
+        defer rig.close()
+        while !rig.s.places.is_empty() {
+            rig.on(.Menu(.Open { on: .Place(0), x: 10.0, y: 60.0 }))
+            rig.choose("Remove from Sidebar")
+        }
+        for (dir, name) in [("d", "x"), ("", "d"), ("d", "y")] {
+            rig.go(if dir == "" { rig.home.clone() } else { rig.path(dir) })
+            rig.pick(name)
+            rig.did(.SidebarAdd)
+        }
+        assert favorites_of(rig) == " x d y"
+        rig.on(.Menu(.Open { on: .Place(0), x: 10.0, y: 60.0 }))
+        assert rig.menu_titles() == ["Open", "Open in New Tab", "Open in New Window", "—", "Remove from Sidebar", "Move Up (off)", "Move Down"]
+        rig.choose("Move Down")
+        assert favorites_of(rig) == " d x y"
+        rig.on(.Menu(.Open { on: .Place(1), x: 10.0, y: 60.0 }))
+        rig.choose("Remove from Sidebar")
+        assert favorites_of(rig) == " d y"
+        rig.on(.Menu(.Open { on: .Place(1), x: 10.0, y: 60.0 }))
+        rig.choose("Open")
+        rig.settle()
+        assert rig.at() == rig.path("d/y")
+    }
+}
+
+/// A menu or a dialog left open on an item whose name is on its way to the disk by the time it's answered:
+/// refused, saying so, and nothing is done.
+test "a dialog or a menu open on an item renamed since is refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-menu-renamed", ["d/", "d/old", "d/other"])?
+        defer rig.close()
+        rig.pick("old")
+        rig.run(.Delete)
+        let .Some(asked) = std.mem.take(mut rig.s.asking) else { assert false; return }
+        rig.menu_on(.Some("old"))
+        let .Some(menu) = std.mem.take(mut rig.s.menu) else { assert false; return }
+        rig.retitle("renamed")
+        let told = rig.unheard()
+        satchel.fs.write(rig.path("d/old"), "someone else's")?
+        assert rig.says() == "renamed"
+        rig.s.asking = .Some(move asked)
+        rig.on(.Answer(.Action))
+        assert rig.note() == UPDATING && rig.app.job is .Some(j) && j.verb != "Deleting"
+        rig.s.note = .None
+        rig.s.menu = .Some(move menu)
+        rig.choose("Copy")
+        assert rig.note() == UPDATING && rig.app.clip is .None
+        rig.heard(move told)
+        rig.settle()
+        assert rig.text("d/old") == "someone else's" && rig.text("d/renamed") == "d/old"
+    }
+}

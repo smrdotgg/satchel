@@ -26,12 +26,12 @@ priv enum Found {
     Moved(u64)
 }
 
-priv struct Wanted { id: Option<satchel.fs.Ident>, found: Found }
+priv struct Wanted { id: Option<satchel.fs.Ident>, only: bool, found: Found }
 
 /// Where `select` (and the cursor's item) are in `entries`, by identity: under its name while that's
 /// the item (or an identity isn't known); else wherever the item is now (renamed since); else, under
-/// its name, another item of the same kind (an editor saves a new file in the old one's place); else
-/// it's gone (another kind of item has its name: not selected). The cursor's item, gone, leaves the
+/// its name, another item of the same kind (an editor saves a new file in the old one's place), unless only
+/// that item will do ([`Named.only`]); else it's gone (another kind of item has its name: not selected). The cursor's item, gone, leaves the
 /// cursor on its name. Looks through the listing a second time only for items not under their names:
 /// on a worker.
 pub fn find_named(entries: [satchel.fs.Entry], select: Vec<Named>, cursor: Option<Named>) -> Chosen needs { satchel.Os } {
@@ -43,7 +43,7 @@ pub fn find_named(entries: [satchel.fs.Entry], select: Vec<Named>, cursor: Optio
         let .Some(i) = names.at.index_of_slice_opt(e.os.view_of()) else { continue }
         let .Some(a) = want[i].id else { want[i].found = .Here; continue }
         let .Some(b) = e.id else { want[i].found = .Here; continue }
-        if a == b { want[i].found = .Here } else if a.same_kind(b) && want[i].found != .Here { want[i].found = .Alike }
+        if a == b { want[i].found = .Here } else if !want[i].only && a.same_kind(b) && want[i].found != .Here { want[i].found = .Alike }
     }
     // By volume and file id where an identity has them (Windows), else as an identity.
     let by_object: Map<(u8, u64, u64), u64> = Map.new()
@@ -75,9 +75,10 @@ pub fn find_named(entries: [satchel.fs.Entry], select: Vec<Named>, cursor: Optio
 priv fn want_named(mut names: Names, mut want: Vec<Wanted>, n: Named) {
     if names.at.index_of_slice_opt(n.os.view_of()) is .Some(i) {
         want[i].id = n.id
+        want[i].only = want[i].only || n.only
     } else {
         names.at.insert(std.slice.to_vec(n.os.view_of()), want.len())
-        want.push(Wanted { id: n.id, found: .Nowhere })
+        want.push(Wanted { id: n.id, only: n.only, found: .Nowhere })
     }
 }
 

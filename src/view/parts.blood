@@ -59,6 +59,19 @@ fn on_down_or<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, wheel: |f3
     } })
 }
 
+/// The same for a control on top of something with a menu: a press is heard by what's topmost alone, so the
+/// other button's is passed on here, as `menu`, with where it was in the window.
+pub fn on_down_over<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg, menu: |f32, f32| -> Msg) {
+    let press = l.press
+    v.on_input({ move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(menu(e.rect.x + e.x, e.rect.y + e.y))
+        .Up { button: .Right } => .Take
+        .Down { button: .Left, .. } => if press { .Send(msg.clone()) } else { .Pass }
+        .Up { button: .Left } => if press { .Take } else { .Pass }
+        _ => .Pass
+    } })
+}
+
 /// A line across, and one down.
 pub fn hr<Msg>(mut v: ui.View<Msg>, key: str, l: Look) {
     let s = v.style(filled(ui.Style {}, l, l.t.separator))
@@ -124,11 +137,17 @@ pub fn button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Bu
 /// A box to press, filling the box it's in. Its name is there for who can't see what's drawn over it,
 /// in see-through text: a reader says what it does, not what it looks like.
 priv fn press_area<Msg: std.Clone>(mut v: ui.View<Msg>, label: str, radius: f32, enabled: bool, fill: ui.Color, l: Look, move msg: Msg) {
+    let again = msg.clone()
+    press_box(mut v, label, radius, enabled, fill, l, move msg)
+    if enabled { on_down(mut v, l, again) }
+}
+
+/// The same, whose presses its caller hears.
+priv fn press_box<Msg: std.Clone>(mut v: ui.View<Msg>, label: str, radius: f32, enabled: bool, fill: ui.Color, l: Look, move msg: Msg) {
     let base = ui.Style { radius, color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }
     let s = v.style(if enabled { hovers(base, l, fill) } else { filled(base, l, fill) })
-    let again = msg.clone()
     v.button_box("press", label, .Fill, .Fill, s, move msg)
-    if enabled { on_down(mut v, l, again) } else { v.describe(ui.DISABLED, "") }
+    if !enabled { v.describe(ui.DISABLED, "") }
 }
 
 /// Opens the marks drawn over a [`press_area`]: paint them, then close the group.
@@ -153,13 +172,28 @@ pub struct Glyph { pub w: f32 = 24.0, pub h: f32 = 24.0, pub t: TextStyle = NAV,
 
 /// A button that is a glyph ("‹", "+", "⏏"). `label` says what it does to who can't see it.
 pub fn glyph_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, text: str, label: str, how: Glyph, l: Look, move msg: Msg) {
-    let color = if how.enabled { how.color } else { l.t.text_secondary.with_alpha(0.4) }
     let box = v.open_stack(key, ui.Box { w: .Fixed(how.w), h: .Fixed(how.h) })
     press_area(mut v, label, how.radius, how.enabled, CLEAR, l, move msg)
+    glyph_mark(mut v, text, how, l)
+    v.end(move box)
+}
+
+/// The same on top of something with a menu, which the other button opens on it too: `menu` is given where
+/// it went down, in points of the window.
+pub fn glyph_over<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, text: str, label: str, how: Glyph, l: Look, move msg: Msg, menu: |f32, f32| -> Msg) {
+    let box = v.open_stack(key, ui.Box { w: .Fixed(how.w), h: .Fixed(how.h) })
+    let again = msg.clone()
+    press_box(mut v, label, how.radius, how.enabled, CLEAR, l, move msg)
+    on_down_over(mut v, l, again, menu)
+    glyph_mark(mut v, text, how, l)
+    v.end(move box)
+}
+
+priv fn glyph_mark<Msg>(mut v: ui.View<Msg>, text: str, how: Glyph, l: Look) {
+    let color = if how.enabled { how.color } else { l.t.text_secondary.with_alpha(0.4) }
     let marks = open_marks(mut v)
     print(mut v, l, text, glyph(l, how.t, color, how.w))
     v.end(move marks)
-    v.end(move box)
 }
 
 /// One rounded shape of a mark, at a place in the box it's painted on.
