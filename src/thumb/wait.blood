@@ -93,12 +93,11 @@ priv struct Slot { answer: Option<u64> = .None, gone: bool = false }
 /// the caller's.
 pub fn Reply.give(move r: Reply, answer: u64) -> bool needs { Waits } {
     let Reply { slot, bell } = move r
+    // Rung before the waiter can see the answer: it may give the bell back as soon as it has.
     let taken = Shared.with_mutex(slot) { mut s =>
-        if !s.gone { s.answer = .Some(answer) }
+        if !s.gone { s.answer = .Some(answer); bell.ring() }
         !s.gone
     }
-    // The bell outlives every wait on it.
-    if taken { bell.ring() }
     Shared.release_mutex(move slot)
     taken
 }
