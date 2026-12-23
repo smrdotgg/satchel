@@ -7,8 +7,7 @@
 /// Nothing animates, and it costs nothing while closed.
 namespace satchel.menu
 
-/// What a menu row does: a command, something to do with a sidebar item, a drive card, or opening the
-/// selection with one of the apps Open With listed.
+/// What a menu row does: a command, or something to do with a sidebar item or a drive card.
 @derive(Copy, Eq, Show)
 pub enum Act {
     Cmd(satchel.commands.Cmd)
@@ -16,8 +15,6 @@ pub enum Act {
     Place(PlaceAct, u64)
     /// A drive card in the Drives view (`State.menu_drive`).
     Drive(DriveAct)
-    /// This app of the list the menu was built with.
-    OpenWith(u64)
 }
 
 /// What a drive card's menu can do.
@@ -27,67 +24,6 @@ pub enum DriveAct { Open, NewTab, NewWindow, AddToSidebar, Eject, CopyPath, Reve
 /// What a sidebar item's menu can do.
 @derive(Copy, Eq, Show)
 pub enum PlaceAct { Open, NewTab, NewWindow, Remove, Up, Down, Eject, AddToSidebar }
-
-const DRIVE_ACTS: [(DriveAct, str); 7] = [
-    (DriveAct.Open, "open"), (DriveAct.NewTab, "tab"), (DriveAct.NewWindow, "window"), (DriveAct.AddToSidebar, "add")
-    (DriveAct.Eject, "eject"), (DriveAct.CopyPath, "copy_path"), (DriveAct.Reveal, "reveal")
-]
-
-const PLACE_ACTS: [(PlaceAct, str); 8] = [
-    (PlaceAct.Open, "open"), (PlaceAct.NewTab, "tab"), (PlaceAct.NewWindow, "window"), (PlaceAct.Remove, "remove")
-    (PlaceAct.Up, "up"), (PlaceAct.Down, "down"), (PlaceAct.Eject, "eject"), (PlaceAct.AddToSidebar, "add")
-]
-
-/// Its name: a command's own id, `side.remove:3`, `openwith:2`.
-pub fn Act.id(a: Act) -> str {
-    match a {
-        .Cmd(c) => c.id()
-        .Place(what, i) => {
-            for (p, name) in PLACE_ACTS { if p == what { return "side.$name:$i" } }
-            "side.open:$i"
-        }
-        .Drive(what) => {
-            for (d, name) in DRIVE_ACTS { if d == what { return "drive.$name" } }
-            "drive.open"
-        }
-        .OpenWith(i) => "openwith:$i"
-    }
-}
-
-/// The act [`Act.id`] names.
-pub fn Act.from_id(id: str) -> Option<Act> {
-    if id.starts_with("openwith:") {
-        let .Some(i) = number(id["openwith:".len()..]) else { return .None }
-        return .Some(.OpenWith(i))
-    }
-    if id.starts_with("drive.") {
-        for (d, name) in DRIVE_ACTS { if id["drive.".len()..] == name { return .Some(.Drive(d)) } }
-        return .None
-    }
-    if id.starts_with("side.") {
-        let rest = id["side.".len()..]
-        for (p, name) in PLACE_ACTS {
-            if rest.starts_with(name) && rest[name.len()..].starts_with(":") {
-                let .Some(i) = number(rest[name.len() + 1..]) else { return .None }
-                return .Some(.Place(p, i))
-            }
-        }
-    }
-    let .Some(c) = satchel.commands.Cmd.from_id(id) else { return .None }
-    .Some(.Cmd(c))
-}
-
-/// A whole number of digits alone.
-priv fn number(s: str) -> Option<u64> {
-    if s.is_empty() || s.len() > 18 { return .None }
-    let n: u64 = 0
-    for ch in s.chars() {
-        let d: u32 = ch
-        if d < 48 || d > 57 { return .None }
-        n = n * 10 + (d - 48).to_u64()
-    }
-    .Some(n)
-}
 
 /// The command it runs, if it's one.
 pub fn Act.cmd(a: Act) -> Option<satchel.commands.Cmd> { match a { .Cmd(c) => .Some(c), _ => .None } }
