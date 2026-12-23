@@ -1,14 +1,14 @@
 /// The parts in a window that isn't there: what presses them, and what a screen reader hears.
 namespace satchel.view
 
-priv enum PMsg { Ev(ListEv), Button(str), Close, Typed(str), Picked(u64), Slid(Slide), Bar(Bar) }
+priv enum PMsg { Ev(ListEv), Button(str), Close, Typed(ui.FieldChange), Picked(u64), Slid(Slide), Bar(Bar) }
 
 priv struct PApp {
     page: str
     press: bool = true
     n: u64 = 100000
     at: f64 = 0.0
-    text: str = ""
+    text: ui.TextField = ui.TextField {}
     evs: Vec<ListEv> = []
     said: Vec<str> = []
     /// The picture its cells have, once there is one.
@@ -20,7 +20,7 @@ priv fn p_on(mut a: PApp, move m: PMsg, move c: ui.Cmds<PMsg>) -> ui.Cmds<PMsg> 
         .Ev(e) => a.evs.push(e)
         .Button(name) => a.said.push(move name)
         .Close => a.said.push("close")
-        .Typed(t) => { a.text = t.clone(); a.said.push("typed $t") }
+        .Typed(c) => { let _ = a.text.apply_change(c); a.said.push("typed ${a.text.value}") }
         .Picked(i) => a.said.push("picked $i")
         .Slid(s) => a.said.push("$s")
         .Bar(b) => a.said.push("$b")
@@ -80,7 +80,7 @@ priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
         }
         "field" => {
             let g = v.open_col("col", ui.Box { w: .Fixed(300.0), h: .Hug })
-            field(mut v, "f", "Find", "Text to find", a.text, Field {}, l, { move t => .Typed(move t) })
+            field(mut v, "f", "Find", "Text to find", a.text, Field {}, l, { move c => .Typed(move c) })
             v.end(move g)
         }
         "slides" => {
@@ -339,8 +339,8 @@ test "a field takes what's typed, and is called what it's for" {
         s.up(at.0, at.1, 1010)
         s.w.input_with(mut s.a, .Commit { text: "é中" }, p_draw, p_on)
         s.show()
-        assert s.a.text == "é中" && s.a.said.len() == 1
-        s.a.text = "holiday"
+        assert s.a.text.value == "é中" && s.a.said.len() == 1
+        s.a.text.set("holiday")
         s.w.invalidate()
         s.show()
         assert s.says(["col", "f"]) == "Find, text field, holiday"

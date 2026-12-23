@@ -19,8 +19,9 @@ pub struct Heard {
     priv status: str = ""
     /// The row the keys act on there, by its number, and what's typed above it.
     priv row: Option<(u64, str)> = .None
-    /// The palette as it was then: its rows are found again only once it's another one.
-    priv palette: Option<satchel.palette.Palette> = .None
+    /// Where the palette was then ([`satchel.palette.Palette.place`]): its rows are found again only once it's
+    /// somewhere else.
+    priv palette: Option<(str, Option<u64>)> = .None
     /// The item under the cursor of the active pane, and what was said of it, in which folder.
     priv item: Option<Item> = .None
     priv said: str = ""
@@ -66,12 +67,13 @@ priv fn Heard.of_card(mut h: Heard, s: satchel.app.State, app: satchel.app.App, 
     if status != h.status && status.len > 0 { out.push(Said { text: status.clone() }) }
     h.status = move status
     if s.palette is .Some(p) && s.asking is .None {
-        if h.palette is .Some(was) && was == p { return }
+        let now: Option<(str, Option<u64>)> = .Some(p.place())
+        if h.palette == now { return }
         let hits = s.palette_hits(app)
-        let row: Option<(u64, str)> = .Some((p.row(hits), p.text.clone()))
+        let row: Option<(u64, str)> = .Some((p.row(hits), p.edit.value.clone()))
         if row != h.row { out.push(Said { text: palette_says(hits, p.row(hits)) }) }
         h.row = move row
-        h.palette = .Some(p.clone())
+        h.palette = move now
         return
     }
     h.palette = .None
@@ -122,7 +124,7 @@ priv fn card_status(s: satchel.app.State, app: satchel.app.App) -> str {
 /// under another query is another one.
 priv fn card_row(s: satchel.app.State) -> Option<(u64, str)> {
     if s.asking is .Some(_) || s.menu is .Some(_) { return .None }
-    if s.jump is .Some(j) { return if j.hits.is_empty() { .None } else { .Some((j.sel(), j.text.clone())) } }
+    if s.jump is .Some(j) { return if j.hits.is_empty() { .None } else { .Some((j.sel(), j.edit.value.clone())) } }
     if s.completion() is .Some(c) && c.at is .Some(i) { return .Some((i, s.panes[s.active].f.filter.clone())) }
     .None
 }

@@ -37,16 +37,15 @@ fn State.begin_search(mut s: State, mut app: App, ix: u64, move memo: satchel.fo
     s.restart_search(mut app, ix)
 }
 
-/// The query field of pane `id` says `text` now: a new walk for the new query (the old one stops at
-/// once), or, cleared, back to the folder.
-pub fn State.search_text(mut s: State, mut app: App, id: u64, text: str) needs { satchel.Os } {
+/// Something happened in the query field of pane `id`: when it says something else now, a new walk for the
+/// new query (the old one stops at once), or, cleared, back to the folder.
+pub fn State.search_text(mut s: State, mut app: App, id: u64, change: ui.FieldChange) needs { satchel.Os } {
     let .Some(ix) = s.pane_ix(id) else { return }
     let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return }
     let q = move took
-    q.edit = text.clone()
-    let was = q.query.clone()
+    let _ = q.edit.apply_change(change)
+    let (was, now) = (q.query.clone(), satchel.words.trim(q.edit.value).clone())
     s.panes[ix].f.search = .Some(move q)
-    let now = satchel.words.trim(text)
     if now.is_empty() && !was.is_empty() { s.leave_search(mut app, ix) } else if now != was { s.restart_search(mut app, ix) }
 }
 
@@ -102,13 +101,10 @@ pub fn State.focus_results(mut s: State, ix: u64) { if field_focus(mut s.panes[i
 /// back. `None` for Backspace.
 fn State.type_in_search(mut s: State, mut app: App, ix: u64, text: Option<str>) needs { satchel.Os } {
     let .Some(q) = s.panes[ix].f.search else { return }
-    let says = q.edit.clone()
-    match text {
-        .Some(t) => says.push(t)
-        .None => says = says[0..std.text.char_start_before(says, says.len())].clone()
-    }
+    let change = at_end(q.edit, text ?? "")
+    if text is .None { change.operation = .Backspace }
     let _ = field_focus(mut s.panes[ix].f, true)
-    s.search_text(mut app, s.panes[ix].f.id, says)
+    s.search_text(mut app, s.panes[ix].f.id, change)
 }
 
 /// What a search asked for in `lane` has come: a batch of results, how far the walk is, or a recheck.

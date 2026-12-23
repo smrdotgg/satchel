@@ -13,10 +13,10 @@ pub fn State.open_batch(mut s: State, mut app: App) needs { satchel.Os } {
     s.end_rename()
     s.focus_results(ix)
     let r = s.batch_rule.clone()
-    b.0.find = r.find.clone()
-    b.0.replace = r.replace.clone()
-    b.0.start = r.start.clone()
-    b.0.step = r.step.clone()
+    b.0.find.set(r.find)
+    b.0.replace.set(r.replace)
+    b.0.start.set(r.start)
+    b.0.step.set(r.step)
     b.0.regex = r.regex
     b.0.case_sensitive = r.case_sensitive
     b.0.case = r.case
@@ -74,7 +74,7 @@ priv fn State.gather(s: State, picked: Vec<u64>) -> (satchel.batch.BatchBox, Vec
         known.push(move k)
     }
     (satchel.batch.BatchBox {
-        find: "", replace: "", start: "", step: "", regex: false, case_sensitive: false, case: .Keep, include_ext: false
+        regex: false, case_sensitive: false, case: .Keep, include_ext: false
         items: move items, paths: move paths, dirs: move known, plan: satchel.rename.Plan.default()
     }, move dirs)
 }
@@ -178,9 +178,9 @@ fn State.on_batch(mut s: State, mut app: App, move m: satchel.batch.Msg) needs {
     let .Some(took) = std.mem.take(mut s.batch) else { return }
     let b = move took
     match move m {
-        .Edit { field, text } => {
+        .Edit { field, change } => {
             b.field = field
-            set_field(mut b, field, text)
+            b.edit(field, change)
         }
         .Into(field) => b.field = field
         .Tab { from, back } => { b.field = from.next(back); s.fx.push(.Focus(b.field.key())) }
@@ -192,10 +192,6 @@ fn State.on_batch(mut s: State, mut app: App, move m: satchel.batch.Msg) needs {
     }
     s.batch = .Some(move b)
     s.batch_replan(mut app)
-}
-
-priv fn set_field(mut b: satchel.batch.BatchBox, field: satchel.batch.Field, text: str) {
-    match field { .Find => b.find = text.clone(), .Replace => b.replace = text.clone(), .Start => b.start = text.clone(), .Step => b.step = text.clone() }
 }
 
 /// Enter or the Rename button: one file operation for every item that changes. While the plan for the
@@ -246,8 +242,8 @@ fn State.batch_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> 
     if s.batch_field_key(mut app, key, mods) { return true }
     if typed(key, mods) is .Some(text) && s.batch is .Some(b) {
         let field = b.field
-        let now = "${b.text(field)}$text"
-        s.on_batch(mut app, .Edit { field, text: now })
+        let change = at_end(b.field_of(field), text)
+        s.on_batch(mut app, .Edit { field, change })
         s.fx.push(.Focus(field.key()))
     }
     true

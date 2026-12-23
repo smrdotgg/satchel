@@ -86,8 +86,8 @@ priv fn list_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
 }
 
 /// The field across a card's top, for a card that `own` opens and closes.
-priv fn prompt(mut v: ui.View<satchel.app.Msg>, key: str, label: str, hint: str, text: str, which: CardField, own: satchel.commands.Cmd, keymap: satchel.commands.Keymap, l: Look) {
-    field(mut v, key, label, hint, text, PROMPT_FIELD, l, { move t => .Box(.Typed { field: which, text: move t }) })
+priv fn prompt(mut v: ui.View<satchel.app.Msg>, key: str, label: str, hint: str, text: ui.TextField, which: CardField, own: satchel.commands.Cmd, keymap: satchel.commands.Keymap, l: Look) {
+    field(mut v, key, label, hint, text, PROMPT_FIELD, l, { move c => .Box(.Typed { field: which, change: move c }) })
     card_keys(mut v, { key, mods => list_key(key, mods) || keymap.pressed(key, mods) == .Some(own) })
 }
 
@@ -106,7 +106,7 @@ pub fn card_w(most: f32, win: f32) -> f32 { std.f32.max(std.f32.min(most, win - 
 pub fn palette_view(mut v: ui.View<satchel.app.Msg>, p: satchel.palette.Palette, hits: Vec<satchel.palette.Hit>, keymap: satchel.commands.Keymap, at: f64, win: f32, l: Look) {
     let c = open_card(mut v, "palette", "Command Palette", 560.0, l)
     let l = c.look
-    prompt(mut v, "palette-field", "Command", "Type a command", p.text, .Palette, .Palette, keymap, l)
+    prompt(mut v, "palette-field", "Command", "Type a command", p.edit, .Palette, .Palette, keymap, l)
     hr(mut v, "line", l)
     if hits.is_empty() {
         card_says(mut v, "palette-list", "No matching commands", card_w(560.0, win), l)
@@ -136,7 +136,7 @@ pub fn jump_view(mut v: ui.View<satchel.app.Msg>, j: satchel.app.JumpBox, none_y
     let c = open_card(mut v, "jump", "Jump to Folder", 640.0, l)
     let l = c.look
     let w = card_w(640.0, win)
-    prompt(mut v, "jump-field", "Folder", "Jump to a folder you've been to, or type a path", j.text, .Jump, .Jump, keymap, l)
+    prompt(mut v, "jump-field", "Folder", "Jump to a folder you've been to, or type a path", j.edit, .Jump, .Jump, keymap, l)
     hr(mut v, "line", l)
     if j.hits.is_empty() {
         card_says(mut v, "jump-list", jump_none(j, none_yet), w, l)
@@ -228,7 +228,7 @@ priv fn piece(mut v: ui.View<satchel.app.Msg>, text: str, x: f32, t: TextStyle, 
 pub fn pick_view(mut v: ui.View<satchel.app.Msg>, p: satchel.select.PickBox, case: satchel.pattern.Case, keymap: satchel.commands.Keymap, win: f32, l: Look) {
     let c = open_card(mut v, "pick", "Select by Pattern", 520.0, l)
     let l = c.look
-    field(mut v, "pick-field", "Pattern", "Select by pattern: *.jpg, IMG_*, *.{png,jpg}", p.edit, PROMPT_FIELD, l, { move t => .Box(.Typed { field: .Pattern, text: move t }) })
+    field(mut v, "pick-field", "Pattern", "Select by pattern: *.jpg, IMG_*, *.{png,jpg}", p.edit, PROMPT_FIELD, l, { move c => .Box(.Typed { field: .Pattern, change: move c }) })
     card_keys(mut v, { key, mods =>
         (key is .Enter && !mods.cmd && !mods.ctrl) || (key is .Escape && !mods.cmd && !mods.ctrl && !mods.opt) || keymap.pressed(key, mods) == .Some(.SelectPattern)
     })
@@ -249,7 +249,7 @@ pub fn pick_view(mut v: ui.View<satchel.app.Msg>, p: satchel.select.PickBox, cas
 fn pick_count(p: satchel.select.PickBox) -> (str, bool) {
     match p.count {
         .Err(why) => (why.clone(), false)
-        .Ok((n, rows)) => if p.edit.trim().is_empty() { ("$rows items here", false) }
+        .Ok((n, rows)) => if p.edit.value.trim().is_empty() { ("$rows items here", false) }
             else if n == 0 { ("None of $rows match", false) }
             else { ("$n of $rows match", true) }
     }
