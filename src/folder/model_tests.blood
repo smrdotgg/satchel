@@ -323,6 +323,22 @@ fn run_case(d: std.path.OsPath, mut r: satchel.prop.Rng) -> bool needs { satchel
     u.settle()
 }
 
+/// `cases` runs, each in a folder of its own under `top`. Whether the model held in all of them.
+fn holds_in(top: std.path.OsPath, cases: u64) -> bool needs { satchel.Os, std.Unsafe } {
+    let n: u64 = 0
+    let bad = satchel.prop.check("selection_model", cases) { mut r =>
+        n += 1
+        let d = top.join_str("run$n")
+        let ok = try run_case(d, mut r)
+        if ok is .Err(e) { satchel.fs.tell("run $n: $e") }
+        // Thousands of them would fill a disk.
+        let gone: u64 = 0
+        let _ = try satchel.delete.remove_tree(d, satchel.mounts.Mounts.read(), { _ => true }, mut gone)
+        ok == .Ok(true)
+    }
+    bad is .None
+}
+
 /// Random runs of what changes the selection or the rows it's on: clicks, ⌘-clicks, ⇧-clicks, ⌘A, Invert, Select
 /// by Pattern, typing a filter and backspacing, an inline rename started and cancelled or done, sorts, Folders
 /// First, hidden files, the column view, files added, removed, renamed and replaced by another kind of item on
@@ -335,17 +351,14 @@ fn run_case(d: std.path.OsPath, mut r: satchel.prop.Rng) -> bool needs { satchel
 /// every step, what an action would act on is exactly the model, and its totals are theirs.
 test "the selection matches a model whatever happens" {
     provide { satchel.Live, std.Unsafe } {
-        std.r#test.with_temp_dir("satchel-model") { t =>
-            let n: u64 = 0
-            let top = satchel.fs.canonicalize(os(t))?
-            let bad = satchel.prop.check("selection_model", 48) { mut r =>
-                n += 1
-                let d = top.join_str("run$n")
-                let ok = try run_case(d, mut r)
-                if ok is .Err(e) { satchel.fs.tell("run $n: $e") }
-                ok == .Ok(true)
-            }
-            assert bad is .None
-        }?
+        std.r#test.with_temp_dir("satchel-model") { t => assert holds_in(satchel.fs.canonicalize(os(t))?, 48) }?
+    }
+}
+
+/// The same runs and thousands more after them, for before a release: they take minutes.
+@tag("bench")
+test "the selection matches a model in 5,000 runs" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-model") { t => assert holds_in(satchel.fs.canonicalize(os(t))?, 5_000) }?
     }
 }

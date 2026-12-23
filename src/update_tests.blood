@@ -152,23 +152,18 @@ test "extracts satchel.exe from a ZIP and swaps it in, keeping the old one" {
 
 /// Why the package `p` is refused.
 priv fn unpacked(p: std.path.OsPath, d: str, stop: satchel.Stop) -> str needs { satchel.Os } {
-    match (try extract_bin_from_targz(p, at(d, "x"), at(d, "y"), stop)) { .Ok(_) => "", .Err(e) => e.say }
+    match (try extract_bin_from_targz(p, at(d, "x"), stop)) { .Ok(_) => "", .Err(e) => e.say }
 }
 
-test "extracts the Linux binary, with the library beside it when there's one" {
+test "extracts the binary from a Linux package" {
     provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_targz") { d =>
         let stop = satchel.Stop.new()
         defer satchel.Stop.release(move stop)
-        let (bin, lib) = (at(d, "bin"), at(d, "lib"))
+        let bin = at(d, "bin")
         let one = at(d, "one.tar.gz")
-        package(one, [("satchel-0.2.0/README.md", "readme"), ("satchel-0.2.0/satchel", NEW_BIN)])?
-        assert !extract_bin_from_targz(one, bin, lib, stop)?
-        assert held(bin) == NEW_BIN && held(lib) == "(none)"
-        satchel.fs.remove_file(bin)?
-        let two = at(d, "two.tar.gz")
-        package(two, [("s/$LIBRARY", "new library"), ("s/satchel", NEW_BIN), ("s/icons/satchel", "not this one")])?
-        assert extract_bin_from_targz(two, bin, lib, stop)?
-        assert held(bin) == NEW_BIN && held(lib) == "new library"
+        package(one, [("satchel-0.2.0/README.md", "readme"), ("satchel-0.2.0/satchel", NEW_BIN), ("satchel-0.2.0/icons/satchel", "not this one")])?
+        extract_bin_from_targz(one, bin, stop)?
+        assert held(bin) == NEW_BIN
         // Without it, or damaged after it, the package is refused.
         let none = at(d, "none.tar.gz")
         package(none, [("s/README.md", "readme")])?
@@ -190,34 +185,16 @@ priv fn names(d: str) -> str needs { satchel.Os } fails { satchel.fs.IoError } {
     std.text.join(v, " ")
 }
 
-test "the binary and its library change together or not at all" {
+test "puts the new binary in the old one's place, or leaves that" {
     provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_swap") { d =>
-        let (exe, lib) = (at(d, "satchel"), at(d, LIBRARY))
-        let (new_exe, new_lib) = (at(d, "new"), at(d, "newlib"))
+        let (exe, staged) = (at(d, "satchel"), at(d, "new"))
         put(exe, "old")?
-        put(lib, "old library")?
-        put(new_exe, "new")?
-        put(new_lib, "new library")?
-        swap_linux_bin(exe, new_exe, .Some(new_lib.clone()))?
-        assert held(exe) == "new" && held(lib) == "new library" && names(d)? == "$LIBRARY satchel"
-        // The binary can't be placed: the library goes back.
-        put(new_lib, "newer library")?
-        assert failed(try swap_linux_bin(exe, new_exe, .Some(new_lib.clone()))).starts_with("Couldn't replace ")
-        assert held(exe) == "new" && held(lib) == "new library" && names(d)? == "$LIBRARY satchel"
-        // The library can't be: nothing changes.
-        put(new_exe, "newest")?
-        assert failed(try swap_linux_bin(exe, new_exe, .Some(new_lib.clone()))).contains(LIBRARY)
-        assert held(exe) == "new" && held(lib) == "new library"
-        // The first with a library, and one that fails then.
-        satchel.fs.remove_file(lib)?
-        put(new_lib, "first library")?
-        satchel.fs.remove_file(new_exe)?
-        assert failed(try swap_linux_bin(exe, new_exe, .Some(new_lib.clone()))) != ""
+        put(staged, "new")?
+        swap_linux_bin(exe, staged)?
         assert held(exe) == "new" && names(d)? == "satchel"
-        // The binary alone.
-        put(new_exe, "newest")?
-        swap_linux_bin(exe, new_exe, .None)?
-        assert held(exe) == "newest" && names(d)? == "satchel"
+        // Nothing to put there.
+        assert failed(try swap_linux_bin(exe, staged)).starts_with("Couldn't replace ")
+        assert held(exe) == "new" && names(d)? == "satchel"
     }? }
 }
 

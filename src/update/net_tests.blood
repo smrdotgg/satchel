@@ -167,7 +167,7 @@ test "checks, downloads, unpacks and swaps on Linux" {
     provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if std.os.target() is .Linux && tools() { std.r#test.with_temp_dir("satchel_update_whole") { d =>
         let arch = Target.current().arch
         put(at(d, "answer.json"), "[{\"tag_name\": \"v99.0.0\", \"prerelease\": true, \"html_url\": \"https://github.com/r\", \"assets\": [{\"name\": \"satchel-99.0.0-linux-$arch.tar.gz\", \"browser_download_url\": \"https://github.com/package\", \"size\": 1}]}]")?
-        package(at(d, "package.tar.gz"), [("satchel-99.0.0/satchel", NEW_BIN), ("satchel-99.0.0/$LIBRARY", "new library")])?
+        package(at(d, "package.tar.gz"), [("satchel-99.0.0/satchel", NEW_BIN)])?
         let server = Server.start(d)?
         defer server.stop()
         let stop = satchel.Stop.new()
@@ -178,17 +178,16 @@ test "checks, downloads, unpacks and swaps on Linux" {
         satchel.fs.create_dir(at(d, "app"))?
         let exe = at(d, "app/satchel")
         put(exe, "old")?
-        put(at(d, "app/$LIBRARY"), "old library")?
         let told: str = ""
         let (version, target) = install(f, r, exe, stop, { got => told.push(match got { .Downloaded(n) => "$n ", .Installing(v) => "installing $v", _ => "?" }) })?
         assert version == "99.0.0" && target == exe
         assert told == "${satchel.fs.metadata(at(d, "package.tar.gz"))?.len} installing 99.0.0"
-        assert held(exe) == NEW_BIN && held(at(d, "app/$LIBRARY")) == "new library" && names("$d/app")? == "$LIBRARY satchel"
+        assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
         assert satchel.fs.metadata(exe)?.mode & 0o777 == 0o755
         // A package that's damaged leaves the app as it was, and nothing beside it.
         put(at(d, "package.tar.gz"), "not a package")?
         assert (try install(f, r, exe, stop, { _ => })) is .Err(_)
-        assert held(exe) == NEW_BIN && names("$d/app")? == "$LIBRARY satchel"
+        assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
         // What was downloaded is gone.
         let mine = "satchel-update-${std.sys.Process.pid()}-"
         for n in satchel.fs.names_in(std.path.OsPath.from_str(std.sys.temp_dir()))? { assert !satchel.fs.lossy(n).starts_with(mine) }
