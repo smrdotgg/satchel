@@ -35,17 +35,21 @@ struct Win {
     typing_in: Option<str> = .None
     /// The pointer's shape over it.
     cursor: ui.PointerCursor = .Default
+    /// What a screen reader was told last.
+    heard: satchel.view.Heard = satchel.view.Heard.new()
 }
 
 /// Draws what changed. `false` when nothing had.
 priv fn Win.draw(mut w: Win, app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
     let vp = w.scene.vp()
     w.state.fit([vp.w, vp.h], w.sh.ui_scale())
+    w.state.pictures.settle(mut w.sh)
     let kind = w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })
     if w.follow_focus(app) { kind = kind.join(w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })) }
     let active = w.scene.wants_frame()
     if kind is .Idle && !w.sh.has_pending_submit() { return false }
     let _ = w.sh.present(mut w.scene, kind, active)
+    w.heard.tell(w.sh, w.state, app)
     true
 }
 
