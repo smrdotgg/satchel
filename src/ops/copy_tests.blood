@@ -1,0 +1,117 @@
+namespace satchel.ops
+
+test "a copy in its own folder is a duplicate with a free name" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-dup") { d =>
+            put(d, "a.txt", "hi")?
+            assert rel(d, go(.Copy { sources: paths(d, ["a.txt"]), dest: at(d, "") }).results) == ["a copy.txt"]
+            assert rel(d, go(.Copy { sources: paths(d, ["a.txt"]), dest: at(d, "") }).results) == ["a copy 2.txt"]
+            assert text(d, "a copy 2.txt") == "hi"
+        }?
+    }
+}
+
+test "copying a folder again keeps both" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-tree") { d =>
+            mkdir(d, "src/sub")?
+            put(d, "src/sub/f", "x")?
+            mkdir(d, "dst")?
+            let o = go(.Copy { sources: paths(d, ["src"]), dest: at(d, "dst") })
+            assert o.errors == []
+            assert text(d, "dst/src/sub/f") == "x"
+            assert rel(d, go(.Copy { sources: paths(d, ["src"]), dest: at(d, "dst") }).results) == ["dst/src 2"]
+        }?
+    }
+}
+
+test "a move never overwrites" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv") { d =>
+            mkdir(d, "into")?
+            put(d, "f.txt", "new")?
+            put(d, "into/f.txt", "old")?
+            assert rel(d, go(.Move { sources: paths(d, ["f.txt"]), dest: at(d, "into") }).results) == ["into/f 2.txt"]
+            assert text(d, "into/f.txt") == "old"
+        }?
+    }
+}
+
+test "a folder can't go into itself" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-self") { d =>
+            mkdir(d, "a/b")?
+            assert go(.Move { sources: paths(d, ["a"]), dest: at(d, "a/b") }).errors == ["a: can't move a folder into itself"]
+            assert go(.Copy { sources: paths(d, ["a"]), dest: at(d, "a/b") }).errors == ["a: can't copy a folder into itself"]
+            assert !there(d, "a/b/a")
+        }?
+    }
+}
+
+test "a rename never overwrites a name taken after the check" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-race-ren") { d =>
+            put(d, "a", "a")?
+            let r = try rename_between(at(d, "a"), at(d, "b"), { => intrude(at(d, "b")) })
+            assert r is .Err(e) && e.say == "“b” already exists"
+            assert text(d, "b") == "intruder"
+            assert text(d, "a") == "a"
+        }?
+    }
+}
+
+test "a move never overwrites a name taken after it was chosen" {
+    provide { satchel.Live, std.Unsafe } {
+        for cross_device in [false, true] {
+            std.r#test.with_temp_dir("satchel-ops-race-mv") { d =>
+                mkdir(d, "into")?
+                put(d, "f.txt", "mine")?
+                let done = false
+                let o = go_with(.Move { sources: paths(d, ["f.txt"]), dest: at(d, "into") }, Rig { cross_device }) { t, _ =>
+                    if t is .BeforeAct(p) && !done { done = true; intrude(p) }
+                    .Go
+                }
+                assert o.errors == []
+                assert rel(d, o.results) == ["into/f 2.txt"]
+                assert text(d, "into/f.txt") == "intruder"
+                assert text(d, "into/f 2.txt") == "mine"
+                assert !there(d, "f.txt")
+            }?
+        }
+    }
+}
+
+test "a copy never overwrites a name taken after it was chosen" {
+    provide { satchel.Live, std.Unsafe } {
+        for cross_device in [false, true] {
+            std.r#test.with_temp_dir("satchel-ops-race-cp") { d =>
+                mkdir(d, "to")?
+                put(d, "a.txt", "mine")?
+                mkdir(d, "dir/sub")?
+                put(d, "dir/sub/x", "x")?
+                // Another app takes each name the copy picks first: a file, then a folder's name.
+                let o = go_with(.Copy { sources: paths(d, ["a.txt", "dir"]), dest: at(d, "to") }, Rig { cross_device }) { t, _ =>
+                    if t is .BeforeAct(p) && (is_called(p, "a.txt") || is_called(p, "dir")) { intrude(p) }
+                    .Go
+                }
+                assert o.errors == []
+                assert rel(d, o.results) == ["to/a 2.txt", "to/dir 2"]
+                assert text(d, "to/a.txt") == "intruder"
+                assert text(d, "to/dir") == "intruder"
+                assert text(d, "to/a 2.txt") == "mine"
+                assert text(d, "to/dir 2/sub/x") == "x"
+            }?
+        }
+        // A duplicate in the same folder too.
+        std.r#test.with_temp_dir("satchel-ops-race-dup") { d =>
+            put(d, "a.txt", "mine")?
+            let done = false
+            let o = go_with(.Copy { sources: paths(d, ["a.txt"]), dest: at(d, "") }, Rig {}) { t, _ =>
+                if t is .BeforeAct(p) && !done { done = true; intrude(p) }
+                .Go
+            }
+            assert rel(d, o.results) == ["a copy 2.txt"]
+            assert text(d, "a copy.txt") == "intruder"
+        }?
+    }
+}
