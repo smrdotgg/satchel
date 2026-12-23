@@ -546,3 +546,30 @@ test "rows take the identities Satchel's change gave them" {
         }?
     }
 }
+
+/// Freeing the names of a hundred thousand items takes longer than a frame, so whoever sends the folder's reads
+/// sends the listing that left to a worker the same way.
+test "a big listing that isn't shown any more goes to a worker" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a"]) { d =>
+            let p = Pane.open(d)
+            assert p.f.read(mut p.q, "") is .None
+            p.f.entries = [satchel.fs.Entry.test("$i", false) for i in 0..BIG]
+            p.f.index = .None
+            p.f.refilter(.None)
+            p.f.request(50, d.clone(), .Reload, [], false)
+            let .Some(ask) = p.f.read(mut p.q, "") else { assert false; return }
+            let stop = satchel.Stop.new()
+            if read_until(move ask, stop) is .Some(a) { assert p.f.land(move a, 51, mut p.q, mut p.fx) is .Shown(_) }
+            assert p.names() == " a" && !p.f.is_loading()
+            let .Some(gone) = p.f.read(mut p.q, "") else { stop.release(); assert false; return }
+            assert gone.req() == 51 && gone is .Gone { list, .. } && list.entries.len() == BIG
+            // It has no answer, and a small one is freed where it was.
+            assert read_until(move gone, stop) is .None && p.f.read(mut p.q, "") is .None
+            stop.release()
+            p.reload()
+            p.settle()
+            assert p.names() == " a" && p.f.read(mut p.q, "") is .None
+        }?
+    }
+}
