@@ -1,0 +1,38 @@
+/// macOS: which volume a folder is on, as the mount point `statfs` names (`f_mntonname`). The
+/// APFS volumes of one group share a device number, and a firmlink (`/Users`, `/Applications`)
+/// leads from the system volume to the Data volume, so a device number alone doesn't tell
+/// them apart. Elsewhere `None`: the device number does.
+namespace satchel.mounts.volume
+
+/// Where the mount point's name is in macOS' `struct statfs`, and how long it can be.
+priv const NAME: u64 = 88
+priv const NAME_LEN: u64 = 1024
+
+/// The mount point in the `struct statfs` that starts at `from` in `b`.
+pub fn name(b: [u8], from: u64) -> std.path.OsPath {
+    let at = from + NAME
+    let end = at
+    while end < at + NAME_LEN && end < b.len && b[end] != 0 { end += 1 }
+    std.path.OsPath.from_bytes(b[at..end])
+}
+
+/// The volume of the open folder `f`.
+pub fn of_fd(f: satchel.fs.File) -> Option<std.path.OsPath> needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        let b: Vec<u8> = Vec.filled(satchel.fs.STATFS, 0)
+        let _ = (try satchel.ffi.Unix.fstatfs(f.fd(), mut b)).ok()?
+        return .Some(name(b.view_of(), 0))
+    }
+    .None
+}
+
+/// The volume of the folder at `p` (following links: call it for folders).
+pub fn of_path(p: std.path.OsPath) -> Option<std.path.OsPath> needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        let c = (try satchel.ffi.cstr(p)).ok()?
+        let b: Vec<u8> = Vec.filled(satchel.fs.STATFS, 0)
+        let _ = (try satchel.ffi.Unix.statfs(c.view_of(), mut b)).ok()?
+        return .Some(name(b.view_of(), 0))
+    }
+    .None
+}

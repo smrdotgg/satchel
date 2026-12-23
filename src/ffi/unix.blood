@@ -10,6 +10,15 @@ pub struct Handle { pub bytes: u32, pub kind: i32, pub data: [u8; 128] }
 @repr(C)
 pub struct StatVfs { pub bsize: u64, pub frsize: u64, pub blocks: u64, pub bfree: u64, pub bavail: u64, pub files: u64, pub ffree: u64, pub favail: u64, pub fsid: u64, pub flag: u64, pub namemax: u64, pub spare: [u64; 8] }
 
+/// `posix_spawnattr_t`, with room for every system's.
+@derive(Copy)
+@repr(C)
+pub struct SpawnAttrs { pub words: [u64; 48] }
+
+/// `sigset_t`, with room for every system's: signal `n` is bit `n - 1` of the first word.
+@repr(C)
+pub struct SignalSet { pub words: [u64; 16] }
+
 /// A pointer that may be nothing, for arguments that may be left out.
 @derive(Copy)
 @repr(transparent)
@@ -18,6 +27,8 @@ pub fn Null.new() -> Option<Null> { .None }
 
 /// A pointer handed to C by address.
 pub fn Null.at(addr: u64) -> Option<Null> { if addr == 0 { .None } else { .Some(Null { addr }) } }
+
+pub fn Null.addr(p: Null) -> u64 { p.addr }
 
 /// Each `[u8]` path ends with a NUL (`cstr`).
 pub shareable extern service Unix {
@@ -46,7 +57,13 @@ pub shareable extern service Unix {
     @target(os: "linux", os: "macos") fn utimensat(dir: i32, @ptr path: [u8], times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
     @target(os: "linux", os: "macos") fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> Option<Null> = "realpath";
     @target(os: "linux", os: "macos") fn geteuid() -> u32 = "geteuid";
-    @target(os: "linux", os: "macos") fn posix_spawn(mut pid: i32, @ptr path: [u8], actions: Option<Null>, attrs: Option<Null>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn";
+    /// These answer the error's number themselves, 0 for none.
+    @target(os: "linux", os: "macos") fn posix_spawn(mut pid: i32, @ptr path: [u8], actions: Option<Null>, attrs: Option<SpawnAttrs>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn";
+    @target(os: "linux", os: "macos") fn spawn_attrs_init(mut attrs: SpawnAttrs) -> i32 = "posix_spawnattr_init";
+    @target(os: "linux", os: "macos") fn spawn_attrs_destroy(mut attrs: SpawnAttrs) -> i32 = "posix_spawnattr_destroy";
+    @target(os: "linux", os: "macos") fn spawn_attrs_flags(mut attrs: SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    @target(os: "linux", os: "macos") fn spawn_attrs_mask(mut attrs: SpawnAttrs, mut mask: SignalSet) -> i32 = "posix_spawnattr_setsigmask";
+    @target(os: "linux", os: "macos") fn spawn_attrs_default(mut attrs: SpawnAttrs, mut set: SignalSet) -> i32 = "posix_spawnattr_setsigdefault";
     @target(os: "linux", os: "macos") fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
 
     @target(os: "linux") fn strerror_linux(code: i32, mut into: [u8]) -> i32 = "__xpg_strerror_r";
@@ -67,7 +84,8 @@ pub shareable extern service Unix {
     @target(os: "macos") fn getdirentries(fd: i32, mut buf: [u8], mut base: i64) -> i64 fails { std.os.Errno } = "__getdirentries64";
     @target(os: "macos") fn statfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "statfs";
     @target(os: "macos") fn fstatfs(fd: i32, @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "fstatfs";
-    @target(os: "macos") fn getfsstat(@ptr mut into: Option<[u8]>, len: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
+    @target(os: "macos") fn getfsstat_count(into: Option<Null>, len: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
+    @target(os: "macos") fn getfsstat(@ptr mut into: [u8], len: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
     @target(os: "macos") fn renamex_np(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
     @target(os: "macos") fn clonefile(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
     @target(os: "macos") fn fcopyfile(from: i32, to: i32, state: Option<Null>, flags: u32) -> i32 fails { std.os.Errno } = "fcopyfile";

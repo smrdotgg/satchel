@@ -1,0 +1,202 @@
+/// Opening things with other apps. Each of these starts the system's own command and answers with
+/// the process to wait for once it ends, so it doesn't linger (0 where nobody has to: Windows).
+/// Nothing is waited for here: some openers stay as long as the app they started.
+///
+/// Whoever calls these leaves them out of runs without a screen.
+namespace satchel.fs
+
+/// Opens a file with its default app.
+pub fn open(p: std.path.OsPath) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    match std.os.target() { .MacOs => open_mac([p.clone()])?, .Windows => explore(quoted(p))?, _ => spawn_opener(p, std.sys.Env.var_bytes("PATH"))? }
+}
+
+/// Opens a system URL the toolkit's own `open_url` won't (it opens web and mail links only): macOS's
+/// `x-apple.systempreferences:` panes, with `open`.
+pub fn open_url(url: str) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    if !(std.os.target() is .MacOs) { fail satchel.Refused { say: "$url opens only on macOS" } }
+    open_mac([std.path.OsPath.from_str(url)])?
+}
+
+/// Opens a text file (the settings file) for editing: in the default text editor on macOS,
+/// where a `.toml` file often has no app of its own, else with its default app.
+pub fn open_text(p: std.path.OsPath) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    if std.os.target() is .MacOs { return open_mac([std.path.OsPath.from_str("-t"), p.clone()])? }
+    open(p)?
+}
+
+/// Shows `p` selected in the platform's own file manager.
+pub fn reveal(p: std.path.OsPath) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    match std.os.target() {
+        .MacOs => open_mac([std.path.OsPath.from_str("-R"), p.clone()])?,
+        // Explorer wants `/select,"C:\a b\c"`: quoted like any other argument, it doesn't get it.
+        // Windows paths can't contain `"`.
+        .Windows => {
+            let b: Vec<u8> = []
+            b.push_str("/select,\"")
+            for x in absolute(p).view_of() { b.push(x) }
+            b.push('"')
+            explore(b)?
+        },
+        // Linux has no common way to select an item in "the" file manager: its folder opens.
+        _ => spawn_opener(match parent(p) { .Some(d) => d, .None => p.clone() }, std.sys.Env.var_bytes("PATH"))?,
+    }
+}
+
+priv fn open_mac(args: Vec<std.path.OsPath>) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    let argv: Vec<std.path.OsPath> = [std.path.OsPath.from_str("/usr/bin/open")]
+    for a in args { argv.push(a.clone()) }
+    try { spawn(argv)? } catch { e => fail satchel.Refused { say: e.say } }
+}
+
+/// One of Linux's openers: the program, and what goes before the path.
+@derive(Eq, Show)
+pub struct Opener { pub program: std.path.OsPath, pub before: Vec<str> }
+
+/// What opening says when there's no opener at all.
+pub const NO_OPENER: str = "neither xdg-open nor gio is installed (xdg-utils or GLib provides one)"
+
+/// The openers on `path_var` (PATH's value), in the order tried: `xdg-open`, then GLib's `gio open`
+/// (desktops and minimal installs without xdg-utils often have it). Each is an executable file in
+/// an absolute folder of it (a relative one, `.` say, would run whatever is where Satchel started).
+pub fn openers(path_var: Option<std.bytes.Bytes>) -> Vec<Opener> needs { satchel.Os } {
+    let out: Vec<Opener> = []
+    let .Some(dirs) = path_var else { return out }
+    if program_on(dirs, "xdg-open") is .Some(program) { out.push(Opener { program, before: [] }) }
+    if program_on(dirs, "gio") is .Some(program) { out.push(Opener { program, before: ["open", "--"] }) }
+    out
+}
+
+priv fn program_on(dirs: std.bytes.Bytes, name: str) -> Option<std.path.OsPath> needs { satchel.Os } {
+    let b = dirs.view_of()
+    let from = 0u64
+    while from <= b.len {
+        let end = std.bytes.find_byte(b, from, b.len, ':')
+        let dir = std.path.OsPath.from_bytes(b[from..end])
+        from = end + 1
+        if !dir.is_absolute() { continue }
+        let p = dir.join_str(name)
+        if (try metadata(p)) is .Ok(m) && m.is_file() && m.mode & 0o111 != 0 { return .Some(p) }
+    }
+    .None
+}
+
+/// Starts the first of [`openers`] that starts, on `p`. The path is an argument of its own,
+/// never through a shell. With none, [`NO_OPENER`]; with some that wouldn't start, why each.
+pub fn spawn_opener(p: std.path.OsPath, path_var: Option<std.bytes.Bytes>) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    let failed = ""
+    for o in openers(path_var) {
+        let argv: Vec<std.path.OsPath> = [o.program.clone()]
+        for a in o.before { argv.push(std.path.OsPath.from_str(a)) }
+        argv.push(p.clone())
+        match (try spawn(argv)) {
+            .Ok(pid) => return pid,
+            .Err(e) => failed = "$failed${if failed.is_empty() { "" } else { "; " }}${lossy(o.program)}: ${e.say}",
+        }
+    }
+    fail satchel.Refused { say: if failed.is_empty() { NO_OPENER.clone() } else { failed } }
+}
+
+/// Starts the program at the path `argv[0]` with the rest as its arguments, byte for byte (a name
+/// needn't be text), and Satchel's own environment, input and output. Its process.
+pub fn spawn(argv: Vec<std.path.OsPath>) -> i32 needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        let program = satchel.ffi.cstr(argv[0])?
+        let pid = 0i32
+        let code = provide { std.mem.Arena } {
+            let args: Vec<u64> = []
+            let env: Vec<u64> = []
+            let whole = true
+            for a in argv { if (try std.ffi.CStr.from_bytes(a.view_of())) is .Ok(c) { args.push(c.as_ptr()) } else { whole = false } }
+            for v in std.sys.Env.vars_bytes() { if (try std.ffi.CStr.from_bytes(pair(v).view_of())) is .Ok(c) { env.push(c.as_ptr()) } }
+            args.push(0)
+            env.push(0)
+            if whole { spawn_raw(mut pid, program, args, env) } else { std.os.EINVAL }
+        }
+        if code != 0 { fail IoError.from_raw(code) }
+        return pid
+    }
+    fail IoError.of(.Unsupported, "not Unix")
+}
+
+/// `v` as the environment has it.
+priv fn pair(v: std.sys.EnvEntryBytes) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v.key.view_of())
+    b.push_byte('=')
+    b.push_bytes(v.value.view_of())
+    b
+}
+
+/// The error's number, 0 for none. `args` and `env`: addresses of C strings, up to a zero.
+priv fn spawn_raw(mut pid: i32, program: std.bytes.Bytes, args: Vec<u64>, env: Vec<u64>) -> i32 needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs {
+        // It starts with every signal as it is by default: that Satchel ignores a closed pipe isn't
+        // the app's to inherit.
+        let attrs = satchel.ffi.SpawnAttrs { words: [0; 48] }
+        let none = satchel.ffi.SignalSet { words: [0; 16] }
+        let pipe = satchel.ffi.SignalSet { words: [0; 16] }
+        // SIGPIPE
+        pipe.words[0] = 1 << 12
+        let _ = satchel.ffi.Unix.spawn_attrs_init(mut attrs)
+        let _ = satchel.ffi.Unix.spawn_attrs_mask(mut attrs, mut none)
+        let _ = satchel.ffi.Unix.spawn_attrs_default(mut attrs, mut pipe)
+        // POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK
+        let _ = satchel.ffi.Unix.spawn_attrs_flags(mut attrs, 12)
+        let code = satchel.ffi.Unix.posix_spawn(mut pid, program.view_of(), .None, .Some(attrs), args, env)
+        let _ = satchel.ffi.Unix.spawn_attrs_destroy(mut attrs)
+        return code
+    }
+    std.os.ENOSYS
+}
+
+/// Windows: starts Explorer with `args` as the rest of its command line, as it is.
+priv fn explore(args: Vec<u8>) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    if std.os.target() is .Windows {
+        try {
+            // By its whole path: a bare name would find one in the folder Satchel started in first.
+            let root = match std.sys.Env.var_bytes("SystemRoot") { .Some(b) => std.path.OsPath.from_bytes(b.view_of()), .None => std.path.OsPath.from_str(r"C:\Windows") }
+            let line: Vec<u8> = []
+            line.push('"')
+            for x in root.join_str("explorer.exe").view_of() { line.push(x) }
+            line.push_str("\" ")
+            for x in args { line.push(x) }
+            let w = satchel.ffi.wide_of(line.view_of())?
+            // STARTUPINFOW: how big it is, and nothing asked for.
+            let how: Vec<u64> = Vec.filled(13, 0)
+            how[0] = 104
+            let info = satchel.ffi.ProcessInfo { process: 0, thread: 0, pid: 0, tid: 0 }
+            if satchel.ffi.Win.create_process(.None, mut w, .None, .None, 0, 0, .None, .None, how.view_of(), mut info) == 0 { fail IoError.last_win() }
+            let _ = satchel.ffi.Win.close(info.process)
+            let _ = satchel.ffi.Win.close(info.thread)
+        } catch { e => fail satchel.Refused { say: e.say } }
+    }
+    0
+}
+
+/// Windows: `p` as one argument of a command line.
+pub fn quoted(p: std.path.OsPath) -> Vec<u8> {
+    let b = p.view_of()
+    let out: Vec<u8> = ['"']
+    for x in b { out.push(x) }
+    // A backslash before the closing quote would take it as part of the name.
+    let i = b.len
+    while i > 0 && b[i - 1] == '\\' { out.push('\\'); i -= 1 }
+    out.push('"')
+    out
+}
+
+/// Windows: `p` from its drive's root, with backslashes; as it is when the system can't say.
+priv fn absolute(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let .Ok(w) = (try satchel.ffi.wide(p)) else { return p.clone() }
+        let room = 512u32
+        loop {
+            let buf: Vec<u16> = Vec.filled(room.to_u64(), 0)
+            let n = satchel.ffi.Win.full_path(w.view_of(), room, mut buf, .None)
+            if n == 0 { return p.clone() }
+            if n < room { return satchel.ffi.from_wide(buf.view_of()[0..n.to_u64()]) }
+            room = n + 1
+        }
+    }
+    p.clone()
+}
