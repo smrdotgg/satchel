@@ -1,0 +1,60 @@
+/// Deleting on Windows.
+namespace satchel.delete
+
+priv fn win_remove_tree(path: std.path.OsPath, mounts: satchel.mounts.Mounts, go: (std.path.OsPath) -> bool, mut removed: u64) needs { satchel.Os } fails { Halt } {
+    // Windows lists no mounts (a volume mounted in a folder is a reparse point, checked
+    // below); a list given in tests is honoured all the same.
+    let canon = satchel.mounts.canonical(path)
+    win_remove(path, canon, mounts.under(canon), go, mut removed)?
+}
+
+/// Whether `path` (a folder link) is a volume mounted in a folder, which the shell resolves
+/// to a volume name; a junction or symbolic link doesn't.
+priv fn volume_mount_point(path: std.path.OsPath) -> bool needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let b: Vec<u8> = []
+        for x in path.view_of() { b.push(x) }
+        if !b.view_of().ends_with("\\") { b.push('\\') }
+        let .Ok(w) = (try satchel.ffi.wide_of(b.view_of())) else { return false }
+        let name: Vec<u16> = Vec.filled(64, 0)
+        return satchel.ffi.Win.volume_name(w.view_of(), mut name, 64) != 0
+    }
+    false
+}
+
+priv fn win_remove(path: std.path.OsPath, canon: std.path.OsPath, inside: Vec<std.path.OsPath>, go: (std.path.OsPath) -> bool, mut removed: u64) needs { satchel.Os } fails { Halt } {
+    if !go(path) { fail .Cancelled }
+    let m = about(path, try satchel.fs.symlink_metadata(path))?
+    // Its identity with its volume and file id (a creation time alone can be a predecessor's).
+    let id: Option<satchel.fs.Ident> = if m.is_dir() { satchel.fs.ident_of(path, m) } else { .None }
+    for i in inside { if i == canon { fail Halt.Mounted { at: path.clone() } } }
+    if m.is_symlink_dir() && volume_mount_point(path) { fail Halt.Mounted { at: path.clone() } }
+    // A link or junction isn't a folder here (`is_dir` is false for it): removed as itself.
+    if m.is_dir() {
+        let names = about(path, try satchel.fs.names_in(path))?
+        for name in names { win_remove(path.join_path(name), canon.join_path(name), inside, go, mut removed)? }
+        // Its name must still lead to it: the same folder (its object identity: its write time
+        // changed as its contents went).
+        if !((try satchel.fs.symlink_metadata(path)) is .Ok(now) && now.is_dir() && id is .Some(_) && satchel.fs.ident_of(path, now) == id) { fail Halt.Changed { at: path.clone() } }
+    }
+    about(path, try remove_clearing_read_only(path, m))?
+    removed += 1
+}
+
+priv fn win_remove_one(path: std.path.OsPath, dir: bool) needs { satchel.Os } fails { satchel.fs.IoError } { if dir { satchel.fs.remove_dir(path)? } else { satchel.fs.remove_file(path)? } }
+
+/// Removes `path`; if that's refused and it has the read-only attribute, clears it and
+/// tries again, putting it back if that fails too.
+priv fn remove_clearing_read_only(path: std.path.OsPath, m: satchel.fs.Meta) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let dir = m.is_dir() || m.is_symlink_dir()
+    try { win_remove_one(path, dir)? } catch { e => {
+        if e.kind != .PermissionDenied || !m.readonly() { fail e }
+        // FILE_ATTRIBUTE_READONLY; none at all is said as FILE_ATTRIBUTE_NORMAL.
+        let rest = m.mode & ~1u32
+        if (try satchel.fs.set_attributes(path, if rest == 0 { 0x80 } else { rest })) is .Err(_) { fail e }
+        try { win_remove_one(path, dir)? } catch { again => {
+            let _ = try satchel.fs.set_attributes(path, m.mode)
+            fail again
+        } }
+    } }
+}

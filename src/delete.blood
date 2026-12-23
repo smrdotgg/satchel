@@ -1,0 +1,102 @@
+/// Deleting permanently: an item and, for a folder, everything in it, never following a link (a
+/// link is removed, not what it points to) and never crossing into another mounted disk. Only
+/// `ops` calls it, for "Delete Permanently…", after Satchel's one dialog has said it can't be
+/// undone.
+///
+/// - **Unix:** each folder is opened relative to its parent's handle with `O_NOFOLLOW`, and its
+///   entries are removed with `unlinkat` relative to it, so a folder swapped for a link while the
+///   delete runs is refused, never followed. File modes don't matter to a delete (only the
+///   folder's), and Satchel doesn't change any: what can't be removed is reported.
+/// - **Mounts:** a folder on another device than the item (a disk, a FUSE or network mount), or
+///   a mount point on the same one (a bind mount: Linux reads `/proc/self/mountinfo` once per
+///   operation, `mounts.Mounts`), is never entered or removed: the delete stops there and says
+///   another disk is mounted there. So does an item that is itself a mount point. On macOS each
+///   folder's volume is compared too (`mounts.volume`): the APFS volumes of one group share a
+///   device number (`/` and `/System/Volumes/Data`), and firmlinks (`/Users`, `/Applications`) lead
+///   from one to the other.
+/// - **Identity:** each folder's opened handle must be the folder that was checked, and before
+///   it's removed its name must still lead to it; one moved or replaced meanwhile stops the
+///   delete there, untouched.
+/// - **Windows:** a file or folder with the read-only attribute is deleted after clearing it
+///   (as Explorer does); the attribute is put back if the delete still fails. A directory link
+///   or junction is removed as itself, and a volume mounted in a folder is left alone.
+namespace satchel.delete
+
+/// Why a delete stopped.
+@derive(Eq, Show)
+pub enum Halt {
+    /// Asked to stop: what was removed so far stays removed.
+    Cancelled,
+    /// `at` couldn't be removed (or read); nothing after it in this item was tried.
+    Failed { at: std.path.OsPath, err: satchel.fs.IoError },
+    /// Another disk is mounted at `at`: neither it nor anything in it was touched, and nothing
+    /// after it in this item was tried.
+    Mounted { at: std.path.OsPath },
+    /// The folder at `at` was moved or replaced while it was being deleted: it (or what's now
+    /// at its name) was left alone, and nothing after it in this item was tried.
+    Changed { at: std.path.OsPath },
+}
+
+/// Where it stopped and why, in words; `None` for a cancel.
+pub fn Halt.why(h: Halt) -> Option<(std.path.OsPath, str)> {
+    match h {
+        .Cancelled => .None,
+        .Failed { at, err } => .Some((at.clone(), err.say.clone())),
+        .Mounted { at } => .Some((at.clone(), "another disk is mounted there")),
+        .Changed { at } => .Some((at.clone(), "it was moved or replaced while it was being deleted")),
+    }
+}
+
+priv fn failed(at: std.path.OsPath, err: satchel.fs.IoError) -> Halt { Halt.Failed { at: at.clone(), err: err.clone() } }
+
+/// Removes `path` and everything in it, deepest first. Calls `go` with each item's path right
+/// before removing it; `false` stops (a cancel). Adds one to `removed` for each file, link and
+/// folder removed. Never enters or removes a mount point (`mounts`, or another device).
+pub fn remove_tree(path: std.path.OsPath, mounts: satchel.mounts.Mounts, go: (std.path.OsPath) -> bool, mut removed: u64) needs { satchel.Os } fails { Halt } {
+    if std.os.target() is .Windows { win_remove_tree(path, mounts, go, mut removed)? } else { unix_remove_tree(path, mounts, go, mut removed, false)? }
+}
+
+/// [`remove_tree`]'s walk with every check, removing nothing: where it would stop, and how many
+/// items it would remove (tests, and the Mac's check that it stops at a volume boundary). Unix
+/// only.
+pub fn dry_run(path: std.path.OsPath, mounts: satchel.mounts.Mounts) -> (Result<(), Halt>, u64) needs { satchel.Os } {
+    let n = 0u64
+    let r = try unix_remove_tree(path, mounts, { _ => true }, mut n, true)
+    (r, n)
+}
+
+/// What a delete that stopped left behind.
+@derive(Eq, Show)
+pub enum Left {
+    /// This many items (the item itself included).
+    Exactly(u64),
+    /// At least one, but this folder or item couldn't be read, so how many isn't known.
+    Unknown(std.path.OsPath),
+}
+
+/// How many items are left in `path` (itself included), not entering mount points: what a
+/// delete that stopped left behind. A folder or item that can't be read makes the count
+/// unknown rather than low. `None` when `go` says stop.
+pub fn count_left(path: std.path.OsPath, mounts: satchel.mounts.Mounts, go: () -> bool) -> Option<Left> needs { satchel.Os } {
+    let fence = satchel.mounts.Fence.new(path, mounts)
+    let n = 0u64
+    match count(path, fence, go, mut n) { .All => .Some(.Exactly(n)), .Stopped => .None, .Unread(at) => .Some(.Unknown(at)) }
+}
+
+priv enum Counted { All, Stopped, Unread(std.path.OsPath) }
+
+priv fn count(p: std.path.OsPath, fence: satchel.mounts.Fence, go: () -> bool, mut n: u64) -> Counted needs { satchel.Os } {
+    if !go() { return .Stopped }
+    let m = try { satchel.fs.symlink_metadata(p)? } catch { e => {
+        // Gone since it was listed: nothing left there.
+        return if e.kind == .NotFound { .All } else { .Unread(p.clone()) }
+    } }
+    n += 1
+    if !m.is_dir() || fence.crosses(p, m) { return .All }
+    let .Ok(names) = (try satchel.fs.names_in(p)) else { return .Unread(p.clone()) }
+    for name in names {
+        let r = count(p.join_path(name), fence, go, mut n)
+        if !(r is .All) { return r }
+    }
+    .All
+}

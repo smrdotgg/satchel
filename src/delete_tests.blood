@@ -1,0 +1,282 @@
+namespace satchel.delete
+
+priv fn at(d: str, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d).join_str(name) }
+
+priv fn none() -> satchel.mounts.Mounts { satchel.mounts.Mounts.of([]) }
+
+priv fn folder(d: str, name: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.create_dir_all(at(d, name))? }
+
+priv fn put(d: str, name: str, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(at(d, name), text)? }
+
+/// The item at `p` itself is there, link or not.
+priv fn there(p: std.path.OsPath) -> bool needs { satchel.Os } { (try satchel.fs.symlink_metadata(p)) is .Ok(_) }
+
+priv fn text(p: std.path.OsPath) -> str needs { satchel.Os } { match (try satchel.fs.read_to_string(p)) { .Ok(s) => s, .Err(e) => "(${e.say})" } }
+
+/// How many went, or what stopped it.
+priv fn all(p: std.path.OsPath, mounts: satchel.mounts.Mounts) -> Result<u64, Halt> needs { satchel.Os } {
+    let n = 0u64
+    match (try remove_tree(p, mounts, { _ => true }, mut n)) { .Ok(()) => .Ok(n), .Err(h) => .Err(h) }
+}
+
+/// What stopped it, if anything did.
+priv fn halt(r: Result<(), Halt>) -> Option<Halt> { match r { .Ok(_) => .None, .Err(h) => .Some(h.clone()) } }
+
+/// Whether permissions stop this user (they don't stop root).
+priv fn is_root() -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs { return satchel.ffi.Unix.geteuid() == 0 }
+    false
+}
+
+/// A folder something is mounted on (here, by the mount table the delete is given) is never
+/// entered or removed: the delete stops there and names it, and what's in it stays. So is an
+/// item that's itself a mount point.
+test "never enters a mount point" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-mounts") { d =>
+            folder(d, "t/mnt/deep")?
+            put(d, "t/mnt/deep/precious", "keep")?
+            put(d, "t/mnt/precious", "keep")?
+            let canon = satchel.fs.canonicalize(std.path.OsPath.from_str(d))?
+            let mounts = satchel.mounts.Mounts.of([canon.join_str("t").join_str("mnt"), canon.join_str("m2")])
+            let r = all(at(d, "t"), mounts)
+            assert r == .Err(.Mounted { at: at(d, "t/mnt") })
+            assert text(at(d, "t/mnt/precious")) == "keep"
+            assert text(at(d, "t/mnt/deep/precious")) == "keep"
+            assert r is .Err(h) && h.why() is .Some(w) && w.1 == "another disk is mounted there"
+            // The item itself.
+            folder(d, "m2")?
+            put(d, "m2/precious", "keep")?
+            assert all(at(d, "m2"), mounts) == .Err(.Mounted { at: at(d, "m2") })
+            assert there(at(d, "m2/precious"))
+            // What's left is counted without entering the mount: t and mnt.
+            assert count_left(at(d, "t"), mounts, { => true }) == .Some(.Exactly(2))
+        }?
+    }
+}
+
+/// A folder that can't be read makes the count unknown, and says where.
+test "an unreadable folder makes the count unknown, not low" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        if is_root() { return }
+        std.r#test.with_temp_dir("satchel-delete-count") { d =>
+            folder(d, "t/locked")?
+            for i in 0..100 { put(d, "t/locked/$i", "x")? }
+            satchel.fs.set_mode(at(d, "t/locked"), 0)?
+            let got = count_left(at(d, "t"), none(), { => true })
+            satchel.fs.set_mode(at(d, "t/locked"), 0o755)?
+            assert got == .Some(.Unknown(at(d, "t/locked")))
+            assert count_left(at(d, "t"), none(), { => true }) == .Some(.Exactly(102))
+            // A cancel stops the count.
+            assert count_left(at(d, "t"), none(), { => false }) == .None
+            assert count_left(at(d, "gone"), none(), { => true }) == .Some(.Exactly(0))
+        }?
+    }
+}
+
+/// On macOS `/` and `/System/Volumes/Data` share a device number, and `/Users` is a firmlink
+/// from one to the other. A dry run (it removes nothing) stops at each.
+test "a Mac's volume boundaries stop a delete" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let real = satchel.mounts.Mounts.read()
+        for root in ["/System/Volumes/Data", "/Users", "/Applications"] {
+            let p = std.path.OsPath.from_str(root)
+            let (r, n) = dry_run(p, real)
+            assert halt(r) == .Some(.Mounted { at: p }) && n == 0
+        }
+        // Rooted above them: it stops at the first volume inside (after any empty folders of
+        // the system volume it meets first), never past it.
+        let volumes = std.path.OsPath.from_str("/System/Volumes")
+        let (r, _) = dry_run(volumes, real)
+        assert r is .Err(.Mounted { at }) && satchel.fs.parent(at) == .Some(volumes)
+        // The path-based fence agrees.
+        for (root, inside) in [("/System/Volumes", "/System/Volumes/Data"), ("/", "/Users")] {
+            let p = std.path.OsPath.from_str(inside)
+            assert satchel.mounts.Fence.new(std.path.OsPath.from_str(root), real).crosses(p, satchel.fs.symlink_metadata(p)?)
+        }
+    }
+}
+
+/// A dry run walks with every check and removes nothing: a plain folder whole, and it stops
+/// at a mount point inside.
+test "a dry run removes nothing and stops at mounts" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-dry") { d =>
+            folder(d, "a/b")?
+            put(d, "a/b/f", "x")?
+            let root = std.path.OsPath.from_str(d)
+            let (r, n) = dry_run(root, none())
+            assert r is .Ok(_) && n == 4
+            assert there(at(d, "a/b/f"))
+            let canon = satchel.fs.canonicalize(root)?
+            let (r2, _) = dry_run(root, satchel.mounts.Mounts.of([canon.join_str("a/b")]))
+            assert halt(r2) == .Some(.Mounted { at: at(d, "a/b") })
+            assert there(at(d, "a/b/f"))
+        }?
+    }
+}
+
+/// A folder moved aside while its contents are deleted, and an empty one made at its name:
+/// the replacement is left alone.
+test "a folder moved aside midway is left alone" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-aside") { d =>
+            folder(d, "t")?
+            put(d, "t/child", "x")?
+            let (t, aside) = (at(d, "t"), at(d, "t-aside"))
+            let n = 0u64
+            let r = try remove_tree(t, none(), { p =>
+                if satchel.fs.file_name(p) == .Some(std.path.OsPath.from_str("child")) {
+                    assert (try satchel.fs.rename(t, aside)) is .Ok(_)
+                    assert (try satchel.fs.create_dir(t)) is .Ok(_)
+                }
+                true
+            }, mut n)
+            assert halt(r) == .Some(.Changed { at: t.clone() })
+            // The replacement stays, and so does the original, moved.
+            assert satchel.fs.is_dir(t) && satchel.fs.is_dir(aside)
+        }?
+    }
+}
+
+/// A folder swapped for a link once it was listed: refused, not followed.
+test "a folder swapped for a link is never followed" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-swap") { d =>
+            folder(d, "t/one")?
+            folder(d, "keep")?
+            put(d, "keep/k", "keep")?
+            let one = at(d, "t/one")
+            let n = 0u64
+            let r = try remove_tree(at(d, "t"), none(), { p =>
+                if p == one {
+                    // It's asked about again after this, as a link: the link goes, not what it leads to.
+                    assert (try satchel.fs.rename(one, at(d, "moved"))) is .Ok(_)
+                    assert (try satchel.fs.symlink(at(d, "keep"), one, true)) is .Ok(_)
+                }
+                true
+            }, mut n)
+            assert r is .Ok(_) && n == 2
+            assert text(at(d, "keep/k")) == "keep" && satchel.fs.is_dir(at(d, "moved"))
+        }?
+    }
+}
+
+/// A folder goes with everything in it; a link inside it goes, and what it points to (a
+/// folder and a file outside) stays whole.
+test "deletes folders whole and never follows links" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-links") { d =>
+            folder(d, "doomed/sub/deeper")?
+            put(d, "doomed/a", "x")?
+            put(d, "doomed/sub/deeper/b", "x")?
+            folder(d, "keep/inner")?
+            put(d, "keep/inner/k", "keep")?
+            put(d, "keep.txt", "keep")?
+            // Windows may not let this user make links.
+            let linked = (try satchel.fs.symlink(at(d, "keep"), at(d, "doomed/to-keep"), true)) is .Ok(_) && (try satchel.fs.symlink(at(d, "keep.txt"), at(d, "doomed/to-keep.txt"), false)) is .Ok(_)
+            assert linked || std.os.target() is .Windows
+            assert all(at(d, "doomed"), none()) == .Ok(if linked { 7u64 } else { 5 })
+            assert !there(at(d, "doomed"))
+            assert text(at(d, "keep/inner/k")) == "keep"
+            assert text(at(d, "keep.txt")) == "keep"
+            // A link given itself: the link goes, its target stays.
+            if (try satchel.fs.symlink(at(d, "keep"), at(d, "link"), true)) is .Ok(_) {
+                assert all(at(d, "link"), none()) == .Ok(1u64)
+                assert !there(at(d, "link")) && there(at(d, "keep/inner/k"))
+            }
+        }?
+    }
+}
+
+/// A name that isn't text goes like any other.
+test "deletes names that aren't text" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-bytes") { d =>
+            folder(d, "t")?
+            let odd = at(d, "t").join([0xffu8, 'x'])
+            satchel.fs.write(odd, "x")?
+            assert there(odd)
+            assert all(at(d, "t"), none()) == .Ok(2u64)
+            assert !there(at(d, "t"))
+        }?
+    }
+}
+
+/// A read-only file: Unix deletes it as it is (a file's mode doesn't guard it; its folder's
+/// does), Windows after clearing the attribute.
+test "deletes read-only files" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-readonly") { d =>
+            folder(d, "f")?
+            put(d, "f/ro", "x")?
+            if std.os.target() is .Windows { satchel.fs.set_attributes(at(d, "f/ro"), 1)? } else { satchel.fs.set_mode(at(d, "f/ro"), 0o444)? }
+            assert satchel.fs.metadata(at(d, "f/ro"))?.readonly()
+            assert all(at(d, "f"), none()) == .Ok(2u64)
+            assert !there(at(d, "f"))
+        }?
+    }
+}
+
+/// What can't be removed (a file in a folder this user can't change) stops that item with
+/// the reason, and what went before it stays gone.
+test "reports what it can't remove" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        if is_root() { return }
+        std.r#test.with_temp_dir("satchel-delete-locked") { d =>
+            folder(d, "t/locked")?
+            put(d, "t/locked/x", "x")?
+            satchel.fs.set_mode(at(d, "t/locked"), 0o555)?
+            let r = all(at(d, "t"), none())
+            satchel.fs.set_mode(at(d, "t/locked"), 0o755)?
+            assert r is .Err(.Failed { at: p, err }) && p == at(d, "t/locked/x") && err.kind == .PermissionDenied
+            assert r is .Err(h) && h.why() is .Some(w) && w.1 == "Permission denied (os error 13)"
+            assert there(at(d, "t/locked/x"))
+            assert all(at(d, "gone"), none()) is .Err(.Failed { at: _, err: e }) && e.kind == .NotFound
+        }?
+    }
+}
+
+/// Stopping midway keeps what was removed removed and the rest where it was.
+test "stops when told" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-stop") { d =>
+            folder(d, "t")?
+            for i in 0..10 { put(d, "t/$i", "x")? }
+            let (seen, n) = (0u64, 0u64)
+            let r = try remove_tree(at(d, "t"), none(), { _ => seen += 1; seen <= 5 }, mut n)
+            assert halt(r) == .Some(.Cancelled)
+            // Four files; the folder itself stays.
+            assert n == 4 && satchel.fs.listed("$d/t").len() == 6
+            assert Halt.Cancelled.why() == .None
+        }?
+    }
+}
+
+/// What Empty Trash does: an item by its name in a folder held open, wherever that folder's name
+/// leads by now.
+test "removes an item of a folder held open" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-delete-in") { d =>
+            folder(d, "files/a/b")?
+            put(d, "files/keep", "keep")?
+            let dir = satchel.dirfd.open_dir(satchel.dirfd.CWD, at(d, "files"), false)?
+            defer satchel.fs.File.close(move dir)
+            satchel.fs.rename(at(d, "files"), at(d, "moved"))?
+            folder(d, "files/a")?
+            let n = 0u64
+            remove_in(dir, std.path.OsPath.from_str("a"), at(d, "files/a"), none(), { _ => true }, mut n)?
+            assert n == 2 && !there(at(d, "moved/a")) && text(at(d, "moved/keep")) == "keep"
+            // The folder that took the name since is untouched.
+            assert there(at(d, "files/a"))
+        }?
+    }
+}
