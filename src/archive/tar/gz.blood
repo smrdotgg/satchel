@@ -27,14 +27,14 @@ pub fn Gz.over(move feed: satchel.archive.Feed) -> Gz {
 }
 
 /// Appends up to `most` decompressed bytes to `out`; how many, 0 at the end.
-pub fn Gz.read(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop, most: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Gz.read(mut g: Gz, fd: satchel.fs.File, stop: satchel.Stop, most: u64, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
     if !g.more(fd, stop)? { return 0 }
     out.push_bytes(g.z.view_of(most))
     g.used(most)
 }
 
 /// Goes past up to `most` decompressed bytes; how many, 0 at the end.
-pub fn Gz.pass(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop, most: u64) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Gz.pass(mut g: Gz, fd: satchel.fs.File, stop: satchel.Stop, most: u64) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
     if !g.more(fd, stop)? { return 0 }
     g.used(most)
 }
@@ -50,7 +50,7 @@ priv fn Gz.used(mut g: Gz, most: u64) -> u64 {
 }
 
 /// Reads on until there's something decompressed; false at the end.
-priv fn Gz.more(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop) -> bool needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Gz.more(mut g: Gz, fd: satchel.fs.File, stop: satchel.Stop) -> bool needs { satchel.Os } fails { satchel.archive.Error } {
     loop {
         match g.at {
             .Header => {
@@ -90,7 +90,7 @@ priv fn Gz.more(mut g: Gz, fd: std.os.Fd, stop: satchel.Stop) -> bool needs { st
 priv fn mismatch() -> satchel.archive.Error { corrupt("corrupt gzip stream does not have a matching checksum") }
 
 /// Goes past a member's header, checked as far as it can be.
-priv fn Gz.header(mut g: Gz, fd: std.os.Fd) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Gz.header(mut g: Gz, fd: satchel.fs.File) needs { satchel.Os } fails { satchel.archive.Error } {
     if !g.feed.fill(fd, 10, CHUNK)? { fail short() }
     let h = g.feed.view_of()
     let flags = h[3]

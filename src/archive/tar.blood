@@ -91,7 +91,7 @@ pub fn Reader.total(r: Reader) -> u64 { r.src.feed.total() }
 pub fn Reader.last(mut r: Reader) { r.src.last = true }
 
 /// Appends up to `most` bytes of the tar to `out`; 0 at the end.
-priv fn Reader.pull(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, most: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Reader.pull(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, most: u64, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
     if r.plain is .None { return r.src.read(fd, stop, most, mut out)? }
     if most < NEAR && r.src.feed.have() == 0 { r.src.feed.more(fd, NEAR)? }
     r.src.feed.take(fd, most, mut out)?
@@ -100,7 +100,7 @@ priv fn Reader.pull(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, most: u64,
 /// Skips what's left of the current entry (its data and padding): by seeking when it can,
 /// else reading it a step at a time, asking `stop` and telling how much of the file is read
 /// between steps.
-priv fn Reader.skip(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, tell: (u64) -> ()) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Reader.skip(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
     let n = r.left.saturating_add(r.pad)
     r.left = 0
     r.pad = 0
@@ -123,7 +123,7 @@ priv fn Reader.skip(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, tell: (u64
 }
 
 /// Reads a whole small entry (a pax header, a GNU long name).
-priv fn Reader.small(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop) -> std.bytes.Bytes needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Reader.small(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop) -> std.bytes.Bytes needs { satchel.Os } fails { satchel.archive.Error } {
     if r.left > satchel.archive.limits.META { fail satchel.archive.Error.Refused("an extended header is too large to be real") }
     let v = std.bytes.Bytes.new()
     while r.left > 0 {
@@ -136,7 +136,7 @@ priv fn Reader.small(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop) -> std.by
 
 /// The next entry; `None` at the end. Skips the rest of the one before, asking `stop` and telling
 /// how much of the file is read as it goes.
-pub fn Reader.next(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, tell: (u64) -> ()) -> Option<satchel.archive.Entry> needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Reader.next(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, tell: (u64) -> ()) -> Option<satchel.archive.Entry> needs { satchel.Os } fails { satchel.archive.Error } {
     if r.done { return .None }
     r.skip(fd, stop, tell)?
     let pending = Pending {}
@@ -217,7 +217,7 @@ priv fn entry(h: [u8], size: u64, move pending: Pending) -> satchel.archive.Entr
 /// file is read between reads: for a gzipped tar, so the gzip member holding the end is read to
 /// its end and its CRC and length are checked (damage there is an error, not a quiet success).
 /// Call [`Reader.last`] first.
-pub fn Reader.drain(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, tell: (u64) -> ()) needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Reader.drain(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
     if r.plain is .Some(_) { return }
     loop {
         if stop.now() { fail satchel.archive.Error.Cancelled }
@@ -228,7 +228,7 @@ pub fn Reader.drain(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, tell: (u64
 
 /// Appends the next piece of the current entry's data to `out` (256 KB at most); how much, 0 once
 /// all of it is read.
-pub fn Reader.read_data(mut r: Reader, fd: std.os.Fd, stop: satchel.Stop, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Reader.read_data(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
     if r.left == 0 { return 0 }
     if stop.now() { fail satchel.archive.Error.Cancelled }
     let n = r.pull(fd, stop, std.num.min<u64>(r.left, CHUNK), mut out)?
@@ -280,7 +280,7 @@ priv fn pax(d: [u8], mut p: Pending) fails { satchel.archive.Error } {
 /// to, when known: the running total is held to the room there ([`satchel.archive.room`]) as it
 /// goes, so a gzipped tar too big to extract is refused at the entry that makes it so, not after
 /// decompressing all of it.
-pub fn list_from(fd: std.os.Fd, mut rd: Reader, stop: satchel.Stop, free: Option<u64>, tell: (u64) -> ()) -> Vec<satchel.archive.Entry> needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn list_from(fd: satchel.fs.File, mut rd: Reader, stop: satchel.Stop, free: Option<u64>, tell: (u64) -> ()) -> Vec<satchel.archive.Entry> needs { satchel.Os } fails { satchel.archive.Error } {
     let v: Vec<satchel.archive.Entry> = []
     let total: u64 = 0
     while rd.next(fd, stop, tell)? is .Some(e) {

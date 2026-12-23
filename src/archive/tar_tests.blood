@@ -1,14 +1,14 @@
 namespace satchel.archive.tar
 
 /// A reader of the tar in `fd`, gzipped or not.
-priv fn reader(fd: std.os.Fd, gzipped: bool) -> Reader needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn reader(fd: satchel.fs.File, gzipped: bool) -> Reader needs { satchel.Os } fails { satchel.archive.Error } {
     if gzipped { return Reader.new(Gz.new()) }
-    Reader.seeking(std.sys.Fs.size(fd) catch { e => fail satchel.archive.Error.Io(e) })
+    Reader.seeking((fd.metadata() catch { e => fail satchel.archive.Error.Io(e) }).len)
 }
 
 /// Every entry and its data, read as Extract reads them: the list first, to the end of the stream,
 /// then again with the data.
-priv fn unpack(fd: std.os.Fd, gzipped: bool) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn unpack(fd: satchel.fs.File, gzipped: bool) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { satchel.Os } fails { satchel.archive.Error } {
     let stop = satchel.Stop.new()
     defer stop.release()
     let rd = reader(fd, gzipped)?
@@ -27,15 +27,15 @@ priv fn unpack(fd: std.os.Fd, gzipped: bool) -> Vec<(satchel.archive.Entry, std.
 }
 
 /// Why the tar of `bytes` can't be read; empty when it can.
-priv fn wrong(t: std.r#test.TempDir, bytes: [u8], gzipped: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn wrong(t: std.r#test.TempDir, bytes: [u8], gzipped: bool) -> str needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
     let fd = satchel.archive.made.put(t, "wrong.tar", bytes)?
-    defer std.sys.close_quiet(move fd)
+    defer satchel.fs.File.close(move fd)
     try { let _ = unpack(fd, gzipped)?; "" } catch { e => e.say() }
 }
 
-priv fn right(t: std.r#test.TempDir, bytes: [u8], gzipped: bool) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { std.sys.Fs } fails { satchel.archive.Error, std.sys.IoError } {
+priv fn right(t: std.r#test.TempDir, bytes: [u8], gzipped: bool) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
     let fd = satchel.archive.made.put(t, "right.tar", bytes)?
-    defer std.sys.close_quiet(move fd)
+    defer satchel.fs.File.close(move fd)
     unpack(fd, gzipped)?
 }
 
@@ -56,7 +56,7 @@ priv fn sample(long: str) -> std.bytes.Bytes {
 }
 
 test "ustar, pax and GNU headers are read" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let long = "${"deep".repeat(40)}/file.txt"
@@ -88,7 +88,7 @@ priv fn changed(data: [u8], change: (mut Vec<u8>) -> ()) -> std.bytes.Bytes {
 }
 
 test "damage is an error" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let v = std.bytes.Bytes.new()
@@ -115,7 +115,7 @@ test "damage is an error" {
 }
 
 test "numbers that lie never overflow" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         // Sizes as large as the field holds, on a file and on kinds whose size isn't counted.
@@ -156,7 +156,7 @@ test "numbers that lie never overflow" {
 }
 
 test "broken extended headers are damage" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         for text in ["nothing", "99999999999999999999 a=b\n", "3 a=b\n", "0 a=b\n", "400 a=b\n", " a=b\n", "6 a=b\nx"] {
@@ -178,7 +178,7 @@ test "broken extended headers are damage" {
 }
 
 test "names that aren't UTF-8 are shown with replacement characters" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let got = right(t, changed("x") { mut h => h[0] = 0xe9 }, false)?
@@ -192,14 +192,14 @@ test "names that aren't UTF-8 are shown with replacement characters" {
 /// Skipping a big entry of a gzipped tar, which must be read, asks whether to stop as it goes, not
 /// only between entries.
 test "skipping a big entry can be cancelled" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let v = std.bytes.Bytes.new()
         satchel.archive.made.tar_entry(mut v, "big", '0', Vec.zeroed_u8(32 << 20), "")
         satchel.archive.made.tar_end(mut v)
         let fd = satchel.archive.made.put(t, "a.tgz", satchel.archive.made.gz(v))?
-        defer std.sys.close_quiet(move fd)
+        defer satchel.fs.File.close(move fd)
         let stop = satchel.Stop.new()
         defer stop.release()
         let rd = Reader.new(Gz.new())
@@ -214,7 +214,7 @@ test "skipping a big entry can be cancelled" {
 /// is sparse elsewhere, while NTFS would write the zeros.
 test "a plain tar is listed without reading its data" {
     if std.os.target() is .Windows { return }
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         // The most 11 octal digits hold, rounded to a block.
@@ -223,13 +223,13 @@ test "a plain tar is listed without reading its data" {
         let rest = std.bytes.Bytes.new()
         satchel.archive.made.tar_entry(mut rest, "after.txt", '0', "after", "")
         satchel.archive.made.tar_end(mut rest)
-        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
-        defer std.sys.close_quiet(move fd)
+        let fd = satchel.fs.File.open_how(std.path.OsPath.from_str(path), satchel.fs.How { read: true, write: true, create_new: true })?
+        defer satchel.fs.File.close(move fd)
         satchel.archive.write_at(fd, 0, satchel.archive.made.tar_header("big.img", '0', size, ""))?
         satchel.archive.write_at(fd, 512 + size, rest)?
         let stop = satchel.Stop.new()
         defer stop.release()
-        let rd = Reader.seeking(std.sys.Fs.size(fd)?)
+        let rd = Reader.seeking(fd.metadata()?.len)
         let v = list_from(fd, mut rd, stop, .None) { _ => () }?
         assert v.map { e => e.name.clone() } == ["big.img", "after.txt"]
         assert rd.total() < 64 * 1024
@@ -242,7 +242,7 @@ test "a plain tar is listed without reading its data" {
 // ---- gzip -------------------------------------------------------------------------------------
 
 test "a wrong CRC or length after the tar's end is damage" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let good = satchel.archive.made.gz(sample("x"))
@@ -262,7 +262,7 @@ test "a wrong CRC or length after the tar's end is damage" {
 /// Zero bytes after the gzip stream are padding (gzip -t, tar -tzf and Python accept them); a tar
 /// split across gzip members reads as one; data after zero padding is damage.
 test "zeros after the stream and several members" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let noise = satchel.archive.made.noise(50_000)
@@ -295,7 +295,7 @@ test "zeros after the stream and several members" {
 /// What follows the gzip member holding the tar's end isn't decompressed: here a second member
 /// that's damaged, and a big one (its bytes aren't read, past a buffer).
 test "nothing after the tar's gzip member is read" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let v = std.bytes.Bytes.new()
@@ -316,7 +316,7 @@ test "nothing after the tar's gzip member is read" {
         let all = first.clone()
         all.push_bytes(satchel.archive.made.gz(satchel.archive.made.noise(4 << 20)))
         let fd = satchel.archive.made.put(t, "all.tgz", all)?
-        defer std.sys.close_quiet(move fd)
+        defer satchel.fs.File.close(move fd)
         let stop = satchel.Stop.new()
         defer stop.release()
         let rd = Reader.new(Gz.new())
@@ -331,7 +331,7 @@ test "nothing after the tar's gzip member is read" {
 /// listed, not after the whole stream is decompressed: here the stream ends right after that
 /// entry's header, which listing on would call damage.
 test "a gzipped tar too large for the disk is refused while it's listed" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let v = std.bytes.Bytes.new()
@@ -339,7 +339,7 @@ test "a gzipped tar too large for the disk is refused while it's listed" {
         v.push_bytes(satchel.archive.made.tar_header("big/huge.img", '0', 3 << 30, ""))
         v.push_bytes(satchel.archive.made.noise(4096))
         let fd = satchel.archive.made.put(t, "big.tgz", satchel.archive.made.gz(v))?
-        defer std.sys.close_quiet(move fd)
+        defer satchel.fs.File.close(move fd)
         let stop = satchel.Stop.new()
         defer stop.release()
         let rd = Reader.new(Gz.new())
@@ -349,7 +349,7 @@ test "a gzipped tar too large for the disk is refused while it's listed" {
 }
 
 test "gzip headers with everything in them" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let v = std.bytes.Bytes.new()
@@ -384,7 +384,7 @@ test "gzip headers with everything in them" {
 
 /// Changed at random, a tar reads or is refused; it never stops Satchel.
 test "changed tars never trap" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let good = sample("${"deep".repeat(40)}/file.txt")
@@ -416,7 +416,7 @@ test "changed tars never trap" {
 }
 
 test "Satchel reads other tools' tars" {
-    provide { satchel.archive.made.Tools } {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("tar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let long = "long".repeat(40)
@@ -424,8 +424,8 @@ test "Satchel reads other tools' tars" {
             let script = "import sys, tarfile, io\nfor name, mode, format in [('u.tar', 'w', tarfile.USTAR_FORMAT), ('p.tar', 'w', tarfile.PAX_FORMAT), ('g.tar', 'w', tarfile.GNU_FORMAT), ('p.tgz', 'w:gz', tarfile.PAX_FORMAT)]:\n    with tarfile.open(sys.argv[1] + '/' + name, mode, format=format) as t:\n        def add(name, data, mtime):\n            i = tarfile.TarInfo(name); i.size = len(data); i.mtime = mtime; t.addfile(i, io.BytesIO(data))\n        add('pt/a.txt', b'a', 1500000000)\n        add('pt/' + 'long' * 20 + '/' + 'long' * 20, b'long', 1500000000)\n        if name != 'u.tar':\n            add('pt/' + 'long' * 40 + '/name.txt', b'longer', 1500000000.5)\n            add('pt/ünïcödé ✓', b'u' * 100000, 1500000000)\n        l = tarfile.TarInfo('pt/link'); l.type = tarfile.SYMTYPE; l.linkname = 'a.txt'; t.addfile(l)"
             let _ = satchel.archive.made.run(["python3", "-I", "-c", script, t.path()])?
             for name in ["u.tar", "p.tar", "g.tar", "p.tgz"] {
-                let fd = std.sys.Fs.open(t.join(name)?, .Read)?
-                defer std.sys.close_quiet(move fd)
+                let fd = satchel.archive.made.open(t.join(name)?)?
+                defer satchel.fs.File.close(move fd)
                 let got = unpack(fd, name == "p.tgz")?
                 let half = "long".repeat(20)
                 let names: Vec<str> = if name == "u.tar" { ["pt/a.txt", "pt/$half/$half", "pt/link"] } else { ["pt/a.txt", "pt/$half/$half", "pt/$long/name.txt", "pt/ünïcödé ✓", "pt/link"] }
@@ -442,8 +442,8 @@ test "Satchel reads other tools' tars" {
             std.sys.Fs.symlink("é", t.join("src/l")?)?
             for (name, flags) in [("a.tar", "--format=gnu"), ("b.tar", "--format=posix"), ("c.tgz", "-z")] {
                 let _ = satchel.archive.made.run(["tar", "-C", t.path(), "--sort=name", flags.clone(), "-cf", t.join(name)?, "src"])?
-                let fd = std.sys.Fs.open(t.join(name)?, .Read)?
-                defer std.sys.close_quiet(move fd)
+                let fd = satchel.archive.made.open(t.join(name)?)?
+                defer satchel.fs.File.close(move fd)
                 let got = unpack(fd, name == "c.tgz")?
                 assert got.map { e => e.0.name.clone() } == ["src/", "src/l", "src/$long/", "src/$long/$long/", "src/$long/$long/f", "src/é"]
                 assert got[1].0.kind == .Link("é")
