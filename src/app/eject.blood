@@ -1,0 +1,55 @@
+/// Ejecting a volume, from the window's side. How it's done is `satchel.volumes`.
+namespace satchel.app
+
+/// The ejectable volume the active pane's folder is on, if any (the innermost).
+pub fn State.volume_here(s: State) -> Option<u64> { satchel.volumes.volume_here(s.volumes, s.panes[s.active].f.cwd) }
+
+/// The volume Eject is about: the drive selected in the Drives view, or the one the folder on screen is on.
+fn State.volume_meant(s: State) -> Option<satchel.volumes.Volume> {
+    if s.panes[s.active].f.selected_drive() is .Some(d) { return if d.eject { .Some(d.to_volume()) } else { .None } }
+    let .Some(i) = s.volume_here() else { return .None }
+    .Some(s.volumes[i].clone())
+}
+
+/// Ejects the volume mounted at `path` now (the ⏏ beside a row, which knows its path).
+pub fn State.eject_at(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } {
+    if s.volumes.find_index({ v => v.path == path }) is .Some(i) { s.eject(mut app, s.volumes[i].clone()) }
+}
+
+/// Ejects `vol` (as the list had it when it was picked) on a worker, which checks it's still that volume
+/// first. Refused while any file operation runs: which disks an operation reaches (through a link, a folder
+/// holding the volume, an undo's steps) can't be told cheaply and surely from its paths. A pane showing it
+/// goes home first, and searches that could walk into it stop.
+pub fn State.eject(mut s: State, mut app: App, vol: satchel.volumes.Volume) needs { satchel.Os } {
+    if s.ejecting is .Some(_) { s.note = .Some("Already ejecting a volume"); return }
+    if app.busy() { s.note = .Some("${satchel.volumes.EJECT_BUSY} “${vol.name}”"); return }
+    for ix in 0..s.panes.len() { if s.panes[ix].f.searching() && satchel.volumes.under(vol.path, s.panes[ix].f.cwd) { s.stop_search(mut app, ix) } }
+    let was = s.active
+    for ix in 0..s.panes.len() {
+        let on = satchel.volumes.under(s.panes[ix].f.cwd, vol.path) || (s.panes[ix].f.pending is .Some(p) && satchel.volumes.under(p.path, vol.path))
+        if !on { continue }
+        s.active = ix
+        s.leave_search(mut app, ix)
+        s.go(mut app, app.dirs.home.clone(), .New, .None)
+        s.active = was
+    }
+    s.note = .Some("Ejecting “${vol.name}”…")
+    s.ejecting = .Some(vol.name.clone())
+    // With no screen, only what's checked first is done.
+    let how: satchel.volumes.Ejecting = if app.opened is .Some(_) { .Pretend } else { .ForReal { path: search_path() } }
+    let _ = app.ask(s.lanes.eject, .Eject { volume: vol.clone(), how: move how })
+}
+
+/// How an eject went. The volumes are read again.
+fn State.ejected(mut s: State, mut app: App, name: str, how: Result<(), satchel.volumes.EjectError>) needs { satchel.Os } {
+    s.ejecting = .None
+    let note = satchel.volumes.eject_note(name, how)
+    if how is .Err(_) { s.fail_note(move note) } else {
+        s.note = .Some(move note)
+        s.alert = .None
+    }
+    s.refresh_volumes(mut app)
+}
+
+/// Where programs are looked for: which way there is to eject depends on what's installed.
+priv fn search_path() -> Option<std.path.OsPath> needs { satchel.Os } { std.sys.Env.var_bytes("PATH").map({ move b => std.path.OsPath.from_bytes(b) }) }

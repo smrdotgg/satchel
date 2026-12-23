@@ -76,19 +76,19 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
             // The sidebar's volumes, from the first frame on: never before it.
             if !s.volumes_asked { s.refresh_volumes(mut app) }
         }
-        .Clip { .. } => ()
-        .Hover(_) => ()
-        .HoverLeft => ()
-        .Drop(_) => ()
-        .DragEnded(_) => ()
+        .Clip { id, clip } => s.paste_reply(mut app, id, clip)
+        .Hover(h) => s.hover_over(mut app, s.spot_at(h.x, h.y), h)
+        .HoverLeft => s.hover_left()
+        .Drop(d) => s.dropped_on(mut app, s.spot_at(d.x, d.y), d)
+        .DragEnded(how) => s.drag_out_ended(mut app, how)
         .Close => s.fx.push(.Close)
-        .Answer(_) => ()
-        .Menu(_) => ()
-        .Batch(_) => ()
-        .OpenWith(_) => ()
-        .Rename(_) => ()
-        .Rows(_) => ()
-        .Eject(_) => ()
+        .Answer(b) => s.press(mut app, b)
+        .Menu(m) => s.on_menu(mut app, m)
+        .Batch(m) => s.on_batch(mut app, move m)
+        .OpenWith(m) => match m { .Pick(i) => s.open_with_pick(mut app, i), .Close => s.close_open_with(app) }
+        .Rename(m) => s.on_rename(mut app, move m)
+        .Rows(d) => s.on_rows(mut app, move d)
+        .Eject(path) => s.eject_at(mut app, path)
     }
     let _ = s.look(mut app)
 }
@@ -107,6 +107,8 @@ priv fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     s.side.look_if_due(s.places, s.boot is .None)
     while s.side.next_look() is .Some(l) { let _ = app.ask(s.lanes.looks[l.slot], .Look(l)) }
     for ix in 0..s.panes.len() { s.end_searches(mut app, ix) }
+    // Whatever took Empty Trash's dialog away, its count goes with it.
+    if !(s.asking is .Some(a) && a.cmd is .EmptyTrash) { s.end_count(app) }
     s.sync_columns(mut app)
 }
 
@@ -151,6 +153,11 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
             if news { app.tell_others(s.win, .Volumes(move list)) }
             news
         }
+        .Counted(got) => s.land_count(move got)
+        .OpenWith(got) => s.land_open_with(mut app, lane, req, move got)
+        .Batch(got) => s.land_batch(mut app, move got)
+        .Ejected { name, how } => { s.ejected(mut app, name, how); true }
+        .Dropped(d) => s.land_dropped(mut app, d)
         _ => false
     }
     if s.look(mut app) { true } else { changed }
@@ -174,8 +181,8 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .VolumesChanged => s.refresh_volumes(mut app)
         .Space(a) => for p in mut s.panes { let _ = p.f.land_free(a) }
         .HistoryLanded => ()
-        .Op => ()
-        .Changed(_) => ()
+        .Op => s.take_outcome(mut app)
+        .Changed(c) => s.changed_on_disk(mut app, c, [])
         .Undone(n) => s.outcome_undone(n)
         .Show(ask) => s.show_external(mut app, ask.shows)
         .Say { note, failed } => if failed { s.fail_note(move note) } else { s.note = .Some(move note) }

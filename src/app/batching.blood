@@ -1,0 +1,253 @@
+/// Batch Rename, from the window's side: opening it on what's selected, planning as its fields change, and
+/// applying. The dialog and its worker's part are `satchel.batch`.
+namespace satchel.app
+
+/// Opens the dialog on the active pane's selection, with the rule used last.
+pub fn State.open_batch(mut s: State, mut app: App) needs { satchel.Os } {
+    let ix = s.active
+    let picked = s.panes[ix].f.targets()
+    if picked.is_empty() { return }
+    let b = s.gather(picked)
+    let expect = s.panes[ix].f.target_checks()
+    s.close_overlays(mut app)
+    s.end_rename()
+    s.focus_results(ix)
+    let r = s.batch_rule.clone()
+    b.0.find = r.find.clone()
+    b.0.replace = r.replace.clone()
+    b.0.start = r.start.clone()
+    b.0.step = r.step.clone()
+    b.0.regex = r.regex
+    b.0.case_sensitive = r.case_sensitive
+    b.0.case = r.case
+    b.0.include_ext = r.include_ext
+    // A few items' folders are read in time for this frame; for many (one look at each), the read can't be,
+    // so the dialog doesn't wait for it.
+    let wait = if b.0.items.len() <= satchel.batch.SYNC_ITEMS { s.show_wait } else { 0 }
+    let ask = satchel.batch.Folders { at: b.1.clone(), names: [d.name.clone() for d in b.0.dirs], items: b.0.items.clone(), paths: b.0.paths.clone(), expect }
+    let req = app.ask(s.lanes.batch, .Batch(.Read(move ask)))
+    if wait > 0 && app.wait_for(s.lanes.batch, req, wait) is .Some(.Batch(.Read(.Some(got)))) { b.0.land_read(move got) }
+    s.batch = .Some(b.0)
+    s.fx.push(.Focus(satchel.batch.Field.Find.key()))
+    // Opening doesn't wait for a big batch's plan: its rows show their names until it lands.
+    s.batch_replan_within(mut app, 0)
+}
+
+/// The rows `picked` of the active pane as a batch, and the folders they're in.
+priv fn State.gather(s: State, picked: Vec<u64>) -> (satchel.batch.BatchBox, Vec<std.path.OsPath>) {
+    let f = s.panes[s.active].f
+    let searching = f.searching()
+    let items: Vec<satchel.rename.Item> = Vec.with_capacity(picked.len())
+    let paths: Vec<std.path.OsPath> = Vec.with_capacity(picked.len())
+    let dirs: Vec<std.path.OsPath> = []
+    // Where each folder is in `dirs`: in a search, results come from many, and items of one folder mostly
+    // come together, so the last folder is looked at first.
+    let at: Map<std.path.OsPath, u64> = Map.new()
+    if !searching { dirs.push(f.cwd.clone()) }
+    for i in picked {
+        let e = f.entries[i]
+        let p = f.cwd.join_path(e.os)
+        let dir: u64 = 0
+        if searching {
+            let up = satchel.fs.parent(p) ?? p.clone()
+            if !dirs.is_empty() && dirs[dirs.len() - 1] == up { dir = dirs.len() - 1 }
+            else if at.get_cloned(up) is .Some(k) { dir = k }
+            else {
+                dir = dirs.len()
+                at.insert(up.clone(), dir)
+                dirs.push(up)
+            }
+        }
+        let text = satchel.fs.file_name(p) is .Some(n) && (try std.text.from_utf8_slice(n.view_of())) is .Ok(_)
+        items.push(satchel.rename.Item {
+            name: e.name.clone(), is_dir: e.is_dir, dir: dir.to_u32()
+            keep: if text { .None } else { .Some("Its name isn't valid Unicode, so it keeps it (rename it on its own)") }
+        })
+        paths.push(p)
+    }
+    if searching { find_inside(mut items, paths, dirs, f.cwd) }
+    let known: Vec<satchel.rename.Dir> = []
+    for d in dirs {
+        // Nothing is known of what's in it until it has been read.
+        let k = satchel.rename.Dir.of(title(d), [], satchel.rename.Platform.current().ignores_case())
+        k.known = false
+        known.push(move k)
+    }
+    (satchel.batch.BatchBox {
+        find: "", replace: "", start: "", step: "", regex: false, case_sensitive: false, case: .Keep, include_ext: false
+        items: move items, paths: move paths, dirs: move known, plan: satchel.rename.Plan.default()
+    }, move dirs)
+}
+
+/// Search results can be a folder and things in it: each item learns which others it's inside, through its
+/// folder and the folders above it, up to the search's `root`.
+priv fn find_inside(mut items: Vec<satchel.rename.Item>, paths: Vec<std.path.OsPath>, dirs: Vec<std.path.OsPath>, root: std.path.OsPath) {
+    let at: Map<std.path.OsPath, u64> = Map.new()
+    for i in 0..paths.len() { at.insert(paths[i].clone(), i) }
+    let above: Vec<Vec<u32>> = []
+    for d in dirs {
+        let found: Vec<u32> = []
+        let up: Option<std.path.OsPath> = .Some(d.clone())
+        while up is .Some(dir) && satchel.fs.is_under(dir, root) {
+            if at.get_cloned(dir) is .Some(i) { found.push(i.to_u32()) }
+            up = satchel.fs.parent(dir)
+        }
+        above.push(move found)
+    }
+    for it in mut items { it.inside = above[it.dir.to_u64()].clone() }
+}
+
+/// Closes the dialog, keeping its rule for next time.
+pub fn State.close_batch(mut s: State, mut app: App) {
+    let .Some(b) = std.mem.take(mut s.batch) else { return }
+    app.cancel(s.lanes.batch)
+    app.cancel(s.lanes.plan)
+    s.batch_rule = b.rule()
+    s.fx.push(.Blur)
+}
+
+/// Plans again if the rule or what's known changed since. Small batches here and now; bigger ones on a
+/// worker, waiting [`satchel.batch.PLAN_WAIT`] for it (the plan on screen stays until the new one lands).
+pub fn State.batch_replan(mut s: State, mut app: App) needs { satchel.Os } { s.batch_replan_within(mut app, satchel.batch.PLAN_WAIT) }
+
+priv fn State.batch_replan_within(mut s: State, mut app: App, wait: u64) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.batch) else { return }
+    let b = move took
+    let rule = b.rule()
+    let known = b.known()
+    let want: Option<(satchel.rename.Rule, bool)> = .Some((rule.clone(), known))
+    if b.pending == want || (b.pending is .None && b.planned_for == want) {
+        s.batch = .Some(move b)
+        return
+    }
+    // The plan the worker may still be on is for an older rule: it stops, whether or not the new rule can be
+    // used (a half-typed regex mustn't leave a heavy old plan running).
+    app.cancel(s.lanes.plan)
+    b.pending = .None
+    match move (try rule.compile()) {
+        .Err(e) => {
+            b.error = .Some(e.say.clone())
+            b.planned_for = .None
+        }
+        .Ok(c) => {
+            b.error = .None
+            let plan: Option<satchel.rename.Plan> = .None
+            // A regex can take milliseconds a name, so it's never worked out on the window's thread, however
+            // few the items.
+            if b.items.len() <= satchel.batch.SYNC_ITEMS && !c.is_regex() {
+                plan = .Some(satchel.rename.plan(c, b.items, b.dirs, satchel.rename.Platform.current()))
+            } else {
+                let req = app.ask(s.lanes.plan, .Batch(.Plan { rule: move c, items: b.items.clone(), dirs: b.dirs.clone() }))
+                if wait > 0 && app.wait_for(s.lanes.plan, req, wait) is .Some(.Batch(.Plan(got))) { plan = got.clone() }
+            }
+            if move plan is .Some(p) {
+                b.plan = move p
+                b.planned_for = move want
+                s.batch_plans += 1
+            } else { b.pending = move want }
+        }
+    }
+    s.batch = .Some(move b)
+}
+
+/// The folders' read, or a plan, from the worker. True when the view changes.
+fn State.land_batch(mut s: State, mut app: App, move got: satchel.batch.Got) -> bool needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.batch) else { return false }
+    let b = move took
+    let news = true
+    match move got {
+        .Read(.Some(r)) => b.land_read(move r)
+        .Plan(.Some(p)) => {
+            b.plan = move p
+            b.planned_for = std.mem.take(mut b.pending)
+            s.batch_plans += 1
+        }
+        _ => news = false
+    }
+    s.batch = .Some(move b)
+    if !news { return false }
+    s.batch_replan(mut app)
+    if s.batch is .Some(b) && b.apply_waiting && !b.stale() { s.batch_apply(mut app) }
+    true
+}
+
+/// What happens in the dialog.
+fn State.on_batch(mut s: State, mut app: App, move m: satchel.batch.Msg) needs { satchel.Os } {
+    if m is .Apply { s.batch_apply(mut app); return }
+    if m is .Close { s.close_batch(mut app); return }
+    let .Some(took) = std.mem.take(mut s.batch) else { return }
+    let b = move took
+    match move m {
+        .Edit { field, text } => {
+            b.field = field
+            set_field(mut b, field, text)
+        }
+        .Into(field) => b.field = field
+        .Flip(.Regex) => b.regex = !b.regex
+        .Flip(.MatchCase) => b.case_sensitive = !b.case_sensitive
+        .Flip(.IncludeExt) => b.include_ext = !b.include_ext
+        .Case(c) => b.case = c
+        .Apply | .Close => ()
+    }
+    s.batch = .Some(move b)
+    s.batch_replan(mut app)
+}
+
+priv fn set_field(mut b: satchel.batch.BatchBox, field: satchel.batch.Field, text: str) {
+    match field { .Find => b.find = text.clone(), .Replace => b.replace = text.clone(), .Start => b.start = text.clone(), .Step => b.step = text.clone() }
+}
+
+/// Enter or the Rename button: one file operation for every item that changes. While the plan for the
+/// current rule is still on a worker, it applies when that lands.
+pub fn State.batch_apply(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.batch) else { return }
+    let b = move took
+    b.apply_waiting = b.stale()
+    let (waits, why) = (b.apply_waiting, b.blocked())
+    // An item that shows a label since the dialog opened waits for the folder to be read again (the worker
+    // checks each item's identity right before renaming).
+    let labelled = s.any_labelled(b.paths)
+    let items: Vec<satchel.ops.Renaming> = []
+    if !waits && why is .None && b.seen is .Some(seen) {
+        for i in 0..b.items.len() {
+            if b.plan.status[i] != .Change { continue }
+            // One that couldn't be read isn't renamed: it was said to be gone.
+            let (.Some(was), .Some(dir)) = (seen[i].clone(), satchel.fs.parent(b.paths[i])) else { continue }
+            items.push(satchel.ops.Renaming { from: b.paths[i].clone(), to: dir.join_str(b.plan.new[i]), seen: was })
+        }
+    }
+    s.batch = .Some(move b)
+    if waits { return }
+    if why is .Some(w) { s.note = .Some(w); return }
+    if app.busy() { s.note = .Some(s.busy_why(app)); return }
+    if labelled { s.note = .Some(UPDATING); return }
+    s.close_batch(mut app)
+    let _ = s.start(mut app, .Rename { items: move items })
+}
+
+/// A key a field of the dialog has no use for, or gives up: Enter applies (every field is one line), Esc
+/// closes, ⌥R, ⌥C and ⌥E flip Regex, Match Case and Include Extension. True when it was one of those.
+pub fn State.batch_field_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if key is .Enter && plain && !mods.shift { s.batch_apply(mut app); return true }
+    if key is .Escape && plain { s.close_batch(mut app); return true }
+    for (keys, which) in [("alt+r", satchel.batch.Switch.Regex), ("alt+c", satchel.batch.Switch.MatchCase), ("alt+e", satchel.batch.Switch.IncludeExt)] {
+        if (try satchel.commands.parse_chord(keys)) is .Ok(c) && c.matches(key, mods) { s.on_batch(mut app, .Flip(which)); return true }
+    }
+    false
+}
+
+/// The window's keys while the dialog is open and no field has them: the same keys as in a field, typing
+/// goes to the field that had them last (Find at first), Tab goes on to focus a field, and nothing else
+/// reaches the window.
+fn State.batch_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    if key is .Tab { return false }
+    if s.batch_field_key(mut app, key, mods) { return true }
+    if typed(key, mods) is .Some(text) && s.batch is .Some(b) {
+        let field = b.field
+        let now = "${b.text(field)}$text"
+        s.on_batch(mut app, .Edit { field, text: now })
+        s.fx.push(.Focus(field.key()))
+    }
+    true
+}
