@@ -282,7 +282,15 @@ test "a big copy tells how far it is" {
                 defer satchel.Stop.release(move stop)
                 let told: Vec<u64> = []
                 let begun = false
-                let m = copy_file_by(at(d, "a"), at(d, "b"), way, stop, { c => match c { .Opened(m) => begun = told.is_empty() && m.meta.len == 0, .Bytes(n) => told.push(n) } })?
+                // Windows sets aside the room for the whole file before its first byte.
+                let room = if std.os.windows() { bytes.len() } else { 0 }
+                let m = copy_file_by(at(d, "a"), at(d, "b"), way, stop) { c => match c {
+                    .Opened(m) => {
+                        begun = told.is_empty() && (m.meta.len == 0 || m.meta.len == room)
+                        if !begun { let _ = try std.os.print("opened ${m.meta.len} bytes long, after ${told.len()} pieces\n") }
+                    },
+                    .Bytes(n) => told.push(n),
+                } }?
                 let sum = 0u64
                 for n in told { sum += n }
                 assert sum == bytes.len() && m.meta.len == sum
