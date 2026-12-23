@@ -198,6 +198,29 @@ fn measure(mut s: Page) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("${s.page}: ${w.node_count()} nodes; median ${took[300] / 1000} us, 99% ${took[594] / 1000} us, worst ${took[599] / 1000} us")
 }
 
+/// The same in a window: a frame from the change of place to having been handed to the system, text and
+/// drawing included.
+fn measure_window(mut s: Page, mut sh: ui.Window, mut scene: ui.Scene<Msg>) needs { std.sys.Stdio, ui.WindowHost } {
+    let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
+    let took: Vec<u64> = []
+    let built: Vec<u64> = []
+    let step = rows_of(s, 620.0).height() / 300.0
+    for i in 0..300 {
+        s.at = step * i.to_f64() + 7.0
+        scene.invalidate()
+        let t0 = std.perf.now_ns()
+        let kind = scene.step_host_with(s, mut sh, draw)
+        let t1 = std.perf.now_ns()
+        let _ = sh.present(mut scene, kind, false)
+        took.push(std.perf.now_ns() - t0)
+        built.push(t1 - t0)
+        let _ = sh.poll_window(0, mut ev, mut scene, ui.OutlineText {})
+    }
+    took.sort()
+    built.sort()
+    std.sys.Stdio.eprintln("window, ${s.page}: build median ${built[150] / 1000} us; with presenting median ${took[150] / 1000} us, 95% ${took[285] / 1000} us, worst ${took[299] / 1000} us")
+}
+
 fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost } {
     let dark = !(std.sys.Env.arg(0) is .Some(a) && a == "light")
     let page = std.sys.Env.arg(1) ?? "parts"
@@ -213,6 +236,13 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost } {
     let s = Page { dark, page, faces }
     let scene = ui.Scene.new<Msg>(w, h)
     satchel.view.calm(mut scene)
+    if s.page == "window" {
+        s.page = "list"
+        measure_window(mut s, mut sh, mut scene)
+        s.page = "grid"
+        measure_window(mut s, mut sh, mut scene)
+        return 0
+    }
     if s.page == "focus" {
         let _ = scene.step_host_with(s, mut sh, draw)
         ui.dispatch_with(mut scene, mut s, Msg.Focus, draw, { mut a, move m, move c =>
