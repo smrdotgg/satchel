@@ -78,21 +78,23 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         .DragEnded(_) => ()
         .Close => s.fx.push(.Close)
     }
-    s.look(mut app)
+    let _ = s.look(mut app)
 }
 
 /// A key that no field in the window took. False when it isn't Satchel's either.
 pub fn State.key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
     let took = s.on_key(mut app, key, mods)
-    s.look(mut app)
+    let _ = s.look(mut app)
     took
 }
 
-/// The looks at the sidebar's favorites that are due start: never before the first frame, and never on
-/// this thread.
-priv fn State.look(mut s: State, mut app: App) needs { satchel.Os } {
+/// What follows from anything that happened: the columns are kept to the folder, and the looks at the
+/// sidebar's favorites that are due start (never before the first frame, and never on this thread). True
+/// when what's on screen changed.
+priv fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     s.side.look_if_due(s.places, s.boot is .None)
     while s.side.next_look() is .Some(l) { let _ = app.ask(s.lanes.looks[l.slot], .Look(l)) }
+    s.sync_columns(mut app)
 }
 
 /// Reads the volumes again, on a worker (the list on screen stays until it lands).
@@ -137,8 +139,7 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
         }
         _ => false
     }
-    s.look(mut app)
-    changed
+    if s.look(mut app) { true } else { changed }
 }
 
 /// Reads what the other windows and the app left for this one. True when there was anything.
@@ -146,7 +147,7 @@ pub fn State.read_mail(mut s: State, mut app: App) -> bool needs { satchel.Os } 
     let mail = app.mail(s.win)
     let any = !mail.is_empty()
     for m in move mail { s.read(mut app, move m) }
-    if any { s.look(mut app) }
+    if any { let _ = s.look(mut app) }
     any
 }
 
