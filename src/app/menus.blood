@@ -1,0 +1,302 @@
+/// The menus: what's in each, their keys, and what their rows do. The menu itself is `satchel.menu`.
+namespace satchel.app
+
+/// A row before its keys and its check are known: `None` is a separator.
+priv enum Row { Line, Act(satchel.menu.Act, str, bool) }
+
+/// Opens a menu at `x`, `y` with `rows`.
+priv fn State.show_menu(mut s: State, mut app: App, move rows: Vec<Row>, x: f32, y: f32) needs { satchel.Os } {
+    s.close_overlays(app)
+    let items: Vec<satchel.menu.Item> = []
+    for r in rows {
+        items.push(match r {
+            .Line => .Separator
+            .Act(act, title, on) => .Act {
+                act, title: title.clone(), on
+                keys: if act.cmd() is .Some(c) { s.keymap.label(c) } else { "" }
+                checked: if act.cmd() is .Some(c) { s.checked(app, c) } else { .None }
+            }
+        })
+    }
+    s.menu = .Some(satchel.menu.Menu { x, y, items: move items })
+}
+
+pub fn State.close_menu(mut s: State) { s.menu = .None }
+
+/// Runs row `i`'s action (a click, or Enter on the highlight) if it can run now.
+pub fn State.menu_pick(mut s: State, mut app: App, i: u64) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.menu) else { return }
+    let m = move took
+    if i < m.items.len() && m.items[i] is .Act { act, on, .. } && on { s.run_act(mut app, act) }
+}
+
+/// The menu's keys: it takes every key while it's open.
+fn State.menu_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.menu) else { return }
+    let m = move took
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    let pick: Option<u64> = .None
+    match key {
+        .Escape => { s.close_menu(); return }
+        .Down => m.step(true)
+        .Up => m.step(false)
+        .Home => m.to_end(true)
+        .End => m.to_end(false)
+        .Enter | .Space => if plain { pick = m.sel }
+        .Char { ch } => if plain { m.jump(std.text.from_scalar(ch)) }
+        _ => ()
+    }
+    s.menu = .Some(move m)
+    if pick is .Some(i) { s.menu_pick(mut app, i) }
+}
+
+/// What happens to menus.
+fn State.on_menu(mut s: State, mut app: App, m: satchel.menu.Msg) needs { satchel.Os } {
+    match m {
+        .Open { on, x, y } => s.open_menu_on(mut app, on, x, y)
+        .Over(i) => if std.mem.take(mut s.menu) is .Some(took) {
+            let open = move took
+            open.sel = if i < open.items.len() && open.items[i] is .Act { on, .. } && on { .Some(i) } else { .None }
+            s.menu = .Some(move open)
+        }
+        .Pick(i) => s.menu_pick(mut app, i)
+        .Away => s.close_menu()
+    }
+}
+
+/// The menu for what was clicked with the other button.
+priv fn State.open_menu_on(mut s: State, mut app: App, on: satchel.menu.On, x: f32, y: f32) needs { satchel.Os } {
+    match on {
+        .Row { pane, i, version } => if s.activate_id(pane) && s.panes[s.active].f.version == version { s.context_menu(mut app, .Some(i), x, y) }
+        .Space { pane } => if s.activate_id(pane) { s.context_menu(mut app, .None, x, y) }
+        .Header { pane } => if s.activate_id(pane) { s.header_menu(mut app, x, y) }
+        .Place(i) => s.sidebar_menu(mut app, i, x, y)
+        .Trash => s.trash_menu(mut app, x, y)
+        .Drive { pane, i } => if s.activate_id(pane) { s.drive_menu(mut app, i, x, y) }
+        .Drives { pane } => if s.activate_id(pane) { s.drives_empty_menu(mut app, x, y) }
+    }
+}
+
+/// The other button on row `i` (or on empty space when `None`): a menu of commands, with their titles and
+/// keys from the command table and the key bindings.
+pub fn State.context_menu(mut s: State, mut app: App, row: Option<u64>, x: f32, y: f32) needs { satchel.Os } {
+    let ix = s.active
+    if row is .Some(i) && !s.panes[ix].f.is_selected(i) { s.panes[ix].f.select(i) }
+    let rows = s.menu_rows(app, row is .Some(_))
+    s.show_menu(mut app, move rows, x, y)
+}
+
+/// The other button on sidebar item `i` (favorites first, then volumes). Opening it reads the volumes again
+/// (one of the explicit refreshes).
+pub fn State.sidebar_menu(mut s: State, mut app: App, i: u64, x: f32, y: f32) needs { satchel.Os } {
+    // The volume as it is now: a refresh while the menu is open must not move its rows onto another volume.
+    let n = s.places.len()
+    s.menu_volume = if i >= n && i - n < s.volumes.len() { .Some((i, s.volumes[i - n].clone())) } else { .None }
+    s.refresh_volumes(mut app)
+    let rows = s.sidebar_rows(app, i)
+    s.show_menu(mut app, move rows, x, y)
+}
+
+/// The other button on the list's header row: each column, checked while shown, Folders First, and Reset
+/// Columns.
+pub fn State.header_menu(mut s: State, mut app: App, x: f32, y: f32) needs { satchel.Os } {
+    let rows: Vec<Row> = [.Act(.Cmd(f.cmd()), f.title(), true) for f in satchel.listcols.Field.ALL]
+    rows.push(.Line)
+    rows.push(.Act(.Cmd(.FoldersFirst), "Folders First", true))
+    rows.push(.Line)
+    rows.push(.Act(.Cmd(.ResetColumns), satchel.commands.Cmd.ResetColumns.title(), s.unavailable(app, .ResetColumns) is .None))
+    s.show_menu(mut app, move rows, x, y)
+}
+
+/// "Column Options…" (the keyboard's way to the header's menu): the same menu, just under the active pane's
+/// header (or near the window's top left before the list's first layout).
+pub fn State.column_options(mut s: State, mut app: App) needs { satchel.Os } {
+    let at = s.panes[s.active].f.list_at
+    if at[0] > 0.0 || at[1] > 0.0 { s.header_menu(mut app, at[0] + 12.0, at[1]) } else { s.header_menu(mut app, 180.0, 62.0) }
+}
+
+/// The other button on the sidebar's Trash: open it, or empty it.
+pub fn State.trash_menu(mut s: State, mut app: App, x: f32, y: f32) needs { satchel.Os } {
+    let rows: Vec<Row> = [
+        .Act(.Cmd(.GoTrash), "Open", s.unavailable(app, .GoTrash) is .None), .Line
+        .Act(.Cmd(.EmptyTrash), satchel.commands.Cmd.EmptyTrash.title(), s.unavailable(app, .EmptyTrash) is .None)
+    ]
+    s.show_menu(mut app, move rows, x, y)
+}
+
+/// The other button on drive card `i` in the Drives view.
+pub fn State.drive_menu(mut s: State, mut app: App, i: u64, x: f32, y: f32) needs { satchel.Os } {
+    let ix = s.active
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.drives) else { return }
+    let d = move took
+    d.select(i)
+    s.panes[ix].f.drives = .Some(move d)
+    let .Some(card) = s.panes[ix].f.selected_drive() else { return }
+    let drive = card.to_owned()
+    let listed = satchel.sidebar.favorite_here(s.places, drive.path) is .Some(_)
+    let rows: Vec<Row> = [
+        .Act(.Drive(.Open), "Open", true), .Act(.Drive(.NewTab), "Open in New Tab", true)
+        .Act(.Drive(.NewWindow), satchel.commands.Cmd.OpenInNewWindow.title(), true), .Line
+        .Act(.Drive(.AddToSidebar), "Add to Favorites", !listed)
+    ]
+    if drive.eject { rows.push(.Act(.Drive(.Eject), "Eject", s.ejecting is .None && !app.busy())) }
+    rows.push(.Line)
+    rows.push(.Act(.Drive(.CopyPath), "Copy Path", true))
+    rows.push(.Act(.Drive(.Reveal), satchel.commands.REVEAL, true))
+    s.menu_drive = .Some(move drive)
+    s.show_menu(mut app, move rows, x, y)
+}
+
+/// The other button on empty space in the Drives view.
+pub fn State.drives_empty_menu(mut s: State, mut app: App, x: f32, y: f32) needs { satchel.Os } {
+    s.show_menu(mut app, [.Act(.Cmd(.Reload), satchel.commands.Cmd.Reload.title(), true)], x, y)
+}
+
+/// Sidebar item `i`'s menu: open it, and edit the favorites or eject the volume.
+priv fn State.sidebar_rows(s: State, app: App, i: u64) -> Vec<Row> {
+    let n = s.places.len()
+    let rows: Vec<Row> = [
+        .Act(.Place(.Open, i), "Open", true), .Act(.Place(.NewTab, i), "Open in New Tab", true)
+        .Act(.Place(.NewWindow, i), satchel.commands.Cmd.OpenInNewWindow.title(), true), .Line
+    ]
+    if i < n {
+        rows.push(.Act(.Place(.Remove, i), "Remove from Sidebar", true))
+        rows.push(.Act(.Place(.Up, i), "Move Up", i > 0))
+        rows.push(.Act(.Place(.Down, i), "Move Down", i + 1 < n))
+        return rows
+    }
+    let eject = i - n < s.volumes.len() && s.volumes[i - n].eject && s.ejecting is .None && !app.busy()
+    let listed = satchel.sidebar.place_at(s.places, s.volumes, i) is .Some((_, p)) && satchel.sidebar.favorite_here(s.places, p) is .Some(_)
+    rows.push(.Act(.Place(.Eject, i), "Eject", eject))
+    rows.push(.Act(.Place(.AddToSidebar, i), "Add to Favorites", !listed))
+    rows
+}
+
+/// The context menu's rows, in order: each command, its title for what's selected, and whether it can run.
+/// `on_row`: the click was on a row.
+priv fn State.menu_rows(s: State, app: App, on_row: bool) -> Vec<Row> {
+    let f = s.panes[s.active].f
+    let has = on_row && !f.visible.is_empty()
+    let picked: Vec<u64> = if has { f.targets() } else { [] }
+    let folders = picked.any({ i => f.entries[i].is_dir })
+    let n = picked.len()
+    let row = Rows { has, on_row, folders, n }
+    let out: Vec<Row> = []
+    // In a Trash that Put Back can restore from (Linux), it comes first.
+    if on_row && s.unavailable(app, .PutBack) is .None { out.push(s.row_for(app, row, .PutBack)) }
+    out.push(s.row_for(app, row, .Open))
+    // A folder can open in a window of its own.
+    if on_row && folders && n == 1 { out.push(s.row_for(app, row, .OpenInNewWindow)) }
+    out.push(s.row_for(app, row, .OpenWith))
+    out.push(s.row_for(app, row, .Reveal))
+    // On a symbolic link, its original.
+    if has && s.unavailable(app, .ShowOriginal) is .None { out.push(s.row_for(app, row, .ShowOriginal)) }
+    out.push(.Line)
+    for c in [satchel.commands.Cmd.Info, satchel.commands.Cmd.Rename, satchel.commands.Cmd.Duplicate, satchel.commands.Cmd.MakeLink, satchel.commands.Cmd.Compress] { out.push(s.row_for(app, row, c)) }
+    // Extract Here only where the selection is archives.
+    if has && s.unavailable(app, .Extract) is .None { out.push(s.row_for(app, row, .Extract)) }
+    out.push(s.row_for(app, row, .Trash))
+    out.push(.Line)
+    for c in [satchel.commands.Cmd.Copy, satchel.commands.Cmd.Cut, satchel.commands.Cmd.Paste, satchel.commands.Cmd.CopyPath] { out.push(s.row_for(app, row, c)) }
+    out.push(.Line)
+    // The commander commands only when there's another pane to send to.
+    if s.split() {
+        out.push(s.row_for(app, row, .CopyToOther))
+        out.push(s.row_for(app, row, .MoveToOther))
+        out.push(.Line)
+    }
+    for c in [satchel.commands.Cmd.SidebarAdd, satchel.commands.Cmd.NewFolder, satchel.commands.Cmd.NewFile, satchel.commands.Cmd.Undo] { out.push(s.row_for(app, row, c)) }
+    out
+}
+
+/// What a context menu is about: rows are selected and it was opened on one; there's a folder among them;
+/// how many there are.
+@derive(Copy)
+priv struct Rows { has: bool, on_row: bool, folders: bool, n: u64 }
+
+priv fn State.row_for(s: State, app: App, r: Rows, cmd: satchel.commands.Cmd) -> Row {
+    // Commands on the selection need a row under the pointer; with several, Rename is Batch Rename.
+    let on_selection = cmd is .Open | .OpenInNewWindow | .OpenWith | .Rename | .Duplicate | .MakeLink | .Compress | .Extract | .Trash | .Copy | .Cut | .CopyToOther | .MoveToOther
+    // On a row, Add to Sidebar is for the folders selected; on empty space, the folder here.
+    let on = s.unavailable(app, cmd) is .None && (!on_selection || r.has) && (cmd != .SidebarAdd || !r.on_row || r.folders)
+    let title = if r.n > 1 && cmd is .Rename { "${satchel.commands.Cmd.BatchRename.title()} (${r.n} items)" }
+        else if r.n > 1 && cmd is .Duplicate | .MakeLink | .Trash | .Copy | .Cut | .CopyToOther | .MoveToOther { "${cmd.title()} (${r.n} items)" }
+        else { s.title(app, cmd) }
+    .Act(.Cmd(cmd), title, on)
+}
+
+/// Runs a menu row's action, if it can run now.
+fn State.run_act(mut s: State, mut app: App, act: satchel.menu.Act) needs { satchel.Os } {
+    match act {
+        .Cmd(cmd) => match s.unavailable(app, cmd) {
+            .None => s.run(mut app, cmd)
+            // A menu left open on an item that shows a label now: refused, saying so.
+            .Some(why) => if why == UPDATING { s.note = .Some(why) }
+        }
+        .Drive(what) => if std.mem.take(mut s.menu_drive) is .Some(drive) { s.drive_act(mut app, what, drive) }
+        .Place(what, i) => if i >= s.places.len() { s.volume_act(mut app, what, i) } else { s.favorite_act(mut app, what, i) }
+    }
+}
+
+priv fn State.drive_act(mut s: State, mut app: App, what: satchel.menu.DriveAct, drive: satchel.drives.Drive) needs { satchel.Os } {
+    match what {
+        .Open => s.go(mut app, drive.path.clone(), .New, .None)
+        .NewTab => {
+            s.new_tab(mut app)
+            s.go(mut app, drive.path.clone(), .New, .None)
+        }
+        .NewWindow => app.fx.push(.OpenWindow { from: s.win, path: drive.path.clone() })
+        .AddToSidebar => s.list_place(mut app, drive.path)
+        .Eject => s.eject(mut app, drive.to_volume())
+        .CopyPath => s.copy_text(satchel.fs.lossy(drive.path))
+        .Reveal => s.reveal_path(mut app, drive.path)
+    }
+}
+
+/// A volume's row: the volume the menu was opened on, wherever the list has moved it since.
+priv fn State.volume_act(mut s: State, mut app: App, what: satchel.menu.PlaceAct, i: u64) needs { satchel.Os } {
+    let .Some((at, vol)) = std.mem.take(mut s.menu_volume) else { s.note = .Some(VOLUMES_CHANGED); return }
+    if at != i { s.note = .Some(VOLUMES_CHANGED); return }
+    match what {
+        .Eject => s.eject(mut app, vol)
+        .AddToSidebar => s.list_place(mut app, vol.path)
+        .NewWindow => app.fx.push(.OpenWindow { from: s.win, path: vol.path.clone() })
+        .Open => s.go_to(mut app, vol.path.clone())
+        .NewTab => {
+            s.new_tab(mut app)
+            s.go_to(mut app, vol.path.clone())
+        }
+        // Only a favorite's.
+        .Remove | .Up | .Down => ()
+    }
+}
+
+priv const VOLUMES_CHANGED: str = "The volumes changed since the menu opened; try again"
+
+priv fn State.favorite_act(mut s: State, mut app: App, what: satchel.menu.PlaceAct, i: u64) needs { satchel.Os } {
+    match what {
+        .Open => s.go_place(mut app, i)
+        .NewTab => {
+            s.new_tab(mut app)
+            s.go_place(mut app, i)
+        }
+        // A favorite that turns out to be gone shows the read's error in the new window.
+        .NewWindow => app.fx.push(.OpenWindow { from: s.win, path: s.places[i].1.clone() })
+        .Remove => s.remove_favorite(mut app, i)
+        .Up => if i > 0 { s.shift_place(mut app, i, i - 1) }
+        .Down => s.shift_place(mut app, i, i + 1)
+        .AddToSidebar => s.list_place(mut app, s.places[i].1.clone())
+        .Eject => ()
+    }
+}
+
+/// Adds the folder at `path` to the sidebar's favorites.
+priv fn State.list_place(mut s: State, mut app: App, path: std.path.OsPath) {
+    let did = s.side.add_favorites(mut s.places, mut app.favorites, [path.clone()], .None)
+    let _ = s.after_side(mut app, did)
+}
+
+priv fn State.shift_place(mut s: State, mut app: App, from: u64, to: u64) {
+    let did = s.side.move_favorite(mut s.places, mut app.favorites, from, to)
+    let _ = s.after_side(mut app, did)
+}

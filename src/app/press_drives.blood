@@ -1,0 +1,68 @@
+/// The pointer in the Drives view: a click selects a drive, a double-click opens it, and one beside the cards
+/// selects none.
+namespace satchel.app
+
+fn State.on_drives(mut s: State, mut app: App, m: satchel.view.DriveMsg) needs { satchel.Os } {
+    match m {
+        .Card { pane, i, t } => s.card_touched(mut app, pane, i, t)
+        .Room { pane, t } => s.drive_room_touched(mut app, pane, t)
+        .Eject { pane, i } => if s.activate_id(pane) && s.panes[s.active].f.drives is .Some(d) && i < d.visible.len() { s.eject(mut app, d.items[d.visible[i]].to_volume()) }
+    }
+}
+
+priv fn State.card_touched(mut s: State, mut app: App, id: u64, i: u64, t: satchel.view.Touch) needs { satchel.Os } {
+    match t {
+        .Down { x, y, button: .Left, now, .. } => {
+            if !s.activate_id(id) { return }
+            let ix = s.active
+            let path: Option<std.path.OsPath> = .None
+            if s.panes[ix].f.drives is .Some(d) && i < d.visible.len() { path = .Some(d.items[d.visible[i]].path.clone()) }
+            let .Some(path) = path else { return }
+            let second = s.clicks.second_click(id, path, now, [x, y], satchel.click.double_click_interval())
+            s.held = .Some(Held { on: .Drive { pane: id, i }, x, y, second })
+            if s.clicks.click_down(s.settings.click_on_press) { s.click_drive(mut app, ix, i, second) }
+        }
+        .Down { x, y, button: .Right, .. } => if s.activate_id(id) { s.drive_menu(mut app, i, x, y) }
+        .Move { x, y } => if s.held is .Some(h) { let d = h.moved(x, y); s.clicks.click_dragged(d.0, d.1) }
+        .Up { button: .Left, inside, now, .. } => {
+            let .Some(h) = std.mem.take(mut s.held) else { return }
+            s.clicks.click_up(now)
+            if h.on != (Grip.Drive { pane: id, i }) || !inside || s.clicks.click_over(now) || !s.activate_id(id) { return }
+            s.click_drive(mut app, s.active, i, h.second)
+        }
+        .Cancel => { s.held = .None; s.clicks.clicks_done() }
+        _ => ()
+    }
+}
+
+priv fn State.click_drive(mut s: State, mut app: App, ix: u64, i: u64, second: bool) needs { satchel.Os } {
+    s.pick_drive(ix, .Some(i))
+    if second { s.open_selected(mut app) }
+}
+
+/// Selects drive `i` of the ones pane `ix` shows, or none.
+priv fn State.pick_drive(mut s: State, ix: u64, i: Option<u64>) {
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.drives) else { return }
+    let d = move took
+    if i is .Some(i) { d.select(i) } else { d.deselect() }
+    s.panes[ix].f.drives = .Some(move d)
+}
+
+priv fn State.drive_room_touched(mut s: State, mut app: App, id: u64, t: satchel.view.Touch) needs { satchel.Os } {
+    match t {
+        .Down { x, y, button: .Left, .. } => {
+            if !s.activate_id(id) { return }
+            s.clicks.clicks_done()
+            s.held = .Some(Held { on: .DriveRoom { pane: id }, x, y })
+            if s.clicks.click_down(s.settings.click_on_press) { s.pick_drive(s.active, .None) }
+        }
+        .Down { x, y, button: .Right, .. } => if s.activate_id(id) { s.drives_empty_menu(mut app, x, y) }
+        .Up { button: .Left, inside, now, .. } => {
+            let .Some(h) = std.mem.take(mut s.held) else { return }
+            s.clicks.click_up(now)
+            if h.on == (Grip.DriveRoom { pane: id }) && inside && !s.clicks.click_over(now) && s.activate_id(id) { s.pick_drive(s.active, .None) }
+        }
+        .Cancel => s.held = .None
+        _ => ()
+    }
+}

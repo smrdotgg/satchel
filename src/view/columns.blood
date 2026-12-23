@@ -1,0 +1,99 @@
+/// The column view: a row of columns, the left ones (from the root down to the active folder's parent),
+/// the active one (the folder's own list), then the selected folder's contents or the selected file's
+/// preview. Only the columns on screen are built, and in each only the rows that show.
+namespace satchel.view
+
+pub enum ColMsg {
+    /// The pointer in the column numbered `uid`, which isn't the active one and whose rows were
+    /// `version`'s.
+    Ev { pane: u64, uid: u64, version: u64, ev: ListEv }
+    /// The line after a column is dragged: every column takes the width.
+    Width { pane: u64, slide: Slide }
+    /// Scroll one column to the left.
+    Back(u64)
+}
+
+/// The room at each side of a column's rows.
+pub const COL_PX: f32 = 10.0
+
+/// What [`satchel.app.State.hover`] calls the column numbered `uid`: panes are numbered too.
+pub fn hovered_col(uid: u64) -> u64 { uid | 1 << 63 }
+
+/// `f`'s columns in `body`.
+fn columns_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, f: satchel.folder.Folder, fit: satchel.listcols.Fit, body: ui.Rect, focused: bool, l: Look) {
+    let id = f.id
+    // Before the first look at them (a frame at most) the folder is alone.
+    let .Some(cols) = f.cols else { list_rows_view(mut v, s, f, fit, body, focused, true, l); return }
+    let clip = v.style(still(ui.Style { clip_children: true, ..ui.Style {} }))
+    let all = v.open_stack("columns", ui.Box { w: .Fill, h: .Fill, style: clip })
+    v.describe(0, "Columns, ${cols.slots() - if cols.preview { 1 } else { 0 }} folders")
+    let strip = v.open_row("strip", ui.Box { w: .Fill, h: .Fill })
+    let active = cols.active()
+    for at in columns_at(f, s.col_w, body) {
+        let k = at.k
+        if k == active {
+            // Named by its number, as the others are: a column that becomes the active one keeps what the
+            // pointer has hold of in it.
+            let slot = v.open_stack_at("slot", f.col_uid ?? 0, ui.Box { w: .Fixed(at.r.w), h: .Fill })
+            list_rows_view(mut v, s, f, fit, at.r, focused, true, l)
+            v.end(move slot)
+        } else if k < active { other_column(mut v, s, f, cols.left[k], at.r, l) }
+        else if cols.right is .Some(c) { other_column(mut v, s, f, c, at.r, l) }
+        else {
+            // The selected file's preview, over the rest of the width.
+            let slot = v.open_stack("preview", ui.Box { w: .Fixed(at.r.w), h: .Fill })
+            if focused && s.col_preview { side_panel(mut v, s, app, at.r.w, at.r.h, l) }
+            v.end(move slot)
+        }
+        if k <= active || cols.right is .Some(_) {
+            splitter(mut v, "divider-$k", "Column width", s.col_w, satchel.columns.DIVIDER, body.h, l, { slide => .Cols(.Width { pane: id, slide }) })
+        }
+    }
+    v.end(move strip)
+    let off = cols.shown().start
+    if off > 0 { back_button(mut v, id, off, l) }
+    v.end(move all)
+}
+
+/// How many columns are scrolled off to the left, and the way back to them for the mouse.
+priv fn back_button(mut v: ui.View<satchel.app.Msg>, id: u64, n: u64, l: Look) {
+    let at = v.open_col("back", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, pad: pad(4.0, 4.0) })
+    let s = v.style(hovers(ui.Style {
+        font: l.font(SMALL, .Center), color: .Some(l.t.text_secondary), pad: pad(6.0, 2.0), radius: 4.0, border_w: 1.0, border: .Some(l.t.separator), ..ui.Style {}
+    }, l, l.t.bg))
+    v.button_box("columns-back", "‹ $n", .Hug, .Hug, s, .Cols(.Back(id)))
+    v.describe(0, "Show $n more column${if n == 1 { "" } else { "s" }} to the left")
+    on_down(mut v, l, .Cols(.Back(id)))
+    v.end(move at)
+}
+
+/// A column other than the active one: its folder's items, the highlighted one grey. A press anywhere in it
+/// makes it the active one first.
+priv fn other_column(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel.folder.Folder, c: satchel.columns.Column, r: ui.Rect, l: Look) {
+    let (id, uid, version) = (f.id, c.uid, c.version)
+    let slot = v.open_stack_at("slot", uid, ui.Box { w: .Fixed(r.w), h: .Fill })
+    let names = advances(mut v, l, BODY)
+    let rows = column_rows(c, r.h)
+    let hover = hovered_col(uid)
+    let into: Option<std.path.OsPath> = if f.cols is .Some(all) { all.drop_target.clone() } else { .None }
+    list_view(mut v, c.key(), "Files in ${satchel.folder.tab_label(c.path)}", rows, { mut v, i =>
+        if c.entry(i) is .Some(e) {
+            let drop = e.is_dir && into is .Some(p) && satchel.fs.parent(p) == .Some(c.path.clone()) && satchel.fs.file_name(p) == .Some(e.os.clone())
+            let row = FileRow {
+                name: e.name.clone(), folder: e.is_dir, link: e.is_link, hidden: e.hidden, px: COL_PX
+                mark: Mark { selected: c.pick is .Some(p) && p == e.os, focused: false, odd: i % 2 == 1, drop, hover: s.hover == .Some((hover, i)) }
+            }
+            file_row(mut v, i, row, [], if e.is_dir { "${e.name}, Folder" } else { e.name.clone() }, r.w, names, l)
+        }
+    }, { _ => () }, { ev => .Some(satchel.app.Msg.Cols(.Ev { pane: id, uid, version, ev })) })
+    match c.load {
+        .Failed(e) => empty_note(mut v, e, SMALL, l)
+        .Ready => if c.visible.is_empty() { empty_note(mut v, "Empty folder", SMALL, l) }
+        // On its way: empty, so a fast read doesn't flash anything.
+        _ => ()
+    }
+    v.end(move slot)
+}
+
+/// `c`'s rows in a view `h` points tall.
+pub fn column_rows(c: satchel.columns.Column, h: f32) -> Rows { Rows.new(if c.listed() { c.visible.len() } else { 0 }, ROW_H, h, c.scroll.to_f64()) }

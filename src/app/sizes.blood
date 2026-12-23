@@ -1,0 +1,76 @@
+/// How wide and how big: the list's columns, the column view's columns, and the icon view's icons.
+///
+/// The list's columns are the same in every window and are kept in `columns.toml` ([`satchel.listcols`]).
+/// The column view's width and the icon size are the window's, until it closes.
+namespace satchel.app
+
+/// How far a drag of an edge has got.
+@derive(Copy, Eq, Show)
+pub enum Pull { Start, Moved, End, Cancel }
+
+/// An edge dragged: `dx` points from where the button went down.
+@derive(Copy, Eq, Show)
+pub enum SizeMsg {
+    /// The left edge of a column in the list's header. `slack` is what the name could give when it was drawn
+    /// ([`satchel.listcols.Fit.slack`]).
+    Head { field: satchel.listcols.Field, slack: f32, pull: Pull, dx: f32 }
+    /// A divider in the column view: every column takes the width.
+    Divider { pull: Pull, dx: f32 }
+}
+
+pub fn State.on_size(mut s: State, mut app: App, m: SizeMsg) {
+    match m {
+        .Head { field, slack, pull, dx } => s.drag_header(mut app, field, slack, pull, dx)
+        .Divider { pull, dx } => s.drag_divider(pull, dx)
+    }
+}
+
+/// The width follows the pointer, in every window; it's saved when the drag ends, and put back when it's
+/// cancelled (Esc).
+priv fn State.drag_header(mut s: State, mut app: App, field: satchel.listcols.Field, slack: f32, pull: Pull, dx: f32) {
+    match pull {
+        .Start => s.head_drag = .Some(satchel.listcols.HeadDrag.new(field, app.cols, slack))
+        .Moved => if s.head_drag is .Some(d) { d.moved(mut app.cols, dx) }
+        .Cancel => if std.mem.take(mut s.head_drag) is .Some(d) { d.cancel(mut app.cols) }
+        .End => if std.mem.take(mut s.head_drag) is .Some(d) && d.ended(app.cols) { let c = app.cols; s.set_columns(mut app, c) }
+    }
+}
+
+/// The columns are now `c`, in every window, and saved.
+priv fn State.set_columns(s: State, mut app: App, c: satchel.listcols.ListCols) {
+    app.cols = c
+    app.cols_set = true
+    app.cols_saver.save(c)
+    app.tell_others(s.win, .Redraw)
+}
+
+/// Shows column `c` in the list, or hides it.
+pub fn State.toggle_column(mut s: State, mut app: App, c: satchel.listcols.Field) {
+    let cols = app.cols
+    s.note = .Some(cols.toggle(c))
+    s.set_columns(mut app, cols)
+}
+
+/// The columns Satchel comes with, at their own widths.
+pub fn State.reset_columns(mut s: State, mut app: App) {
+    s.set_columns(mut app, satchel.listcols.ListCols.defaults())
+    s.note = .Some(satchel.listcols.RESET)
+}
+
+priv fn State.drag_divider(mut s: State, pull: Pull, dx: f32) {
+    match pull {
+        .Start => s.col_resize = .Some(s.col_w)
+        .Moved => if s.col_resize is .Some(w) { s.col_w = std.f32.round(std.num.clamp(w + dx, satchel.columns.COL_MIN, satchel.columns.COL_MAX)) }
+        .Cancel => if std.mem.take(mut s.col_resize) is .Some(w) { s.col_w = w }
+        .End => s.col_resize = .None
+    }
+}
+
+/// Larger or smaller icons, in both panes; the cursor's row stays on screen.
+fn State.step_icons(mut s: State, by: i32) {
+    let .Some(size) = s.icon_size.step(by) else { return }
+    s.view_chosen = true
+    s.icon_size = size
+    for p in mut s.panes { p.f.regrid(size) }
+    s.reveal()
+}

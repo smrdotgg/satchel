@@ -1,23 +1,32 @@
 /// Keys and commands: a key goes to the open overlay or field first, then through the keymap to a
 /// command; `run` does each command (`unavailable` says when one can't run).
 ///
-/// Here are the commands that go places, choose what's shown and handle tabs, panes and windows. The
-/// rest say that they can't run yet.
+/// Here are the commands that go places, choose what's shown and handle tabs, panes and windows; those that
+/// act on files are in `doing.blood`.
 namespace satchel.app
 
 /// The mouse's Back and Forward side buttons: the same as Go Back and Go Forward on the active pane.
 /// Ignored while renaming.
 pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) needs { satchel.Os } {
     let cmd: satchel.commands.Cmd = match knob { .Back => .Back, .Forward => .Forward, _ => return }
-    if s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
+    // Nothing behind a card is to be reached.
+    if s.carded() || s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
+    s.forget_leftovers(mut app)
     s.run(mut app, cmd)
 }
 
 /// A key no field took. True when it did something.
 pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
     s.clicks.clicks_done()
+    // Esc lets go of what's dragged, undone, before it does anything else.
+    if key is .Escape && s.held is .Some(_) { s.let_go(mut app); return true }
     s.forget_leftovers(mut app)
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if s.dialog_key(mut app, key, mods) { return true }
+    if s.batch is .Some(_) { return s.batch_key(mut app, key, mods) }
+    if s.open_with is .Some(_) { s.open_with_key(mut app, key); return true }
+    // A card over the panes has every key.
+    if s.card_key(mut app, key, mods) { return true }
     let ix = s.active
     // In a search with the results focused, ⌫ edits the query (as typing does, below).
     if s.panes[ix].f.searching() && key is .Backspace && plain { s.type_in_search(mut app, ix, .None); return true }
@@ -33,14 +42,15 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
         if drives { s.step_drives(dx, 0) } else { s.panes[ix].f.step_grid(dx, 0, mods.shift, mut s.fx) }
         return true
     }
-    if s.keymap.pressed(key, mods) is .Some(cmd) {
+    if s.keymap.pressed(key, mods) is .Some(pressed) {
+        let cmd = s.escapes(pressed)
         // A running file operation comes first; then in a search, Esc stops the walk or leaves.
         if cmd is .Clear && !app.owns_op(s.win) && s.panes[ix].f.searching() { s.search_escape(mut app, ix); return true }
         if s.unavailable(app, cmd) is .Some(why) {
             // Closing the last tab does nothing, the same on every platform: passed on, ⌘W would close
-            // the window on macOS. An action on a row whose rename is on its way says why, rather than
-            // doing nothing silently.
-            if cmd is .CloseTab || why == UPDATING { s.note = .Some(why); return true }
+            // the window on macOS. A command that would start a file operation while one runs, and an
+            // action on a row whose rename is on its way, say why rather than doing nothing silently.
+            if cmd is .CloseTab || why == BUSY || why == BUSY_ELSEWHERE || why == UPDATING { s.note = .Some(why); return true }
             // Any other command that can't run lets the key go on (Esc with nothing to clear).
             return false
         }
@@ -59,7 +69,7 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
 }
 
 /// What `key` types, when it types anything.
-priv fn typed(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
+fn typed(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
     if mods.cmd || mods.ctrl { return .None }
     match key { .Space => .Some(" "), .Char { ch } => .Some(std.text.from_scalar(ch)), _ => .None }
 }
@@ -86,6 +96,7 @@ priv fn State.edit_filter(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mo
         s.reveal()
         return true
     }
+    if key is .Tab && !mods.opt && s.panes[ix].f.path_mode() { s.complete_path(mut app, mods.shift); return true }
     if key is .Enter && !mods.opt && s.panes[ix].f.path_mode() { s.submit_path(mut app); return true }
     if typed(key, mods) is .Some(text) { s.type_filter(text); return true }
     false
@@ -102,8 +113,6 @@ priv fn State.step_drives(mut s: State, dx: i64, dy: i64) {
     }
 }
 
-priv const NOT_YET: str = "Satchel can't do this yet"
-
 /// Why `cmd` can't run right now, or `None` when it can. Keys for an unavailable command pass through; the
 /// palette shows it dimmed and says this when it's chosen.
 pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Option<str> {
@@ -113,7 +122,9 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     let nothing = if drives { f.selected_drive() is .None } else { f.selected_row() is .None }
     let empty = if f.drives is .Some(d) { d.visible.is_empty() } else { f.visible.is_empty() }
     let pick = if drives { "Select a drive first" } else { "Select an item first" }
-    if cmd is .Open | .Into | .Reveal | .OpenInNewWindow | .ShowOriginal && f.updating() { return .Some(UPDATING) }
+    if boxed(cmd) { return s.box_unavailable(app, cmd) }
+    if on_items(cmd) && f.updating() { return .Some(UPDATING) }
+    if acting(cmd) { return s.act_unavailable(app, cmd) }
     match cmd {
         .Open => no(nothing, pick)
         .Into => if drives { no(nothing, pick) } else { no(!(f.selected() is .Some(e) && e.is_dir), "Select a folder first") }
@@ -122,7 +133,7 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
         .Back => no(!searching && f.back.is_empty(), "Nothing to go back to")
         .Forward => no(f.fwd.is_empty(), "Nothing to go forward to")
         .GoDrives => no(drives, if std.os.target() is .Windows { "Already showing This PC" } else { "Already showing Drives" })
-        .Clear => no(!searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
+        .Clear => no(!app.owns_op(s.win) && !searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
         .Up | .Down | .PageUp | .PageDown | .First | .Last => no(empty, if drives { "No drives" } else { "Nothing to select" })
         .ExtendUp | .ExtendDown | .ExtendPageUp | .ExtendPageDown | .ExtendFirst | .ExtendLast | .SelectAll => if drives { .Some("Open a drive first") } else { no(empty, "Nothing to select") }
         .SortName => sorted(f, .Name, "name")
@@ -147,33 +158,49 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
         .ShowOriginal => no(!(f.selected() is .Some(e) && e.is_link), "Select a symbolic link first")
         .MakeDefault | .RestoreDefault => no(s.default_req is .Some(_), "Already changing the default for folders")
         .GoTo | .Reload | .OpenSettings | .ReloadSettings | .NewTab | .NewWindow | .Split | .Hidden | .FoldersFirst | .SortReverse => .None
-        _ => {
-            if cmd.place() is .Some(i) { return no(i >= satchel.sidebar.place_count(s.places, s.volumes), "No sidebar place there") }
-            .Some(NOT_YET)
-        }
+        // A place in the sidebar.
+        _ => no((cmd.place() ?? std.u64.MAX) >= satchel.sidebar.place_count(s.places, s.volumes), "No sidebar place there")
     }
 }
 
-priv fn no(yes: bool, why: str) -> Option<str> { if yes { .Some(why.clone()) } else { .None } }
+fn no(yes: bool, why: str) -> Option<str> { if yes { .Some(why.clone()) } else { .None } }
 
 priv fn sorted(f: satchel.folder.Folder, key: satchel.fs.SortKey, by: str) -> Option<str> {
     if f.is_drives() { return .Some("Open a drive first") }
     if f.sort.key == key { .Some("Already sorted by $by") } else { .None }
 }
 
-/// Runs `cmd`, from a key, the palette or a menu. Check [`State.unavailable`] first.
+/// Runs `cmd`, from a key, the palette or a menu. Check [`State.unavailable`] first. What can't be undone,
+/// or changes the system, asks first; only the dialog's button runs it ([`State.run_now`]).
 pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    if cmd.asks() { s.ask(mut app, cmd) } else { s.run_now(mut app, cmd) }
+}
+
+/// Runs `cmd`, which asked already when it's one that asks.
+fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    // From a menu, the palette or a click as much as a key: an action on an item showing a label is refused,
+    // saying so.
+    if on_items(cmd) && s.refuse_updating() { return }
+    if acting(cmd) { s.run_acting(mut app, cmd); return }
     let ix = s.active
+    if boxed(cmd) { s.run_boxed(mut app, cmd); return }
     match cmd {
-        .Open | .Into => s.open_selected(mut app)
+        .Open => s.open_selected(mut app)
+        .Into => {
+            // The selected folder, never a cursor ⌘-clicked off the selection.
+            if !s.panes[ix].f.is_drives() { if s.panes[ix].f.selected_row() is .Some(row) { s.panes[ix].f.select(row) } else { return } }
+            s.open_selected(mut app)
+        }
         .Parent => s.parent(mut app)
         .Back => if s.panes[ix].f.searching() { s.leave_search(mut app, ix) } else { s.go_back(mut app) }
         .Forward => s.go_forward(mut app)
-        .GoTo => s.open_goto(app)
+        .GoTo => { s.leave_search(mut app, ix); s.open_goto(app) }
         .GoDrives => s.go_drives(mut app)
         .Reload => {
-            // ⌘R also reads the sidebar's volumes again: one of the explicit refreshes, and the column view's columns.
+            // ⌘R also reads the sidebar's volumes again (one of the explicit refreshes), and the column view's
+            // columns; a search walks again.
             s.refresh_volumes(mut app)
+            if s.panes[ix].f.searching() { s.restart_search(mut app, ix); return }
             s.panes[ix].f.reread_columns()
             s.reload(mut app)
         }
@@ -188,26 +215,26 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
             s.go_to(mut app, p)
         }
         .Search => s.open_search(mut app)
-        .Clear => if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
+        .Clear => if app.owns_op(s.win) { s.cancel_job(mut app) } else if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
         .Up => s.step(-1, false)
         .Down => s.step(1, false)
-        .PageUp => s.step(0 - PAGE.to_i64(), false)
-        .PageDown => s.step(PAGE.to_i64(), false)
-        .First => s.step(-1_000_000_000, false)
-        .Last => s.step(1_000_000_000, false)
+        .PageUp => s.step(0 - s.page(), false)
+        .PageDown => s.step(s.page(), false)
+        .First => s.to_end(false, false)
+        .Last => s.to_end(true, false)
         .ExtendUp => s.step(-1, true)
         .ExtendDown => s.step(1, true)
-        .ExtendPageUp => s.step(0 - PAGE.to_i64(), true)
-        .ExtendPageDown => s.step(PAGE.to_i64(), true)
-        .ExtendFirst => s.step(-1_000_000_000, true)
-        .ExtendLast => s.step(1_000_000_000, true)
+        .ExtendPageUp => s.step(0 - s.page(), true)
+        .ExtendPageDown => s.step(s.page(), true)
+        .ExtendFirst => s.to_end(false, true)
+        .ExtendLast => s.to_end(true, true)
         .SelectAll => s.panes[ix].f.select_all()
         .Hidden => {
             s.toggle_hidden()
             // Hidden folders are walked or skipped: searches start again.
             for i in 0..s.panes.len() { s.restart_search(mut app, i) }
         }
-        .FoldersFirst => s.toggle_folders_first()
+        .FoldersFirst => { s.toggle_folders_first(); s.reveal() }
         .SortName => s.sort_by(.Name)
         .SortKind => s.sort_by(.Kind)
         .SortSize => s.sort_by(.Size)
@@ -231,7 +258,7 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .AsIcons => s.set_view(.Icons)
         .AsColumns => s.set_view(.Columns)
         .AsTiles => s.set_view(.Tiles)
-        _ => if cmd.place() is .Some(i) { s.go_place(mut app, i) } else { s.note = .Some(NOT_YET) }
+        _ => if cmd.place() is .Some(i) { s.go_place(mut app, i) }
     }
 }
 
@@ -257,6 +284,26 @@ priv fn State.clear(mut s: State) {
     s.panes[ix].f.goto = false
     s.panes[ix].f.refilter(keep)
     s.reveal()
+}
+
+/// The cursor on the first item, or with `last` the last one, whatever the view.
+priv fn State.to_end(mut s: State, last: bool, extend: bool) {
+    let ix = s.active
+    if std.mem.take(mut s.panes[ix].f.drives) is .Some(took) {
+        let d = move took
+        d.select(if last { d.visible.len().saturating_sub(1) } else { 0 })
+        s.panes[ix].f.drives = .Some(move d)
+        return
+    }
+    s.panes[ix].f.step(if last { 1_000_000_000 } else { -1_000_000_000 }, extend, mut s.fx)
+}
+
+/// How many rows Page Up and Page Down move: of cells in a grid, as many as a page of the list is tall.
+priv fn State.page(s: State) -> i64 {
+    let f = s.panes[s.active].f
+    if f.is_drives() { return 3 }
+    let cell_h: f32 = if f.view.geom(s.icon_size, 1000.0) is .Some(g) { g.cell[1] } else { return PAGE.to_i64() }
+    std.num.max(std.f32.floor(PAGE.to_f32() * satchel.view.ROW_H / cell_h).to_i64(), 1)
 }
 
 /// The cursor `by` rows on (in a grid, `by` rows of cells).

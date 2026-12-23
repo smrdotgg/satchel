@@ -139,13 +139,23 @@ pub fn Field.of_cmd(cmd: satchel.commands.Cmd) -> Option<Field> {
 
 /// Its cell's text for `e` (`now` for dates), as the row shows it.
 pub fn Field.cell(f: Field, e: satchel.fs.Entry, now: satchel.fs.LocalTime) -> str needs { satchel.Os } {
+    f.cell_at(e, match f.moment(e) { .Some(ms) => .Some(satchel.fs.LocalTime.at(ms)), .None => .None }, now)
+}
+
+/// The moment its cell tells of `e`, in ms since the Unix epoch: `None` for a column that isn't a date,
+/// and where the file system keeps none.
+pub fn Field.moment(f: Field, e: satchel.fs.Entry) -> Option<i64> {
+    let ms = match f { .Modified => e.mtime_ms, .Created => e.born_ms(), _ => 0 }
+    if ms == 0 { .None } else { .Some(ms) }
+}
+
+/// [`Field.cell`], with its moment ([`Field.moment`]) already on the wall clock.
+pub fn Field.cell_at(f: Field, e: satchel.fs.Entry, at: Option<satchel.fs.LocalTime>, now: satchel.fs.LocalTime) -> str {
     match f {
         .Kind => satchel.fs.kind(e).to_owned()
         .Extension => satchel.fs.shown_ext(e).to_owned()
         .Size => if e.is_dir { "—" } else { satchel.fs.fmt_size(e.size) }
-        .Modified => satchel.fs.fmt_time(e.mtime_ms, now)
-        // "—" for 0, where the file system keeps no birth time.
-        .Created => satchel.fs.fmt_time(e.born_ms(), now)
+        .Modified | .Created => match at { .Some(t) => satchel.fs.fmt_local(t, now), .None => "—" }
         .Permissions => satchel.fs.fmt_mode(e)
     }
 }

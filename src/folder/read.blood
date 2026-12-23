@@ -7,6 +7,8 @@ namespace satchel.folder
 pub struct Ids {
     pub select: Vec<Option<satchel.fs.Ident>> = []
     pub cursor: Option<satchel.fs.Ident> = .None
+    /// Beside `select`, for each that a rename has just given its name ([`Named.only`]).
+    pub only: Vec<bool> = []
 }
 
 pub fn Ids.is_empty(i: Ids) -> bool { i.cursor is .None && i.select.all({ x => x is .None }) }
@@ -16,6 +18,10 @@ pub fn Ids.is_empty(i: Ids) -> bool { i.cursor is .None && i.select.all({ x => x
 pub struct Named {
     pub os: std.path.OsPath
     pub id: Option<satchel.fs.Ident> = .None
+    /// Only that very item will do. A rename has just given it its name, so another one found there took the
+    /// name since: selected in its place, the next Trash or Delete would be of something nobody chose. (Else
+    /// another of its kind does: an editor saves a new file in the old one's place.)
+    pub only: bool = false
 }
 
 /// The read a folder waits for.
@@ -66,7 +72,7 @@ pub fn marks_for(select: Vec<std.path.OsPath>, cursor: Option<std.path.OsPath>) 
 /// known, else by name.
 priv fn pick_of(p: Pending) -> Pick {
     if !p.ids.is_empty() {
-        let select = [Named { os: p.select[i].clone(), id: if i < p.ids.select.len() { p.ids.select[i] } else { .None } } for i in 0..p.select.len()]
+        let select = [Named { os: p.select[i].clone(), id: if i < p.ids.select.len() { p.ids.select[i] } else { .None }, only: i < p.ids.only.len() && p.ids.only[i] } for i in 0..p.select.len()]
         let cursor: Option<Named> = if p.cursor is .Some(c) { .Some(Named { os: c.clone(), id: p.ids.cursor }) } else { .None }
         return .Chosen { select, cursor }
     }
@@ -94,6 +100,8 @@ pub struct Kept {
     /// Where each name ends in `names`.
     priv ends: Vec<u64>
     priv ids: Vec<Option<satchel.fs.Ident>>
+    /// [`Named.only`] for each.
+    priv only: Vec<bool>
     priv cursor: Option<Named>
 }
 
@@ -233,7 +241,7 @@ pub fn Kept.named(k: Kept) -> Vec<Named> {
     let out: Vec<Named> = Vec.with_capacity(k.ends.len())
     for i in 0..k.ends.len() {
         let all: [u8] = k.names
-        out.push(Named { os: std.path.OsPath.from_bytes(all[from..k.ends[i]]), id: k.ids[i] })
+        out.push(Named { os: std.path.OsPath.from_bytes(all[from..k.ends[i]]), id: k.ids[i], only: k.only[i] })
         from = k.ends[i]
     }
     out
@@ -295,7 +303,7 @@ pub fn Folder.read(mut f: Folder, mut q: satchel.volinfo.Queue, user: str) -> Op
 
 /// Re-reads the folder as request `req`, keeping its selection (or selecting `names` instead). A tab
 /// still waiting for the read that shows it reads again, still restoring its selection and scroll.
-pub fn Folder.reload(mut f: Folder, req: u64, move names: Vec<std.path.OsPath>, rename: bool) {
+pub fn Folder.reload(mut f: Folder, req: u64, move names: Vec<std.path.OsPath>, rename: bool) needs { satchel.Os } {
     if f.pending is .Some(p) && p.nav is .Show {
         let scroll = p.scroll
         let old = p.clone()
@@ -312,7 +320,34 @@ pub fn Folder.reload(mut f: Folder, req: u64, move names: Vec<std.path.OsPath>, 
         return
     }
     // The selection as it is on screen; or the items named (what an operation made).
-    if names.is_empty() { f.request_kept(req, .Reload, rename) } else { f.request(req, f.cwd.clone(), .Reload, move names, rename) }
+    if names.is_empty() { return f.request_kept(req, .Reload, rename) }
+    let ids = f.just_named(names)
+    // The cursor goes on the first: when that's gone, or isn't the item any more, nothing is selected instead.
+    let cursor: Option<std.path.OsPath> = if ids.is_empty() { .None } else { .Some(names[0].clone()) }
+    f.request_chosen(req, f.cwd.clone(), .Reload, move names, move cursor, move ids, rename)
+}
+
+/// The identities of those of `names` that a rename has just given to items listed here, for a read to select
+/// those very items.
+priv fn Folder.just_named(f: Folder, names: Vec<std.path.OsPath>) -> Ids needs { satchel.Os } {
+    let ids = Ids {}
+    let at = names_for(names.len())
+    for i in 0..names.len() { at.at.insert(std.slice.to_vec(names[i].view_of()), i) }
+    for e in f.entries {
+        // In a listing too big to change, the new name is a label.
+        let label: Option<Label> = if e.renamed || f.labels.is_empty() { .None } else { f.labels.get_cloned(e.os) }
+        if !e.renamed && label is .None { continue }
+        let found = if label is .Some(l) { at.at.index_of_slice_opt(l.name) } else { at.at.index_of_slice_opt(e.os.view_of()) }
+        let .Some(i) = found else { continue }
+        if ids.select.is_empty() {
+            ids.select = [.None for _ in names]
+            ids.only = [false for _ in names]
+        }
+        ids.select[i] = e.id
+        ids.only[i] = true
+        if i == 0 { ids.cursor = e.id }
+    }
+    ids
 }
 
 /// A file operation changed `folders` (each with its identity, when known): read again as request `req` when
@@ -320,7 +355,7 @@ pub fn Folder.reload(mut f: Folder, req: u64, move names: Vec<std.path.OsPath>, 
 /// the columns that show one. On its way to another folder it keeps going there: that read is asked again only
 /// when that folder changed too, since it may have been read before the change. True when the folder has a read to
 /// send. (A search looks at its results again instead.)
-pub fn Folder.refresh(mut f: Folder, req: u64, folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>, select: Vec<std.path.OsPath>) -> bool {
+pub fn Folder.refresh(mut f: Folder, req: u64, folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>, select: Vec<std.path.OsPath>) -> bool needs { satchel.Os } {
     if std.mem.take(mut f.cols) is .Some(took) {
         let cols = move took
         cols.reread(folders, false, mut f.spent)
@@ -355,13 +390,15 @@ pub fn Folder.kept(f: Folder) -> Kept {
     let names = std.bytes.Bytes.new()
     let ends: Vec<u64> = Vec.with_capacity(n)
     let ids: Vec<Option<satchel.fs.Ident>> = Vec.with_capacity(n)
+    let only: Vec<bool> = Vec.with_capacity(n)
     f.selection.each(f.visible) { r =>
         let i = f.visible.at(r)
         names.push_bytes(f.entries[i].os.view_of())
         ends.push(names.len())
         ids.push(f.entries[i].id)
+        only.push(f.entries[i].renamed)
     }
-    Kept { names, ends, ids, cursor: if f.cursor() is .Some(e) { .Some(Named { os: e.os.clone(), id: e.id }) } else { .None } }
+    Kept { names, ends, ids, only, cursor: if f.cursor() is .Some(e) { .Some(Named { os: e.os.clone(), id: e.id, only: e.renamed }) } else { .None } }
 }
 
 /// The selection by name, exactly, in display order (with nothing marked, the cursor's item), and the

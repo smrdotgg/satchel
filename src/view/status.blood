@@ -1,0 +1,132 @@
+/// The status bar, for the active pane: the filter or the folder to go to as it's typed, what's going on
+/// or was just said, and what the folder and the selection hold.
+namespace satchel.view
+
+/// `job` is how far the running file operation is, when it's this window's to say.
+fn status_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.path.OsPath, job: Option<str>, w: f32, l: Look) {
+    let f = s.panes[s.active].f
+    let bar = v.open_row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), gap: 10.0, align: .Center, pad: pad(12.0, 0.0) })
+    let left = Left { room: std.f32.max(w - 24.0, 0.0) }
+    // What's at the right end keeps its room, and what's at the left is cut to what's left of it.
+    let ends = right_side(s, f, home, job is .Some(_) || s.note is .Some(_))
+    for (_, text, t, _) in ends { left.room -= std.f32.ceil(v.measure_text(text, l.font(t, .Left))) + 10.0 }
+    // A field that's open to go to a folder shows even once it's emptied (Backspace stays in it).
+    if !f.filter.is_empty() || f.goto {
+        let label = if f.path_mode() || f.goto { "Go to" } else { "Filter" }
+        left.word(mut v, "filter-name", label, SMALL, l.accent, l)
+        v.decorative()
+        // The end of what's typed is what matters, so it's cut at its start.
+        let shown = tail(mut v, "${f.filter}▏", left.room, l)
+        left.word(mut v, "filter", shown, MONO, l.t.text, l)
+        v.describe(0, "$label: ${f.filter}")
+    }
+    if job is .Some(text) { left.word(mut v, "progress", text, NUM, l.accent, l) }
+    else if s.note is .Some(n) {
+        let show = s.leftover is .Some((_, said)) && said == n
+        let button_w = if show { std.f32.ceil(v.measure_text("Show", l.font(SMALL, .Left))) + 10.0 } else { 0.0 }
+        left.room -= button_w
+        left.word(mut v, "note", n, SMALL, l.t.text_secondary, l)
+        if show {
+            // What the last quit left partly done: a way to see it.
+            let look = v.style(filled(ui.Style { font: l.font(SMALL, .Left), color: .Some(l.accent), ..ui.Style {} }, l, CLEAR))
+            v.button_box("note-show", "Show", .Hug, .Fixed(SMALL.line()), look, .ShowLeftover)
+            v.describe(0, "Show what was left")
+            on_down(mut v, l, satchel.app.Msg.ShowLeftover)
+        }
+    }
+    v.space()
+    for (key, text, t, dim) in ends { word(mut v, key, text, t, l.t.text_secondary.with_alpha(dim), l) }
+    v.end(move bar)
+}
+
+/// The room left for what's at the bar's left end.
+priv struct Left { room: f32 }
+
+/// `text`, no wider than the room there is.
+priv fn Left.word(mut r: Left, mut v: ui.View<satchel.app.Msg>, key: str, text: str, t: TextStyle, color: ui.Color, l: Look) {
+    let w = std.f32.min(std.f32.ceil(v.measure_text(text, l.font(t, .Left))), std.f32.max(r.room, 0.0))
+    let s = v.style(inked(l, t, color))
+    v.text_box(key, text, .Fixed(w), .Fixed(t.line()), s)
+    r.room -= w + 10.0
+}
+
+/// The end of `text` that fits in `room` points, after an ellipsis when it doesn't all fit.
+priv fn tail(mut v: ui.View<satchel.app.Msg>, text: str, room: f32, l: Look) -> str {
+    let font = l.font(MONO, .Left)
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let budget = room - v.measure_text("…", font)
+    let a = advances(mut v, l, MONO)
+    let at = text.len
+    let w: f32 = 0.0
+    while at > 0 {
+        let to = at - 1
+        while !text.is_char_boundary(to) { to -= 1 }
+        w += a.of(std.text.decode_char(text, to).c)
+        if w > budget { break }
+        at = to
+    }
+    "…${text[at..text.len]}"
+}
+
+/// What's at the right end: each part's key, text, style and how strong it is.
+priv fn right_side(s: satchel.app.State, f: satchel.folder.Folder, home: std.path.OsPath, busy: bool) -> Vec<(str, str, TextStyle, f32)> {
+    let out: Vec<(str, str, TextStyle, f32)> = []
+    if f.is_loading() { out.push(("loading", "Loading…", SMALL, 1.0)) }
+    if s.show_hidden && !(f.is_drives() && f.search is .None) { out.push(("hidden", "hidden shown", SMALL, 0.7)) }
+    let picked = if f.picked_size() is .Some(p) { "${picked_text(p)} · " } else { "" }
+    if search_says(f, home) is .Some(line) { out.push(("counts", "$picked$line", NUM, 1.0)); return out }
+    if f.is_drives() {
+        if f.drives is .Some(d) { out.push(("counts", drives_text(d.visible.len(), d.items.len()), NUM, 1.0)) }
+        return out
+    }
+    let free = if f.free() is .Some(n) && !busy { " · ${satchel.fs.fmt_size(n)} free" } else { "" }
+    out.push(("counts", "$picked${items_text(f)}$free", NUM, 1.0))
+    out
+}
+
+priv fn drives_text(shown: u64, all: u64) -> str {
+    if shown == all { "$all drive${if all == 1 { "" } else { "s" }}" } else { "$shown of $all drives" }
+}
+
+/// How many items show: with a filter, out of how many. Hidden files that don't show aren't counted as
+/// left out.
+fn items_text(f: satchel.folder.Folder) -> str {
+    let (shown, all) = (f.visible.len(), f.entries.len())
+    if shown == all || f.filter.is_empty() || f.path_mode() { return "$shown items" }
+    let hidden: u64 = 0
+    if !f.show_hidden { for e in f.entries { if e.hidden { hidden += 1 } } }
+    if shown + hidden == all { "$shown items" } else { "$shown of $all items" }
+}
+
+/// Two or more selected items: "3 selected · 4.2 MB", "5 selected · 4.2 MB + 2 folders" (a folder's size
+/// isn't known: nothing walks it), "2 selected".
+pub fn picked_text(p: satchel.marked.Picked) -> str {
+    if p.count == p.folders { return "${p.count} selected" }
+    let size = satchel.fs.fmt_size(p.bytes)
+    if p.folders == 0 { return "${p.count} selected · $size" }
+    "${p.count} selected · $size + ${p.folders} folder${if p.folders == 1 { "" } else { "s" }}"
+}
+
+/// A search's line: "Searching… 1,234 found in 18,000 items", then "1,234 found in 52,113 items · 1.8 s".
+pub fn search_says(f: satchel.folder.Folder, home: std.path.OsPath) -> Option<str> {
+    let .Some(q) = f.search else { return .None }
+    if q.error is .Some(e) { return .Some("Couldn't search ${satchel.fs.pretty_in(f.cwd, home)}: $e") }
+    if q.bad is .Some(why) { return .Some(why.clone()) }
+    if q.query.is_empty() { return .Some("Search names in ${satchel.fs.pretty_in(f.cwd, home)} and every folder in it") }
+    let (found, seen) = (satchel.search.count(f.entries.len()), satchel.search.count(q.visited))
+    let line = if q.took is .Some(ms) {
+        "${if q.stopped { "Stopped · " } else { "" }}$found found in $seen items · ${took_text(ms)}"
+    } else if f.entries.len() > q.upto {
+        "Searching… $found found in $seen items · showing the first ${satchel.search.count(q.upto)} until it's done"
+    } else { "Searching… $found found in $seen items" }
+    if q.capped { line.push(" · stopped at ${satchel.search.count(satchel.search.MAX_RESULTS)} results") }
+    if q.unreadable > 0 { line.push(" · ${satchel.search.count(q.unreadable)} folder${if q.unreadable == 1 { "" } else { "s" }} couldn't be read") }
+    .Some(line)
+}
+
+/// A time of `ms` milliseconds: "340 ms", "1.8 s", "12 s".
+priv fn took_text(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 9950 { let tenths = (ms + 50) / 100; return "${tenths / 10}.${tenths % 10} s" }
+    "${(ms + 500) / 1000} s"
+}
