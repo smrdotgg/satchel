@@ -51,3 +51,14 @@ Everything here is worked around in `src/host/`; nothing in `pkg/` is touched.
   service with an `@indirect` call, and leaves a C function out of the program unless its address is
   taken. COM is nothing but such calls, so each is a C function of Satchel's own
   (`src/host/win_com.blood`). Nothing to notice.
+- **Logging off or shutting down.** `ui` doesn't answer `WM_QUERYENDSESSION`, so Windows ends Satchel
+  without its quit: an operation that's running isn't recorded as cut short. Satchel can't mend it
+  from the side, since the quit runs in the loop and Windows waits inside a call.
+
+## Signals (Linux and macOS)
+
+- **What a handler can reach.** Blood has no variables outside functions, so a signal handler can't
+  look up the pipe it writes to. Satchel puts the pipe's end at descriptor 250, if that's free when
+  it starts; if it isn't, it says so and the signals keep their default action. Nothing to notice.
+- **`std.sys.Signals`** wasn't used: it blocks the signals on one thread only, and the others would
+  still end the program.
