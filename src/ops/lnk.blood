@@ -47,7 +47,7 @@ pub fn lnk_file(link: u64) -> u64 {
         provide { ShellLink } {
             let file = 0u64
             let said = ShellLink.ask(com_fn(link, 0), link, PERSIST_FILE, mut file)
-            if said < 0 || file == 0 { FAILED | (said.to_i64() & 0xffff_ffff).to_u64() } else { file }
+            if said < 0 || file == 0 { FAILED | bits(said) } else { file }
         }
     }
 }
@@ -64,9 +64,13 @@ priv const LINK_CLASS: [u8; 16] = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00
 priv const SHELL_LINK: [u8; 16] = b"\xf9\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
 priv const PERSIST_FILE: [u8; 16] = b"\x0b\x01\x00\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
 
-priv fn shell_said(what: str, code: i32) -> satchel.fs.IoError {
+/// The 32 bits of what a call answered.
+priv fn bits(code: i32) -> u64 { (code.to_i64() & 0xffff_ffff).to_u64() }
+
+/// `code`: the [`bits`] it failed with.
+priv fn shell_said(what: str, code: u64) -> satchel.fs.IoError {
     let digits: Vec<u8> = []
-    digits.push_hex((code.to_i64() & 0xffff_ffff).to_u64(), 8, .Lower)
+    digits.push_hex(code, 8, .Lower)
     satchel.fs.IoError.of(.Other, "$what (code 0x${std.text.from_utf8_lossy(digits.view_of())})")
 }
 
@@ -74,31 +78,32 @@ priv fn shell_said(what: str, code: i32) -> satchel.fs.IoError {
 /// its own single-threaded apartment for the call.
 fn write_shortcut(target: std.path.OsPath, file: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
     if !(std.os.target() is .Windows) { return }
+    if !lnk_there() { fail satchel.fs.IoError.of(.Unsupported, "this Satchel can't make shortcuts") }
     // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
     let init = satchel.thumb.Shell.com_start(0, 2 | 4)
-    if init < 0 { fail shell_said("couldn't start the shell", init) }
+    if init < 0 { fail shell_said("couldn't start the shell", bits(init)) }
     defer satchel.thumb.Shell.com_end()
     let link = 0u64
     let hr = satchel.host.Win32.create(LINK_CLASS, 0, 1u32, SHELL_LINK, mut link)
-    if hr < 0 || link == 0 { fail shell_said("the shell couldn't make a shortcut", hr) }
+    if hr < 0 || link == 0 { fail shell_said("the shell couldn't make a shortcut", bits(hr)) }
     defer satchel.host.com_release(link)
     let to = satchel.ffi.wide(target)?
     let aimed = Lnk.aim(link, to.view_of())
-    if aimed < 0 { fail shell_said("the shell refused the shortcut's target", aimed) }
+    if aimed < 0 { fail shell_said("the shell refused the shortcut's target", bits(aimed)) }
     if satchel.fs.parent(target) is .Some(dir) {
         let d = satchel.ffi.wide(dir)?
         let _ = Lnk.start_in(link, d.view_of())
     }
     let pf = Lnk.file(link)
-    if pf & FAILED != 0 { fail shell_said("the shell couldn't save a shortcut", (pf & 0xffff_ffff).to_u32().to_i32()) }
+    if pf & FAILED != 0 { fail shell_said("the shell couldn't save a shortcut", pf & 0xffff_ffff) }
     defer satchel.host.com_release(pf)
     let name = satchel.ffi.wide(file)?
     let saved = Lnk.save(pf, name.view_of())
-    if saved < 0 { fail shell_said("the shell couldn't save the shortcut", saved) }
+    if saved < 0 { fail shell_said("the shell couldn't save the shortcut", bits(saved)) }
 }
 
-/// Names the roots by address, for whoever writes a shortcut.
-fn lnk_there() -> bool needs { satchel.Os } {
+/// Whether the roots are in the program: naming them by address is what puts them there.
+priv fn lnk_there() -> bool needs { satchel.Os } {
     if !(std.os.target() is .Windows) { return false }
     let all: Vec<u64> = [Lnk.aim_at().raw(), Lnk.start_in_at().raw(), Lnk.file_at().raw(), Lnk.save_at().raw()]
     !all.contains(0)
