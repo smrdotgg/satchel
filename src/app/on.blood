@@ -50,9 +50,13 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n
 }
 
-/// The window closes: nothing it asked for is wanted any more, and it leaves the others. True when it was
-/// the last.
-pub fn State.leave(mut s: State, mut app: App) -> bool {
+/// The window closes: nothing it asked for is wanted any more, and it leaves the others, making one of them
+/// (the one focused last) the owner of its running file operation, which shows and lands it from then on.
+/// When it was the last, the operation stops as for a quit. True when it was the last.
+pub fn State.leave(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    if app.owns_op(s.win) {
+        if app.recent_but(s.win) is .Some(to) { app.own_op(to) } else { app.stop_op_for_quit() }
+    }
     for ix in 0..s.panes.len() { s.leave_folder(mut app, ix) }
     app.part(s.win)
     app.windows() == 0
@@ -68,6 +72,7 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         .Focus(on) => if on { app.focused(s.win) }
         .Shown => {
             s.side.shown = true
+            s.forget_leftovers(mut app)
             // The sidebar's volumes, from the first frame on: never before it.
             if !s.volumes_asked { s.refresh_volumes(mut app) }
         }
@@ -88,12 +93,13 @@ pub fn State.key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bo
     took
 }
 
-/// What follows from anything that happened: the columns are kept to the folder, and the looks at the
+/// What follows from anything that happened: the columns are kept to the folder, searches left stop, and the looks at the
 /// sidebar's favorites that are due start (never before the first frame, and never on this thread). True
 /// when what's on screen changed.
 priv fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     s.side.look_if_due(s.places, s.boot is .None)
     while s.side.next_look() is .Some(l) { let _ = app.ask(s.lanes.looks[l.slot], .Look(l)) }
+    for ix in 0..s.panes.len() { s.end_searches(mut app, ix) }
     s.sync_columns(mut app)
 }
 
@@ -116,6 +122,7 @@ priv fn State.take_volumes(mut s: State, mut app: App, list: Vec<satchel.volumes
 pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: satchel.Answer) -> bool needs { satchel.Os } {
     let changed = match move answer {
         .Folder(a) => s.land_read(mut app, lane, move a)
+        .Search(got) => s.land_search(mut app, lane, move got)
         .Boot(b) => s.land_boot(mut app, move b)
         .Path(got) => s.went_path(mut app, req, move got)
         .Settings(c) => {
@@ -160,6 +167,7 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .VolumesChanged => s.refresh_volumes(mut app)
         .Space(a) => for p in mut s.panes { let _ = p.f.land_free(a) }
         .HistoryLanded => ()
+        .Op => ()
         .Undone(n) => s.outcome_undone(n)
         .Show(ask) => s.show_external(mut app, ask.shows)
         .Say { note, failed } => if failed { s.fail_note(move note) } else { s.note = .Some(move note) }
@@ -183,7 +191,7 @@ pub fn State.show_external(mut s: State, mut app: App, shows: Vec<satchel.incomi
     for show in shows {
         let select: Vec<std.path.OsPath> = if show is .Items(_, names) { names.clone() } else { [] }
         let dir = match show { .Folder(p) => p.clone(), .Items(p, _) => p.clone() }
-        if !s.untouched() { s.new_tab() }
+        if !s.untouched() { s.new_tab(mut app) }
         s.go_full(mut app, dir, .Fresh, select, false)
         s.external_shows += 1
     }

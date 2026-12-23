@@ -29,6 +29,8 @@ pub linear struct Desk {
     pub bell: satchel.host.Bell
     /// The searches going on: the threads of each share more than a request says.
     pub walks: satchel.search.Walks
+    /// What the running file operation would leave if it ended now ([`Task.made`]).
+    priv behind: Shared<Mutex<satchel.leftovers.Behind>>
 }
 
 /// Jobs that wait, and the threads that do them.
@@ -48,6 +50,13 @@ pub linear struct Task { pub stop: Stop, priv desk: Desk, priv lane: u64, priv r
 
 /// Sends an answer before the last one: progress, or the part that's ready.
 pub fn Task.tell(t: Task, move answer: Answer) needs { Os } { t.say(false, move answer) }
+
+/// The running file operation made something, or cleaned it up: kept here rather than told, since it's
+/// one or two for every item and only quitting asks ([`Desk.behind`]).
+pub fn Task.made(t: Task, told: satchel.ops.Told) { Shared.with_mutex(t.desk.behind) { mut b => b.hear(told) } }
+
+/// Says when request `req` of `lane`, another than the work's own, isn't wanted any more.
+pub fn Task.stop_of(t: Task, lane: u64, req: u64) -> Stop { Stop.of(t.desk.want, lane, req) }
 
 priv fn Task.say(t: Task, last: bool, move answer: Answer) needs { Os } {
     let got: Option<Done> = .Some(Done { lane: t.lane, req: t.req, last, answer: move answer })
@@ -79,23 +88,38 @@ priv fn Desk.made(by_hand: bool) -> Desk needs { Os } {
         want: Shared.new_mutex([0u64 for _ in 0..LANES])
         bell: satchel.host.Bell.new()
         walks: satchel.search.Walks.new()
+        behind: Shared.new_mutex(satchel.leftovers.Behind.new())
     }
 }
 
 pub fn Desk.share(d: Desk) -> Desk { d.share_as(d.late) }
 
 priv fn Desk.share_as(d: Desk, late: bool) -> Desk {
-    Desk { now: d.now.share(), later: d.later.share(), late, done: d.done.share(), want: d.want.share(), bell: d.bell, walks: d.walks.share() }
+    Desk { now: d.now.share(), later: d.later.share(), late, done: d.done.share(), want: d.want.share(), bell: d.bell, walks: d.walks.share(), behind: d.behind.share() }
 }
 
 pub fn Desk.release(move d: Desk) needs { Os } {
-    let Desk { now, later, late: _, done, want, bell: _, walks } = move d
+    let Desk { now, later, late: _, done, want, bell: _, walks, behind } = move d
     now.release()
     later.release()
     Shared.release_with(move done) { move c => std.sync.Channel.release(move c) }
     Shared.release_mutex(move want)
     walks.release()
+    Shared.release_mutex(move behind)
 }
+
+/// A file operation is about to start: it has made nothing yet.
+pub fn Desk.start_making(d: Desk) { Shared.with_mutex(d.behind) { mut b => b = satchel.leftovers.Behind.new() } }
+
+/// Tests: the running file operation just made `path`, with this mark, and nothing is in it yet.
+pub fn Desk.half_made(d: Desk, path: std.path.OsPath, mark: str) { Shared.with_mutex(d.behind) { mut b => b.hear(.Created(path.clone(), mark.clone())) } }
+
+/// What the running file operation would leave if it ended now.
+pub fn Desk.behind(d: Desk) -> satchel.leftovers.Behind { Shared.with_mutex(d.behind) { mut b => b.clone() } }
+
+/// `lane` waits for request `req`, though nothing is asked for in it: work in another lane stops when
+/// it doesn't any more ([`Task.stop_of`]).
+pub fn Desk.expect(d: Desk, lane: u64, req: u64) { Shared.with_mutex(d.want) { mut w => w[lane] = req } }
 
 priv fn Line.new(by_hand: bool) -> Line needs { Os } {
     Line { jobs: Shared.new(std.sync.Channel.unbounded<Job>()), crew: Shared.new_mutex(Crew { by_hand }), go: satchel.host.Gate.new() }

@@ -28,6 +28,8 @@ fn State.end_rename(mut s: State) {
 pub fn State.activate(mut s: State, ix: u64) {
     if ix == s.active || ix >= s.panes.len() { return }
     s.end_rename()
+    // The other pane's search field lets go of the keys.
+    s.focus_results(s.active)
     s.active = ix
     s.fx.push(.Title(title(s.panes[ix].f.cwd)))
 }
@@ -41,10 +43,12 @@ pub fn State.activate_id(mut s: State, id: u64) -> bool {
 
 /// ⌘T: a new tab on the same folder, after this one. The listing on screen becomes the new tab's (no
 /// read); the old tab keeps only its lightweight state.
-pub fn State.new_tab(mut s: State) {
+pub fn State.new_tab(mut s: State, mut app: App) needs { satchel.Os } {
     s.end_rename()
     let ix = s.active
     s.panes[ix].hide_shown()
+    // A search stays with its tab (as a query to run again); the new one shows the folder.
+    s.leave_search(mut app, ix)
     let f = s.settings.view_default
     s.panes[ix].f.view = f
     s.panes[ix].f.back.clear()
@@ -82,10 +86,14 @@ priv fn State.unhide(mut s: State, mut app: App, ix: u64, j: u64) needs { satche
 /// Puts `m` on screen in pane `ix` (whose tab slot for it is already `None`).
 priv fn State.reveal_tab(mut s: State, mut app: App, ix: u64, move m: satchel.folder.TabMemo) needs { satchel.Os } {
     if ix == s.active { s.end_rename() }
+    // The pane's search field (the tab being hidden's) lets go of the keys.
+    s.focus_results(ix)
+    let query = std.mem.take(mut m.search)
     let req = app.next_request()
-    s.panes[ix].f.show(req, move m, mut app.spaces)
+    s.panes[ix].f.show(req, m.clone(), mut app.spaces)
     if ix == s.active { s.fx.push(.Title(title(s.panes[ix].f.cwd))) }
-    s.send_now(mut app, ix, s.show_wait)
+    // It was showing a search: it walks again (nothing of the results was kept).
+    if query is .Some(q) { s.begin_search(mut app, ix, move m, q) } else { s.send_now(mut app, ix, s.show_wait) }
 }
 
 /// ⌃Tab / ⌃⇧Tab: the next or previous tab of the active pane, wrapping around.
@@ -131,7 +139,7 @@ priv fn State.close_pane(mut s: State, mut app: App, ix: u64) needs { satchel.Os
 }
 
 /// Pane `ix` goes, and the other is active.
-priv fn State.drop_pane(mut s: State, mut app: App, ix: u64) {
+priv fn State.drop_pane(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
     s.leave_folder(mut app, ix)
     let _ = s.panes.try_remove(ix)
     s.end_rename()
@@ -140,8 +148,10 @@ priv fn State.drop_pane(mut s: State, mut app: App, ix: u64) {
 }
 
 /// Pane `ix`'s folder goes away: nothing it asked for is wanted, and its lanes come back.
-fn State.leave_folder(mut s: State, mut app: App, ix: u64) {
+fn State.leave_folder(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
     s.panes[ix].f.leave(mut app.spaces)
+    s.panes[ix].f.end_search()
+    s.end_searches(mut app, ix)
     s.panes[ix].f.drop_columns()
     for lane in s.panes[ix].f.done_lanes() { app.give_back(lane) }
     app.give_back(s.panes[ix].f.lane)
