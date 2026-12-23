@@ -21,8 +21,10 @@ pub struct Heard {
     priv row: Option<(u64, str)> = .None
     /// The palette as it was then: its rows are found again only once it's another one.
     priv palette: Option<satchel.palette.Palette> = .None
-    /// The item under the cursor of the active pane.
+    /// The item under the cursor of the active pane, and what was said of it, in which folder.
     priv item: Option<Item> = .None
+    priv said: str = ""
+    priv cwd: Option<std.path.OsPath> = .None
     priv total: str = ""
 }
 
@@ -52,6 +54,7 @@ pub fn Heard.next(mut h: Heard, s: satchel.app.State, app: satchel.app.App) -> V
 
 /// Says it, in the window `sh`. Nothing is heard where there's no reader, or no support for one (Linux).
 pub fn Heard.tell(mut h: Heard, sh: ui.Window, s: satchel.app.State, app: satchel.app.App) needs { ui.WindowHost } {
+    if std.os.target() is .Linux { return }
     for t in h.next(s, app) { let _ = sh.a11y_announce(t.text, t.polite) }
 }
 
@@ -148,10 +151,13 @@ priv fn Heard.of_list(mut h: Heard, s: satchel.app.State, mut out: Vec<Said>) {
     // Back from a card to the item that was there: `ui` moved nothing, and nothing has changed.
     if f.visible.is_empty() {
         if was is .Some(w) && w.version == now.version && w.pane == now.pane { return }
-        out.push(Said { text: "${satchel.folder.tab_label(f.cwd)}, ${empty_says(f)}" })
+        h.item_says("${satchel.folder.tab_label(f.cwd)}, ${empty_says(f)}", now, was, f.cwd, mut out)
         return
     }
-    if now.none { if was is .Some(w) && !w.none { out.push(Said { text: "Nothing selected" }) } ; return }
+    if now.none {
+        if was is .Some(w) && !w.none { out.push(Said { text: "Nothing selected" }); h.said = "" }
+        return
+    }
     if now.sel >= f.visible.len() { return }
     let e = f.entries[f.visible.at(now.sel)]
     let says = e.name.clone()
@@ -160,5 +166,14 @@ priv fn Heard.of_list(mut h: Heard, s: satchel.app.State, mut out: Vec<Said>) {
     if now.marked > 0 { says.push(if f.is_selected(now.sel) { ", selected" } else { ", not selected" }) }
     let text = placed_in(says, now.sel, f.visible.len())
     if now.marked > 1 { text.push(", ${now.marked} selected") }
+    h.item_says(move text, now, was, f.cwd, mut out)
+}
+
+/// Says `text` of the item, unless it's what was said last: another view of the folder, or a new read of it,
+/// moved nothing.
+priv fn Heard.item_says(mut h: Heard, move text: str, now: Item, was: Option<Item>, cwd: std.path.OsPath, mut out: Vec<Said>) {
+    if text == h.said && was is .Some(w) && w.pane == now.pane && h.cwd is .Some(d) && d == cwd { return }
+    h.said = text.clone()
+    h.cwd = .Some(cwd.clone())
     out.push(Said { text: move text })
 }
