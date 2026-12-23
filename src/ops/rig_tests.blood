@@ -2,7 +2,8 @@
 /// a trash beside each item, and ways to step in while it runs.
 namespace satchel.ops
 
-pub fn at(d: str, name: str) -> std.path.OsPath { if name.is_empty() { std.path.OsPath.from_str(d) } else { std.path.OsPath.from_str(d).join_str(name) } }
+/// `name` in `d` (`d` itself without one), each `/` in it as the system writes it.
+pub fn at(d: str, name: str) -> std.path.OsPath { if name.is_empty() { std.path.OsPath.from_str(d) } else { satchel.fs.inside(std.path.OsPath.from_str(d), name) } }
 
 /// A file called `name` holding `text`, over what was there.
 pub fn put(d: str, name: str, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(at(d, name), text)? }
@@ -23,8 +24,8 @@ pub fn names(d: str, name: str) -> Vec<str> needs { satchel.Os } {
     out
 }
 
-/// Each path as seen from `d`.
-pub fn rel(d: str, v: [std.path.OsPath]) -> Vec<str> { [match satchel.fs.strip_prefix(p, at(d, "")) { .Some(r) => satchel.fs.lossy(r), .None => satchel.fs.lossy(p) } for p in v] }
+/// Each path as seen from `d`, with `/` between its names.
+pub fn rel(d: str, v: [std.path.OsPath]) -> Vec<str> { [satchel.fs.slashed(satchel.fs.strip_prefix(p, at(d, "")) ?? p.clone()) for p in v] }
 
 pub fn paths(d: str, names: [str]) -> Vec<std.path.OsPath> { [at(d, n) for n in names] }
 

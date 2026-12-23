@@ -12,7 +12,9 @@ bench or speed, as in every run on a shared machine. With NAME, it's only the te
 their name, whatever their tags.
 
 `run` runs them all, each in a process of its own, as `blood test` does (a failed `assert` ends the
-program), and fails if one does or takes a minute. By hand:
+program), and fails if one does or takes a minute. A program can't say which line an `assert` is on,
+so the tests write down where they are before each, and `run` shows the last of those for a test that
+failed. By hand:
 
     satchel-tests.exe --list      # number, tab, name
     satchel-tests.exe 12          # runs test 12: exits 0 if it passed
@@ -30,6 +32,31 @@ SEEDS = 8  # how often a test that takes a seed runs
 # What a test may use without saying so, and what main gives it.
 HOLDS = "satchel.Os, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts"
 GIVEN = "satchel.Live, std.Unsafe, std.sys.SystemStdio, std.tasks.PoolTasks, std.test.RecordAsserts"
+# What a test's errors say, by type; the rest are only said to be something else.
+SAYS = """
+        std.sys.IoError { kind, path } => satchel.all.said("${path}: ${kind}")
+        satchel.fs.IoError { say, .. } => satchel.all.said(say)
+        satchel.Refused { say } => satchel.all.said(say)
+        std.os.Errno { code } => satchel.all.said("error ${code}")
+        std.sys.Nonzero { output } => satchel.all.said("a program failed: ${output.stderr}")
+        _ => satchel.all.said("an error of another type")
+"""
+AT = "@ "  # before each place a test writes down
+
+
+def marked(text, file):
+    """`text` with every line that starts with `assert` saying first where it is, where it may print."""
+    lines, may = text.split("\n"), False
+    for i, line in enumerate(lines):
+        if re.match(r'test "', line):
+            may = True
+        elif re.match(r"(pub |priv )?fn ", line):
+            may = "satchel.Os" in line
+        elif line.startswith("}"):
+            may = False
+        if may and (m := re.match(r"( +)(assert .*)$", line)):
+            lines[i] = f'{m.group(1)}satchel.all.at("{file}:{i + 1}"); {m.group(2)}'
+    return "\n".join(lines)
 
 
 def tests_of(text):
@@ -80,6 +107,7 @@ def write(out, system, only):
         if not re.search(r'^test "', text, re.M):
             continue
         space = re.search(r"^namespace ([a-z0-9_.]+)", text, re.M).group(1)
+        text = marked(text, path.relative_to(out).as_posix().replace("_tested.", "_tests."))
         new, marks = [], []
         for part in tests_of(text):
             if isinstance(part, str):
@@ -103,7 +131,7 @@ def write(out, system, only):
             # Not every test can fail, and Blood refuses a `catch` with nothing to catch.
             new.append("    try { satchel.all.may_fail()?")
             new += body
-            new.append("    } catch { _ => assert false }")
+            new.append(f"    }} catch {{{SAYS}    }}")
             if seeded:
                 new.append("    }")
             new.append("}")
@@ -113,7 +141,11 @@ def write(out, system, only):
     groups = [list(enumerate(found))[i : i + 100] for i in range(0, len(found), 100)]
     main = ["/// Runs one of the tests (scripts/tests-exe.py).", "namespace satchel.all", ""]
     main += ["pub fn main() -> u8 {", f"    provide {{ {GIVEN} }} {{ go() }}", "}", ""]
-    main += ["pub fn may_fail() fails { satchel.Refused } {}", ""]
+    main += ["pub struct Other {}", ""]
+    main += ["pub fn may_fail() fails { satchel.Refused, satchel.fs.IoError, std.sys.IoError, std.os.Errno, std.sys.Nonzero, Other } {}", ""]
+    main += [f'pub fn at(place: str) needs {{ std.os.Libc }} {{ let _ = try std.os.print("{AT}$place\\n") }}', ""]
+    main += ["pub fn said(why: str) needs { std.os.Libc } {"]
+    main += ['    let _ = try std.os.print("a `?` failed: $why\\n")', "    assert false", "}", ""]
     main += [f"priv fn go() -> u8 needs {{ {HOLDS} }} {{"]
     main += ["    let .Some(first) = std.sys.Env.arg_bytes(0) else { return 2 }"]
     main += ["    let a = std.text.from_utf8_lossy(first)"]
@@ -133,6 +165,14 @@ def write(out, system, only):
     print(f"{len(found)} tests in {out}")
 
 
+def shown(said):
+    """What a failed test printed, with only the last place it wrote down."""
+    lines = said.splitlines()
+    places = [i for i, line in enumerate(lines) if line.startswith(AT)]
+    kept = [line for i, line in enumerate(lines) if i not in places]
+    return "\n".join([f"last assert: {lines[places[-1]][len(AT):]}"] * bool(places) + kept) + "\n"
+
+
 def run(program):
     listed = subprocess.run([program, "--list"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
     tests = [line.split("\t", 1) for line in listed.splitlines()]
@@ -149,7 +189,7 @@ def run(program):
         for (n, name), (code, said) in zip(tests, pool.map(one, tests)):
             if code != 0:
                 failed += 1
-                print(f"FAILED {n} {name} ({code})\n{said.decode('utf-8', 'replace')}", flush=True)
+                print(f"FAILED {n} {name} ({code})\n{shown(said.decode('utf-8', 'replace'))}", flush=True)
     print(f"{len(tests)} tests, {len(tests) - failed} passed, {failed} failed")
     # Nothing listed is nothing tested.
     return 1 if failed or not tests else 0
