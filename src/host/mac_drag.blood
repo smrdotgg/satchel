@@ -102,19 +102,33 @@ priv fn file_item(file: std.path.OsPath) -> u64 needs { satchel.Os } {
 /// A quick drag's release can come before AppKit's session has the mouse. It goes to the window as
 /// any other, and the session waits for one that already happened, eating every key until Esc. So
 /// it's given that release again, at the front of Satchel's own queue.
-fn give_release(post: u64) needs { satchel.Os } {
-    if !(std.os.target() is .MacOs) || post == 0 || !drag_left_behind(pressed()) { return }
+///
+/// True when it was.
+fn give_release(post: u64) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) || post == 0 || !drag_left_behind(pressed()) { return false }
     let win = std.hot.with_box_mut<Post, u64>(post) { mut p =>
         // One the window eats comes back here, so there's an end to it.
         if p.from is .Some(w) && p.given < 4u32 { p.given += 1; w.win } else { 0u64 }
     }
-    if win == 0 { return }
+    if win == 0 { return false }
     let e = left_event(win, 2, 0.0f32)
     if e != 0 { let _ = Cocoa.get2(app(), sel(c"postEvent:atStart:"), e, 1) }
+    e != 0
 }
 
+/// AppKit's session began.
+fn drag_starts(post: u64) needs { satchel.Os } {
+    let held = pressed()
+    let released = give_release(post)
+    if post == 0 { return }
+    let log = std.hot.with_box<Post, satchel.draglog.Log>(post) { p => p.drags.clone() }
+    log.started(.Some(held), released)
+}
+
+fn Mac.log_drags(m: Mac, log: satchel.draglog.Log) { if m.post != 0 { std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.drags = log.clone() } } }
+
 /// The window heard a release while the drag was on.
-fn Mac.give_release(m: Mac) needs { satchel.Os } { satchel.host.give_release(m.post) }
+fn Mac.give_release(m: Mac) needs { satchel.Os } { let _ = satchel.host.give_release(m.post) }
 
 /// The files a pasteboard names. None if any of them can't be read as one.
 fn board_files(board: u64) -> Vec<std.path.OsPath> needs { satchel.Os } {
