@@ -1,22 +1,286 @@
 /// Keys and commands: a key goes to the open overlay or field first, then through the keymap to a
 /// command; `run` does each command (`unavailable` says when one can't run).
+///
+/// Here are the commands that go places, choose what's shown and handle tabs, panes and windows. The
+/// rest say that they can't run yet.
 namespace satchel.app
+
+/// The mouse's Back and Forward side buttons: the same as Go Back and Go Forward on the active pane.
+/// Ignored while renaming.
+pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) needs { satchel.Os } {
+    let cmd: satchel.commands.Cmd = match knob { .Back => .Back, .Forward => .Forward, _ => return }
+    if s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
+    s.run(mut app, cmd)
+}
 
 /// A key no field took. True when it did something.
 pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
-    let .Some(cmd) = s.keymap.pressed(key, mods) else { return false }
-    if s.unavailable(app, cmd) is .Some(_) { return false }
-    s.run(mut app, cmd)
+    s.clicks.clicks_done()
+    s.forget_leftovers(mut app)
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    let ix = s.active
+    // In a search with the results focused, ⌫ edits the query (as typing does, below).
+    if s.panes[ix].f.searching() && key is .Backspace && plain { s.type_in_search(mut app, ix, .None); return true }
+    // An open go-to field that Backspace emptied keeps Backspace and Enter: held down to clear the field,
+    // Backspace would otherwise go on to the parent folder.
+    if s.panes[ix].f.goto && s.panes[ix].f.filter.is_empty() && key is .Backspace | .Enter && !mods.cmd && !mods.ctrl { return true }
+    if s.edit_filter(mut app, key, mods) { return true }
+    // In a grid view (icons, tiles) or the Drives view, ← and → move along the grid (⇧ extends in file
+    // grids); ⌘↑ and ⌘↓ still go up and open.
+    let drives = s.panes[ix].f.is_drives()
+    if key is .Left | .Right && plain && (drives || s.panes[ix].f.view.is_grid()) {
+        let dx: i64 = if key is .Left { -1 } else { 1 }
+        if drives { s.step_drives(dx, 0) } else { s.panes[ix].f.step_grid(dx, 0, mods.shift, mut s.fx) }
+        return true
+    }
+    if s.keymap.pressed(key, mods) is .Some(cmd) {
+        // A running file operation comes first; then in a search, Esc stops the walk or leaves.
+        if cmd is .Clear && !app.owns_op(s.win) && s.panes[ix].f.searching() { s.search_escape(mut app, ix); return true }
+        if s.unavailable(app, cmd) is .Some(why) {
+            // Closing the last tab does nothing, the same on every platform: passed on, ⌘W would close
+            // the window on macOS. An action on a row whose rename is on its way says why, rather than
+            // doing nothing silently.
+            if cmd is .CloseTab || why == UPDATING { s.note = .Some(why); return true }
+            // Any other command that can't run lets the key go on (Esc with nothing to clear).
+            return false
+        }
+        s.run(mut app, cmd)
+        return true
+    }
+    if s.panes[ix].f.searching() {
+        if typed(key, mods) is .Some(text) { s.type_in_search(mut app, ix, .Some(text)); return true }
+        return false
+    }
+    // Space with nothing typed types nothing: a filter never starts with a space.
+    if key is .Space && s.panes[ix].f.filter.is_empty() { return false }
+    let .Some(text) = typed(key, mods) else { return false }
+    s.type_filter(text)
     true
 }
 
-/// Why `cmd` can't run right now, or `None` when it can.
+/// What `key` types, when it types anything.
+priv fn typed(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
+    if mods.cmd || mods.ctrl { return .None }
+    match key { .Space => .Some(" "), .Char { ch } => .Some(std.text.from_scalar(ch)), _ => .None }
+}
+
+priv fn State.type_filter(mut s: State, text: str) {
+    s.panes[s.active].f.type_filter(text)
+    s.reveal()
+}
+
+/// While the filter has text, typing, ⌫ and ⌥⌫ edit it, and in go-to mode Enter goes, before any command
+/// sees those keys.
+priv fn State.edit_filter(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    let ix = s.active
+    if s.panes[ix].f.filter.is_empty() || mods.cmd || mods.ctrl { return false }
+    if key is .Backspace && mods.opt {
+        s.panes[ix].f.filter = ""
+        s.panes[ix].f.refilter(.None)
+        return true
+    }
+    if key is .Backspace {
+        let typed = s.panes[ix].f.filter.clone()
+        s.panes[ix].f.filter = typed[0..std.text.char_start_before(typed, typed.len())].clone()
+        s.panes[ix].f.refilter_here()
+        s.reveal()
+        return true
+    }
+    if key is .Enter && !mods.opt && s.panes[ix].f.path_mode() { s.submit_path(mut app); return true }
+    if typed(key, mods) is .Some(text) { s.type_filter(text); return true }
+    false
+}
+
+/// An arrow in the Drives view.
+priv fn State.step_drives(mut s: State, dx: i64, dy: i64) {
+    let ix = s.active
+    let cols = std.num.max(s.panes[ix].f.grid_cols, 1)
+    if std.mem.take(mut s.panes[ix].f.drives) is .Some(took) {
+        let d = move took
+        d.step(cols, dx, dy)
+        s.panes[ix].f.drives = .Some(move d)
+    }
+}
+
+priv const NOT_YET: str = "Satchel can't do this yet"
+
+/// Why `cmd` can't run right now, or `None` when it can. Keys for an unavailable command pass through; the
+/// palette shows it dimmed and says this when it's chosen.
 pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Option<str> {
-    let _ = (s.win, app.lanes(), cmd)
-    .None
+    let p = s.panes[s.active]
+    let f = p.f
+    let (drives, searching) = (f.is_drives(), f.searching())
+    let nothing = if drives { f.selected_drive() is .None } else { f.selected_row() is .None }
+    let empty = if f.drives is .Some(d) { d.visible.is_empty() } else { f.visible.is_empty() }
+    let pick = if drives { "Select a drive first" } else { "Select an item first" }
+    if cmd is .Open | .Into | .Reveal | .OpenInNewWindow | .ShowOriginal && f.updating() { return .Some(UPDATING) }
+    match cmd {
+        .Open => no(nothing, pick)
+        .Into => if drives { no(nothing, pick) } else { no(!(f.selected() is .Some(e) && e.is_dir), "Select a folder first") }
+        .Parent => if searching { .Some("Leave the search first (Esc)") } else { no(drives || (satchel.fs.parent(f.cwd) is .None && !(std.os.target() is .Windows)), "Already at the top") }
+        // In a search, Back leaves it.
+        .Back => no(!searching && f.back.is_empty(), "Nothing to go back to")
+        .Forward => no(f.fwd.is_empty(), "Nothing to go forward to")
+        .GoDrives => no(drives, if std.os.target() is .Windows { "Already showing This PC" } else { "Already showing Drives" })
+        .Clear => no(!searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
+        .Up | .Down | .PageUp | .PageDown | .First | .Last => no(empty, if drives { "No drives" } else { "Nothing to select" })
+        .ExtendUp | .ExtendDown | .ExtendPageUp | .ExtendPageDown | .ExtendFirst | .ExtendLast | .SelectAll => if drives { .Some("Open a drive first") } else { no(empty, "Nothing to select") }
+        .SortName => sorted(f, .Name, "name")
+        .SortKind => sorted(f, .Kind, "kind")
+        .SortSize => sorted(f, .Size, "size")
+        .SortModified => sorted(f, .Modified, "date modified")
+        .SortCreated => sorted(f, .Created, "date created")
+        .CloseTab => no(!s.split() && p.tabs.len() == 1 && app.windows() < 2, "This is the only tab")
+        .OpenInNewWindow => no(s.folder_to_open() is .None, if drives { "Select a drive first" } else { "Select one folder first" })
+        .NextTab | .PrevTab => no(p.tabs.len() == 1, "There's only one tab here")
+        .ReopenTab => no(s.closed.is_empty(), "No closed tabs to reopen")
+        .MoveTabLeft => if p.tabs.len() == 1 { .Some("There's only one tab here") } else { no(p.tab == 0, "This is already the first tab") }
+        .MoveTabRight => if p.tabs.len() == 1 { .Some("There's only one tab here") } else { no(p.tab + 1 == p.tabs.len(), "This is already the last tab") }
+        .MoveTabOther | .OtherPane => no(!s.split(), NOT_SPLIT)
+        .GoTrash => no(s.trash_place is .None, "The Recycle Bin is a shell folder Satchel can't show: open it in Explorer")
+        .Search => if drives { .Some("Open a drive first") } else { .None }
+        .AsList => no(f.view is .List, "Already showing as a list")
+        .AsIcons => no(f.view is .Icons, "Already showing as icons")
+        .AsColumns => no(f.view is .Columns, "Already showing as columns")
+        .AsTiles => no(f.view is .Tiles, "Already showing as tiles")
+        .Reveal => no(drives && nothing, pick)
+        .ShowOriginal => no(!(f.selected() is .Some(e) && e.is_link), "Select a symbolic link first")
+        .MakeDefault | .RestoreDefault => no(s.default_req is .Some(_), "Already changing the default for folders")
+        .GoTo | .Reload | .OpenSettings | .ReloadSettings | .NewTab | .NewWindow | .Split | .Hidden | .FoldersFirst | .SortReverse => .None
+        _ => {
+            if cmd.place() is .Some(i) { return no(i >= satchel.sidebar.place_count(s.places, s.volumes), "No sidebar place there") }
+            .Some(NOT_YET)
+        }
+    }
+}
+
+priv fn no(yes: bool, why: str) -> Option<str> { if yes { .Some(why.clone()) } else { .None } }
+
+priv fn sorted(f: satchel.folder.Folder, key: satchel.fs.SortKey, by: str) -> Option<str> {
+    if f.is_drives() { return .Some("Open a drive first") }
+    if f.sort.key == key { .Some("Already sorted by $by") } else { .None }
 }
 
 /// Runs `cmd`, from a key, the palette or a menu. Check [`State.unavailable`] first.
 pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
-    let _ = (s.win, app.lanes(), cmd)
+    let ix = s.active
+    match cmd {
+        .Open | .Into => s.open_selected(mut app)
+        .Parent => s.parent(mut app)
+        .Back => if s.panes[ix].f.searching() { s.leave_search(mut app, ix) } else { s.go_back(mut app) }
+        .Forward => s.go_forward(mut app)
+        .GoTo => s.open_goto(app)
+        .GoDrives => s.go_drives(mut app)
+        .Reload => {
+            // ⌘R also reads the sidebar's volumes again: one of the explicit refreshes.
+            s.refresh_volumes(mut app)
+            s.reload(mut app)
+        }
+        .Reveal => s.reveal_selected(mut app)
+        .ShowOriginal => s.show_original(mut app)
+        .OpenSettings => s.open_settings(mut app)
+        .ReloadSettings => s.reload_settings(mut app)
+        .MakeDefault => s.change_default(mut app, .Make)
+        .RestoreDefault => s.change_default(mut app, .Restore)
+        .GoTrash => if s.trash_place.clone() is .Some(p) {
+            s.leave_search(mut app, ix)
+            s.go_to(mut app, p)
+        }
+        .Search => s.open_search(mut app)
+        .Clear => if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
+        .Up => s.step(-1, false)
+        .Down => s.step(1, false)
+        .PageUp => s.step(0 - PAGE.to_i64(), false)
+        .PageDown => s.step(PAGE.to_i64(), false)
+        .First => s.step(-1_000_000_000, false)
+        .Last => s.step(1_000_000_000, false)
+        .ExtendUp => s.step(-1, true)
+        .ExtendDown => s.step(1, true)
+        .ExtendPageUp => s.step(0 - PAGE.to_i64(), true)
+        .ExtendPageDown => s.step(PAGE.to_i64(), true)
+        .ExtendFirst => s.step(-1_000_000_000, true)
+        .ExtendLast => s.step(1_000_000_000, true)
+        .SelectAll => s.panes[ix].f.select_all()
+        .Hidden => {
+            s.toggle_hidden()
+            // Hidden folders are walked or skipped: searches start again.
+            for i in 0..s.panes.len() { s.restart_search(mut app, i) }
+        }
+        .FoldersFirst => s.toggle_folders_first()
+        .SortName => s.sort_by(.Name)
+        .SortKind => s.sort_by(.Kind)
+        .SortSize => s.sort_by(.Size)
+        .SortModified => s.sort_by(.Modified)
+        .SortCreated => s.sort_by(.Created)
+        .SortReverse => s.sort_by(s.panes[ix].f.sort.key)
+        .NewTab => s.new_tab(mut app)
+        .NewWindow => app.fx.push(.OpenWindow { from: s.win, path: s.panes[ix].f.cwd.clone() })
+        .OpenInNewWindow => if s.folder_to_open() is .Some(p) { app.fx.push(.OpenWindow { from: s.win, path: p }) }
+        // The last tab of the window, with other windows open: the window goes.
+        .CloseTab => if !s.split() && s.panes[ix].tabs.len() == 1 { if app.windows() > 1 { s.fx.push(.Close) } } else { s.close_tab(mut app, ix, s.panes[ix].tab) }
+        .NextTab => s.cycle_tab(mut app, 1)
+        .PrevTab => s.cycle_tab(mut app, -1)
+        .ReopenTab => s.reopen_tab(mut app)
+        .MoveTabLeft => s.move_tab_by(-1)
+        .MoveTabRight => s.move_tab_by(1)
+        .MoveTabOther => if s.split() { s.move_tab_to_pane(mut app, ix, s.panes[ix].tab, 1 - ix, std.u64.MAX) }
+        .Split => s.toggle_split(mut app)
+        .OtherPane => s.activate(1 - std.num.min(ix, 1))
+        .AsList => s.set_view(.List)
+        .AsIcons => s.set_view(.Icons)
+        .AsColumns => s.set_view(.Columns)
+        .AsTiles => s.set_view(.Tiles)
+        _ => if cmd.place() is .Some(i) { s.go_place(mut app, i) } else { s.note = .Some(NOT_YET) }
+    }
+}
+
+/// Opens the go-to field on the folder on screen.
+priv fn State.open_goto(mut s: State, app: App) {
+    let ix = s.active
+    let p = if s.panes[ix].f.is_drives() { "" } else { satchel.fs.pretty_in(s.panes[ix].f.cwd, app.dirs.home) }
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    if !p.is_empty() && !p.ends_with(sep) { p.push(sep) }
+    s.panes[ix].f.filter = move p
+    s.panes[ix].f.goto = true
+    s.panes[ix].f.refilter(.None)
+}
+
+/// Esc: the note goes, then the filter and the selection beyond the cursor's item.
+priv fn State.clear(mut s: State) {
+    let ix = s.active
+    s.note = .None
+    s.panes[ix].f.selection.picks += 1
+    s.panes[ix].f.selection.marked.clear()
+    let keep = s.panes[ix].f.cursor_name()
+    s.panes[ix].f.filter = ""
+    s.panes[ix].f.goto = false
+    s.panes[ix].f.refilter(keep)
+    s.reveal()
+}
+
+/// The cursor `by` rows on (in a grid, `by` rows of cells).
+priv fn State.step(mut s: State, by: i64, extend: bool) {
+    let ix = s.active
+    if s.panes[ix].f.is_drives() { s.step_drives(0, by) }
+    else if s.panes[ix].f.view.is_grid() { s.panes[ix].f.step_grid(0, by, extend, mut s.fx) }
+    else { s.panes[ix].f.step(by, extend, mut s.fx) }
+}
+
+priv fn State.sort_by(mut s: State, key: satchel.fs.SortKey) {
+    s.set_sort(key)
+    s.reveal()
+}
+
+/// As List, As Icons, As Columns or As Tiles, for the active tab.
+pub fn State.set_view(mut s: State, mode: satchel.grid.ViewMode) {
+    let ix = s.active
+    s.view_chosen = true
+    s.band = .None
+    s.panes[ix].f.view = mode
+    // Another view: no thumbnails are asked for the old one's cells, and its rows are built again.
+    s.panes[ix].f.grid_rows = .None
+    s.panes[ix].f.tiles_for = .None
+    s.panes[ix].f.bump()
+    s.panes[ix].f.regrid(s.icon_size)
+    s.reveal()
 }

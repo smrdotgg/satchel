@@ -68,3 +68,25 @@ pub fn Query.matches(q: Query, name: str, lower: str) -> bool {
 
 /// [`Query.matches`] for a bare name.
 pub fn Query.matches_name(q: Query, name: str) -> bool { q.matches(name, if q.folds { satchel.fs.lower(name) } else { "" }) }
+
+/// [`Query.matches_name`] for a name as the disk has it. Nearly every name a walk looks at is plain
+/// ASCII and no match: those cost no memory of their own, only `low`, kept from one to the next.
+fn Query.matches_raw(q: Query, name: [u8], mut low: Vec<u8>) -> bool {
+    if !std.bytes.is_ascii(name) { return q.matches_name(satchel.fs.lossy_of(name)) }
+    if q.folds {
+        if low.len() < name.len { low = Vec.filled(name.len, 0) }
+        lower_ascii(name, mut low)
+    }
+    for w in q.words {
+        let hit = match w {
+            .Sub { text, fold } => std.bytes.find(if fold { low.view_of() } else { name }, 0, name.len, text) < name.len
+            .Glob(g) => g.matches_folded(satchel.fs.lossy_of(if g.case() == .Insensitive { low.view_of()[0..name.len] } else { name }))
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn lower_ascii(name: [u8], mut low: [u8]) requires low.len >= name.len {
+    for i in 0..name.len { low[i] = std.text.ascii_lower(name[i]) }
+}

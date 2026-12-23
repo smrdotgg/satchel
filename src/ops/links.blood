@@ -43,3 +43,316 @@ pub enum Removal {
     /// Checked; about to be removed.
     BeforeUnlink,
 }
+
+/// Whether a symbolic link that failed with OS error `code` is made as a Windows shortcut
+/// instead, and why, for the status bar. Windows error codes: `ERROR_PRIVILEGE_NOT_HELD` (not an
+/// administrator and no Developer Mode), `ERROR_INVALID_FUNCTION` and `ERROR_NOT_SUPPORTED` (a
+/// drive whose file system has no links, FAT and exFAT). Anything else is an error. Only asked
+/// on Windows.
+pub fn shortcut_fallback(code: Option<i32>) -> Option<str> {
+    match code {
+        .Some(1314) => .Some("Windows makes symbolic links only in Developer Mode or for administrators"),
+        .Some(1) | .Some(50) => .Some("this drive can't hold symbolic links"),
+        _ => .None,
+    }
+}
+
+/// Makes `link` at `at`, failing if anything is there. A symbolic link is made whole in one
+/// call; a shortcut goes through a staging file, which `staged` hears of (what may be left if it's
+/// cut short): `true` once it exists, `false` once it's gone or renamed into place.
+pub fn make_link_at(at: std.path.OsPath, link: Link, staged: (std.path.OsPath, bool) -> ()) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if link.shortcut { shortcut(link.target, at, staged)? } else { satchel.fs.symlink(link.target, at, link.dir)? }
+}
+
+/// A Windows shortcut at `at` to `target`, never over anything: the shell's `IPersistFile::Save`
+/// replaces what's at its path, so it saves to a fresh name beside `at` (made only if nothing has
+/// it first), which then takes `at`'s name with the no-replace rename.
+priv fn shortcut(target: std.path.OsPath, at: std.path.OsPath, staged: (std.path.OsPath, bool) -> ()) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if !(std.os.target() is .Windows) { fail satchel.fs.IoError.of(.Unsupported, "shortcuts are Windows' own") }
+    let tmp = satchel.noclobber.temp_sibling(at)?
+    let f = satchel.fs.File.create_new(tmp)?
+    f.close()
+    staged(tmp, true)
+    let made = try {
+        write_shortcut(target, tmp)?
+        satchel.noclobber.rename(tmp, at)?
+    }
+    if made is .Err(_) { let _ = try satchel.fs.remove_file(tmp) }
+    staged(tmp, false)
+    if made is .Err(e) { fail e }
+}
+
+/// A shortcut's staging file, told while it exists (with its creation mark): what quitting
+/// mid-write leaves for the leftovers record (`leftovers.blood`).
+priv fn staging(tmp: std.path.OsPath, there: bool, on: (move Told) -> Say) needs { satchel.Os } {
+    if there { created(tmp, mark_of(tmp), on) } else { let _ = on(.Uncreated(tmp.clone())) }
+}
+
+/// The undo step for a link just made at `at`: its fingerprint and object identity now.
+priv fn made_step(at: std.path.OsPath, link: Link) -> Step needs { satchel.Os } fails { satchel.fs.IoError } {
+    let m = satchel.fs.symlink_metadata(at)?
+    Step { at: at.clone(), print: Print.of(m), link: .Some(link.clone()), ident: satchel.fs.ident_of(at, m) }
+}
+
+/// New File: an empty file named "untitled.txt" (or a free variant) in `dir`, made only if nothing
+/// has the name, so a file another app makes at the name first is never opened or replaced:
+/// the next free name is tried.
+pub fn Worker.new_file(w: Worker, dir: std.path.OsPath, on: (move Told) -> Say) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    let last = satchel.fs.IoError.of(.AlreadyExists, "file already exists")
+    for _ in 0..TRIES {
+        let path = free_name(dir, std.path.OsPath.from_str(UNTITLED_FILE), false)
+        w.before_act(path, on)
+        let made = try {
+            let f = satchel.fs.File.create_new(path)?
+            f.close()
+        }
+        match made {
+            .Ok(_) => return path,
+            // Taken since `free_name` looked: try the next free name.
+            .Err(e) => if e.kind == .AlreadyExists { last = e } else { fail e },
+        }
+    }
+    fail last
+}
+
+/// Make Symbolic Link: a link beside each item, each item first checked to be the one
+/// chosen. One undo record for all of them.
+pub fn Worker.make_links(mut w: Worker, items: [std.path.OsPath], mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = items.len
+    let steps: Vec<Step> = []
+    let shortcuts: Option<str> = .None
+    for src in items {
+        if stop.now() { break }
+        if w.changed(src) is .Some(why) { out.errors.push(why) } else {
+            match (try w.make_link(src, on)) {
+                .Ok(made) => {
+                    let (at, link, why) = made
+                    if why is .Some(_) { shortcuts = why }
+                    match (try made_step(at, link)) {
+                        .Ok(step) => steps.push(step),
+                        .Err(e) => out.errors.push("“${name_of(at)}” can't be undone: it couldn't be read right after (${e.say})"),
+                    }
+                    out.results.push(at)
+                },
+                .Err(e) => out.errors.push("${name_of(src)}: ${e.say}"),
+            }
+        }
+        w.item_done(on)
+    }
+    if shortcuts is .Some(why) { out.notes.push("Made as shortcuts (.lnk): $why") }
+    if !steps.is_empty() { out.undo = .Some(Undo { what: .Link, redo: false, steps: move steps }) }
+}
+
+/// One link beside `src`: where, what it is, and why it's a shortcut when it is.
+priv fn Worker.make_link(w: Worker, src: std.path.OsPath, on: (move Told) -> Say) -> (std.path.OsPath, Link, Option<str>) needs { satchel.Os } fails { satchel.Refused } {
+    let (Option.Some(dir), Option.Some(name)) = (satchel.fs.parent(src), satchel.fs.file_name(src)) else { fail satchel.Refused { say: "it has no folder to put a link in" } }
+    // Followed: a link to a link to a folder is a folder link on Windows. One that leads
+    // nowhere links as a file.
+    let is_dir = satchel.fs.is_dir(src)
+    let link = Link { target: src.clone(), dir: is_dir, shortcut: false }
+    let why: Option<str> = .None
+    for _ in 0..TRIES {
+        let at = free_link(dir, name, is_dir, link.shortcut)
+        w.before_act(at, on)
+        let .Err(e) = (try make_link_at(at, link, { tmp, there => staging(tmp, there, on) })) else { return (at, link, why) }
+        // Taken since `free_link` looked: the next free name.
+        if e.kind == .AlreadyExists { continue }
+        let instead: Option<str> = if std.os.target() is .Windows && !link.shortcut { shortcut_fallback(.Some(e.code)) } else { .None }
+        if instead is .None { fail satchel.Refused { say: "couldn't make a link (${e.say})" } }
+        link.shortcut = true
+        why = instead
+    }
+    fail satchel.Refused { say: "couldn't make a link: every free name was taken first" }
+}
+
+/// Undoes links Satchel made (removing each only while it's still the link made: identity,
+/// time, size and target), or redoes them (making each again where nothing has taken its
+/// name). All checked first, nothing changed unless all pass, as [`Worker.undo`] does.
+/// Removed, not trashed: a link holds no data, and redo makes it again exactly.
+pub fn Worker.undo_links(mut w: Worker, move undo: Undo, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = undo.steps.len()
+    let making = undo.redo
+    let problems: Vec<str> = []
+    for s in undo.steps { if w.check_link(making, s, stop) is .Some(why) { problems.push(why) } }
+    if stop.now() {
+        out.undo = .Some(move undo)
+        return
+    }
+    if !problems.is_empty() {
+        out.refused = .Some(undo.refusal(problems))
+        out.undo = .Some(move undo)
+        return
+    }
+    let Undo { what, redo, steps } = move undo
+    let recheck = steps.len() > 1
+    let (left, inverse): (Vec<Step>, Vec<Step>) = ([], [])
+    for step in steps {
+        if stop.now() {
+            left.push(step.clone())
+            continue
+        }
+        if recheck && w.check_link(making, step, stop) is .Some(why) {
+            out.errors.push("${if making { "Not redone" } else { "Not undone" }}: $why")
+            left.push(step.clone())
+            continue
+        }
+        w.before_act(step.at, on)
+        let went = if making { w.make_again(step, mut out, mut inverse, on) } else { w.unlink(step, mut out, mut inverse, on) }
+        if !went { left.push(step.clone()) }
+        w.item_done(on)
+    }
+    undone(what, redo, move left, move inverse, mut out)
+}
+
+/// One link made again at its name. False, saying why, when it wasn't.
+priv fn Worker.make_again(w: Worker, step: Step, mut out: Outcome, mut inverse: Vec<Step>, on: (move Told) -> Say) -> bool needs { satchel.Os } {
+    let name = name_of(step.at)
+    let .Some(link) = step.link.clone() else { return false }
+    if (try make_link_at(step.at, link, { tmp, there => staging(tmp, there, on) })) is .Err(e) {
+        out.errors.push(if e.kind == .AlreadyExists { "“$name” was taken just now, so the link wasn't made again" } else { "$name: ${e.say}" })
+        return false
+    }
+    match (try made_step(step.at, link)) {
+        .Ok(again) => inverse.push(again),
+        .Err(e) => out.errors.push("“$name” can't be undone: it couldn't be read right after (${e.say})"),
+    }
+    out.results.push(step.at.clone())
+    true
+}
+
+/// One link removed from its name. False, saying why, when it wasn't.
+priv fn Worker.unlink(w: Worker, step: Step, mut out: Outcome, mut inverse: Vec<Step>, on: (move Told) -> Say) -> bool needs { satchel.Os } {
+    let name = name_of(step.at)
+    if (try w.remove_link(step, on)) is .Err(why) {
+        out.errors.push(match why {
+            .Replaced => "“$name” was replaced just now, so it was left alone",
+            .LeftAside { at, why } => "“$name”: it was replaced just now, and the item that replaced it couldn't go back to its name ($why), so it's now named “${name_of(at)}” in the same folder",
+            .Io(e) => "$name: ${e.say}",
+        })
+        return false
+    }
+    out.removed.push(step.at.clone())
+    out.results.push(step.at.clone())
+    inverse.push(Step { at: step.at.clone(), print: unmatchable(), link: step.link.clone() })
+    true
+}
+
+/// Whether a link step can go: to remove it, it must still be exactly the link Satchel made
+/// (fingerprint, and a symbolic link's target); to make it again, its name must be free and
+/// its folder there. Says what's wrong when not.
+priv fn Worker.check_link(w: Worker, making: bool, step: Step, stop: satchel.Stop) -> Option<str> needs { satchel.Os } {
+    let name = "“${name_of(step.at)}”"
+    let .Some(link) = step.link.clone() else { return .Some("$name isn't a link Satchel made") }
+    if making {
+        let .Err(e) = (try satchel.fs.symlink_metadata(step.at)) else { return .Some("$name is already taken, so the link can't be made again") }
+        if !is_gone(e) { return .Some("$name can't be checked (${e.say})") }
+        let there = satchel.fs.parent(step.at) is .Some(p) && satchel.fs.is_dir(p)
+        return if there { .None } else { .Some("the folder $name was in is gone") }
+    }
+    if w.diff(step.at, step.print, stop) is .Some(d) { return .Some(d.say(name, step.print.kind)) }
+    if step.ident is .None || satchel.fs.ident_at(step.at) != step.ident { return .Some("$name was replaced by another item with the same name") }
+    if !link.shortcut && !((try satchel.fs.read_link(step.at)) is .Ok(t) && t == link.target) { return .Some("$name points somewhere else now") }
+    .None
+}
+
+/// Why a link wasn't removed.
+priv enum Kept {
+    /// The item at its name isn't the one it was told to remove.
+    Replaced,
+    /// It found another item at the link's name, moved it aside, and couldn't put it back because
+    /// something took the name meanwhile: where it is now, and why.
+    LeftAside { at: std.path.OsPath, why: str },
+    Io(satchel.fs.IoError),
+}
+
+/// Removes a link Satchel made (the link itself; never what it points at), only while it's
+/// still that object with that target, checked again as it's removed: a link put at its name
+/// since the check, even at the same inode with the same times and target, or at the instant of
+/// removal, is left alone.
+priv fn Worker.remove_link(w: Worker, step: Step, on: (move Told) -> Say) needs { satchel.Os } fails { Kept } {
+    if w.watched && on(.Removing(step.at.clone())) == .Refuse { fail .Io(denied()) }
+    let (Option.Some(want), Option.Some(link)) = (step.ident, step.link.clone()) else { fail .Replaced }
+    if std.os.target() is .Windows {
+        unlink_win(step.at, want, link, step.print) { at => w.removal(at, step.at, on) }?
+    } else {
+        unlink_unix(step.at, want, link) { at => w.removal(at, step.at, on) }?
+    }
+}
+
+priv fn Worker.removal(w: Worker, stage: Removal, at: std.path.OsPath, on: (move Told) -> Say) { if w.watched { let _ = on(.Unlinking(stage, at.clone())) } }
+
+/// Whether the entry `name` in the open folder `dir` is the link `want`, pointing at its target.
+/// `aside`: it was just renamed.
+priv fn is_ours(dir: satchel.fs.File, name: std.path.OsPath, want: satchel.fs.Ident, link: Link, aside: bool) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    let id = satchel.dirfd.ident_at(dir, name)?
+    let same = if aside && want.by_ctime() { id.same_but_ctime(want) } else { id == want }
+    same && (link.shortcut || satchel.dirfd.read_link_at(dir, name)? == link.target)
+}
+
+/// Unix: removes the link at `at` only while it's `want` pointing at the link's target.
+///
+/// `statx`, `readlinkat` and `unlinkat` each look the name up again, even relative to the
+/// folder's descriptor, so checking at `at` and then unlinking `at` could remove a link swapped
+/// in between. Instead the entry is first moved aside, with the no-replace rename, to a fresh
+/// hidden name in the same folder that nothing else knows (`noclobber.temp_sibling`), and the
+/// entry there is checked and removed. Whatever was at `at` at the instant of the move is what's
+/// checked; one put at `at` after it is never touched. One that isn't Satchel's link goes back to
+/// `at` (no-replace again); if something has taken `at` meanwhile, it stays at the temporary
+/// name and the error says where ([`Kept`]'s `LeftAside`).
+///
+/// The move changes the inode's ctime, so where identity is told by ctime alone (no birth time,
+/// no handle) the check aside compares the rest of it ([`satchel.fs.Ident.same_but_ctime`]),
+/// after a full check at `at` just before.
+priv fn unlink_unix(at: std.path.OsPath, want: satchel.fs.Ident, link: Link, stage: (Removal) -> ()) needs { satchel.Os } fails { Kept } {
+    let (Option.Some(parent), Option.Some(name)) = (satchel.fs.parent(at), satchel.fs.file_name(at)) else {
+        fail .Io(satchel.fs.IoError.of(.InvalidInput, "it has no folder"))
+    }
+    let dir = try { satchel.dirfd.open_dir(satchel.dirfd.CWD, parent, true)? } catch { e => fail .Io(e) }
+    defer satchel.fs.File.close(move dir)
+    if !(try { is_ours(dir, name, want, link, false)? } catch { e => fail .Io(e) }) { fail .Replaced }
+    stage(.BeforeAside)
+    let aside = try {
+        let a = satchel.noclobber.temp_sibling(at)?
+        satchel.noclobber.rename(at, a)?
+        a
+    } catch { e => fail .Io(e) }
+    stage(.Aside)
+    let aside_name = satchel.fs.file_name(aside) ?? std.path.OsPath.new()
+    let verdict = try is_ours(dir, aside_name, want, link, true)
+    if verdict is .Ok(true) {
+        stage(.BeforeUnlink)
+        try { satchel.dirfd.unlink_at(dir, aside_name)? } catch { e => fail .Io(e) }
+        return
+    }
+    // Not Satchel's link (or it couldn't be read): back where it was, never over anything.
+    try { satchel.noclobber.rename(aside, at)? } catch { e => fail .LeftAside { at: aside, why: e.say } }
+    if verdict is .Err(e) { fail .Io(e) }
+    fail .Replaced
+}
+
+/// Windows: removes the link at `at` only while it's `want` (with its target, or a shortcut's
+/// size and time). The link itself is opened (not what it points at) for deletion, sharing no
+/// delete access, so nothing can rename, replace or remove it while it's held: its identity is
+/// read through that handle, its target by name (which can only lead to the held link), and it
+/// is marked for deletion through the handle (`FileDispositionInfo`), so what's removed is the
+/// object checked.
+priv fn unlink_win(at: std.path.OsPath, want: satchel.fs.Ident, link: Link, print: Print, stage: (Removal) -> ()) needs { satchel.Os } fails { Kept } {
+    if !(std.os.target() is .Windows) { return }
+    let path = try { satchel.ffi.wide_path(at)? } catch { e => fail .Io(e) }
+    // DELETE | FILE_READ_ATTRIBUTES, sharing reads and writes, the link itself, a folder's too.
+    let h = satchel.ffi.Win.create_file(path.view_of(), 0x0001_0000 | 0x80, 1 | 2, .None, 3, 0x0200_0000 | 0x0020_0000, 0)
+    if h == satchel.ffi.NO_HANDLE { fail .Io(satchel.fs.IoError.last_win()) }
+    defer { let _ = satchel.ffi.Win.close(h) }
+    let m = try { satchel.fs.win_handle_meta(h)? } catch { e => fail .Io(e) }
+    if satchel.fs.ident(m) != .Some(want) { fail .Replaced }
+    if link.shortcut {
+        if m.len != print.size || m.modified != print.mtime { fail .Replaced }
+    } else {
+        // Read by name, but the name can't lead elsewhere while the handle holds it unshared.
+        let target = try { satchel.fs.read_link(at)? } catch { e => fail .Io(e) }
+        if target != link.target { fail .Replaced }
+    }
+    stage(.BeforeUnlink)
+    // FileDispositionInfo: delete it.
+    if satchel.ffi.Win.set_by_handle(h, 4, [1u8], 1) == 0 { fail .Io(satchel.fs.IoError.last_win()) }
+}

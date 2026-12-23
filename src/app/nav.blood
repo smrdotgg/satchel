@@ -1,0 +1,390 @@
+/// Going places: folders asked for, their listings landing, and what a typed path or a link means.
+namespace satchel.app
+
+/// One side of the window: its tabs, and the visible tab's live folder.
+pub struct Pane {
+    /// The visible tab's folder (its `id` is the pane's).
+    pub f: satchel.folder.Folder
+    /// Every tab, in order. The visible one is `None`: its state is `f`, live.
+    pub tabs: Vec<Option<satchel.folder.TabMemo>> = [.None]
+    /// Which tab is visible.
+    pub tab: u64 = 0
+}
+
+/// Tab `i`'s folder.
+pub fn Pane.tab_path(p: Pane, i: u64) -> std.path.OsPath {
+    if i < p.tabs.len() && p.tabs[i] is .Some(m) { m.path.clone() } else { p.f.cwd.clone() }
+}
+
+/// The startup read hasn't landed yet.
+pub fn State.booting(s: State) -> bool { s.boot is .Some(_) }
+
+/// The active pane's folder.
+pub fn State.cur(s: State) -> view satchel.folder.Folder { s.panes[s.active].f }
+
+pub fn State.split(s: State) -> bool { s.panes.len() > 1 }
+
+/// The index of the pane with this id (a message from an older frame may name a pane that has closed
+/// since).
+pub fn State.pane_ix(s: State, id: u64) -> Option<u64> { s.panes.find_index { p => p.f.id == id } }
+
+fn State.new_pane_id(mut s: State) -> u64 {
+    s.next_pane += 1
+    s.next_pane - 1
+}
+
+pub fn State.target_paths(s: State) -> Vec<std.path.OsPath> { s.panes[s.active].f.target_paths() }
+
+pub fn State.is_loading(s: State) -> bool { s.panes[s.active].f.is_loading() }
+
+/// The folder the active pane is loading, if any.
+pub fn State.pending_path(s: State) -> Option<std.path.OsPath> { if s.panes[s.active].f.pending is .Some(p) { .Some(p.path.clone()) } else { .None } }
+
+/// Says that something failed, in the status bar and at once to assistive technology.
+fn State.fail_note(mut s: State, move why: str) {
+    s.alert = .Some(why.clone())
+    s.note = .Some(move why)
+}
+
+// ---- asking for a folder ------------------------------------------------------------------------
+
+/// Sends the read pane `ix`'s folder has asked for, if it has one to send.
+pub fn State.send(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    // A search it left stops first: its threads are wanted for the folder.
+    s.end_searches(mut app, ix)
+    let lane = s.panes[ix].f.lane
+    if s.panes[ix].f.read(mut app.spaces, app.user) is .Some(ask) { app.ask_as(lane, ask.req(), .Folder(move ask)) }
+}
+
+/// [`State.send`], waiting at most `ms` for the listing so it's in the same frame. It lands here or
+/// later, once.
+fn State.send_now(mut s: State, mut app: App, ix: u64, ms: u64) needs { satchel.Os } {
+    s.send(mut app, ix)
+    let .Some(p) = s.panes[ix].f.pending else { return }
+    let (lane, req) = (s.panes[ix].f.lane, p.req)
+    if app.wait_for(lane, req, ms) is .Some(.Folder(a)) { let _ = s.land_folder(mut app, ix, move a) }
+}
+
+/// Goes to `path` in the active pane, `select` selected there once it's read; with `rename`, the first of
+/// them is renamed then.
+pub fn State.go_full(mut s: State, mut app: App, move path: std.path.OsPath, nav: satchel.folder.Nav, move select: Vec<std.path.OsPath>, rename: bool) needs { satchel.Os } {
+    s.rename = .None
+    let ix = s.active
+    let req = app.next_request()
+    // In the column view, a folder on screen as a column becomes the active one from its listing.
+    if !rename && (nav is .New | .Back | .Forward) && s.adopt_column(mut app, req, path, nav, select) { return }
+    s.panes[ix].f.request(req, move path, nav, move select, rename)
+    s.send(mut app, ix)
+}
+
+pub fn State.go(mut s: State, mut app: App, move path: std.path.OsPath, nav: satchel.folder.Nav, move select: Option<std.path.OsPath>) needs { satchel.Os } {
+    s.go_full(mut app, move path, nav, if select is .Some(n) { [n.clone()] } else { [] }, false)
+}
+
+pub fn State.go_to(mut s: State, mut app: App, move path: std.path.OsPath) needs { satchel.Os } {
+    if path != s.panes[s.active].f.cwd { s.go(mut app, move path, .New, .None) }
+}
+
+/// The folder above, with the one left selected; above a drive, the drives.
+pub fn State.parent(mut s: State, mut app: App) needs { satchel.Os } {
+    if s.panes[s.active].f.is_drives() { return }
+    let cwd = s.panes[s.active].f.cwd.clone()
+    if satchel.fs.parent(cwd) is .Some(up) { s.go(mut app, up, .New, satchel.fs.file_name(cwd)) }
+    else if std.os.target() is .Windows { s.go(mut app, satchel.drives.path(), .New, .Some(move cwd)) }
+}
+
+/// Opens the Drives ("This PC" on Windows) view in the active pane.
+pub fn State.go_drives(mut s: State, mut app: App) needs { satchel.Os } {
+    s.leave_search(mut app, s.active)
+    if !s.panes[s.active].f.is_drives() { s.go(mut app, satchel.drives.path(), .New, .None) }
+}
+
+pub fn State.go_back(mut s: State, mut app: App) needs { satchel.Os } {
+    let f = s.panes[s.active].f
+    if f.back.is_empty() { return }
+    let to = f.back[f.back.len() - 1].clone()
+    let select: Option<std.path.OsPath> = if satchel.drives.is_drives(to) { .Some(f.cwd.clone()) }
+        else if satchel.fs.parent(f.cwd) is .Some(up) && up == to { satchel.fs.file_name(f.cwd) }
+        else { .None }
+    s.go(mut app, move to, .Back, move select)
+}
+
+pub fn State.go_forward(mut s: State, mut app: App) needs { satchel.Os } {
+    let f = s.panes[s.active].f
+    if !f.fwd.is_empty() { s.go(mut app, f.fwd[f.fwd.len() - 1].clone(), .Forward, .None) }
+}
+
+/// Reads pane `ix`'s folder again, keeping its selection (or selecting `names` instead).
+pub fn State.reload_pane(mut s: State, mut app: App, ix: u64, move names: Vec<std.path.OsPath>, rename: bool) needs { satchel.Os } {
+    let req = app.next_request()
+    s.panes[ix].f.reload(req, move names, rename)
+    s.send(mut app, ix)
+}
+
+/// Re-reads the active folder, keeping the selection (or selecting `names` instead).
+pub fn State.reload_selecting(mut s: State, mut app: App, move names: Vec<std.path.OsPath>, rename: bool) needs { satchel.Os } {
+    s.rename = .None
+    s.reload_pane(mut app, s.active, move names, rename)
+}
+
+/// ⌘R: reads the folder again, or in a search walks again.
+pub fn State.reload(mut s: State, mut app: App) needs { satchel.Os } {
+    if s.panes[s.active].f.searching() { s.restart_search(mut app, s.active) } else { s.reload_selecting(mut app, [], false) }
+}
+
+/// Whether one of `paths` (items chosen earlier: an open box's, a menu's, a dialog's) shows a label in
+/// a pane on its folder now: acting on it waits for the folder to be read again.
+pub fn State.any_labelled(s: State, paths: Vec<std.path.OsPath>) -> bool {
+    if s.panes.all({ p => p.f.labels.is_empty() }) { return false }
+    for p in paths {
+        let (.Some(dir), .Some(name)) = (satchel.fs.parent(p), satchel.fs.file_name(p)) else { continue }
+        for q in s.panes { if q.f.cwd == dir && q.f.labels.contains(name) { return true } }
+    }
+    false
+}
+
+/// An action on the selection while one of its items shows a label: refused, saying so. True when it is.
+pub fn State.refuse_updating(mut s: State) -> bool {
+    let updating = s.panes[s.active].f.updating()
+    if updating { s.note = .Some(UPDATING) }
+    updating
+}
+
+/// Opens the cursor's entry: a folder navigates, a file opens in its default app. With several files
+/// selected, opens each file.
+pub fn State.open_selected(mut s: State, mut app: App) needs { satchel.Os } {
+    // (A double-click comes here without the command's check.)
+    if s.refuse_updating() { return }
+    let f = s.panes[s.active].f
+    if f.is_drives() {
+        if f.selected_drive() is .Some(d) { s.go(mut app, d.path.clone(), .New, .None) }
+        return
+    }
+    let picked = f.targets()
+    if picked.len() == 1 && f.entries[picked[0]].is_dir {
+        s.go(mut app, f.cwd.join_path(f.entries[picked[0]].os), .New, .None)
+        return
+    }
+    let files = [f.cwd.join_path(f.entries[i].os) for i in picked if !f.entries[i].is_dir]
+    for p in files { s.open_file(mut app, p) }
+}
+
+/// Opens a file in its default app.
+fn State.open_file(mut s: State, mut app: App, p: std.path.OsPath) needs { satchel.Os } {
+    if app.opens(p) { return }
+    match (try satchel.fs.open(p)) { .Ok(pid) => satchel.host.reap(pid), .Err(e) => s.note = .Some("Couldn't open: ${e.say}") }
+}
+
+/// Shows the selected item (or the folder on screen) in the platform's own file manager.
+pub fn State.reveal_selected(mut s: State, mut app: App) needs { satchel.Os } {
+    let f = s.panes[s.active].f
+    let path = f.cwd.clone()
+    if f.is_drives() {
+        let .Some(d) = f.selected_drive() else { return }
+        path = d.path.clone()
+    } else if f.selected() is .Some(e) { path = f.cwd.join_path(e.os) }
+    if app.opens(path) { return }
+    match (try satchel.fs.reveal(path)) { .Ok(pid) => satchel.host.reap(pid), .Err(e) => s.note = .Some("Couldn't reveal: ${e.say}") }
+}
+
+/// Whether an item is only to be written down as opened ([`App.opened`]): without a screen nothing
+/// outside Satchel is started.
+fn App.opens(mut app: App, p: std.path.OsPath) -> bool {
+    if app.opened is .Some(_) {
+        let list = std.mem.take(mut app.opened) ?? []
+        list.push(p.clone())
+        app.opened = .Some(move list)
+        return true
+    }
+    false
+}
+
+/// The folder "Open in New Window" opens: the one item selected, when it's a folder (or the selected
+/// drive in the Drives view).
+pub fn State.folder_to_open(s: State) -> Option<std.path.OsPath> {
+    let f = s.panes[s.active].f
+    if f.is_drives() { return if f.selected_drive() is .Some(d) { .Some(d.path.clone()) } else { .None } }
+    let picked = f.targets()
+    if picked.len() != 1 { return .None }
+    let e = f.entries[picked[0]]
+    if e.is_dir && !f.labelled(e) { .Some(f.cwd.join_path(e.os)) } else { .None }
+}
+
+// ---- a listing lands ----------------------------------------------------------------------------
+
+/// A folder read that's done: for whichever pane waits for it. True when the view changes.
+fn State.land_read(mut s: State, mut app: App, lane: u64, move a: satchel.folder.Answer) -> bool needs { satchel.Os } {
+    let req = a.req
+    let .Some(ix) = s.panes.find_index({ p => p.f.lane == lane || p.f.waits(req) }) else { return false }
+    s.land_folder(mut app, ix, move a)
+}
+
+/// Shows a finished listing in pane `ix` if it's the one being waited for (a newer request wins).
+pub fn State.land_folder(mut s: State, mut app: App, ix: u64, move a: satchel.folder.Answer) -> bool needs { satchel.Os } {
+    let next = app.next_request()
+    let changed = match move s.panes[ix].f.land(move a, next, mut app.spaces, mut s.fx) {
+        .Stale => false
+        .Later => false
+        .Column => true
+        .Shown(shown) => { s.shown(mut app, ix, shown); true }
+        .Failed(failed) => { s.unread(mut app, move failed); true }
+    }
+    // What's to be found in it, or read again.
+    s.send(mut app, ix)
+    changed
+}
+
+/// A listing is on screen in pane `ix`.
+priv fn State.shown(mut s: State, mut app: App, ix: u64, shown: satchel.folder.Shown) needs { satchel.Os } {
+    s.lands += 1
+    s.answered(shown.req)
+    // For Jump: kept for the history's next write, no disk I/O here.
+    if shown.navigated && !shown.drives { app.history.record(s.panes[ix].f.cwd) }
+    if ix != s.active { return }
+    // An inline rename of an item that's gone (removed from another window, or by another app before a
+    // reload) ends: its field went with the row, and would otherwise keep every key.
+    if s.rename is .Some(r) && (shown.drives || s.panes[ix].f.entry_at(r.os, r.at) is .None) { s.rename = .None }
+    if shown.navigated { s.note = .None }
+    s.fx.push(.Title(title(s.panes[ix].f.cwd)))
+}
+
+/// The questions that request `req` was the answer to are answered.
+priv fn State.answered(mut s: State, req: u64) {
+    if s.jump_req == .Some(req) { s.jump_req = .None }
+    if s.side.going is .Some((r, _)) && r == req { s.side.going = .None }
+}
+
+/// A folder couldn't be read.
+priv fn State.unread(mut s: State, mut app: App, move failed: satchel.folder.Failed) needs { satchel.Os } {
+    let jumped = s.jump_req == .Some(failed.req)
+    let placed = s.side.going is .Some((r, _)) && r == failed.req
+    s.answered(failed.req)
+    let shown = satchel.fs.pretty_in(failed.path, app.dirs.home)
+    if jumped && failed.missing {
+        // A Jump to a folder that isn't there any more: say so and forget it.
+        app.history.forget(failed.path)
+        s.note = .Some("$shown no longer exists, so it was removed from Jump")
+        return
+    }
+    if placed && failed.missing {
+        s.note = .Some(s.side.place_missed(s.places, failed.path, app.dirs.home))
+        return
+    }
+    if s.trash_place == .Some(failed.path) {
+        // The sidebar's Trash: Linux makes its folder the first time something goes in it, and macOS
+        // needs Full Disk Access to read it.
+        s.fail_note(move if failed.missing { "The ${satchel.trash.BIN} is empty" }
+            else if std.os.target() is .MacOs && failed.why.contains("not permitted") { satchel.trash.NEEDS_ACCESS }
+            else { "$shown: ${failed.why}" })
+        return
+    }
+    s.fail_note("$shown: ${failed.why}")
+}
+
+// ---- go-to and links ----------------------------------------------------------------------------
+
+/// Enter in the go-to field.
+pub fn State.submit_path(mut s: State, mut app: App) needs { satchel.Os } {
+    let targets = typed_targets(s.panes[s.active].f.filter, app.dirs.home)
+    s.look_up(mut app, .Targets(targets))
+}
+
+/// Go-to: a folder navigates, a file opens, anything else says it isn't there. What's at the path is
+/// looked up on a worker (a typed path can be on a slow or gone disk), waiting here at most a frame as
+/// showing a tab does; a slower answer acts when it lands, unless another go-to was asked for since.
+pub fn State.go_path(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } { s.look_up(mut app, .Targets([path.clone()])) }
+
+/// Show Original: the item the cursor's symbolic link points at, selected in its folder in this pane
+/// (⌘[ comes back). The link is read on a worker, as a go-to's path is, waiting here at most a frame.
+pub fn State.show_original(mut s: State, mut app: App) needs { satchel.Os } {
+    let f = s.panes[s.active].f
+    let .Some(e) = f.selected() else { return }
+    if e.is_link { s.look_up(mut app, .Original(f.cwd.join_path(e.os))) }
+}
+
+priv fn State.look_up(mut s: State, mut app: App, move ask: PathAsk) needs { satchel.Os } {
+    let req = app.ask(s.lanes.path, .Path(move ask))
+    s.going_to = .Some(req)
+    if app.wait_for(s.lanes.path, req, s.show_wait) is .Some(.Path(got)) { let _ = s.went_path(mut app, req, move got) }
+}
+
+/// What a go-to found, if it's still the one asked for.
+fn State.went_path(mut s: State, mut app: App, req: u64, move got: PathGot) -> bool needs { satchel.Os } {
+    if s.going_to != .Some(req) { return false }
+    s.going_to = .None
+    let path = got.path.clone()
+    match got.kind {
+        .Folder => s.go(mut app, path, .New, .None)
+        .File => s.open_file(mut app, path)
+        .Missing => s.note = .Some("No such folder: ${satchel.fs.lossy(path)}")
+        .Broken => s.note = .Some("The original isn't there: ${satchel.fs.pretty_in(path, app.dirs.home)}")
+        .Original => s.show_item(mut app, path)
+        .HiddenOriginal => {
+            // Nothing on screen may hide it: a filter goes, and a hidden original turns hidden files on.
+            if !s.show_hidden {
+                s.toggle_hidden()
+                let name = if satchel.fs.file_name(path) is .Some(n) { satchel.fs.lossy(n) } else { "" }
+                s.note = .Some("Showing hidden files: the original, “$name”, is hidden")
+            }
+            s.show_item(mut app, path)
+        }
+    }
+    true
+}
+
+/// Shows the item at `path`, selected in its folder, with no filter that could hide it.
+priv fn State.show_item(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } {
+    s.panes[s.active].f.filter = ""
+    s.panes[s.active].f.goto = false
+    let (.Some(dir), .Some(name)) = (satchel.fs.parent(path), satchel.fs.file_name(path)) else {
+        s.go(mut app, path.clone(), .New, .None)
+        return
+    }
+    if dir == s.panes[s.active].f.cwd && !s.panes[s.active].f.searching() { s.reload_selecting(mut app, [name], false) }
+    else { s.go(mut app, dir, .New, .Some(name)) }
+}
+
+// ---- the sidebar --------------------------------------------------------------------------------
+
+/// A click on sidebar item `i` (or ⌘1–9): goes there, unless it's a favorite known to be gone, which
+/// says so.
+pub fn State.go_place(mut s: State, mut app: App, i: u64) needs { satchel.Os } {
+    match s.side.go_place(s.places, s.volumes, i, s.panes[s.active].f.cwd, app.dirs.home) {
+        .Stay => ()
+        .Say { note } => s.note = .Some(note.clone())
+        .To { path, favorite } => {
+            s.go(mut app, path.clone(), .New, .None)
+            if favorite && s.panes[s.active].f.pending is .Some(p) { s.side.going = .Some((p.req, path.clone())) }
+        }
+    }
+}
+
+// ---- hidden files, sorting ----------------------------------------------------------------------
+
+pub fn State.set_sort(mut s: State, key: satchel.fs.SortKey) { s.panes[s.active].f.set_sort(key) }
+
+/// Folders First, on or off, for every tab of the window (and its closed tabs), each kept at its cursor.
+pub fn State.set_folders_first(mut s: State, on: bool) {
+    s.folders_first = on
+    for p in mut s.panes {
+        p.f.set_dirs_first(on)
+        for t in mut p.tabs { if std.mem.take(mut t) is .Some(took) { let m = move took; m.sort.dirs_first = on; t = .Some(move m) } }
+    }
+    for m in mut s.closed { m.sort.dirs_first = on }
+}
+
+/// The palette's Folders First: turned the other way, in this window, until it closes.
+pub fn State.toggle_folders_first(mut s: State) {
+    s.folders_set = true
+    let on = !s.folders_first
+    s.set_folders_first(on)
+    s.note = .Some(if on { "Folders first" } else { "Folders sorted with files" })
+}
+
+pub fn State.toggle_hidden(mut s: State) {
+    s.hidden_set = true
+    s.show_hidden = !s.show_hidden
+    for p in mut s.panes { p.f.set_hidden(s.show_hidden) }
+}
+
+pub fn State.reveal(mut s: State) { s.panes[s.active].f.reveal(mut s.fx) }

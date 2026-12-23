@@ -1,0 +1,374 @@
+/// What an archive can't do: write outside its folder, go through a link, fill the disk, or leave
+/// half of itself behind; and what quitting part way would leave.
+namespace satchel.ops
+
+test "an entry that leads out refuses the whole archive, and nothing is written anywhere" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-slip") { d =>
+        let abs = "$d/absolute-escape"
+        let cases = [
+            ("dotdot", "../escaped.txt"), ("deep", "a/b/../../../escaped.txt"), ("backslash", "a\\..\\..\\escaped.txt"),
+            ("absolute", abs), ("drive", "C:\\escaped.txt"), ("unc", "\\\\server\\share\\escaped.txt"), ("nul", "a\0b"),
+        ]
+        for (name, entry) in cases {
+            // Not "nul" itself: a device on Windows.
+            mkdir(d, "case-$name")?
+            zip_at("$d/case-$name", "evil.zip", [.File("fine.txt", "ok"), .File(entry.clone(), "x")])?
+            assert first_error(extract("$d/case-$name", "evil.zip")).starts_with("Couldn't extract “evil.zip”")
+            assert listed(d, "case-$name") == ["evil.zip"]
+        }
+        assert !there(d, "escaped.txt") && !there(d, "absolute-escape")
+        assert !satchel.fs.exists(std.path.OsPath.from_str(std.sys.temp_dir()).join_str("escaped.txt"))
+    }? }
+}
+
+/// Links that could lead out are left out and named; everything else is extracted.
+test "links leading out are left out and the rest extracted" {
+    provide { satchel.Live, std.Unsafe } { if is_unix() { std.r#test.with_temp_dir("satchel-arc-bad-links") { d =>
+        zip_at(d, "mixed.zip", [
+            .File("fine.txt", "ok"), .Link("out", "../.."), .Link("abs", "/etc"), .Link("x/y", ".."), .Link("z", "x/y/../.."), .Link("good", "fine.txt"),
+        ])?
+        let o = extract(d, "mixed.zip")
+        assert clean(o) && listed(d, "mixed") == ["fine.txt", "good", "x"]
+        assert satchel.fs.lossy(satchel.fs.read_link(at(d, "mixed/x/y"))?) == ".."
+        assert o.notes.any { n => n.starts_with("Left out") && n.contains("“out” → “../..”") && n.contains("“abs” → “/etc”") && n.contains("“z”") }
+    }? } }
+}
+
+/// A link the archive makes is made last, so no entry is ever written through it, even one
+/// listed after it whose path goes through its name.
+test "nothing is written through a link the archive makes" {
+    provide { satchel.Live, std.Unsafe } { if is_unix() { std.r#test.with_temp_dir("satchel-arc-through") { d =>
+        zip_at(d, "t.zip", [.Dir("real/"), .Link("l", "real"), .File("l/x.txt", "through?"), .File("f", "f")])?
+        let o = extract(d, "t.zip")
+        assert clean(o) && listed(d, "t/real").is_empty()
+        // A real folder took the name, and the link got a free one.
+        assert text(d, "t/l/x.txt") == "through?"
+        assert satchel.fs.lossy(satchel.fs.read_link(at(d, "t/l 2"))?) == "real"
+        assert o.notes.any { n => n.contains("free ones") }
+    }? } }
+}
+
+/// An escape found in review, end to end: nothing is made four folders up.
+test "a link through a renamed link never leads outside" {
+    provide { satchel.Live, std.Unsafe } { if is_unix() { std.r#test.with_temp_dir("satchel-arc-renamed") { base =>
+        let d = "$base/1/2/3/4"
+        mkdir(d, "")?
+        zip_at(d, "evil.zip", [.Dir("a/b/c/Y/"), .Link("a/b/c/Y", "../../.."), .Link("X", "a/b/c/Y 2/../../../../in1"), .File("f", "f")])?
+        let o = extract(d, "evil.zip")
+        assert clean(o) && there(d, "evil/a/b/c/Y 2") && !there(d, "evil/X")
+        assert o.notes.any { n => n.contains("“X” → ") }
+        assert !there(base, "in1") && !there(base, "1/in1")
+    }? } }
+}
+
+/// A link another app put in the destination while it was extracting is never gone through by
+/// a link the archive makes.
+test "a link through someone else's link is refused" {
+    provide { satchel.Live, std.Unsafe } { if is_unix() { std.r#test.with_temp_dir("satchel-arc-foreign") { d =>
+        zip_at(d, "pack.zip", [.File("f", "f"), .Link("l", "planted/x")])?
+        let o = go_with(.Extract(paths(d, ["pack.zip"])), Rig {}) { t, _ =>
+            if t is .AfterMade(p) && is_called(p, "pack") { assert (try satchel.fs.symlink(std.path.OsPath.from_str("/"), p.join_str("planted"), true)) is .Ok(_) }
+            .Go
+        }
+        assert first_error(o).contains("a link this archive didn't make")
+        assert !there(d, "pack/l")
+    }? } }
+}
+
+test "only the owner's permission bits are kept" {
+    provide { satchel.Live, std.Unsafe } { if is_unix() { std.r#test.with_temp_dir("satchel-arc-perm") { d =>
+        zip_at(d, "p.zip", [.Bits("suid", 0o6777), .Bits("ro", 0o444), .Bits("plain", 0o600)])?
+        // And one that says its set-user bits outright: Satchel's writer leaves them out.
+        let r = satchel.archive.made.Raw.new()
+        r.entry("suid", satchel.archive.made.Says { crc: std.hash.crc32("x"), csize: 1, size: 1, mode: 0o106777 }, "x")
+        satchel.fs.write(at(d, "q.zip"), r.bytes().view_of())?
+        for (zip, file) in [("p.zip", "p/suid"), ("q.zip", "q/suid")] {
+            assert clean(extract(d, zip))
+            let mode = satchel.fs.metadata(at(d, file))?.mode
+            assert mode & 0o7000 == 0 && mode & 0o700 == 0o700
+        }
+        assert satchel.fs.metadata(at(d, "p/ro"))?.mode & 0o700 == 0o400
+        assert satchel.fs.metadata(at(d, "p/plain"))?.mode & 0o700 == 0o600
+    }? } }
+}
+
+test "bombs are refused before anything is written" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-bomb") { d =>
+        let r = satchel.archive.made.Raw.new()
+        for i in 0..300u64 { r.entry("z$i", satchel.archive.made.Says { method: 8, csize: 2, size: 0xFFFF_FFFE }, [3, 0]) }
+        satchel.fs.write(at(d, "ratio.zip"), r.bytes().view_of())?
+        assert first_error(extract(d, "ratio.zip")).contains("too large to extract")
+        let zeros: Vec<u8> = Vec.filled(100, 0)
+        let r = satchel.archive.made.Raw.new()
+        r.stored("a", zeros)
+        r.entry("b", satchel.archive.made.Says { crc: std.hash.crc32(zeros), csize: 100, size: 100, offset: .Some(0) }, [])
+        satchel.fs.write(at(d, "overlap.zip"), r.bytes().view_of())?
+        assert first_error(extract(d, "overlap.zip")).contains("overlap")
+        assert listed(d, "") == ["overlap.zip", "ratio.zip"]
+    }? }
+}
+
+test "a damaged archive leaves nothing behind" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-damaged") { d =>
+        let r = satchel.archive.made.Raw.new()
+        r.stored("one.txt", "first file")
+        r.stored("two.txt", "second file")
+        r.stored("three.txt", "third file")
+        let good = r.bytes().view_of().to_vec()
+        let bad = good.clone()
+        let i = std.bytes.find(good, 0, good.len(), "third file")
+        assert i < good.len()
+        bad[i] = 'T'
+        satchel.fs.write(at(d, "crc.zip"), bad)?
+        let why = first_error(extract(d, "crc.zip"))
+        assert why.contains("damaged") && why.contains("CRC")
+        // The two good files went again.
+        assert listed(d, "") == ["crc.zip"]
+        satchel.fs.write(at(d, "cut.zip"), good[..good.len() - 30])?
+        assert first_error(extract(d, "cut.zip")).contains("damaged")
+        // A gzipped tar cut short: its list can't be read to the end.
+        let t = std.bytes.Bytes.new()
+        satchel.archive.made.tar_entry(mut t, "a.txt", '0', satchel.archive.made.noise(100_000), "")
+        satchel.archive.made.tar_end(mut t)
+        let gz = satchel.archive.made.gz(t.view_of())
+        satchel.fs.write(at(d, "cut.tar.gz"), gz.view_of()[..gz.len() / 2])?
+        assert !first_error(extract(d, "cut.tar.gz")).starts_with("(")
+        assert listed(d, "") == ["crc.zip", "cut.tar.gz", "cut.zip"]
+    }? }
+}
+
+/// One entry, "a.txt", in a tar.
+priv fn small_tar(name: str) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    satchel.archive.made.tar_entry(mut t, name, '0', "hello", "")
+    satchel.archive.made.tar_end(mut t)
+    t
+}
+
+priv fn joined(parts: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let v = std.bytes.Bytes.new()
+    for p in parts { v.push_bytes(p.view_of()) }
+    v
+}
+
+/// The bytes with the one `from_end` before the end changed.
+priv fn spoiled(b: std.bytes.Bytes, from_end: u64, by: u8) -> std.bytes.Bytes {
+    let v = b.view_of().to_vec()
+    v[v.len() - from_end] ^= by
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(v)
+    out
+}
+
+/// A gzipped tar whose gzip CRC (in its last 8 bytes, after the tar's end) doesn't match, or its
+/// length, is damaged: nothing is extracted.
+test "a gzipped tar with a bad checksum is damaged" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-gz-crc") { d =>
+        let gz = satchel.archive.made.gz(small_tar("a.txt").view_of())
+        satchel.fs.write(at(d, "bad.tgz"), spoiled(gz, 8, 0xFF).view_of())?
+        satchel.fs.write(at(d, "len.tgz"), spoiled(gz, 1, 0x01).view_of())?
+        for a in ["bad.tgz", "len.tgz"] { assert first_error(extract(d, a)).contains("damaged") }
+        assert listed(d, "") == ["bad.tgz", "len.tgz"]
+    }? }
+}
+
+/// Zero bytes after the gzip stream are padding (gzip -t, tar -tzf and Python accept them);
+/// a tar split across gzip members reads as one; data after zero padding is damage.
+test "a gzipped tar with trailing zeros or several members extracts" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-gz-zeros") { d =>
+        let noise = satchel.archive.made.noise(50_000)
+        let t = std.bytes.Bytes.new()
+        satchel.archive.made.tar_entry(mut t, "z/a.txt", '0', "hello", "")
+        satchel.archive.made.tar_entry(mut t, "z/b.txt", '0', noise, "")
+        satchel.archive.made.tar_end(mut t)
+        let padded = satchel.archive.made.gz(t.view_of())
+        padded.resize(padded.len() + 4096, 0)
+        satchel.fs.write(at(d, "padded.tgz"), padded.view_of())?
+        assert clean(extract(d, "padded.tgz")) && text(d, "z/a.txt") == "hello"
+        let (one, two) = (satchel.archive.made.gz(t.view_of()[..700]), satchel.archive.made.gz(t.view_of()[700..]))
+        satchel.fs.write(at(d, "two.tgz"), joined([one.clone(), two.clone()]).view_of())?
+        assert clean(extract(d, "two.tgz"))
+        assert std.bytes.eq(satchel.fs.read(at(d, "z 2/b.txt"))?.view_of(), noise)
+        one.resize(one.len() + 16, 0)
+        satchel.fs.write(at(d, "junk.tgz"), joined([one, two]).view_of())?
+        assert first_error(extract(d, "junk.tgz")).contains("damaged") && !there(d, "z 3")
+    }? }
+}
+
+/// What follows the gzip member holding the tar's end isn't decompressed: here a second member
+/// that's damaged, and a big one (its bytes aren't read, past a buffer).
+test "nothing after the tar's gzip member is read" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-gz-after") { d =>
+        let first = satchel.archive.made.gz(small_tar("after/a.txt").view_of())
+        satchel.fs.write(at(d, "extra.tgz"), joined([first.clone(), spoiled(satchel.archive.made.gz("anything after the tar"), 8, 0xFF)]).view_of())?
+        assert clean(extract(d, "extra.tgz")) && text(d, "after/a.txt") == "hello"
+        // The first member is still checked whole.
+        satchel.fs.write(at(d, "broken.tgz"), joined([spoiled(first, 8, 0xFF), satchel.archive.made.gz("x")]).view_of())?
+        assert first_error(extract(d, "broken.tgz")).contains("damaged")
+        // Bytes read: the first member and a buffer, not the 4 MB member after it.
+        satchel.fs.write(at(d, "long.tgz"), joined([first.clone(), satchel.archive.made.gz(satchel.archive.made.noise(4 << 20))]).view_of())?
+        let f = satchel.fs.File.open(at(d, "long.tgz"))?
+        defer satchel.fs.File.close(move f)
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let rd = satchel.archive.tar.Reader.new(satchel.archive.tar.Gz.new())
+        assert satchel.archive.tar.list_from(f, mut rd, stop, .None, { _ => })?.len() == 1
+        rd.last()
+        rd.drain(f, stop, { _ => })?
+        assert rd.total() <= first.len() + (256 << 10)
+    }? }
+}
+
+/// A gzipped tar too large for the disk is refused at the entry that makes it so, while it's
+/// listed, not after the whole stream is decompressed: here the stream ends right after that
+/// entry's header, which listing on would call damage.
+test "a gzipped tar too large for the disk is refused while it's listed" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-gz-room") { d =>
+        let t = std.bytes.Bytes.new()
+        satchel.archive.made.tar_entry(mut t, "big/a.txt", '0', "hello", "")
+        t.push_bytes(satchel.archive.made.tar_header("big/huge.img", '0', 3 << 30, ""))
+        t.push_bytes(satchel.archive.made.noise(4096))
+        satchel.fs.write(at(d, "big.tgz"), satchel.archive.made.gz(t.view_of()).view_of())?
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let w = Worker.new(.Beside)
+        let o = Outcome {}
+        w.extract_onto(paths(d, ["big.tgz"]), .Some(2 << 30), mut o, stop, { move _ => .Go })
+        let why = first_error(o)
+        assert why.contains("too large to extract") && why.contains("free")
+        assert listed(d, "") == ["big.tgz"]
+    }? }
+}
+
+test "cancelling removes what was made" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-cancel") { d =>
+        zip_at(d, "c.zip", [.File("dir/f$i", noisy(10_000)) for i in 0..5])?
+        let o = go_with(.Extract(paths(d, ["c.zip"])), Rig {}) { t, stop =>
+            if t is .About(p) && is_called(p, "f2") { stop.set() }
+            .Go
+        }
+        assert o.cancelled && o.said == .Some("Cancelled: nothing was extracted")
+        assert o.errors == [] && o.undo is .None && listed(d, "") == ["c.zip"]
+        // Compress too: no archive, no temporary file.
+        sample(d)?
+        let o = go_with(.Compress { sources: paths(d, ["src"]), dir: at(d, "") }, Rig {}) { t, stop =>
+            if t is .About(p) && is_called(p, "b.bin") { stop.set() }
+            .Go
+        }
+        assert o.cancelled && o.said == .Some("Cancelled: “src.zip” wasn't made")
+        assert listed(d, "") == ["c.zip", "src"]
+    }? }
+}
+
+/// A cancel doesn't wait for the file it's in: here the archive is one file, and the stop comes
+/// with the first word of how far it is.
+test "cancelling stops inside one big file" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-mid-file") { d =>
+        let len = 64u64 << 20
+        {
+            let f = satchel.fs.File.create_new(at(d, "big.img"))?
+            defer satchel.fs.File.close(move f)
+            satchel.archive.cut(f, len)?
+        }
+        assert clean(compress(d, ["big.img"]))
+        let reached: Vec<u64> = []
+        let o = go_with(.Compress { sources: paths(d, ["big.img"]), dir: at(d, "") }, Rig {}) { t, stop =>
+            if t is .Far(p) { reached.push(p.bytes_done); assert p.bytes_total == len; stop.set() }
+            .Go
+        }
+        assert o.cancelled && o.said == .Some("Cancelled: “big.img.zip” wasn't made")
+        assert reached.len() > 0 && reached[0] > 0 && reached[0] < len
+        assert listed(d, "") == ["big.img", "big.img.zip"]
+        reached.clear()
+        let o = go_with(.Extract(paths(d, ["big.img.zip"])), Rig {}) { t, stop =>
+            if t is .Far(p) { reached.push(p.bytes_done); assert p.bytes_total == len; stop.set() }
+            .Go
+        }
+        assert o.cancelled && o.said == .Some("Cancelled: nothing was extracted")
+        assert reached.len() > 0 && reached[0] > 0 && reached[0] < len
+        assert listed(d, "") == ["big.img", "big.img.zip"]
+    }? }
+}
+
+test "a folder replaced while extracting is refused and left alone" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-replaced") { d =>
+        zip_at(d, "pack.zip", [.File("a", "a"), .File("b", "b")])?
+        let o = go_with(.Extract(paths(d, ["pack.zip"])), Rig {}) { t, _ =>
+            if t is .AfterMade(p) && is_called(p, "pack") {
+                let r = try {
+                    satchel.fs.rename(p, at(d, "pack-moved"))?
+                    satchel.fs.create_dir(p)?
+                    put(d, "pack/theirs", "theirs")?
+                }
+                assert r is .Ok(_)
+            }
+            .Go
+        }
+        assert first_error(o).contains("replaced")
+        assert text(d, "pack/theirs") == "theirs" && there(d, "pack-moved")
+    }? }
+}
+
+test "an archive replaced since it was listed is left alone" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-checked") { d =>
+        zip_at(d, "a.zip", [.File("a", "a")])?
+        let id = satchel.fs.ident_at(at(d, "a.zip"))
+        satchel.fs.rename(at(d, "a.zip"), at(d, "aside"))?
+        zip_at(d, "a.zip", [.File("b", "b")])?
+        let o = go(.Checked { expect: Checks.new(.Listing, [(at(d, "a.zip"), id)]), op: Box.new(Op.Extract(paths(d, ["a.zip"]))) })
+        assert o.refused is .Some(why) && why.contains("replaced since the folder was read")
+        assert !there(d, "a")
+    }? }
+}
+
+/// What a test hears of what's been made: `made` as the leftovers record has it, and as it was at a
+/// moment (`then`).
+priv struct Heard { made: Vec<std.path.OsPath> = [], then: Vec<std.path.OsPath> = [], settled: u64 = 0 }
+
+priv fn Heard.on(mut h: Heard, t: Told, name: str) {
+    match t {
+        .Created(p, mark) => { assert !mark.is_empty(); h.made.push(p.clone()) }
+        .Settled => { h.made.clear(); h.settled += 1 }
+        .About(p) => if is_called(p, name) { h.then = [m.clone() for m in h.made] }
+        _ => {}
+    }
+}
+
+/// What an extraction or a compress makes is told of the moment it's made (so quitting mid-way
+/// names it), and no longer once it's whole.
+test "what they make is told of for the leftovers record" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel-arc-leftovers") { d =>
+        zip_at(d, "pack.zip", [.File("dir/f0", "0"), .File("dir/f1", "1"), .File("g", "g")])?
+        let h = Heard {}
+        let o = go_with(.Extract(paths(d, ["pack.zip"])), Rig {}) { t, _ =>
+            h.on(t, "f1")
+            .Go
+        }
+        assert clean(o) && rel(d, h.then) == ["pack", "pack/dir", "pack/dir/f0", "pack/dir/f1"]
+        assert h.made.is_empty() && h.settled == 1
+        // Compress: its temporary file, while it's written.
+        put(d, "a.txt", "a")?
+        let o = go_with(.Compress { sources: paths(d, ["a.txt"]), dir: at(d, "") }, Rig {}) { t, _ =>
+            h.on(t, "a.txt")
+            .Go
+        }
+        assert clean(o) && h.then.len() == 1 && name_of(h.then[0]).ends_with(".part")
+        assert h.made.is_empty() && h.settled == 2
+    }? }
+}
+
+test "what Compress can't store is left out and said" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if is_unix() { std.r#test.with_temp_dir("satchel-arc-left") { d =>
+        mkdir(d, "s/disk")?
+        put(d, "s/disk/theirs", "x")?
+        put(d, "s/mine", "x")?
+        let fifo = satchel.archive.made.has("mkfifo")
+        if fifo { let _ = satchel.archive.made.run(["mkfifo", "$d/s/pipe"])? }
+        let mounts = satchel.mounts.Mounts.of([satchel.fs.canonicalize(at(d, "s/disk"))?])
+        let o = go_with(.Compress { sources: paths(d, ["s"]), dir: at(d, "") }, Rig { mounts: .Some(mounts) }) { _, _ => .Go }
+        assert clean(o) && o.notes.contains("“disk” was left out: another disk is mounted there")
+        if fifo { assert o.notes.contains("“pipe” was left out: devices, sockets and FIFOs aren't archived") }
+        satchel.fs.rename(at(d, "s"), at(d, "original"))?
+        assert clean(extract(d, "s.zip")) && listed(d, "s") == ["mine"]
+    }? } }
+}

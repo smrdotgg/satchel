@@ -1,0 +1,353 @@
+/// `SATCHEL_BENCH=N` (implies timing) drives the app itself: N rounds of the parent folder, back,
+/// and ↓, one step per drawn frame, then quits. Navigation is timed exactly as a key's or a
+/// click's is; only the clock starts when the step is handed out rather than at an OS event. The
+/// main loop runs each step as if it had come from the keyboard ([`Step`]), and lets no real key
+/// reach the window meanwhile, so typing in another app while it runs can't trash anything.
+///
+/// - `SATCHEL_BENCH_PREVIEW=1` (in a folder whose first two files are a text file and an image):
+///   Space (preview the text), Space, ↓, Space (preview the image), ↑, ↓, ↑ (these while it's open,
+///   the last while the image decodes), Space; opening waits for the preview to land.
+/// - `SATCHEL_BENCH_JUMP=1`: opens Jump to Folder (waiting for the history to land; the first open of
+///   a run reads and aggregates the log, the rest rank what's in memory), types two letters (a
+///   different pair each round, from [`JUMP_QUERIES`], so no round repeats the last one's rows), and
+///   closes it with Esc.
+/// - `SATCHEL_BENCH_SEARCH=1`: opens Search in This Folder, types `1` (in a large tree, so the walk
+///   streams for many frames), presses ↓ once a frame while it streams, and leaves with Esc once
+///   it's done.
+/// - `SATCHEL_BENCH_RENAME=1`: selects everything, opens Batch Rename (waiting for the folder's read),
+///   types `e`, turns on regex, types `$` (each waiting for its preview) and closes it with Esc.
+/// - `SATCHEL_BENCH_GRID=1`: As Icons first, then each round Page Down and ↓. `=2` (a folder of photos)
+///   waits after As Icons for the first screen's thumbnails, then pages while the next screens'
+///   stream in; `=3` is As Tiles.
+/// - `SATCHEL_BENCH_COLUMNS=1`: As Columns first, in the 10k folder; then each round ← (to its parent,
+///   the 10k folder becoming the column on the right), ↓ (onto the next folder, read for the column
+///   on the right), ↑ (back onto the 10k folder, read again) and → (into it). A `key` line has
+///   `reads=1` when the key started a folder read in the column view (a column's, or the folder's
+///   own).
+/// - `SATCHEL_BENCH_TABS=1`: a second tab on the parent folder first, then each round the previous tab
+///   (the start folder) and the next.
+/// - `SATCHEL_BENCH_IDLE=list` (or `icons`, `tiles`, `columns`) checks that an idle window costs
+///   nothing: the first step switches to the icon view, `list`'s second back to the list (`tiles`
+///   switches to the tiles view, `columns` to the column view and then presses ↓), then it logs
+///   `satchel-timing idle-ready` and does nothing more, never quitting: whoever measures its CPU
+///   time from outside kills it. `SATCHEL_BENCH_IDLE_WINDOWS=2` first opens a second window and waits
+///   for its frame, then idles both.
+/// - `SATCHEL_BENCH_WINDOW=1`: each round opens a new window (⌘N, on the folder on screen) and closes
+///   it once its first frame showing the folder is drawn: `window` is from the step to that frame,
+///   with `entries=N` and `same_frame=1` when that was the window's first drawn frame. `window-up` is
+///   the window's first drawn frame, with when its state was made (`made_ms`) and when its native
+///   window was about to be (`setup_ms`).
+/// - `SATCHEL_BENCH_PACE_MS=N` spaces the steps at least N ms apart, as a person types (the main loop
+///   sleeps until then; nothing polls), so the CPU cools between keys as it does for a real user.
+///
+/// A step starts only once the previous step's frame was drawn: a frame that wasn't (the window
+/// covered or not yet visible) asks for nothing, and the window is drawn again when it can be.
+namespace satchel.timing
+
+/// What the bench has the main loop do next.
+@derive(Show)
+pub enum Step {
+    /// A key, to the window's own key handling.
+    Key(ui.KeyIn)
+    /// A command, as its key would run it: nothing when it's unavailable.
+    Run(satchel.commands.Cmd)
+    /// The window goes to this folder, as a click on it would have it.
+    Go(std.path.OsPath)
+    /// The same in a new tab.
+    GoInTab(std.path.OsPath)
+    /// Batch Rename, with nothing left in it from last time.
+    FreshRename
+    /// Batch Rename's regex switch, on.
+    Regex
+    OpenWindow
+    /// Every window but the first closes.
+    CloseOthers
+    Quit
+}
+
+/// What the rounds are made of.
+@derive(Copy, Eq)
+priv enum Round { Nav, Tabs, Grid, Photos, Tiles, Columns, Jump, Preview, Rename, Search, Window, Idle(satchel.grid.ViewMode) }
+
+priv struct Bench {
+    round: Round
+    /// The idle bench idles two windows.
+    two: bool = false
+    /// Steps left, and the step counter.
+    left: u64
+    n: u64 = 0
+    /// The folder the bench started in.
+    target: std.path.OsPath = std.path.OsPath.from_str("")
+    /// Where the search bench is in its round: ⌘F, the query, ↓ while it streams.
+    phase: u64 = 0
+    /// The last preview step waits for its preview to land.
+    wait_preview: bool = false
+    /// The idle bench said it's idle.
+    idle: bool = false
+    /// The last step's frame was drawn: the next may start.
+    shown: bool = true
+    /// The least time between steps in nanoseconds, when the last one was, and when the main loop
+    /// must be up for the next, while that is still ahead.
+    pace: u64 = 0
+    last: Option<u64> = .None
+    wakes_at: Option<u64> = .None
+    /// When the step being done was handed out.
+    at: u64 = 0
+}
+
+/// Another window being opened, and measured.
+priv struct Opening {
+    /// Asked for, by the bench, and its first frame with its folder isn't drawn yet: when.
+    asked: Option<u64> = .None
+    /// The entries of its folder, once listed.
+    listed: Option<u64> = .None
+    /// Its first frame was drawn (logged as `window-up`).
+    up: bool = false
+    /// When its state was made, and when its native window was about to be.
+    made: Option<u64> = .None
+    setup: Option<u64> = .None
+}
+
+/// Steps in a preview round: open and close, ↓, then open, ↑ ↓ ↑ with it open, close.
+priv const PREVIEW_STEPS: u64 = 8
+/// Steps in a Jump round: open, two letters, Esc.
+priv const JUMP_STEPS: u64 = 4
+/// What the Jump bench types, one pair a round: each matches a different part of its history, so
+/// the rows change (and are laid out afresh) every round, as they do for a person.
+pub const JUMP_QUERIES: [str; 12] = ["ar", "do", "pr", "cl", "re", "no", "mu", "sr", "ph", "de", "li", "bu"]
+/// Steps in a Batch Rename round: select all, open, `e`, regex on, `$`, Esc.
+priv const RENAME_STEPS: u64 = 6
+
+priv fn word(name: str) -> str needs { satchel.Os } { (std.sys.Env.var(name) ?? "").trim() }
+
+/// What the variables ask for, with `rounds` of it. No steps: no bench.
+priv fn read_bench(rounds: u64) -> Bench needs { satchel.Os } {
+    let idle = satchel.grid.ViewMode.named(word("SATCHEL_BENCH_IDLE"))
+    let two = word("SATCHEL_BENCH_IDLE_WINDOWS") == "2"
+    let grid = word("SATCHEL_BENCH_GRID")
+    let (round, left): (Round, u64) = if idle is .Some(view) {
+        (.Idle(view), (if two { 1 } else { 0 }) + (if view is .Icons | .Tiles { 1 } else { 2 }))
+    } else if set("SATCHEL_BENCH_WINDOW") {
+        (.Window, rounds * 2)
+    } else if set("SATCHEL_BENCH_SEARCH") {
+        (.Search, rounds)
+    } else if set("SATCHEL_BENCH_RENAME") {
+        (.Rename, rounds * RENAME_STEPS)
+    } else if set("SATCHEL_BENCH_PREVIEW") {
+        (.Preview, rounds * PREVIEW_STEPS)
+    } else if set("SATCHEL_BENCH_JUMP") {
+        (.Jump, rounds * JUMP_STEPS)
+    } else if set("SATCHEL_BENCH_COLUMNS") {
+        (.Columns, rounds * 4 + 1)
+    } else if set("SATCHEL_BENCH_GRID") {
+        (if grid == "2" { .Photos } else if grid == "3" { .Tiles } else { .Grid }, rounds * 2 + 1)
+    } else if set("SATCHEL_BENCH_TABS") {
+        (.Tabs, rounds * 2 + 1)
+    } else {
+        (.Nav, rounds * 3)
+    }
+    Bench { round, two, left, pace: std.num.min(number("SATCHEL_BENCH_PACE_MS") ?? 0, 1_000_000_000) * 1_000_000 }
+}
+
+/// Whether `SATCHEL_BENCH` is driving the app: the main loop drops real keys then, opens its window
+/// without taking focus, and doesn't hand its arguments to a running Satchel.
+pub fn Timing.benching(t: Timing) -> bool { t.bench.left > 0 || t.bench.n > 0 }
+
+/// Whether `SATCHEL_BENCH_PACE_MS` has passed since the last step. If not, the main loop is to be up
+/// again when it has.
+priv fn paced(mut b: Bench, now: u64) -> bool {
+    b.wakes_at = .None
+    if b.pace == 0 { return true }
+    let last = b.last ?? return true
+    if now >= last + b.pace { return true }
+    b.wakes_at = .Some(last + b.pace)
+    false
+}
+
+priv fn view_name(v: satchel.grid.ViewMode) -> str { match v { .List => "List", .Icons => "Icons", .Columns => "Columns", .Tiles => "Tiles" } }
+
+priv fn key(k: ui.KeyIn) -> Option<Step> { .Some(.Key(k)) }
+
+/// The key for the one ASCII letter `c`.
+priv fn letter(c: str) -> Option<Step> { .Some(.Key(.Char { ch: c.byte(0).to_u32() })) }
+
+/// The next step, once the last one's frame is up. `now` is what the window looks like.
+priv fn next_step(mut t: Timing, now: Seen) -> Option<Step> needs { satchel.Os } {
+    let at = std.sys.Clock.now()
+    if !t.bench.shown || !paced(mut t.bench, at) { return .None }
+    // A new window's first frame comes before the next step.
+    if t.opening.asked is .Some(_) { return .None }
+    let round = t.bench.round
+    // The preview bench waits for a preview to land before its next step.
+    if round is .Preview && t.bench.wait_preview && now.preview is .Some(p) && p.loading { return .None }
+    if t.bench.left == 0 {
+        if round is .Idle(_) {
+            // Left alone from here on: the bench measures, then kills it.
+            if !t.bench.idle {
+                t.bench.idle = true
+                say(t, "satchel-timing idle-ready view=${view_name(now.view)}")
+            }
+            return .None
+        }
+        return if t.bench.n > 0 { .Some(.Quit) } else { .None }
+    }
+    // The Jump bench waits for the history to land before typing, and the Batch Rename bench for
+    // the folder's read and each plan.
+    if round is .Jump && now.jump is .Some(true) { return .None }
+    if round is .Rename && now.batch is .Some(b) && (!b.known || b.stale) { return .None }
+    // The column bench lets a column's read land before the next key, as a person would see it: a
+    // key then moves listings on screen, or reads, by what it does, not by how quickly it followed
+    // the last.
+    if round is .Columns && (now.loading || now.columns is .Some(true)) { return .None }
+    // The grid bench lets the first screen's thumbnails land before paging (that's the time to the
+    // first thumbnail); later pages stream theirs while the keys go on.
+    if round is .Photos && t.bench.n == 1 && t.waiting.tiles is .Some(_) { return .None }
+    t.bench.at = at
+    let n = t.bench.n
+    if round is .Search {
+        let walking = now.search is .Some(x) && x.walking
+        if t.bench.phase == 0 {
+            t.bench.phase = 1
+            return .Some(.Run(.Search))
+        }
+        if t.bench.phase == 1 {
+            t.bench.phase = 2
+            return letter("1")
+        }
+        if walking { return key(.Down) }
+        t.bench.phase = 0
+        t.bench.left -= 1
+        t.bench.n += 1
+        return key(.Escape)
+    }
+    t.bench.left -= 1
+    t.bench.n += 1
+    match round {
+        .Rename => match n % RENAME_STEPS {
+            0 => .Some(.Run(.SelectAll))
+            1 => .Some(.FreshRename)
+            2 => letter("e")
+            3 => .Some(.Regex)
+            4 => letter("$")
+            _ => key(.Escape)
+        }
+        .Jump => match n % JUMP_STEPS {
+            0 => .Some(.Run(.Jump))
+            1 => letter(JUMP_QUERIES[(n / JUMP_STEPS) % JUMP_QUERIES.len][0..1])
+            2 => letter(JUMP_QUERIES[(n / JUMP_STEPS) % JUMP_QUERIES.len][1..2])
+            _ => key(.Escape)
+        }
+        .Preview => {
+            let k = n % PREVIEW_STEPS
+            t.bench.wait_preview = k == 0 || k == 3 || k == 6
+            match k {
+                2 | 5 => key(.Down)
+                4 | 6 => key(.Up)
+                _ => key(.Space)
+            }
+        }
+        .Idle(view) => {
+            if t.bench.two && n == 0 { return open_window(mut t, at) }
+            let first = n == (if t.bench.two { 1u64 } else { 0u64 })
+            match view {
+                .Columns => if first { .Some(.Run(.AsColumns)) } else { key(.Down) }
+                .Tiles => .Some(.Run(.AsTiles))
+                _ => .Some(.Run(if first { .AsIcons } else { .AsList }))
+            }
+        }
+        .Columns => {
+            if n == 0 { return .Some(.Run(.AsColumns)) }
+            match n % 4 {
+                0 => key(.Right)
+                1 => key(.Left)
+                2 => key(.Down)
+                _ => key(.Up)
+            }
+        }
+        .Window => if n % 2 == 0 { open_window(mut t, at) } else { .Some(.CloseOthers) }
+        .Grid | .Photos | .Tiles => {
+            if n == 0 { return .Some(.Run(if round is .Tiles { .AsTiles } else { .AsIcons })) }
+            key(if n % 2 == 1 { .PageDown } else { .Down })
+        }
+        .Tabs => {
+            // A second tab on the parent folder.
+            if n == 0 { return .Some(.GoInTab(parent(t.bench.target))) }
+            .Some(.Run(if n % 2 == 1 { .PrevTab } else { .NextTab }))
+        }
+        .Nav => match n % 3 {
+            0 => .Some(.Go(parent(t.bench.target)))
+            1 => .Some(.Go(t.bench.target.clone()))
+            _ => key(.Down)
+        }
+        .Search => .None
+    }
+}
+
+priv fn parent(p: std.path.OsPath) -> std.path.OsPath { if p.parent() is .Some(up) { std.path.OsPath.from_bytes(up) } else { p.clone() } }
+
+/// ⌘N, timed from `at` to the new window's first frame showing its folder ([`Timing.window_frame`]).
+priv fn open_window(mut t: Timing, at: u64) -> Option<Step> {
+    t.opening = Opening { asked: .Some(at) }
+    .Some(.OpenWindow)
+}
+
+/// `step` ([`Timing.polled`]) was done. `took`: the window took the key or could run the command.
+/// `was` is what the window looked like before it, `now` after.
+pub fn Timing.stepped(mut t: Timing, step: Step, took: bool, was: Seen, now: Seen) needs { satchel.Os } {
+    let at = t.bench.at
+    match step {
+        .Key(_) | .Run(_) | .FreshRename | .Regex => if took { t.handled(at, was, now) }
+        .Go(_) | .GoInTab(_) => t.waiting.nav = .Some(Asked { at, kind: .Nav })
+        .OpenWindow | .CloseOthers | .Quit => ()
+    }
+    if t.bench.round is .Grid | .Photos | .Tiles && t.bench.n == 1 { t.waiting.tiles = .Some((at, false)) }
+    t.bench.shown = false
+    t.bench.last = .Some(std.sys.Clock.now())
+}
+
+/// A frame's outcome for the bench: a drawn one showed the last step, so the next may start, and the
+/// main loop goes round for it. One that wasn't drawn does neither: the window is drawn again when
+/// it can be, and that frame is the step's. (Going round after an undrawn frame made a covered
+/// window spin.)
+priv fn shown(mut t: Timing, drawn: bool) -> bool {
+    if drawn { t.bench.shown = true }
+    // Once the idle bench is idle, nothing wakes it.
+    drawn && t.benching() && !t.bench.idle
+}
+
+// ---- other windows ------------------------------------------------------------------------------
+
+/// A window that is about to open while timing is on, and looks like `now`: whether its folder is
+/// listed.
+pub fn Timing.window_opening(mut t: Timing, now: Seen) needs { satchel.Os } {
+    t.opening.listed = if now.loading { .None } else { .Some(now.entries) }
+    t.opening.made = .Some(std.sys.Clock.now())
+    t.opening.up = false
+}
+
+/// Its native window is about to be made.
+pub fn Timing.window_setup(mut t: Timing) needs { satchel.Os } { t.opening.setup = .Some(std.sys.Clock.now()) }
+
+/// Answers were handed to a window other than the first: notes when its folder is listed.
+pub fn Timing.window_polled(mut t: Timing, now: Seen) {
+    if t.opening.listed is .None && !now.loading { t.opening.listed = .Some(now.entries) }
+}
+
+priv fn since(asked: u64, at: Option<u64>) -> str { if at is .Some(n) { fixed(ms_between(asked, n), 2) } else { "NaN" } }
+
+/// A frame of a window other than the first: the first drawn one showing its folder ends the
+/// `window` measure, and the bench goes on. True when the main loop must go round again.
+pub fn Timing.window_frame(mut t: Timing, f: Frame) -> bool needs { satchel.Os } {
+    if !f.drawn { return false }
+    let first = !t.opening.up
+    t.opening.up = true
+    let asked = t.opening.asked ?? return false
+    let split = "update_ms=${fixed(f.update_ms, 2)} encode_ms=${fixed(f.encode_ms, 2)}"
+    if first {
+        say(t, "satchel-timing window-up ms=${after(asked, f)} made_ms=${since(asked, t.opening.made)} setup_ms=${since(asked, t.opening.setup)} $split")
+    }
+    let n = t.opening.listed ?? return false
+    t.opening.asked = .None
+    say(t, "satchel-timing window ms=${after(asked, f)} entries=$n same_frame=${flag(first)} $split")
+    true
+}
