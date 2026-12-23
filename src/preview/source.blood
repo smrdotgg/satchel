@@ -1,0 +1,172 @@
+/// The bytes a decoder reads: an open file, 64 KB at a time, looking at the stop flag before every
+/// read. Nothing here trusts a length or a place in the file: past the end is an answer, not a crash.
+namespace satchel.preview
+
+/// Why a decoder gave up before the end.
+priv enum Halt {
+    /// It was asked to.
+    Stopped
+    /// The file couldn't be read, in the system's words.
+    Read(str)
+    /// The file isn't what it says it is, or is too big.
+    Bad(str)
+}
+
+/// Where the bytes come from.
+linear enum Feed { File(std.os.Fd), Bytes(Vec<u8>) }
+
+linear struct Source {
+    priv feed: Feed
+    /// The bytes read last; `buf[0]` is the file's byte `base`, and `at` the next one to give.
+    priv buf: Vec<u8>
+    priv base: u64
+    priv at: u64
+    priv stop: satchel.Stop
+}
+
+/// Bytes read in one go.
+priv const CHUNK: u64 = 65_536
+/// What a decoder says when the file ends in the middle of something.
+priv const ENDS_EARLY: str = "the file ends early"
+
+fn Source.file(move fd: std.os.Fd, stop: satchel.Stop) -> Source {
+    Source { feed: .File(move fd), buf: [], base: 0, at: 0, stop: stop.share() }
+}
+
+/// Bytes already in memory, for the tests: read in the same pieces as a file.
+fn Source.bytes(move b: Vec<u8>, stop: satchel.Stop) -> Source {
+    Source { feed: .Bytes(move b), buf: [], base: 0, at: 0, stop: stop.share() }
+}
+
+fn Source.close(move s: Source) needs { std.sys.Fs } {
+    let Source { feed, buf: _, base: _, at: _, stop } = move s
+    match move feed {
+        .File(fd) => std.sys.Fs.close_quiet(move fd)
+        .Bytes(_) => {}
+    }
+    stop.release()
+}
+
+/// Ends the decode if it was asked to stop.
+fn Source.check(s: Source) fails { Halt } { if s.stop.now() { fail Halt.Stopped } }
+
+/// Where the next byte is in the file.
+fn Source.pos(s: Source) -> u64 { s.base + s.at }
+
+/// Reads the next piece of the file; false at its end. Only for when the last piece is used up.
+fn Source.fill(mut s: Source) -> bool needs { std.sys.Fs } fails { Halt } {
+    s.check()?
+    s.base += s.buf.len()
+    s.at = 0
+    let into = std.bytes.Bytes.with_capacity(CHUNK)
+    match s.feed {
+        .File(fd) => {
+            try { let _ = std.sys.Fs.read_at(fd, s.base, CHUNK, mut into)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    s.buf = []
+                    fail Halt.Read(reason(kind))
+                }
+            }
+        }
+        .Bytes(b) => {
+            let from = std.num.min<u64>(s.base, b.len())
+            into.push_bytes(b.view_of()[from..std.num.min<u64>(from + CHUNK, b.len())])
+        }
+    }
+    s.buf = into.into_vec()
+    s.buf.len() > 0
+}
+
+/// The next byte, or none at the end of the file.
+@inline
+fn Source.next(mut s: Source) -> Option<u8> needs { std.sys.Fs } fails { Halt } {
+    if s.at >= s.buf.len() && !s.fill()? { return .None }
+    let b = s.buf[s.at]
+    s.at += 1
+    .Some(b)
+}
+
+/// The next byte; the file must have one.
+@inline
+fn Source.byte(mut s: Source) -> u8 needs { std.sys.Fs } fails { Halt } {
+    let .Some(b) = s.next()? else { fail Halt.Bad(ENDS_EARLY) }
+    b
+}
+
+/// The next 8 bytes as one number, the first one highest, when they are in memory already; none
+/// says nothing about the file, only that [`Source.next`] has to be used. They stay the next bytes.
+@inline
+fn Source.ahead(s: Source) -> Option<u64> {
+    if s.buf.len() < 8 || s.at > s.buf.len() - 8 { return .None }
+    .Some(std.bytes.load_u64_be(s.buf, s.at))
+}
+
+/// Goes to byte `to` of the file (past its end is allowed: reads there find nothing).
+fn Source.seek(mut s: Source, to: u64) {
+    if to >= s.base && to - s.base <= s.buf.len() {
+        s.at = to - s.base
+        return
+    }
+    s.buf = []
+    s.base = to
+    s.at = 0
+}
+
+fn Source.skip(mut s: Source, n: u64) { s.seek(s.pos().saturating_add(n)) }
+
+/// Fills `out` from `from` to `to` with the next bytes, as many as there are: how many.
+fn Source.read(mut s: Source, mut out: Vec<u8>, from: u64, to: u64) -> u64 needs { std.sys.Fs } fails { Halt } {
+    let end = std.num.min<u64>(to, out.len())
+    let at = from
+    while at < end {
+        if s.at >= s.buf.len() && !s.fill()? { break }
+        let n = std.num.min<u64>(end - at, s.buf.len() - s.at)
+        out.copy_from_slice(at, s.buf, s.at, n)
+        s.at += n
+        at += n
+    }
+    at - from
+}
+
+/// The next `n` bytes, all of them. For headers and tables: `n` is never a length from the file
+/// that wasn't checked first.
+fn Source.exact(mut s: Source, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Halt } {
+    let out = Vec.zeroed_u8(n)
+    if s.read(mut out, 0, n)? < n { fail Halt.Bad(ENDS_EARLY) }
+    out
+}
+
+fn Source.u16_be(mut s: Source) -> u32 needs { std.sys.Fs } fails { Halt } {
+    let hi = s.byte()?.to_u32()
+    (hi << 8) | s.byte()?.to_u32()
+}
+
+fn Source.u16_le(mut s: Source) -> u32 needs { std.sys.Fs } fails { Halt } {
+    let lo = s.byte()?.to_u32()
+    lo | (s.byte()?.to_u32() << 8)
+}
+
+fn Source.u32_be(mut s: Source) -> u32 needs { std.sys.Fs } fails { Halt } {
+    let hi = s.u16_be()?
+    (hi << 16) | s.u16_be()?
+}
+
+fn Source.u32_le(mut s: Source) -> u32 needs { std.sys.Fs } fails { Halt } {
+    let lo = s.u16_le()?
+    lo | (s.u16_le()? << 16)
+}
+
+/// What the system said, as other programs show it: "No such file or directory (os error 2)".
+fn reason(kind: std.sys.IoKind) -> str {
+    let said = kind.message()
+    if std.os.target() is .Windows { return said }
+    match kind {
+        .NotFound => "$said (os error 2)"
+        .Denied => "$said (os error 13)"
+        .NotDir => "$said (os error 20)"
+        .IsDir => "$said (os error 21)"
+        .Invalid => "$said (os error 22)"
+        .Other { code } => "$said (os error $code)"
+        _ => said
+    }
+}
