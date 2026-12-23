@@ -25,6 +25,7 @@ fn State.assemble(mut app: App, win: u64, config: satchel.config.Config, cwd: st
         thumbs: Thumbs.lend(mut app, win)
         completer: satchel.complete.Completer.new()
         pictures: Pictures.new()
+        faces: satchel.view.Faces.system()
     }
 }
 
@@ -47,6 +48,7 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n.volumes_asked = true
     n.show_wait = s.show_wait
     n.trash_place = s.trash_place.clone()
+    n.dark = s.dark
     n.panes[0].f.set_hidden(s.show_hidden)
     n.panes[0].f.request(app.next_request(), path.clone(), .Fresh, [], false)
     n.send(mut app, 0)
@@ -88,7 +90,7 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         .DragEnded(_) => ()
         .Close => s.fx.push(.Close)
         .Box(m) => s.on_box(mut app, move m)
-        .Side(m) => s.on_side(mut app, m)
+        .Favorites(m) => s.on_favorites(mut app, m)
         .Size(m) => s.on_size(mut app, m)
         .Cells { pane, rows, cols } => { let _ = s.tiles_visible(mut app, pane, rows, cols) }
         .PanelSize(fit) => s.preview_fit = fit
@@ -99,6 +101,10 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         .Rename(_) => ()
         .Rows(_) => ()
         .Eject(_) => ()
+        .Side(m) => s.on_side(mut app, move m)
+        .Pane(m) => s.on_pane(mut app, move m)
+        .List(m) => s.on_list(mut app, move m)
+        .ShowLeftover => s.show_leftover(mut app)
     }
     let _ = s.look(mut app)
 }
@@ -113,7 +119,7 @@ pub fn State.key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bo
 /// What follows from anything that happened: the columns are kept to the folder, searches left stop, and the looks at the
 /// sidebar's favorites that are due start (never before the first frame, and never on this thread). True
 /// when what's on screen changed.
-priv fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     s.side.look_if_due(s.places, s.boot is .None)
     while s.side.next_look() is .Some(l) { let _ = app.ask(s.lanes.looks[l.slot], .Look(l)) }
     for ix in 0..s.panes.len() { s.end_searches(mut app, ix) }

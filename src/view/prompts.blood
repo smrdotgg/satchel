@@ -134,10 +134,7 @@ pub fn jump_view(mut v: ui.View<satchel.app.Msg>, j: satchel.app.JumpBox, none_y
     prompt(mut v, "jump-field", "Folder", "Jump to a folder you've been to, or type a path", j.text, .Jump, .Jump, keymap, l)
     hr(mut v, "line", l)
     if j.hits.is_empty() {
-        let says = if j.loading { "Loading history…" }
-            else if none_yet { "No folders yet: the folders you open show up here. Type a path to go there." }
-            else { "No folders match" }
-        card_says(mut v, "jump-list", says, w, l)
+        card_says(mut v, "jump-list", jump_none(j, none_yet), w, l)
     } else {
         let names = advances(mut v, l, BODY)
         let (sel, typed) = (j.sel(), j.path_mode())
@@ -146,6 +143,13 @@ pub fn jump_view(mut v: ui.View<satchel.app.Msg>, j: satchel.app.JumpBox, none_y
         close_rows(mut v, move g)
     }
     close_card(mut v, move c, .Box(.Close(.Jump)))
+}
+
+/// What Jump says in place of its rows.
+fn jump_none(j: satchel.app.JumpBox, none_yet: bool) -> str {
+    if j.loading { "Loading history…" }
+    else if none_yet { "No folders yet: the folders you open show up here. Type a path to go there." }
+    else { "No folders match" }
 }
 
 /// What a query matched in a name.
@@ -224,12 +228,8 @@ pub fn pick_view(mut v: ui.View<satchel.app.Msg>, p: satchel.select.PickBox, cas
         (key is .Enter && !mods.cmd && !mods.ctrl) || (key is .Escape && !mods.cmd && !mods.ctrl && !mods.opt) || keymap.pressed(key, mods) == .Some(.SelectPattern)
     })
     hr(mut v, "line", l)
-    let (count, color) = match p.count {
-        .Err(why) => (why.clone(), l.t.text_secondary)
-        .Ok((n, rows)) => if p.edit.trim().is_empty() { ("$rows items here", l.t.text_secondary) }
-            else if n == 0 { ("None of $rows match", l.t.text_secondary) }
-            else { ("$n of $rows match", l.accent) }
-    }
+    let (count, found) = pick_count(p)
+    let color = if found { l.accent } else { l.t.text_secondary }
     let foot = v.open_row("pick-foot", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 12.0, align: .Center, pad: pad(16.0, 0.0) })
     line(mut v, "pick-count", count, NUM, color, l)
     word(mut v, "hint", "${chord("enter")} Select   ${chord("shift+enter")} Add   ${chord("alt+enter")} Remove", SMALL, l.t.text_secondary, l)
@@ -238,6 +238,16 @@ pub fn pick_view(mut v: ui.View<satchel.app.Msg>, p: satchel.select.PickBox, cas
     v.describe(0, if capitals { "Capitals count" } else { "Capitals don't count" })
     v.end(move foot)
     close_card(mut v, move c, .Box(.Close(.Pattern)))
+}
+
+/// How many the pattern matches, or what's wrong with it, and whether it matches any.
+fn pick_count(p: satchel.select.PickBox) -> (str, bool) {
+    match p.count {
+        .Err(why) => (why.clone(), false)
+        .Ok((n, rows)) => if p.edit.trim().is_empty() { ("$rows items here", false) }
+            else if n == 0 { ("None of $rows match", false) }
+            else { ("$n of $rows match", true) }
+    }
 }
 
 /// A shortcut as this platform writes it.
