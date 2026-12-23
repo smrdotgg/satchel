@@ -36,12 +36,25 @@ priv fn badge(mut v: ui.View<satchel.app.Msg>, key: str, text: str, t: TextStyle
     v.end(move g)
 }
 
+/// The card's first line: how the check or the download is going.
+fn update_news(phase: satchel.update.Phase) -> str {
+    match phase {
+        .Checking => "Checking GitHub Releases for updates…"
+        .UpToDate { .. } => "Satchel is up to date."
+        .Available(rel) => "Satchel v${rel.version} is available"
+        .Downloading { release, .. } => "Downloading Satchel v${release.version}…"
+        .Installing { version } => "Installing Satchel v$version…"
+        .ReadyToRestart { version, .. } => "Satchel v$version is installed."
+        .Error { .. } => "Couldn't complete the update."
+    }
+}
+
 priv fn update_says(mut v: ui.View<satchel.app.Msg>, phase: satchel.update.Phase, now: str, w: f32, l: Look) {
     let (ink, dim) = (l.t.text, l.t.text_secondary)
     match phase {
-        .Checking => para(mut v, "says", "Checking GitHub Releases for updates…", BODY, dim, w, l)
+        .Checking => para(mut v, "says", update_news(phase), BODY, dim, w, l)
         .UpToDate { latest, .. } => {
-            line(mut v, "news", "Satchel is up to date.", GOOD, ink, l)
+            line(mut v, "news", update_news(phase), GOOD, ink, l)
             let more = match latest {
                 .Some(is) => "You're running $now. Latest published release: v$is."
                 .None => "You're running $now. No newer release was found."
@@ -50,7 +63,7 @@ priv fn update_says(mut v: ui.View<satchel.app.Msg>, phase: satchel.update.Phase
         }
         .Available(rel) => {
             let row = v.open_row("news-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
-            word(mut v, "news", "Satchel v${rel.version} is available", NEWS, ink, l)
+            word(mut v, "news", update_news(phase), NEWS, ink, l)
             if rel.prerelease { badge(mut v, "pre", "Pre-release", SMALL, 6.0, 1.0, l.accent, l.accent.with_alpha(0.14), l) }
             v.end(move row)
             let size: u64 = if rel.asset is .Some(a) { a.size } else { 0 }
@@ -62,22 +75,22 @@ priv fn update_says(mut v: ui.View<satchel.app.Msg>, phase: satchel.update.Phase
             if !meta.is_empty() { para(mut v, "says", meta, SMALL, dim, w, l) }
             if !rel.notes.is_empty() { notes(mut v, rel.notes, w, l) }
         }
-        .Downloading { release, done, total } => {
+        .Downloading { done, total, .. } => {
             let part = if total > 0 { std.f64.clamp(done.to_f64() / total.to_f64(), 0.0, 1.0) } else { 0.0 }
-            line(mut v, "news", "Downloading Satchel v${release.version}…", BODY, ink, l)
+            line(mut v, "news", update_news(phase), BODY, ink, l)
             progress_line(mut v, "bar", part.to_f32(), w, l)
             let far = if total > 0 { "${satchel.fs.fmt_size(done)} of ${satchel.fs.fmt_size(total)} (${std.f64.round(part * 100.0).to_u64()}%)" }
                 else if done > 0 { "Downloaded ${satchel.fs.fmt_size(done)}" }
                 else { "Starting download…" }
             line(mut v, "says", far, NUM, dim, l)
         }
-        .Installing { version } => line(mut v, "news", "Installing Satchel v$version…", BODY, ink, l)
-        .ReadyToRestart { version, .. } => {
-            line(mut v, "news", "Satchel v$version is installed.", NEWS, ink, l)
+        .Installing { .. } => line(mut v, "news", update_news(phase), BODY, ink, l)
+        .ReadyToRestart { .. } => {
+            line(mut v, "news", update_news(phase), NEWS, ink, l)
             para(mut v, "says", "Restart Satchel to start using the new version.", BODY, dim, w, l)
         }
         .Error { message, .. } => {
-            line(mut v, "news", "Couldn't complete the update.", NEWS, ink, l)
+            line(mut v, "news", update_news(phase), NEWS, ink, l)
             para(mut v, "says", message, BODY, dim, w, l)
         }
     }

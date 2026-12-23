@@ -151,14 +151,18 @@ priv fn batch_row(mut v: ui.View<satchel.app.Msg>, i: u64, b: satchel.batch.Batc
     v.end(move g)
 }
 
+/// What the rule does, or what's wrong with it.
+fn batch_says(b: satchel.batch.BatchBox) -> str {
+    let says = b.error.clone() ?? b.plan.summary()
+    if b.stale() || !b.known() { says.push(" …") }
+    says
+}
+
 /// What the rule does, and the two buttons.
 priv fn batch_foot(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, busy: Option<str>, l: Look) {
     let blocked: Option<str> = if b.blocked() is .Some(why) { .Some(why) } else { busy.clone() }
-    let (says, color) = match b.error {
-        .Some(why) => (why.clone(), red())
-        .None => (b.plan.summary(), if b.plan.problems > 0 { red() } else if b.plan.changes > 0 { l.accent } else { l.t.text_secondary })
-    }
-    if b.stale() || !b.known() { says.push(" …") }
+    let says = batch_says(b)
+    let color = if b.error is .Some(_) || b.plan.problems > 0 { red() } else if b.plan.changes > 0 { l.accent } else { l.t.text_secondary }
     let foot = v.open_row("batch-foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(16.0, 10.0) })
     line(mut v, "batch-summary", says, NUM, color, l)
     let hint = "${chord("enter")} Rename   ${chord("escape")} Cancel"

@@ -10,6 +10,9 @@ pub linear struct Deck {
     pub rig: satchel.app.Rig
     pub sh: ui.Window
     pub w: ui.Scene<satchel.app.Msg>
+    pub heard: Heard = Heard {}
+    /// What a reader has been told as it happened. A `!` is before what can't wait.
+    pub told: Vec<str> = []
     /// When the next event is, in milliseconds: far enough from the last not to be a double-click.
     now: u64 = 1000
 }
@@ -46,6 +49,7 @@ fn deck_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel
 pub fn Deck.show(mut d: Deck) needs { ui.WindowHost, satchel.Os } {
     d.w.invalidate()
     let _ = d.w.step_with(d.rig.s, mut d.sh, ui.OutlineText {}, { s, mut v => deck_view(mut v, s, d.rig.app) })
+    for t in d.heard.next(d.rig.s, d.rig.app) { d.told.push(if t.polite { t.text.clone() } else { "!${t.text}" }) }
     let to: Option<ui.Id> = .None
     for fx in std.mem.take(mut d.rig.fx) {
         match fx {
@@ -130,6 +134,9 @@ pub fn Deck.rect(d: Deck, path: str) -> ui.Rect {
 }
 
 pub fn Deck.mid(d: Deck, path: str) -> (f32, f32) { let r = d.rect(path); (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// The last thing a reader was told as it happened.
+pub fn Deck.last(d: Deck) -> str { if d.told.is_empty() { "" } else { d.told[d.told.len() - 1].clone() } }
 
 /// The part that has the keys.
 pub fn Deck.focused(d: Deck, path: str) -> bool { d.w.focused() == part(path) }
