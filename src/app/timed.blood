@@ -1,0 +1,31 @@
+/// What the opt-in speed log ([`satchel.timing`]) looks at in a window. Nobody calls it with the log off.
+namespace satchel.app
+
+/// How the window looks right now.
+pub fn State.seen(s: State, app: App) -> satchel.timing.Seen {
+    let f = s.panes[s.active].f
+    let kind = match s.preview { .Some(p) => match p.body { .Text(_) => "text", .Image(_) => "image", .Error(_) => "error", _ => "card" }, .None => "" }
+    let (shown, waiting) = s.thumbs.counts(f.id)
+    satchel.timing.Seen {
+        loading: s.is_loading()
+        pending: if f.pending is .Some(p) { .Some(p.path.clone()) } else { .None }
+        entries: f.entries.len()
+        lands: s.lands
+        pane: s.active
+        tab: s.panes[s.active].tab
+        view: f.view
+        preview: if s.preview is .Some(p) { .Some(satchel.timing.Preview { loading: p.body is .Loading, kind }) } else { .None }
+        preview_reads: s.preview_reads
+        preview_lands: s.preview_lands
+        jump: if s.jump is .Some(j) { .Some(j.loading) } else { .None }
+        history_loads: app.history.loads
+        folders: if app.history.agg is .Some(a) { a.len() } else { 0 }
+        search: if f.search is .Some(q) { .Some(satchel.timing.Search { generation: q.generation, walking: q.walking(), visited: q.visited, stopped: q.stopped }) } else { .None }
+        batch: if s.batch is .Some(b) { .Some(satchel.timing.Batch { known: b.known(), stale: b.stale(), items: b.items.len(), regex: b.regex }) } else { .None }
+        batch_plans: s.batch_plans
+        columns: if f.view is .Columns { .Some(f.cols is .Some(c) && c.loading()) } else { .None }
+        col_reads: s.col_reads
+        col_lands: s.col_lands
+        tiles: if f.view.is_grid() { .Some(satchel.timing.Tiles { shown, waiting }) } else { .None }
+    }
+}

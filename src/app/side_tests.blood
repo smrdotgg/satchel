@@ -1,0 +1,245 @@
+/// The sidebar's favorites in two windows, the columns' widths in every window, and Tab in the go-to field.
+namespace satchel.app
+
+/// The favorites of `s`, by their folders' names, a space before each.
+priv fn favorites(s: State) -> str {
+    let out = ""
+    for p in s.places { out.push(" "); if satchel.fs.file_name(p.1) is .Some(n) { out.push(std.path.OsPath.from_bytes(n.view_of()).to_str_lossy()) } }
+    out
+}
+
+/// What the file says they are, the same way.
+priv fn in_file(r: Rig) -> str needs { satchel.Os } {
+    let .Ok(text) = (try satchel.fs.read_to_string(r.path(".config/satchel/sidebar.toml"))) else { return "no file" }
+    let .Ok(list) = (try satchel.sidebar.parse(text, r.home)) else { return "! $text" }
+    let out = ""
+    for p in list { out.push(" "); if satchel.fs.file_name(p) is .Some(n) { out.push(std.path.OsPath.from_bytes(n.view_of()).to_str_lossy()) } }
+    out
+}
+
+/// Two windows with folders `x`, `w` and `y` in the home folder, `x` and `w` in the sidebar of both.
+priv fn two_windows(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    let made = try { rig.fill([".config/", ".config/satchel/", "x/", "w/", "y/", "f.txt"])? }
+    if made is .Err(e) { rig.close(); fail e }
+    rig.s.places = satchel.sidebar.named([rig.path("x"), rig.path("w")], rig.home)
+    rig.go(rig.home.clone())
+    rig.run(.NewWindow)
+    rig.settle()
+    rig
+}
+
+test "favorites added, removed and moved are saved and shown in every window" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two_windows("satchel-side-edits")?
+        defer rig.close()
+        rig.pick("y")
+        rig.can(.SidebarAdd)
+        assert favorites(rig.s) == " x w y"
+        rig.settle()
+        assert in_file(rig) == " x w y" && favorites(rig.more[0]) == " x w y"
+        rig.on(.Side(.Drag { i: 0, stage: .Moving, dy: satchel.sidebar.ROW_STEP * 2.0 }))
+        rig.on(.Side(.Drag { i: 0, stage: .Dropped, dy: satchel.sidebar.ROW_STEP * 2.0 }))
+        assert favorites(rig.s) == " w y x"
+        rig.on(.Side(.Remove(1)))
+        rig.settle()
+        assert favorites(rig.s) == " w x" && in_file(rig) == " w x" && favorites(rig.more[0]) == " w x"
+        // The folders stay where they are.
+        assert satchel.fs.exists(rig.path("y"))
+        // The folder on screen, from the palette.
+        rig.on(.Side(.Go(0)))
+        rig.settle()
+        assert rig.at() == rig.path("w")
+        rig.can(.SidebarRemove)
+        assert favorites(rig.s) == " x" && rig.s.unavailable(rig.app, .SidebarRemove) == .Some("This folder isn't in the sidebar")
+        // With no folder selected, the one on screen.
+        rig.can(.SidebarAdd)
+        assert favorites(rig.s) == " x w"
+        rig.settle()
+    }
+}
+
+test "a drag in one window keeps a favorite another window added" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two_windows("satchel-side-drag")?
+        defer rig.close()
+        let (a, b) = (rig.s.win, rig.more[0].win)
+        let step = satchel.sidebar.ROW_STEP
+        rig.on(.Side(.Drag { i: 0, stage: .Moving, dy: step }))
+        rig.turn_to(b)
+        rig.pick("y")
+        rig.run(.SidebarAdd)
+        rig.settle()
+        assert favorites(rig.s) == " x w y"
+        rig.turn_to(a)
+        // It waits while the drag goes on; letting go moves in the list with the new one.
+        assert favorites(rig.s) == " x w"
+        rig.on(.Side(.Drag { i: 0, stage: .Dropped, dy: step }))
+        assert favorites(rig.s) == " w y x"
+        rig.settle()
+        assert in_file(rig) == " w y x" && favorites(rig.more[0]) == " w y x"
+    }
+}
+
+test "folders dropped on the sidebar are added" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two_windows("satchel-side-drop")?
+        defer rig.close()
+        // From another app: which of them are folders is looked at.
+        rig.s.drop_on_sidebar(mut rig.app, [rig.path("y"), rig.path("f.txt"), rig.path("gone")])
+        rig.settle()
+        assert favorites(rig.s) == " x w y" && in_file(rig) == " x w y"
+        // From its own list: only a folder, and only while the list is as it was drawn.
+        rig.on(.Side(.Remove(2)))
+        let f = rig.s.panes[0].f
+        let (id, version) = (f.id, f.version)
+        rig.pick("f.txt")
+        rig.s.drop_rows_on_sidebar(mut rig.app, id, rig.s.panes[0].f.selection.sel, version)
+        assert rig.s.note == .Some("Only folders can go in the sidebar")
+        rig.pick("y")
+        let row = rig.s.panes[0].f.selection.sel
+        rig.s.drop_rows_on_sidebar(mut rig.app, id, row, version + 1)
+        rig.settle()
+        assert favorites(rig.s) == " x w"
+        rig.s.drop_rows_on_sidebar(mut rig.app, id, row, version)
+        rig.settle()
+        assert favorites(rig.s) == " x w y"
+        // Another folder has the name now: it isn't the one the list shows.
+        rig.on(.Side(.Remove(2)))
+        satchel.fs.rename(rig.path("y"), rig.path("z"))?
+        satchel.fs.create_dir(rig.path("y"))?
+        rig.s.drop_rows_on_sidebar(mut rig.app, id, row, version)
+        rig.settle()
+        assert favorites(rig.s) == " x w" && rig.s.note is .Some(n) && n.contains("changed since it was dragged")
+    }
+}
+
+test "a sidebar that can't be saved is said" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-side-fails")?
+        defer rig.close()
+        rig.fill([".config", "a/"])?
+        rig.go(rig.path("a"))
+        rig.run(.SidebarAdd)
+        rig.settle()
+        assert rig.s.alert is .Some(a) && a.starts_with("Couldn't save the sidebar")
+        assert favorites(rig.s).ends_with(" a")
+    }
+}
+
+test "columns and their widths are saved for every window" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two_windows("satchel-columns")?
+        defer rig.close()
+        assert rig.app.cols == satchel.listcols.ListCols.defaults() && rig.s.unavailable(rig.app, .ResetColumns) is .Some(_)
+        assert rig.s.title(rig.app, .ColumnCreated) == "Show the Date Created Column" && rig.s.checked(rig.app, .ColumnCreated) == .Some(false)
+        // Not a toggle.
+        assert rig.s.checked(rig.app, .Copy) is .None && rig.s.checked(rig.app, .FoldersFirst) == .Some(true)
+        rig.can(.ColumnCreated)
+        rig.can(.ColumnKind)
+        assert rig.app.cols.shown(.Created) && !rig.app.cols.shown(.Kind) && rig.s.note == .Some("Kind column hidden")
+        assert rig.s.title(rig.app, .ColumnCreated) == "Hide the Date Created Column" && rig.s.checked(rig.app, .ColumnCreated) == .Some(true)
+        rig.settle()
+        assert saved(rig) == satchel.listcols.Loaded { cols: rig.app.cols, error: .None }
+        // Size's edge dragged 100 left with 30 to spare: 30 wider, saved when it's let go.
+        rig.on(head(.Start, 0.0, 30.0))
+        rig.on(head(.Moved, -100.0, 30.0))
+        rig.settle()
+        assert rig.app.cols.width(.Size) == 110.0 && saved(rig).cols.width(.Size) == 80.0
+        rig.on(head(.End, -100.0, 30.0))
+        rig.settle()
+        assert saved(rig).cols.width(.Size) == 110.0
+        // Dragged right past its least, then Esc: back as it was, nothing saved.
+        rig.on(head(.Start, 0.0, 0.0))
+        rig.on(head(.Moved, 500.0, 0.0))
+        assert rig.app.cols.width(.Size) == satchel.listcols.Field.Size.min_w()
+        rig.on(head(.Cancel, 500.0, 0.0))
+        assert rig.app.cols.width(.Size) == 110.0 && rig.app.cols_saver.idle()
+        rig.can(.ResetColumns)
+        rig.settle()
+        assert rig.app.cols == satchel.listcols.ListCols.defaults() && saved(rig).cols == rig.app.cols
+    }
+}
+
+test "the column view's divider and the icon size are the window's" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = two_windows("satchel-sizes")?
+        defer rig.close()
+        let was = rig.s.col_w
+        rig.on(.Size(.Divider { pull: .Start, dx: 0.0 }))
+        rig.on(.Size(.Divider { pull: .Moved, dx: 41.0 }))
+        assert rig.s.col_w == was + 41.0
+        rig.on(.Size(.Divider { pull: .Cancel, dx: 41.0 }))
+        assert rig.s.col_w == was
+        rig.on(.Size(.Divider { pull: .Start, dx: 0.0 }))
+        rig.on(.Size(.Divider { pull: .Moved, dx: -100000.0 }))
+        rig.on(.Size(.Divider { pull: .End, dx: -100000.0 }))
+        assert rig.s.col_w == satchel.columns.COL_MIN && rig.more[0].col_w == was
+        assert rig.s.unavailable(rig.app, .LargerIcons) is .Some(_)
+        rig.run(.AsIcons)
+        rig.can(.LargerIcons)
+        assert rig.s.icon_size == .Large && rig.more[0].icon_size == .Medium
+        assert rig.s.unavailable(rig.app, .LargerIcons) == .Some("The icons are as large as they go")
+        rig.can(.SmallerIcons)
+        rig.can(.SmallerIcons)
+        assert rig.s.icon_size == .Small && rig.s.unavailable(rig.app, .SmallerIcons) is .Some(_)
+    }
+}
+
+/// The columns as their file has them.
+priv fn saved(r: Rig) -> satchel.listcols.Loaded needs { satchel.Os } { satchel.listcols.load(.Some(r.path(".config/satchel").join_str(satchel.listcols.FILE)), r.home) }
+
+/// The left edge of the Size column, dragged.
+priv fn head(pull: Pull, dx: f32, slack: f32) -> Msg { .Size(.Head { field: .Size, slack, pull, dx }) }
+
+/// Puts `text` in the go-to field.
+priv fn type_path(mut r: Rig, text: str) needs { satchel.Os } {
+    r.s.panes[r.s.active].f.filter = ""
+    r.s.panes[r.s.active].f.type_filter(text)
+    r.on(.HoverLeft)
+}
+
+test "Tab completes a path, then goes through what it could be" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tab")?
+        defer rig.close()
+        rig.fill(["d/", "d/report-2024/", "d/report-2025.pdf", "d/Readme"])?
+        rig.go(rig.path("d"))
+        let base = "${rig.path("d").to_str_lossy()}${if std.os.target() is .Windows { "\\" } else { "/" }}"
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        type_path(mut rig, "${base}rep")
+        assert rig.key("tab")
+        assert rig.s.panes[0].f.filter == "${base}report-202"
+        assert rig.s.completion() is .Some(c) && c.cands == ["report-2024$sep", "report-2025.pdf"] && c.at is .None
+        let _ = rig.key("tab")
+        assert rig.s.panes[0].f.filter == "${base}report-2024$sep"
+        let _ = rig.key("tab")
+        assert rig.s.panes[0].f.filter == "${base}report-2025.pdf"
+        let _ = rig.key("tab")
+        assert rig.s.panes[0].f.filter == "${base}report-2024$sep"
+        let _ = rig.key("shift+tab")
+        assert rig.s.panes[0].f.filter == "${base}report-2025.pdf"
+        // Typing ends it: the card goes.
+        rig.type("x")
+        assert rig.s.completion() is .None
+        // Nothing matches: the field stays, and the status bar says so.
+        type_path(mut rig, "${base}zzz")
+        let _ = rig.key("tab")
+        assert rig.s.panes[0].f.filter == "${base}zzz" && rig.s.note is .Some(n) && n.contains("starts with “zzz”")
+        // A slow folder completes when it's in, unless more was typed meanwhile.
+        rig.app.desk.hold(true)
+        type_path(mut rig, "${base}Rea")
+        let _ = rig.key("tab")
+        assert rig.s.panes[0].f.filter == "${base}Rea"
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.panes[0].f.filter == "${base}Readme"
+        rig.app.desk.hold(true)
+        type_path(mut rig, "${base}Rea")
+        let _ = rig.key("tab")
+        rig.type("x")
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.panes[0].f.filter == "${base}Reax"
+    }
+}

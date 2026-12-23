@@ -1,0 +1,249 @@
+/// Jump to Folder in the window: its box, what's written of the folders visited, and forgetting them.
+namespace satchel.app
+
+const LOG: str = ".config/satchel/history.log"
+
+/// The box's rows, by the folders' last names, a space before each.
+priv fn rows(r: Rig) -> str {
+    let out = ""
+    if r.s.jump is .Some(j) { for h in j.hits { out.push(" "); if satchel.fs.file_name(h.path) is .Some(n) { out.push(satchel.fs.lossy(std.path.OsPath.from_bytes(n.view_of()))) } } }
+    out
+}
+
+/// Visits each of `names` in the home folder in turn.
+priv fn visit(mut r: Rig, names: [str]) needs { satchel.Os } { for n in names { r.go(r.path(n)) } }
+
+/// Startup reads and writes nothing of the history, and the first navigation appends one line.
+test "startup does no history I/O, and a visit appends" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-startup")?
+        defer rig.close()
+        rig.fill(["a/"])?
+        satchel.fs.create_dir_all(rig.path(".config/satchel"))?
+        rig.start(rig.home.clone(), 5000)
+        rig.settle()
+        assert rig.app.history.agg is .None && !rig.app.history.is_loading() && rig.app.history.idle()
+        assert !satchel.fs.exists(rig.path(LOG))
+        visit(mut rig, ["a"])
+        let text = satchel.fs.read_to_string(rig.path(LOG))?
+        assert text.ends_with("\t1\t${rig.path("a").to_str_lossy()}\n") && text.split("\n").len() == 2
+        // A reload isn't a visit.
+        rig.run(.Reload)
+        rig.settle()
+        assert satchel.fs.read_to_string(rig.path(LOG))? == text && rig.app.history.agg is .None
+    }
+}
+
+test "Jump goes to the best match, and drops a folder that's gone" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-go")?
+        defer rig.close()
+        rig.fill(["projects/", "projects/satchel/", "projects/tools/", "gone/"])?
+        satchel.fs.create_dir_all(rig.path(".config/satchel"))?
+        visit(mut rig, ["projects/satchel", "projects/tools", "gone", "projects/satchel", "projects"])
+        rig.can(.Jump)
+        // A small history is in within the wait: everything visited, the most and latest first.
+        assert rig.s.jump is .Some(j) && !j.loading && j.hits.len() == 4
+        assert rig.fx.contains(.Focus(JUMP_FIELD))
+        rig.type("proj sat")
+        assert rows(rig) == " satchel"
+        let _ = rig.key("enter")
+        assert rig.s.jump is .None
+        rig.settle()
+        assert rig.at() == rig.path("projects/satchel")
+        // Deleted since: going there says so and forgets it.
+        satchel.fs.remove_dir(rig.path("gone"))?
+        rig.run(.Jump)
+        rig.type("gone")
+        assert rows(rig) == " gone"
+        rig.on(.Box(.Go(0)))
+        rig.settle()
+        assert rig.at() == rig.path("projects/satchel")
+        assert rig.s.note is .Some(n) && n.contains("no longer exists")
+        rig.run(.Jump)
+        rig.type("gone")
+        assert rows(rig) == ""
+        // Enter with no row does nothing, and the box stays.
+        let _ = rig.key("enter")
+        assert rig.s.jump is .Some(_)
+    }
+}
+
+test "a path typed in Jump goes there" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-typed")?
+        defer rig.close()
+        rig.fill(["x/", "x/y/"])?
+        rig.run(.Jump)
+        rig.on(.Box(.Typed { field: .Jump, text: rig.path("x").join_str("y").to_str_lossy() }))
+        assert rig.s.jump is .Some(j) && j.path_mode() && j.hits.len() == 1
+        let _ = rig.key("enter")
+        rig.settle()
+        assert rig.s.jump is .None && rig.at() == rig.path("x").join_str("y")
+        // `~` is the home folder here too.
+        rig.run(.Jump)
+        rig.on(.Box(.Typed { field: .Jump, text: "~/x" }))
+        let _ = rig.key("enter")
+        rig.settle()
+        assert rig.at() == rig.path("x")
+    }
+}
+
+/// Typing on ranks among what matched before, and finds the same as typing it all at once.
+test "typing on, moving, and the box's keys" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-keys")?
+        defer rig.close()
+        rig.fill(["apple/", "april/", "maple/", "pear/"])?
+        visit(mut rig, ["apple", "april", "maple", "pear"])
+        rig.run(.Jump)
+        rig.type("ap")
+        let two = rows(rig)
+        assert two.contains(" apple") && two.contains(" april") && two.contains(" maple") && !two.contains(" pear")
+        let _ = rig.key("down")
+        assert rig.s.jump is .Some(j) && j.sel() == 1
+        assert rig.fx.contains(.Reveal { list: JUMP_LIST, row: 1 })
+        let _ = rig.key("pagedown")
+        assert rig.s.jump is .Some(j) && j.sel() == 2
+        let _ = rig.key("up")
+        assert rig.s.jump is .Some(j) && j.sel() == 1
+        // Another query starts over at the best match.
+        rig.type("r")
+        assert rows(rig) == " april" && rig.s.jump is .Some(j) && j.sel() == 0
+        // Taking a letter back looks through everything again.
+        rig.on(.Box(.Typed { field: .Jump, text: "ap" }))
+        assert rows(rig) == two
+        // What's typed while the field hasn't the keyboard goes in it, and it gets the keyboard back.
+        rig.fx.clear()
+        rig.type("p")
+        assert rig.s.jump is .Some(j) && j.text == "app" && rig.fx.contains(.Focus(JUMP_FIELD))
+        // No key reaches the folder behind it.
+        let _ = rig.key("mod+a")
+        let _ = rig.key("backspace")
+        assert rig.s.panes[0].f.selection.marked.is_empty() && rig.s.panes[0].f.filter == ""
+        let _ = rig.key("escape")
+        assert rig.s.jump is .None
+        // Its own shortcut closes it too.
+        rig.run(.Jump)
+        assert rig.s.jump is .Some(_)
+        if rig.s.keymap.shortcut(.Jump) is .Some(c) { let _ = rig.key(satchel.commands.chord_spec(c)) }
+        assert rig.s.jump is .None
+    }
+}
+
+/// Pasted text is asked of the clipboard and typed at the end of the field; for a box closed meanwhile it's
+/// dropped.
+test "pasting in a card's field" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-paste")?
+        defer rig.close()
+        rig.run(.Jump)
+        rig.type("a")
+        let _ = rig.key("mod+v")
+        let id: u64 = 0
+        for a in rig.asked { if a is .AskClip { id: n, .. } { id = n } }
+        assert id != 0 && rig.s.jump is .Some(j) && j.text == "a"
+        rig.on(.Clip { id: id, clip: satchel.host.Clip { text: "b\r\nc\nd" } })
+        assert rig.s.jump is .Some(j) && j.text == "ab c d"
+        let _ = rig.key("mod+v")
+        let next: u64 = 0
+        for a in rig.asked { if a is .AskClip { id: n, .. } { next = n } }
+        let _ = rig.key("escape")
+        rig.run(.Palette)
+        rig.on(.Clip { id: next, clip: satchel.host.Clip { text: "late" } })
+        assert next != id && rig.s.palette is .Some(p) && p.text == ""
+    }
+}
+
+test "with Jump off nothing is recorded and it can't open" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-off")?
+        defer rig.close()
+        rig.fill(["a/"])?
+        rig.set("{\"jump\": {\"enabled\": false}}")?
+        rig.start(rig.home.clone(), 5000)
+        rig.settle()
+        visit(mut rig, ["a"])
+        assert !satchel.fs.exists(rig.path(LOG))
+        assert rig.s.unavailable(rig.app, .Jump) is .Some(_)
+    }
+}
+
+/// A slow read of the history never holds up the box: it says "Loading…" and the rows come when they're in,
+/// the folders visited meanwhile with them.
+test "a slow history doesn't hold up the box" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-slow")?
+        defer rig.close()
+        rig.fill(["a/", "b/"])?
+        satchel.fs.create_dir_all(rig.path(".config/satchel"))?
+        visit(mut rig, ["a"])
+        rig.app.desk.hold(true)
+        let from = std.sys.Clock.now()
+        rig.run(.Jump)
+        assert std.sys.Clock.now() - from < 150_000_000
+        assert rig.s.jump is .Some(j) && j.loading && j.hits.is_empty()
+        rig.type("a")
+        rig.app.history.record(rig.path("b"))
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.jump is .Some(j) && !j.loading && rows(rig) == " a"
+        rig.on(.Box(.Typed { field: .Jump, text: "" }))
+        assert rig.s.jump is .Some(j) && j.hits.len() == 2 && rig.app.history.loads == 1
+    }
+}
+
+/// It says "cleared" only once the folders are gone from the disk, in the window that asked, whichever others
+/// have closed.
+test "clearing the history says so when it's done" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-clear")?
+        defer rig.close()
+        rig.fill(["a/"])?
+        satchel.fs.create_dir_all(rig.path(".config/satchel"))?
+        visit(mut rig, ["a"])
+        let first = rig.s.win
+        rig.run(.NewWindow)
+        rig.settle()
+        let second = rig.more[0].win
+        rig.turn_to(second)
+        rig.shut(first)
+        rig.app.desk.hold(true)
+        rig.s.clear_jump_history(mut rig.app)
+        rig.carry()
+        assert rig.s.note == .Some("Clearing Jump history…") && satchel.fs.exists(rig.path(LOG))
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.note == .Some("Jump history cleared") && !satchel.fs.exists(rig.path(LOG))
+        rig.run(.Jump)
+        assert rows(rig) == ""
+    }
+}
+
+test "a clear that fails says so, and the history is read again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-clear-fails")?
+        defer rig.close()
+        // A folder where the log should be can't be removed as a file.
+        satchel.fs.create_dir_all(rig.path(LOG).join_str("in it"))?
+        rig.s.clear_jump_history(mut rig.app)
+        rig.settle()
+        assert rig.s.note is .Some(n) && n.starts_with("Couldn't clear the Jump history, so it's still there: ")
+        assert rig.app.history.agg is .None && satchel.fs.exists(rig.path(LOG))
+    }
+}
+
+test "a visit that can't be written is said once" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-jump-write-fails")?
+        defer rig.close()
+        rig.fill(["a/", "b/"])?
+        // Its folder is a file.
+        rig.write(".config", "")?
+        visit(mut rig, ["a"])
+        assert rig.s.alert is .Some(a) && a.contains("Couldn't save the Jump history")
+        rig.s.alert = .None
+        visit(mut rig, ["b"])
+        assert rig.s.alert is .None
+    }
+}
