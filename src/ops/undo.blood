@@ -1,0 +1,49 @@
+/// Undo and redo: the record of how to reverse a finished operation ([`Undo`]), and the worker's
+/// side, which checks every step against its fingerprint before touching anything, then checks
+/// each again right before its own step.
+namespace satchel.ops
+
+/// How to reverse a finished operation: each step's item, as it was left, goes back to where it
+/// came from or (for what the operation made) to the Trash.
+///
+/// A redo is the same record pointing the other way: undoing a step yields its inverse (a move
+/// back, a trashed item restored from where the Trash put it, a restored item trashed again),
+/// fingerprinted as the undo left it, so redoing refuses on the same terms as undoing does
+/// ([`Outcome`]'s `inverse`). `redo` only says which way it points, for its words and for where
+/// its steps' items are (see [`Undo.in_trash`]).
+pub struct Undo {
+    pub what: What
+    pub redo: bool
+    /// For `ops` alone.
+    pub steps: Vec<Step>
+}
+
+pub struct Step {
+    /// Where the operation left the item.
+    pub at: std.path.OsPath
+    /// What it looked like right after.
+    pub print: Print
+    /// Where it goes back to; `None` trashes it (a copy, duplicate or new folder).
+    pub back: Option<std.path.OsPath> = .None
+    /// An earlier try at this step moved it back across disks (copy, then delete) and the
+    /// delete didn't finish.
+    pub split: Option<Split> = .None
+    /// A link Satchel made ([`What`]'s `Link`): what it points at, so undo removes it only while it
+    /// still does, and redo makes it again.
+    pub link: Option<Link> = .None
+    /// The item's object identity (`satchel.fs.Ident`: with its birth time or handle) as the
+    /// operation left it, for what undo removes or trashes as Satchel's own (New File, links): a
+    /// replacement that got the freed inode back, with the same size and times (a `cp -a`), still
+    /// isn't it. Checked with the fingerprint, and again right before the item goes.
+    pub ident: Option<satchel.fs.Ident> = .None
+}
+
+/// A move back across disks that copied everything to `back` but couldn't remove all of the
+/// original from `at`. Both halves are fingerprinted as that try left them, so a retry can
+/// finish removing the rest only while neither has changed, and otherwise says where things are.
+pub struct Split {
+    /// The complete copy at `back`.
+    pub copy: Print
+    /// What's still at `at`.
+    pub rest: Print
+}
