@@ -9,7 +9,7 @@ pub fn State.open_batch(mut s: State, mut app: App) needs { satchel.Os } {
     if picked.is_empty() { return }
     let b = s.gather(picked)
     let expect = s.panes[ix].f.target_checks()
-    s.close_overlays(mut app)
+    s.close_overlays(app)
     s.end_rename()
     s.focus_results(ix)
     let r = s.batch_rule.clone()
@@ -98,7 +98,7 @@ priv fn find_inside(mut items: Vec<satchel.rename.Item>, paths: Vec<std.path.OsP
 }
 
 /// Closes the dialog, keeping its rule for next time.
-pub fn State.close_batch(mut s: State, mut app: App) {
+pub fn State.close_batch(mut s: State, app: App) {
     let .Some(b) = std.mem.take(mut s.batch) else { return }
     app.cancel(s.lanes.batch)
     app.cancel(s.lanes.plan)
@@ -174,7 +174,7 @@ fn State.land_batch(mut s: State, mut app: App, move got: satchel.batch.Got) -> 
 /// What happens in the dialog.
 fn State.on_batch(mut s: State, mut app: App, move m: satchel.batch.Msg) needs { satchel.Os } {
     if m is .Apply { s.batch_apply(mut app); return }
-    if m is .Close { s.close_batch(mut app); return }
+    if m is .Close { s.close_batch(app); return }
     let .Some(took) = std.mem.take(mut s.batch) else { return }
     let b = move took
     match move m {
@@ -221,7 +221,7 @@ pub fn State.batch_apply(mut s: State, mut app: App) needs { satchel.Os } {
     if why is .Some(w) { s.note = .Some(w); return }
     if app.busy() { s.note = .Some(s.busy_why(app)); return }
     if labelled { s.note = .Some(UPDATING); return }
-    s.close_batch(mut app)
+    s.close_batch(app)
     let _ = s.start(mut app, .Rename { items: move items })
 }
 
@@ -230,7 +230,7 @@ pub fn State.batch_apply(mut s: State, mut app: App) needs { satchel.Os } {
 pub fn State.batch_field_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
     if key is .Enter && plain && !mods.shift { s.batch_apply(mut app); return true }
-    if key is .Escape && plain { s.close_batch(mut app); return true }
+    if key is .Escape && plain { s.close_batch(app); return true }
     for (keys, which) in [("alt+r", satchel.batch.Switch.Regex), ("alt+c", satchel.batch.Switch.MatchCase), ("alt+e", satchel.batch.Switch.IncludeExt)] {
         if (try satchel.commands.parse_chord(keys)) is .Ok(c) && c.matches(key, mods) { s.on_batch(mut app, .Flip(which)); return true }
     }

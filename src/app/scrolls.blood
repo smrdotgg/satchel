@@ -1,0 +1,51 @@
+/// How far the lists on the cards over the window and the text preview are scrolled.
+namespace satchel.app
+
+/// At most one card is open, and one preview.
+@derive(Eq, Show, Default)
+pub struct Scrolls {
+    /// The card's list, and how far down it is.
+    priv list: str = ""
+    priv at: f64 = 0.0
+    /// The preview's number ([`State.preview_lands`]), and how far down and sideways it is.
+    priv preview: u64 = 0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+}
+
+/// How far the card list called `list` is scrolled down. One that just opened is at its top.
+pub fn State.card_scroll(s: State, list: str) -> f64 { if s.scrolls.list == list { s.scrolls.at } else { 0.0 } }
+
+pub fn State.scroll_card(mut s: State, list: str, at: f64) {
+    s.scrolls.list = list.clone()
+    s.scrolls.at = at
+}
+
+/// How far the text preview is scrolled, sideways and down. A file just read is at its top.
+pub fn State.preview_scroll(s: State) -> (f32, f32) { if s.scrolls.preview == s.preview_lands { (s.scrolls.x, s.scrolls.y) } else { (0.0, 0.0) } }
+
+pub fn State.scroll_preview(mut s: State, x: f32, y: f32) {
+    s.scrolls.preview = s.preview_lands
+    s.scrolls.x = x
+    s.scrolls.y = y
+}
+
+/// [`Fx.Reveal`] for a list on a card. False when `list` isn't one: it's a pane's, then.
+pub fn State.reveal_card(mut s: State, list: str, row: u64) -> bool {
+    if !(list is "palette-list" | "jump-list" | "open-with-list") { return false }
+    // How many rows there are is for the view to say, which never scrolls past the last.
+    s.scroll_card(list, satchel.view.palette_rows(row + satchel.view.PALETTE_ROWS, s.card_scroll(list)).reveal(row).at)
+    true
+}
+
+/// A card that closes forgets where its list was, so it opens at the top the next time.
+fn State.forget_scrolls(mut s: State) {
+    let open = match s.scrolls.list {
+        "palette-list" => s.palette is .Some(_)
+        "jump-list" => s.jump is .Some(_)
+        "open-with-list" => s.open_with is .Some(_)
+        "batch-list" => s.batch is .Some(_)
+        _ => true
+    }
+    if !open { s.scroll_card("", 0.0) }
+}

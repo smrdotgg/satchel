@@ -16,6 +16,10 @@ pub enum Work {
     Leftovers(satchel.leftovers.Ask)
     /// Looks for a newer Satchel, or puts one in this one's place.
     Update(satchel.update.Ask)
+    /// What the quick preview shows of one item.
+    Preview(satchel.app.PreviewAsk)
+    /// One item's thumbnail, for the icon view.
+    Thumb(satchel.app.ThumbAsk)
     /// The names a Tab in the go-to field can complete to.
     Complete(satchel.complete.Ask)
     /// What's at a path somebody typed.
@@ -51,6 +55,10 @@ pub enum Answer {
     Op(satchel.app.OpTold)
     Leftovers(satchel.leftovers.Answer)
     Update(satchel.update.Got)
+    /// `None`: it was stopped.
+    Preview(Option<satchel.preview.Loaded>)
+    /// `None`: there's none, or it was stopped.
+    Thumb(Option<satchel.thumb.Rgba>)
     Complete(satchel.complete.Got)
     Path(satchel.app.PathGot)
     Settings(satchel.config.Config)
@@ -72,7 +80,7 @@ pub enum Answer {
 
 /// Whether `work` runs below the window's priority, for processor and disk alike: on a busy machine it slows,
 /// not the keys. Only for work the window never waits a frame for.
-fn behind(work: Work) -> bool { work is .Search(.Walk(_)) | .Space(_) }
+fn behind(work: Work) -> bool { work is .Search(.Walk(_)) | .Space(_) | .Thumb(_) }
 
 fn run(move work: Work, task: Task) -> Answer needs { Os } {
     match move work {
@@ -84,6 +92,8 @@ fn run(move work: Work, task: Task) -> Answer needs { Os } {
         .Op(ask) => .Op(satchel.app.run_op(move ask, task))
         .Leftovers(ask) => .Leftovers(satchel.leftovers.run(ask))
         .Update(ask) => .Update(satchel.update.run(move ask, task))
+        .Preview(ask) => .Preview(satchel.app.run_preview(ask, task))
+        .Thumb(ask) => .Thumb(satchel.app.run_thumb(ask, task))
         .Complete(ask) => .Complete(satchel.complete.run(ask))
         .Path(ask) => .Path(satchel.app.run_path(ask))
         .Settings(ask) => .Settings(satchel.app.run_settings(ask))

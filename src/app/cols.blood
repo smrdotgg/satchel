@@ -12,8 +12,8 @@ fn State.sync_columns(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     let changed = false
     let sent: Vec<(u64, u64, u64)> = []
     for ix in 0..s.panes.len() {
-        let preview = ix == s.active && s.panes[ix].f.previews_file()
-        if s.panes[ix].f.sync_columns(satchel.folder.Place { preview, col_w: s.col_w }, places, mut s.fx) { changed = true }
+        let at = satchel.folder.Place { preview: s.column_preview_wanted(ix), col_w: s.col_w, covered: s.covered(ix) }
+        if s.panes[ix].f.sync_columns(at, places, mut s.fx) { changed = true }
         while s.panes[ix].f.unsent_column() {
             let (lane, req) = (app.lane(s.win), app.next_request())
             let .Some(ask) = s.panes[ix].f.ask_column(lane, req) else { break }
@@ -27,7 +27,7 @@ fn State.sync_columns(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     let deadline = std.sys.Clock.now() + s.column_wait * 1_000_000
     for (ix, lane, req) in sent {
         if app.wait_until(lane, req, deadline) is .Some(.Folder(a)) {
-            let _ = s.panes[ix].f.land_column(move a, mut s.fx)
+            if s.panes[ix].f.land_column(move a, mut s.fx) { s.col_lands += 1 }
             s.return_lanes(mut app, ix)
         }
     }

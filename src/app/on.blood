@@ -21,6 +21,10 @@ fn State.assemble(mut app: App, win: u64, config: satchel.config.Config, cwd: st
         settings: s
         side: move side
         clicks: satchel.click.Clicks.new()
+        preview_seat: Seat.lend(mut app, win)
+        thumbs: Thumbs.lend(mut app, win)
+        completer: satchel.complete.Completer.new()
+        pictures: Pictures.new()
     }
 }
 
@@ -58,6 +62,7 @@ pub fn State.leave(mut s: State, mut app: App) -> bool needs { satchel.Os } {
         if app.recent_but(s.win) is .Some(to) { app.own_op(to) } else { app.stop_op_for_quit() }
     }
     for ix in 0..s.panes.len() { s.leave_folder(mut app, ix) }
+    s.leave_boxes(mut app)
     app.part(s.win)
     app.windows() == 0
 }
@@ -76,12 +81,18 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
             // The sidebar's volumes, from the first frame on: never before it.
             if !s.volumes_asked { s.refresh_volumes(mut app) }
         }
-        .Clip { id, clip } => s.paste_reply(mut app, id, clip)
+        // An open card asked for it, for its field, or else a paste did.
+        .Clip { id, clip } => if !s.card_pasted(app, id, if clip.text.is_empty() { .None } else { .Some(clip.text) }) { s.paste_reply(mut app, id, clip) }
         .Hover(h) => s.hover_over(mut app, s.spot_at(h.x, h.y), h)
         .HoverLeft => s.hover_left()
         .Drop(d) => s.dropped_on(mut app, s.spot_at(d.x, d.y), d)
         .DragEnded(how) => s.drag_out_ended(mut app, how)
         .Close => s.fx.push(.Close)
+        .Box(m) => s.on_box(mut app, move m)
+        .Side(m) => s.on_side(mut app, m)
+        .Size(m) => s.on_size(mut app, m)
+        .Cells { pane, rows, cols } => { let _ = s.tiles_visible(mut app, pane, rows, cols) }
+        .PanelSize(fit) => s.preview_fit = fit
         .Answer(b) => s.press(mut app, b)
         .Menu(m) => s.on_menu(mut app, m)
         .Batch(m) => s.on_batch(mut app, move m)
@@ -109,7 +120,9 @@ priv fn State.look(mut s: State, mut app: App) -> bool needs { satchel.Os } {
     for ix in 0..s.panes.len() { s.end_searches(mut app, ix) }
     // Whatever took Empty Trash's dialog away, its count goes with it.
     if !(s.asking is .Some(a) && a.cmd is .EmptyTrash) { s.end_count(app) }
-    s.sync_columns(mut app)
+    let changed = s.follow(mut app)
+    s.forget_scrolls()
+    changed
 }
 
 /// Reads the volumes again, on a worker (the list on screen stays until it lands).
@@ -158,7 +171,7 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
         .Batch(got) => s.land_batch(mut app, move got)
         .Ejected { name, how } => { s.ejected(mut app, name, how); true }
         .Dropped(d) => s.land_dropped(mut app, d)
-        _ => false
+        other => s.land_box(mut app, lane, req, move other)
     }
     if s.look(mut app) { true } else { changed }
 }
@@ -180,7 +193,7 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .Volumes(list) => { let _ = s.take_volumes(mut app, list) }
         .VolumesChanged => s.refresh_volumes(mut app)
         .Space(a) => for p in mut s.panes { let _ = p.f.land_free(a) }
-        .HistoryLanded => ()
+        .HistoryLanded => s.history_landed(mut app)
         .Op => s.take_outcome(mut app)
         .Changed(c) => s.changed_on_disk(mut app, c, [])
         .Undone(n) => s.outcome_undone(n)

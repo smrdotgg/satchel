@@ -24,6 +24,9 @@ pub fn State.eject(mut s: State, mut app: App, vol: satchel.volumes.Volume) need
     if s.ejecting is .Some(_) { s.note = .Some("Already ejecting a volume"); return }
     if app.busy() { s.note = .Some("${satchel.volumes.EJECT_BUSY} “${vol.name}”"); return }
     for ix in 0..s.panes.len() { if s.panes[ix].f.searching() && satchel.volumes.under(vol.path, s.panes[ix].f.cwd) { s.stop_search(mut app, ix) } }
+    // What a panel shows of it is let go of: an open file would keep the disk busy.
+    if s.preview is .Some(p) && p.target is .Some(at) && satchel.volumes.under(at.dir, vol.path) { s.close_preview(app) }
+    if s.info is .Some(i) && i.paths.any({ p => satchel.volumes.under(p, vol.path) }) { s.close_info(app) }
     let was = s.active
     for ix in 0..s.panes.len() {
         let on = satchel.volumes.under(s.panes[ix].f.cwd, vol.path) || (s.panes[ix].f.pending is .Some(p) && satchel.volumes.under(p.path, vol.path))

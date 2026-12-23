@@ -41,7 +41,7 @@ pub fn State.ask(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
 
 /// Opens the dialog asking `a`.
 pub fn State.ask_with(mut s: State, mut app: App, move a: satchel.confirm.Ask) needs { satchel.Os } {
-    s.close_overlays(mut app)
+    s.close_overlays(app)
     s.end_rename()
     // A search field lets go of the keys: they're the dialog's now.
     s.focus_results(s.active)
@@ -86,7 +86,7 @@ priv fn State.confirmed(mut s: State, mut app: App, move a: satchel.confirm.Ask)
     if a.cmd != .Delete {
         match s.unavailable(app, a.cmd) {
             .Some(why) => s.note = .Some(why)
-            .None => s.run_now(mut app, a.cmd)
+            .None => if a.cmd is .ClearJump { s.clear_jump_history(mut app) } else { s.run_now(mut app, a.cmd) }
         }
         return
     }
@@ -134,18 +134,10 @@ fn State.ask_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs
     if plain && key is .Enter | .Space { s.press(mut app, focus) }
 }
 
-/// Closes whatever is open over the panes, or beside them asking for something.
-pub fn State.close_overlays(mut s: State, mut app: App) needs { satchel.Os } {
-    s.close_dialogs(mut app)
-    s.palette = .None
-    s.pick = .None
-    s.prefs = .None
-}
-
-/// The dialogs that act on files, and the menu.
-fn State.close_dialogs(mut s: State, mut app: App) needs { satchel.Os } {
+/// Closes the dialogs that act on files, and the menu.
+fn State.close_dialogs(mut s: State, app: App) {
     s.asking = .None
     s.close_menu()
-    s.close_batch(mut app)
+    s.close_batch(app)
     s.close_open_with(app)
 }
