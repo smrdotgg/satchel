@@ -11,6 +11,8 @@ What's marked *seen* changes something for whoever uses it; the rest is only a l
   height stands up to a pixel low. `Look.sit` and `Look.lift` work out by how much and move it back. A shape
   that ends between two pixels is blurred, so `Look.whole` puts every shape on whole ones.
 - **Tooltips are Satchel's own** on every system. On macOS they were AppKit's.
+- **A start waits for the graphics card.** `ui` sets it up on the window's own thread before the first frame, and
+  can't be told to do it beside something else. It's most of what a start takes; Satchel's own part is about 8 ms.
 - **The title bar on macOS isn't see-through** and the window can't be moved by the path bar (*seen*): `ui` has no
   word for either.
 
