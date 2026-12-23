@@ -1,0 +1,27 @@
+/// Selecting in a folder by pattern and by kind, and what isn't selected ([`satchel.select`]).
+namespace satchel.folder
+
+/// Whether entry `i`'s name matches `g`: the name the listing has, whatever a label on it says.
+pub fn Folder.hit(f: Folder, g: satchel.pattern.Glob, i: u64) -> bool {
+    g.matches_folded(if g.case() is .Insensitive { f.entries[i].lower } else { f.entries[i].name })
+}
+
+/// The rows on screen that match `g`.
+pub fn Folder.matching(f: Folder, g: satchel.pattern.Glob) -> satchel.marked.Marked { satchel.select.matching(f.visible, { i => f.hit(g, i) }) }
+
+/// How many of them there are: what the box counts on every key.
+pub fn Folder.count_matching(f: Folder, g: satchel.pattern.Glob) -> u64 { satchel.select.count_matching(f.visible, { i => f.hit(g, i) }) }
+
+/// Applies the matches as `how` says. The new selection's size (0: none could be left).
+pub fn Folder.apply_matches(mut f: Folder, matches: satchel.marked.Marked, how: satchel.select.How) -> u64 { f.selection.apply_matches(matches, how, f.visible) }
+
+/// Selects every row on screen that isn't selected, and unselects the rest. How many it selected.
+pub fn Folder.invert_selection(mut f: Folder) -> u64 { f.selection.invert_selection(f.visible) }
+
+/// Selects every row on screen of the selected item's kind. What it selected, for the status bar.
+pub fn Folder.select_kind(mut f: Folder) -> Option<str> {
+    let (dir, ext) = if f.selected() is .Some(e) { (e.is_dir, "${satchel.fs.ext(e.lower)}") } else { return .None }
+    let rows = f.visible.clone()
+    let entries: [satchel.fs.Entry] = f.entries
+    .Some(f.selection.select_kind(dir, ext, rows) { i => if dir { entries[i].is_dir } else { !entries[i].is_dir && satchel.fs.ext(entries[i].lower) == ext } })
+}

@@ -1,0 +1,341 @@
+/// Inline renames: what a row shows while its new name is on its way, and what it's called after. A folder too
+/// big to look through on the window's thread (here: `scan_max` 0) waits for the read that follows.
+namespace satchel.folder
+
+/// The rename to a name already taken pointed the row (and Open, Copy, everything acting on it) at the other
+/// item until the refusal landed. The new name is only a label until the worker says how it went.
+test "a pending rename never points the row at another item" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            let p = Pane.open(d)
+            assert p.only(d.join_str("a"))
+            let _ = p.rename("b")
+            assert p.only(d.join_str("a")) && p.says() == "b" && p.f.updating() && p.f.drag_updating(0)
+            assert !p.f.drag_updating(1)
+            // The name was taken.
+            p.outcome([])
+            assert p.only(d.join_str("a")) && p.says() == "a" && p.f.labels.is_empty() && !p.f.updating()
+            p.settle()
+            assert p.names() == " a b" && p.only(d.join_str("a"))
+        }?
+    }
+}
+
+/// A folder renamed, and another made under its old name before the folder is read again: the row shows the new
+/// name and every action on it waits. Then it's the renamed folder, selected.
+test "actions on a renamed row wait for the read" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["old/", "other.txt"]) { d =>
+            let p = Pane.open(d)
+            p.f.scan_max = 0
+            let (from, to) = p.rename("renamed")
+            satchel.fs.rename(from, to)?
+            satchel.fs.create_dir(from)?
+            p.renamed(from, to)
+            assert p.says() == "renamed" && p.f.updating() && p.f.drag_updating(p.f.selected_row() ?? 9)
+            p.settle()
+            assert p.only(to) && p.f.labels.is_empty() && !p.f.updating()
+            p.into()
+            p.settle()
+            assert p.f.cwd == to
+        }?
+    }
+}
+
+/// The rename seen by the other pane on the same folder, or by one that shows it by another path.
+test "a rename made elsewhere shows at once, and is acted on once read" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "c"]) { d =>
+            for max in [SCAN_MAX, 0] {
+                let p = Pane.open(d)
+                p.f.scan_max = max
+                p.click("b")
+                let (from, to) = (d.join_str("b"), d.join_str("z"))
+                satchel.fs.rename(from, to)?
+                p.renamed(from, to)
+                assert p.says() == "z" && p.f.updating() == (max == 0)
+                if max > 0 { assert p.names() == " a z c" && p.only(to) }
+                p.settle()
+                assert p.names() == " a c z" && p.only(to) && p.f.labels.is_empty()
+                satchel.fs.rename(to, from)?
+            }
+        }?
+    }
+}
+
+/// The hidden tab learns nothing of the rename itself: its read finds the item by identity.
+test "a hidden tab keeps a renamed selection" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            let p = Pane.open(d)
+            p.f.scan_max = 0
+            let (from, to) = p.rename("renamed")
+            satchel.fs.rename(from, to)?
+            p.renamed(from, to)
+            assert p.f.updating()
+            p.hide_and_show()
+            p.settle()
+            assert p.only(to) && p.f.labels.is_empty()
+        }?
+    }
+}
+
+/// Select by Pattern matches the names the listing has: a row waiting for the read is what it was.
+test "Select by Pattern matches a renamed row once it's read" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            let p = Pane.open(d)
+            p.f.scan_max = 0
+            let (from, to) = (d.join_str("a"), d.join_str("zed"))
+            satchel.fs.rename(from, to)?
+            p.renamed(from, to)
+            let g = satchel.pattern.Glob.name("a", .Insensitive)?
+            let _ = p.f.apply_matches(p.f.matching(g), .Replace)
+            assert p.f.updating() && p.f.count_matching(g) == 1
+            p.settle()
+            assert p.f.count_matching(g) == 0
+            let g = satchel.pattern.Glob.name("z*", .Insensitive)?
+            assert p.f.apply_matches(p.f.matching(g), .Replace) == 1
+            assert p.only(to)
+        }?
+    }
+}
+
+/// Another folder takes the new name before the read lands: what's acted on until then is still the one that was
+/// renamed (the check finds it gone), and where the row only waited for its new name, nothing is selected in its
+/// place once it's read.
+test "a folder replaced after its rename isn't acted on" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["old/", "other.txt"]) { d =>
+            for inline in [true, false] {
+                let p = Pane.open(d)
+                p.f.scan_max = 0
+                let was = p.f.entries[0].id
+                let (from, to) = if inline { p.rename("renamed") } else { (d.join_str("old"), d.join_str("renamed")) }
+                satchel.fs.rename(from, to)?
+                p.renamed(from, to)
+                assert p.says() == "renamed" && p.f.updating()
+                satchel.fs.remove_dir(to)?
+                // (Made first, so the other one doesn't get the number the first one had.)
+                satchel.fs.create_dir(d.join_str("parked"))?
+                satchel.fs.create_dir(to)?
+                assert was is .Some(_) && satchel.fs.ident_at(to) != was
+                for i in p.f.targets() { assert p.f.entries[i].id == was }
+                p.reload()
+                p.settle()
+                // Renamed in the listing, it's an item replaced by another of its kind, as an editor saves a file.
+                assert p.picked() == (if inline { " renamed" } else { "" }) && p.f.labels.is_empty()
+                satchel.fs.remove_dir(d.join_str("parked"))?
+                satchel.fs.rename(to, from)?
+            }
+        }?
+    }
+}
+
+/// Once read, a renamed row is the item under its new name, and renaming it again goes as any rename.
+test "a renamed row is renamed again once it's read" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            for max in [SCAN_MAX, 0] {
+                let p = Pane.open(d)
+                p.f.scan_max = max
+                p.click("a")
+                let (from, first) = p.rename("first")
+                assert p.says() == "first" && p.f.updating()
+                satchel.fs.rename(from, first)?
+                p.renamed(from, first)
+                assert p.says() == "first" && p.f.updating() == (max == 0)
+                p.settle()
+                assert p.only(first)
+                let (again, second) = p.rename("second")
+                assert again == first
+                satchel.fs.rename(first, second)?
+                p.renamed(first, second)
+                p.settle()
+                assert p.only(second) && satchel.fs.read_to_string(second)? == "a"
+                satchel.fs.rename(second, from)?
+            }
+        }?
+    }
+}
+
+/// That item was removed from outside, and not read yet.
+test "a rename onto a name freed on disk leaves one row" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "c"]) { d =>
+            for size_first in [false, true] {
+                fill(d, ["a", "b", "c"])?
+                let p = Pane.open(d)
+                if size_first {
+                    // Sorted in place: the entries aren't in the order shown.
+                    p.f.set_sort(.Name)
+                    assert p.names() == " c b a" && !p.f.order.is_empty()
+                }
+                satchel.fs.remove_file(d.join_str("b"))?
+                p.click("a")
+                let (from, to) = p.rename("b")
+                satchel.fs.rename(from, to)?
+                p.renamed(from, to)
+                assert p.names() == (if size_first { " c b" } else { " b c" }) && p.only(to) && p.cursor() == "b"
+                p.settle()
+                assert p.names() == (if size_first { " c b" } else { " b c" }) && p.only(to)
+            }
+        }?
+    }
+}
+
+/// An inline rename done on disk, its old name made again from outside, and the folder read before the rename's
+/// outcome comes back: what's selected is the item, under its new name, never the newcomer under the old.
+test "a read after the rename is on disk follows the item" {
+    provide { satchel.Live, std.Unsafe } {
+        for hide in [false, true] {
+            with_folder(["a", "b"]) { d =>
+                let p = Pane.open(d)
+                let (from, to) = p.rename("renamed")
+                satchel.fs.rename(from, to)?
+                satchel.fs.write(from, "newcomer")?
+                if hide { p.hide_and_show() } else { p.reload() }
+                p.settle()
+                assert p.only(to) && p.names() == " a b renamed"
+                p.renamed(from, to)
+                assert p.only(to)
+                p.settle()
+                assert p.only(to) && p.names() == " a b renamed"
+            }?
+        }
+    }
+}
+
+test "a rename landing while its tab is hidden keeps it selected" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "sub/"]) { d =>
+            let p = Pane.open(d)
+            p.click("a")
+            let (from, to) = p.rename("renamed")
+            let m = p.f.memo()
+            // Another tab, on another folder: the outcome isn't about it.
+            p.go(d.join_str("sub"), .New, [])
+            p.settle()
+            satchel.fs.rename(from, to)?
+            p.renamed(from, to)
+            let req = p.next()
+            p.f.show(req, move m, mut p.q)
+            p.settle()
+            assert p.only(to)
+        }?
+    }
+}
+
+/// An inline rename done on disk, its old name made again, a reload landing before the outcome, and the newcomer
+/// chosen: it shows its own name, and nothing redirects it to the renamed original.
+test "a late outcome never redirects a newcomer" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["old/"]) { d =>
+            let p = Pane.open(d)
+            let (from, to) = p.rename("renamed")
+            satchel.fs.rename(from, to)?
+            satchel.fs.create_dir(from)?
+            p.reload()
+            p.settle()
+            p.click("old")
+            assert p.says() == "old" && !p.f.updating()
+            p.renamed(from, to)
+            assert p.only(from) && p.names() == " old renamed"
+            p.settle()
+            assert p.only(from) && p.names() == " old renamed"
+        }?
+    }
+}
+
+test "a rename failing while its tab is hidden leaves no label" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            let p = Pane.open(d)
+            let _ = p.rename("b")
+            let m = p.f.memo()
+            p.f.clear()
+            p.outcome([])
+            let req = p.next()
+            p.f.show(req, move m, mut p.q)
+            p.settle()
+            assert p.says() == "a" && p.f.labels.is_empty() && !p.f.updating()
+        }?
+    }
+}
+
+/// b removed from outside (not read yet), the folder a renamed to b, then Invert: the selection is the stale b
+/// row and c. Once read, b is the renamed folder (another kind of item than the file selected under that name):
+/// only c is selected.
+test "a stale row doesn't select what took its name" {
+    provide { satchel.Live, std.Unsafe } {
+        for max in [SCAN_MAX, 0] {
+            with_folder(["a/", "b", "c"]) { d =>
+                let p = Pane.open(d)
+                p.f.scan_max = max
+                satchel.fs.remove_file(d.join_str("b"))?
+                p.click("a")
+                let (from, to) = p.rename("b")
+                satchel.fs.rename(from, to)?
+                p.renamed(from, to)
+                let _ = p.f.invert_selection()
+                p.settle()
+                assert p.names() == " b c" && p.only(d.join_str("c"))
+            }?
+        }
+    }
+}
+
+/// With another item under the new name put there since: the row stays what it was until the read.
+test "a rename whose new name is another item's changes no row" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            let p = Pane.open(d)
+            // Read when both were there; the outcome says a became b, and b is still the other item.
+            p.f.renamed_paths([(d.join_str("a"), d.join_str("b"))])
+            assert p.names() == " a b" && p.f.labels.is_empty()
+        }?
+    }
+}
+
+/// A navigation asked for right after an inline rename, and failing: the row's label goes with the rename.
+test "a failed navigation never strands a label" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b"]) { d =>
+            let p = Pane.open(d)
+            p.f.scan_max = 0
+            let (from, to) = p.rename("renamed")
+            satchel.fs.rename(from, to)?
+            p.renamed(from, to)
+            p.go(d.join_str("not-there"), .New, [])
+            p.settle()
+            assert p.f.cwd == d && p.f.labels.is_empty() && p.only(to)
+        }?
+    }
+}
+
+test "a rename under a filter, and to a hidden name" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["alpha", "beta", "gamma"]) { d =>
+            let p = Pane.open(d)
+            p.f.type_filter("al")
+            let (from, to) = p.rename("omega")
+            satchel.fs.rename(from, to)?
+            p.renamed(from, to)
+            // Its name doesn't have what's typed any more: its row goes, and nothing takes its place in the selection.
+            assert p.names() == "" && p.picked() == ""
+            p.f.clear_filter()
+            p.settle()
+            assert p.names() == " beta gamma omega"
+            p.click("omega")
+            let (from, to) = p.rename(".omega")
+            satchel.fs.rename(from, to)?
+            p.renamed(from, to)
+            assert p.names() == " beta gamma" && p.picked() == ""
+            p.settle()
+            assert p.names() == " beta gamma" && p.picked() == ""
+            p.f.set_hidden(true)
+            p.settle()
+            assert p.names() == " .omega beta gamma"
+        }?
+    }
+}
