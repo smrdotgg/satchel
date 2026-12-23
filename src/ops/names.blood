@@ -1,4 +1,6 @@
 /// Names: how an operation's messages show them, and the free one it gives an item.
+///
+/// A name is worked on as the bytes it is, so one that isn't text keeps every byte of its own.
 namespace satchel.ops
 
 /// `p`'s own name, for a message (all of it when it has none).
@@ -6,3 +8,84 @@ pub fn name_of(p: std.path.OsPath) -> str { match satchel.fs.file_name(p) { .Som
 
 /// The folder `p` is in, for a message.
 pub fn parent_of(p: std.path.OsPath) -> str { match satchel.fs.parent(p) { .Some(d) => satchel.fs.lossy(d), .None => satchel.fs.lossy(p) } }
+
+/// `at` as seen from the folder `item` is in ("item/x/y"), for a message; all of it when it's
+/// somewhere else.
+pub fn seen_from(item: std.path.OsPath, at: std.path.OsPath) -> str {
+    if satchel.fs.parent(item) is .Some(p) && satchel.fs.strip_prefix(at, p) is .Some(rest) { return satchel.fs.lossy(rest) }
+    satchel.fs.lossy(at)
+}
+
+/// Whether two paths are the same one, however their separators are written.
+pub fn same_path(a: std.path.OsPath, b: std.path.OsPath) -> bool { satchel.fs.strip_prefix(a, b) is .Some(rest) && rest.is_empty() }
+
+/// Whether `p` is in the folder `dir` itself.
+pub fn is_in(p: std.path.OsPath, dir: std.path.OsPath) -> bool { satchel.fs.parent(p) is .Some(d) && same_path(d, dir) }
+
+/// `name` below `rel`, a path from the top of a folder being walked (empty at the top itself).
+pub fn below(rel: std.path.OsPath, name: std.path.OsPath) -> std.path.OsPath { if rel.is_empty() { name.clone() } else { rel.join_path(name) } }
+
+/// A path for comparing names case aside (what a disk that ignores case sees as one name).
+pub fn fold_path(p: std.path.OsPath) -> str { satchel.fs.lower(satchel.fs.lossy(p)) }
+
+/// Where the extension of a file named `b` starts, dot included; its end when it has none (a
+/// folder's dot isn't an extension, nor is a leading one).
+priv fn ext_at(b: [u8], dir: bool) -> u64 {
+    if dir { return b.len }
+    let i = b.len
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' { return if i > 0 { i } else { b.len } }
+    }
+    b.len
+}
+
+/// `name` with `words` before its extension, and `end` after it.
+priv fn with_words(name: std.path.OsPath, dir: bool, words: str, end: str) -> std.path.OsPath {
+    let b = name.view_of()
+    let cut = ext_at(b, dir)
+    let out: Vec<u8> = []
+    for x in b[0..cut] { out.push(x) }
+    out.push_str(words)
+    for x in b[cut..] { out.push(x) }
+    out.push_str(end)
+    std.path.OsPath.from_bytes(out.view_of())
+}
+
+/// Whether anything is at `p`, not following a link.
+pub fn is_there(p: std.path.OsPath) -> bool needs { satchel.Os } { (try satchel.fs.symlink_metadata(p)) is .Ok(_) }
+
+/// A free path for `name` in `dir`: the name itself if nothing's there, else
+/// "stem copy.ext", "stem copy 2.ext" (same folder) or "stem 2.ext" (elsewhere).
+/// Free when it looked: callers use it with a no-replace primitive and try again if it's taken.
+pub fn free_name(dir: std.path.OsPath, name: std.path.OsPath, same_dir: bool) -> std.path.OsPath needs { satchel.Os } {
+    let first = dir.join_path(name)
+    if !same_dir && !is_there(first) { return first }
+    let is_dir = satchel.fs.is_dir(first)
+    let n = 1u64
+    loop {
+        let words = if !same_dir { " ${n + 1}" } else if n == 1 { " copy" } else { " copy $n" }
+        let p = dir.join_path(with_words(name, is_dir, words, ""))
+        if !is_there(p) { return p }
+        n += 1
+    }
+}
+
+/// The name of try `n` (from 1) at a link to an item named `name`: "name link", "name link 2",
+/// with " link" before a file's extension so the link keeps its item's type ("photo link.jpg"
+/// opens, previews and shows its icon as a photo; Windows opens by extension). A Windows
+/// shortcut adds ".lnk".
+pub fn link_name(name: std.path.OsPath, dir: bool, n: u64, shortcut: bool) -> std.path.OsPath {
+    with_words(name, dir, if n <= 1 { " link" } else { " link $n" }, if shortcut { ".lnk" } else { "" })
+}
+
+/// The first free name for a link to `name` in `dir` (free when it looked: the link call
+/// itself refuses a taken name).
+pub fn free_link(dir: std.path.OsPath, name: std.path.OsPath, is_dir: bool, shortcut: bool) -> std.path.OsPath needs { satchel.Os } {
+    let n = 1u64
+    loop {
+        let p = dir.join_path(link_name(name, is_dir, n, shortcut))
+        if !is_there(p) { return p }
+        n += 1
+    }
+}

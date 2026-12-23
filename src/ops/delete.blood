@@ -1,0 +1,79 @@
+/// Permanent delete on the worker: each item only while it's still the one chosen, never into
+/// another disk, and never a guess about what went or what's left (`satchel.delete`).
+namespace satchel.ops
+
+/// [`Op`]'s `Delete`: each item is checked right before it goes (an item replaced or gone since
+/// the user chose it is left alone and said so), then removed whole. A cancel stops at once:
+/// what's gone stays gone, and a folder it stopped in is partly deleted, which the outcome
+/// says ([`Outcome`]'s `partly`).
+pub fn Worker.delete(mut w: Worker, items: [Doomed], mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = items.len
+    // What each must still be, which deleting another name for it (a hard link) updates
+    // where identity is told by ctime alone ([`Worker.acted`]).
+    for d in items { if d.id is .Some(id) && !w.seen.contains(d.path) { w.seen.insert(d.path.clone(), id) } }
+    for d in items {
+        if stop.now() { break }
+        w.before_act(d.path, on)
+        if w.spared(d) is .Some(why) { out.errors.push(why) } else { w.delete_one(d.path.clone(), mut out, stop, on) }
+        w.item_done(on)
+    }
+}
+
+priv fn Worker.delete_one(mut w: Worker, move path: std.path.OsPath, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    let mounts = w.mounts()
+    let gone = w.remove_with(path, mounts, mut out, stop, on) { go, mut removed => try satchel.delete.remove_tree(path, mounts, go, mut removed) }
+    if gone { w.acted(path, .None, mut out) }
+}
+
+/// Why `d` isn't deleted, checked right before it would be; `None` when it's still the item chosen.
+priv fn Worker.spared(w: Worker, d: Doomed) -> Option<str> needs { satchel.Os } {
+    let name = name_of(d.path)
+    if satchel.fs.parent(d.path) is .None { return .Some("“${satchel.fs.lossy(d.path)}” can't be deleted") }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(d.path)) else { return .Some("“$name” was already gone") }
+    // Nothing to check it against: whatever is there now can't be told from the
+    // item chosen, so it's never deleted on a guess.
+    if d.id is .None { return .Some("“$name” couldn't be identified when it was chosen, so it was left alone") }
+    let now = satchel.fs.ident_of(d.path, m)
+    if now is .Some(_) && now == w.seen.get_cloned(d.path) { return .None }
+    .Some("“$name” isn't the item you chose (something else is at its path now), so it was left alone")
+}
+
+/// Removes `path` whole with `remove` (given the per-item callback that ticks and cancels, and the
+/// count), and says how it went in `out`. True when all of it went.
+pub fn Worker.remove_with(mut w: Worker, path: std.path.OsPath, mounts: satchel.mounts.Mounts, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say, remove: ((std.path.OsPath) -> bool, mut u64) -> Result<(), satchel.delete.Halt>) -> bool needs { satchel.Os } {
+    let removed = 0u64
+    let went = remove({ at =>
+        w.cancel_hook(at, on)
+        w.tick(0, on)
+        !stop.now()
+    }, mut removed)
+    let .Err(halt) = went else {
+        out.removed.push(path.clone())
+        return true
+    }
+    let .Some((at, why)) = halt.why() else {
+        if removed > 0 { out.partly = .Some(path.clone()) }
+        return false
+    }
+    let shown = seen_from(path, at)
+    if removed == 0 {
+        let first = if halt is .Failed { .. } { "Couldn't delete" } else { "Skipped" }
+        out.errors.push("$first “$shown”: $why")
+        return false
+    }
+    // Truthful counts: what went, and what's still there (counted here, not entering mounts;
+    // left out if a cancel stops the count, and never a guess when part of it can't be read).
+    let left = left_note(satchel.delete.count_left(path, mounts, { => !stop.now() }), path)
+    out.errors.push("Partly deleted “${name_of(path)}”: stopped at “$shown” ($why); $removed item${if removed == 1 { "" } else { "s" }} deleted$left")
+    false
+}
+
+/// ", 3 left", or ", some items left (count unknown: couldn't read “x/y”)" when part of what's
+/// left couldn't be read (shown from `item`'s folder), or nothing when the count was stopped.
+pub fn left_note(left: Option<satchel.delete.Left>, item: std.path.OsPath) -> str {
+    match left {
+        .None => "",
+        .Some(.Exactly(n)) => ", $n left",
+        .Some(.Unknown(at)) => ", some items left (count unknown: couldn't read “${seen_from(item, at)}”)",
+    }
+}
