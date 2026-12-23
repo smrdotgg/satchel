@@ -55,15 +55,25 @@ pub fn Dir.frecency(d: Dir, now: u64) -> f64 {
 /// `s` for matching: each character lowercased to one character, and `\` as `/` on Windows.
 pub fn fold(s: str) -> Vec<std.text.Char> {
     let out: Vec<std.text.Char> = Vec.with_capacity(s.len())
+    // Nearly every path is, and a long history has thousands.
+    if std.text.is_ascii(s) {
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            out.push(even(std.text.Char((if b >= 'A' && b <= 'Z' { b + 32 } else { b }).to_u32())))
+        }
+        return out
+    }
     let i: u64 = 0
     while i < s.len() {
         let c = std.text.decode_char(s, i)
-        let u = std.text.lower_char(c.c)
-        out.push(if std.os.target() is .Windows && u == '\\' { '/' } else { u })
+        out.push(even(std.text.lower_char(c.c)))
         i += c.len
     }
     out
 }
+
+/// Windows takes either slash.
+priv fn even(c: std.text.Char) -> std.text.Char { if std.os.target() is .Windows && c == '\\' { '/' } else { c } }
 
 /// A query's words folded for matching (and for [`Hit.marks`]).
 pub fn words(query: str) -> Vec<Vec<std.text.Char>> {
