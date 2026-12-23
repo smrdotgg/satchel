@@ -1,0 +1,89 @@
+/// A folder showing a search's results: each one's place is its path from the folder searched.
+namespace satchel.folder
+
+/// A pane on `d` showing `paths` (from `d`) as a search's results, the first `upto` taken in.
+fn found(d: std.path.OsPath, paths: [str], upto: u64) -> Pane needs { satchel.Os } {
+    let p = Pane.open(d)
+    let m = p.f.memo()
+    p.f.clear()
+    p.f.plain = .Some(move m)
+    for path in paths {
+        let e = satchel.fs.Entry.test(satchel.fs.lossy(satchel.fs.file_name(os(path)) ?? os("")), false)
+        e.os = os(path)
+        e.size = path.len()
+        p.f.entries.push(e)
+    }
+    let s = satchel.search.Search.new("x", [])
+    s.upto = upto
+    p.f.search = .Some(move s)
+    p.f.refilter(.None)
+    p
+}
+
+/// The results shown, by their paths.
+fn Pane.results(p: Pane) -> str {
+    let out = ""
+    for i in p.f.visible.entries() { out.push(" ${satchel.fs.lossy(p.f.entries[i.to_u64()].os)}") }
+    out
+}
+
+@target(os = "linux", os = "macos")
+test "a renamed result is renamed in its own folder, and one inside a renamed folder follows it" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder([]) { d =>
+            let p = found(d, ["deep/er/target.txt", "target.txt", "deep/er", "deep/er/inner/target-notes"], 4)
+            p.f.select(0)
+            assert p.only(d.join_str("deep/er/target.txt"))
+            p.f.renamed_paths([(d.join_str("deep/er/target.txt"), d.join_str("deep/er/renamed.txt"))])
+            assert p.only(d.join_str("deep/er/renamed.txt")) && p.f.entries[0].name == "renamed.txt"
+            assert p.results() == " deep/er/renamed.txt target.txt deep/er deep/er/inner/target-notes"
+            p.f.toggle_mark(3)
+            p.f.renamed_paths([(d.join_str("deep/er"), d.join_str("deep/moved")), (d.join_str("target.txt"), os("/elsewhere"))])
+            assert p.results() == " deep/moved/renamed.txt target.txt deep/moved deep/moved/inner/target-notes"
+            assert p.f.target_paths() == [d.join_str("deep/moved/renamed.txt"), d.join_str("deep/moved/inner/target-notes")]
+        }?
+    }
+}
+
+/// The list holds only the results it has taken in so far: sorted, whatever is selected is taken in too,
+/// wherever the sort put it.
+test "sorting results keeps what's selected in the list" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder([]) { d =>
+            let p = found(d, ["ccc", "b", "aa", "dddd", "e"], 3)
+            assert p.results() == " ccc b aa"
+            // As they were found, until sorted: the settings' sort doesn't move them.
+            p.f.apply_sort(satchel.fs.Sort.new(.Size, true))
+            assert p.results() == " ccc b aa"
+            p.f.select(0)
+            p.f.set_sort(.Name)
+            assert p.f.sort.key is .Name && p.only(d.join_str("ccc"))
+            let desc = p.f.sort.desc
+            p.f.set_sort(.Name)
+            assert p.f.sort.desc != desc && p.only(d.join_str("ccc")) && p.f.index is .None && p.f.order.is_empty()
+            // Going somewhere ends it, its lanes handed back.
+            p.go(d, .New, [])
+            p.settle()
+            assert !p.f.searching() && p.f.ended_searches().len() == 1
+        }?
+    }
+}
+
+test "a tab showing results keeps what was searched for, and what was there before" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["one", "two"]) { d =>
+            let p = Pane.open(d)
+            p.click("two")
+            let m = p.f.memo()
+            p.f.clear()
+            p.f.plain = .Some(move m)
+            p.f.search = .Some(satchel.search.Search.new("  w  ", []))
+            let kept = p.f.memo()
+            assert kept.search == .Some("  w  ")
+            let req = p.next()
+            p.f.show(req, move kept, mut p.q)
+            p.settle()
+            assert !p.f.searching() && p.only(d.join_str("two"))
+        }?
+    }
+}

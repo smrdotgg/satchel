@@ -94,31 +94,25 @@ pub fn Folder.land(mut f: Folder, move a: Answer, next: u64, mut q: satchel.voli
         }
         .Ok(entries) => {
             let shown = Shown { req: p.req, navigated: p.nav.goes(), rename: p.rename, drives: false }
-            f.show_listing(move p, move entries, ans.sort, ans.listing.dir_id, std.mem.take(mut ans.marks), move adopted, mut q, mut fx)
+            let listed = Listed { entries, index: std.mem.take(mut ans.index), order: std.mem.take(mut ans.order) }
+            f.show_listing(move p, move listed, ans.sort, ans.listing.dir_id, std.mem.take(mut ans.marks), move adopted, mut q, mut fx)
             .Shown(shown)
         }
     }
 }
 
-/// `entries`, read as `p` asked and sorted by `sort`, go on screen.
+/// `listed`, read as `p` asked and sorted by `sort`, goes on screen.
 priv fn Folder.show_listing(
-    mut f: Folder, move p: Pending, move entries: Vec<satchel.fs.Entry>, sort: satchel.fs.Sort, dir_id: Option<satchel.noclobber.DirId>,
+    mut f: Folder, move p: Pending, move listed: Listed, sort: satchel.fs.Sort, dir_id: Option<satchel.noclobber.DirId>,
     move marks: Option<satchel.marked.Bits>, move adopted: Option<Adopted>, mut q: satchel.volinfo.Queue, mut fx: Vec<satchel.app.Fx>,
 ) needs { satchel.Os } {
     f.leave_drives(mut q)
-    let list = move entries
+    let list = move listed
     let several = p.marks()
-    let bits: Option<satchel.marked.Bits> = move marks
-    // The sort changed while it was being read. What's to be selected moves with its entries.
-    if sort != f.sort {
-        if std.mem.take(mut bits) is .Some(took) {
-            let b = move took
-            sort_carrying(mut list, mut b, f.sort)
-            bits = .Some(move b)
-        } else {
-            satchel.fs.sort_entries(mut list, f.sort)
-        }
-    }
+    let marked = marks is .Some(_)
+    let bits: satchel.marked.Bits = if marks is .Some(b) { move b } else { satchel.marked.Bits.new() }
+    // The sort changed while it was being read. What's to be selected goes with its entries.
+    if sort != f.sort { let _ = sort_listed(mut list.entries, list.index, mut list.order, mut bits, .None, f.sort) }
     let old = std.mem.replace(mut f.cwd, p.path.clone())
     let old_id = std.mem.replace(mut f.dir_id, dir_id)
     let moved = old != f.cwd
@@ -136,9 +130,9 @@ priv fn Folder.show_listing(
     // kept with their version rather than worked out again.
     let rows: Option<(satchel.marked.Rows, u64)> = .None
     if leaves && f.filter.is_empty() { rows = .Some((std.mem.take(mut f.visible), f.version)) }
-    let left = std.mem.replace(mut f.entries, move list)
+    let left = f.put(move list)
     let uid: Option<u64> = if adopted is .Some(d) { .Some(d.uid) } else { .None }
-    if leaves && !left.is_empty() {
+    if leaves && !left.entries.is_empty() {
         // The column left takes the element the folder was drawn as; the folder, the one of the column it
         // came from, or a new one.
         let drawn = f.col_uid
@@ -158,7 +152,7 @@ priv fn Folder.show_listing(
     // them on their entries when this is what it was asked to select (a column made active, the only other
     // way with two or more, is marked here).
     f.carry = satchel.marked.Bits.new()
-    if several { f.carry = if std.mem.take(mut bits) is .Some(b) { move b } else { mark_named(f.entries, p.select) } }
+    if several { f.carry = if marked { move bits } else { mark_named(f.entries, p.select) } }
     let at: Option<u64> = if p.cursor_name() is .Some(n) { f.entries.find_index({ e => e.os == n }) } else { .None }
     let survived = false
     let kept: Option<(satchel.marked.Rows, u64)> = .None
@@ -171,7 +165,7 @@ priv fn Folder.show_listing(
         // kept, under their version.
         f.version = took.1
         f.visible = took.0.clone()
-        f.selection.sel = if at is .Some(i) { row_at(f.visible, i) ?? 0 } else { 0 }
+        f.selection.sel = if at is .Some(i) { row_at(f.visible, i, f.order.is_empty()) ?? 0 } else { 0 }
     } else {
         survived = f.refilter_carried(at)
     }
