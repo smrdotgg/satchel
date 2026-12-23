@@ -1,0 +1,514 @@
+/// New File and New Folder, and Make Symbolic Link.
+namespace satchel.ops
+
+/// Puts another app's file at the first name an operation is about to use.
+fn with_intruder(move op: Op) -> Outcome needs { satchel.Os } {
+    let done = false
+    go_with(move op, Rig {}) { t, _ =>
+        if t is .BeforeAct(p) && !done { done = true; intrude(p) }
+        .Go
+    }
+}
+
+/// Undoes `u`, with `swap` given the item's path right before its step, after every check.
+fn undo_swapping(move u: Undo, swap: (std.path.OsPath) -> ()) -> Outcome needs { satchel.Os } {
+    let done = false
+    go_with(.Undo(move u), Rig {}) { t, _ =>
+        if t is .BeforeAct(p) && !done { done = true; swap(p) }
+        .Go
+    }
+}
+
+/// Undoes `u`, a link's, with `step` called at each stage of the removal.
+fn undo_at(move u: Undo, step: (Removal, std.path.OsPath) -> ()) -> Outcome needs { satchel.Os } {
+    go_with(.Undo(move u), Rig {}) { t, _ =>
+        if t is .Unlinking(stage, p) { step(stage, p) }
+        .Go
+    }
+}
+
+/// Another app's link to `target` at `p`, replacing what's there.
+fn relink(p: std.path.OsPath, target: std.path.OsPath) needs { satchel.Os } {
+    let _ = try satchel.fs.remove_file(p)
+    assert (try satchel.fs.symlink(target, p, false)) is .Ok(_)
+}
+
+fn leads(d: str, name: str) -> Option<std.path.OsPath> needs { satchel.Os } { (try satchel.fs.read_link(at(d, name))).ok() }
+
+/// `a.txt` with a link beside it: how to undo that.
+fn linked(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    put(d, "a.txt", "a")?
+    take(go(.MakeLinks(paths(d, ["a.txt"]))))
+}
+
+/// Links are made as such only where the system lets everyone make them.
+fn no_links() -> bool { std.os.target() is .Windows }
+
+test "a new file is untitled, then a free name, and empty" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nfile") { d =>
+            let o = go(.NewFile(at(d, "")))
+            assert o.refused == .None
+            assert o.quiet
+            assert rel(d, o.results) == ["untitled.txt"]
+            assert text(d, "untitled.txt") == ""
+            put(d, "untitled.txt", "keep me")?
+            assert rel(d, go(.NewFile(at(d, ""))).results) == ["untitled 2.txt"]
+            assert text(d, "untitled.txt") == "keep me"
+            assert Op.NewFile(at(d, "")).verb() == NEW_FILE
+        }?
+    }
+}
+
+test "a new file never overwrites one made between the look and the create" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nfile-race") { d =>
+            let o = with_intruder(.NewFile(at(d, "")))
+            assert o.refused == .None
+            assert rel(d, o.results) == ["untitled 2.txt"]
+            assert text(d, "untitled.txt") == "intruder"
+            assert text(d, "untitled 2.txt") == ""
+        }?
+    }
+}
+
+/// Undo trashes it, redo takes it back out; once edited, undo refuses and keeps it.
+test "a new file is undone, redone, and kept once edited" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nfile-undo") { d =>
+            let u = take(go(.NewFile(at(d, ""))))
+            assert u.what == .NewFile
+            let redo = reverse(u)
+            assert !there(d, "untitled.txt") && there(d, ".trash/untitled.txt")
+            let undo = reverse(redo)
+            assert there(d, "untitled.txt")
+            put(d, "untitled.txt", "my notes")?
+            assert undo_refused(undo).starts_with("Can't undo the new file: “untitled.txt” was edited")
+            assert text(d, "untitled.txt") == "my notes"
+        }?
+    }
+}
+
+test "undoing a new file refuses another of its name" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nfile-undo-repl") { d =>
+            let u = take(go(.NewFile(at(d, ""))))
+            gone(at(d, "untitled.txt"))
+            // Holds the freed inode, so the new file can't reuse it.
+            put(d, "keep", "")?
+            put(d, "untitled.txt", "")?
+            let why = undo_refused(u)
+            assert why.contains("replaced") || why.contains("edited")
+            assert there(d, "untitled.txt")
+        }?
+    }
+}
+
+/// One put at its name right before the trash.
+test "undoing a new file never trashes a replacement" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-ops-nfile-replaced") { d =>
+            let u = take(go(.NewFile(at(d, ""))))
+            // Past the clock tick it was made in, so the newcomer's birth time is its own.
+            wait_ms(20)
+            let o = undo_swapping(u) { p =>
+                gone(p)
+                assert (try satchel.fs.write(p, "")) is .Ok(_)
+            }
+            assert o.errors.len() == 1 && o.errors[0].contains("was replaced just now")
+            assert there(d, "untitled.txt") && !there(d, ".trash")
+        }?
+    }
+}
+
+/// With the same size and modified time: its birth time (or handle) says.
+test "undoing a new file never trashes one put back at its inode" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-ops-nfile-put-back") { d =>
+            if !satchel.fs.inode_reuse_shows(d) { return }
+            let u = take(go(.NewFile(at(d, ""))))
+            let p = at(d, "untitled.txt")
+            let t = satchel.fs.metadata(p)?.modified
+            assert satchel.fs.reuse_inode(p, "") is .Some(_)
+            satchel.fs.set_times(p, t, .None)?
+            assert undo_refused(u).contains("replaced")
+            assert there(d, "untitled.txt") && !there(d, ".trash")
+        }?
+    }
+}
+
+/// `here` in `d`, removed and made again until it has the inode it freed: what it was, or `None`
+/// when the inode never came back.
+fn made_again(d: str) -> Option<satchel.noclobber.DirId> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let here = at(d, "here")
+    satchel.fs.create_dir(here)?
+    let listed = satchel.noclobber.dir_id(here)
+    assert listed is .Some(_)
+    let ino = satchel.fs.metadata(here)?.ino
+    // Past the clock tick the first was made in, so the new one's birth time is its own.
+    wait_ms(20)
+    for _ in 0..50 {
+        satchel.fs.remove_dir(here)?
+        satchel.fs.create_dir(here)?
+        if satchel.fs.metadata(here)?.ino == ino { return listed }
+    }
+    .None
+}
+
+fn refuses_made_again(d: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let .Some(listed) = made_again(d)? else { return }
+    let here = at(d, "here")
+    let ops: Vec<Op> = [.NewFile(here.clone()), .NewFolder(here.clone())]
+    for op in ops {
+        let o = go_into(op.clone(), .Some((.Folder(listed), "made")))
+        assert (o.refused ?? "").starts_with("Nothing was made: “here” is another folder now")
+    }
+    assert names(d, "here") == []
+}
+
+/// A folder removed and made again at its path takes the inode it freed (ext4): its device and
+/// inode are the listed folder's, but it isn't that folder. Told apart by the birth time, and where
+/// there's none by the file system's handle.
+test "nothing new is made in a folder made again at its freed inode" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nfile-reuse") { d => if satchel.fs.inode_reuse_shows(d) { refuses_made_again(d)? } }?
+        std.r#test.with_temp_dir("satchel-ops-nfile-nobirth") { d =>
+            if satchel.fs.inode_reuse_shows(d) { provide { satchel.fs.Quirks.NoBirth } { refuses_made_again(d)? } }
+        }?
+    }
+}
+
+fn link_called(name: str, dir: bool, n: u64, shortcut: bool) -> str { satchel.fs.lossy(link_name(std.path.OsPath.from_str(name), dir, n, shortcut)) }
+
+test "link names keep the type and count up" {
+    assert link_called("photo.jpg", false, 1, false) == "photo link.jpg"
+    assert link_called("photo.jpg", false, 2, false) == "photo link 2.jpg"
+    assert link_called("archive.tar.gz", false, 1, false) == "archive.tar link.gz"
+    assert link_called("Projects", true, 1, false) == "Projects link"
+    // A folder's dot isn't an extension.
+    assert link_called("v1.2", true, 3, false) == "v1.2 link 3"
+    assert link_called(".bashrc", false, 1, false) == ".bashrc link"
+    assert link_called("Makefile", false, 1, false) == "Makefile link"
+    assert link_called("photo.jpg", false, 1, true) == "photo link.jpg.lnk"
+    assert link_called("Projects", true, 2, true) == "Projects link 2.lnk"
+}
+
+/// When a failed symbolic link becomes a Windows shortcut, and when it's an error.
+test "a shortcut stands in only where Windows can't make a link" {
+    // No privilege.
+    assert (shortcut_fallback(.Some(1314)) ?? "").contains("Developer Mode")
+    // FAT says invalid function, or not supported.
+    assert (shortcut_fallback(.Some(1)) ?? "").contains("drive")
+    assert (shortcut_fallback(.Some(50)) ?? "").contains("drive")
+    // Access denied is an error, and a taken name is never a reason.
+    assert shortcut_fallback(.Some(5)) == .None
+    assert shortcut_fallback(.Some(183)) == .None
+    assert shortcut_fallback(.None) == .None
+}
+
+/// Named “name link”, before a file's extension; again, a free name. Nothing is ever replaced.
+test "links point at the items' absolute paths, beside them" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links") { d =>
+            put(d, "a.txt", "a")?
+            mkdir(d, "Docs")?
+            let o = go(.MakeLinks(paths(d, ["a.txt", "Docs"])))
+            assert o.errors == []
+            assert o.notes == []
+            assert rel(d, o.results) == ["a link.txt", "Docs link"]
+            assert leads(d, "a link.txt") == .Some(at(d, "a.txt"))
+            assert at(d, "a.txt").is_absolute()
+            assert leads(d, "Docs link") == .Some(at(d, "Docs"))
+            assert text(d, "a link.txt") == "a"
+            // Moved alone, it still leads there.
+            mkdir(d, "elsewhere")?
+            satchel.fs.rename(at(d, "a link.txt"), at(d, "elsewhere/a link.txt"))?
+            assert text(d, "elsewhere/a link.txt") == "a"
+            put(d, "a link.txt", "someone's file")?
+            assert rel(d, go(.MakeLinks(paths(d, ["a.txt"]))).results) == ["a link 2.txt"]
+            assert text(d, "a link.txt") == "someone's file"
+            assert Op.MakeLinks([]).verb() == MAKING_LINKS
+        }?
+    }
+}
+
+test "a link never replaces a name taken after the look" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-race") { d =>
+            put(d, "a.txt", "a")?
+            let o = with_intruder(.MakeLinks(paths(d, ["a.txt"])))
+            assert o.errors == []
+            assert rel(d, o.results) == ["a link 2.txt"]
+            assert text(d, "a link.txt") == "intruder"
+            assert leads(d, "a link 2.txt") == .Some(at(d, "a.txt"))
+        }?
+    }
+}
+
+/// Never what they point at, and not to the Trash; made again with the same targets.
+test "undo removes links and redo makes them again" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-undo") { d =>
+            put(d, "a.txt", "a")?
+            mkdir(d, "Docs")?
+            put(d, "Docs/inside", "x")?
+            let u = take(go(.MakeLinks(paths(d, ["a.txt", "Docs"]))))
+            assert u.what == .Link
+            let made = [(s.at.clone(), s.link.clone()) for s in u.steps]
+            let redo = reverse(u)
+            assert !there(d, "a link.txt") && !there(d, "Docs link")
+            // Removed, not trashed; and never through the link.
+            assert !there(d, ".trash")
+            assert text(d, "Docs/inside") == "x"
+            assert Op.Undo(redo.clone()).verb() == "Redoing"
+            let undo = reverse(redo)
+            assert [(s.at.clone(), s.link.clone()) for s in undo.steps] == made
+            assert leads(d, "a link.txt") == .Some(at(d, "a.txt"))
+            assert leads(d, "Docs link") == .Some(at(d, "Docs"))
+            let _ = reverse(undo)
+            assert !there(d, "a link.txt")
+        }?
+    }
+}
+
+/// Replaced by another link of the same name, by a file, or gone. Nothing changes.
+test "undoing links refuses when one isn't Satchel's any more" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-refuse") { d =>
+            put(d, "a.txt", "a")?
+            put(d, "b.txt", "b")?
+            let u = take(go(.MakeLinks(paths(d, ["a.txt", "b.txt"]))))
+            relink(at(d, "b link.txt"), at(d, "a.txt"))
+            let why = undo_refused(u.clone())
+            // Which check sees it depends on the disk: "replaced" (another inode, or the same one with its own
+            // birth time), "edited" (the freed inode back, another time), or, made in the same tick of ext4's
+            // clock at the freed inode with a target as long, only its target. Always refused.
+            assert why.starts_with("Can't undo the link: “b link.txt” ")
+            assert why.contains("was replaced") || why.contains("was edited") || why.contains("points somewhere else")
+            // All or nothing: the other link stays.
+            assert there(d, "a link.txt")
+            gone(at(d, "b link.txt"))
+            put(d, "b link.txt", "a file now")?
+            assert undo_refused(u.clone()).contains("replaced by a file")
+            gone(at(d, "b link.txt"))
+            assert undo_refused(u).contains("“b link.txt” was moved or deleted")
+        }?
+    }
+}
+
+test "redoing a link refuses a name taken since" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-redo-taken") { d =>
+            let redo = reverse(linked(d)?)
+            put(d, "a link.txt", "mine")?
+            let o = go(.Undo(redo))
+            assert (o.refused ?? "").starts_with("Can't redo the link: “a link.txt” is already taken")
+            // It stays a redo.
+            assert o.undo is .Some(left) && left.redo
+            assert text(d, "a link.txt") == "mine"
+        }?
+    }
+}
+
+/// Sets the modified time of the link `p` itself (not its target's), as `cp -a` does.
+priv fn stamp_link(p: std.path.OsPath, t: satchel.fs.Time) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .Linux | .MacOs {
+        let to = std.os.Timespec { sec: t.secs, nsec: t.nanos.to_i64() }
+        let c = satchel.ffi.cstr(p)?
+        let done = try satchel.ffi.Unix.utimensat(std.os.AT_FDCWD, c.view_of(), std.os.FileTimes { access: to, modified: to }, std.os.AT_SYMLINK_NOFOLLOW)
+        assert done is .Ok(_)
+    }
+}
+
+/// The link copied with `cp -a`, removed, and the copy put back. It got the freed inode, and has the
+/// same size, modified time and target: the fingerprint can't tell it from Satchel's link, but its
+/// birth time (or handle) can.
+test "undo never removes a link put back at the same inode" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-put-back") { d =>
+            if !satchel.fs.inode_reuse_shows(d) { return }
+            let u = linked(d)?
+            let p = at(d, "a link.txt")
+            let was = satchel.fs.symlink_metadata(p)?
+            wait_ms(20)
+            let back = false
+            for _ in 0..200 {
+                relink(p, at(d, "a.txt"))
+                if satchel.fs.symlink_metadata(p)?.ino == was.ino { back = true; break }
+            }
+            if !back { return }
+            stamp_link(p, was.modified ?? satchel.fs.Time { secs: 0, nanos: 0 })?
+            let now = satchel.fs.symlink_metadata(p)?
+            assert now.ino == was.ino && now.len == was.len && now.modified == was.modified
+            assert undo_refused(u).contains("“a link.txt” was replaced")
+            assert there(d, "a link.txt")
+        }?
+    }
+}
+
+/// It's checked again through the open folder at the removal itself.
+test "undo never removes a link put there after the check" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-swap") { d =>
+            let u = linked(d)?
+            // Past the clock tick it was made in (ext4: a few ms), so the newcomer's birth time is its own:
+            // one made in the same tick at the freed inode is the documented limit.
+            wait_ms(20)
+            let o = undo_swapping(u) { p => relink(p, at(d, "a.txt")) }
+            assert o.errors.len() == 1 && o.errors[0].contains("“a link.txt” was replaced just now")
+            assert there(d, "a link.txt")
+            // The record stays, to try again.
+            assert o.undo is .Some(_)
+        }?
+    }
+}
+
+/// After every check: Satchel's link was moved aside before that instant, so what's removed is
+/// Satchel's own.
+test "a link swapped in at the instant of removal stays" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-instant") { d =>
+            let u = linked(d)?
+            put(d, "other.txt", "o")?
+            let o = undo_at(u) { stage, p => if stage == .BeforeUnlink { relink(p, at(d, "other.txt")) } }
+            assert o.errors == []
+            assert o.refused == .None
+            assert leads(d, "a link.txt") == .Some(at(d, "other.txt"))
+            // Nothing left aside.
+            assert names(d, "").len() == 3
+        }?
+    }
+}
+
+/// The newcomer is what's moved aside, the check there refuses it, and it gets its name back.
+test "a link swapped in before the move aside goes back" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-aside") { d =>
+            let u = linked(d)?
+            put(d, "other.txt", "o")?
+            let o = undo_at(u) { stage, p => if stage == .BeforeAside { relink(p, at(d, "other.txt")) } }
+            assert o.errors.len() == 1 && o.errors[0].contains("“a link.txt” was replaced just now")
+            assert leads(d, "a link.txt") == .Some(at(d, "other.txt"))
+            assert names(d, "").len() == 3
+            assert o.undo is .Some(_)
+        }?
+    }
+}
+
+test "a link that can't get its name back is kept aside, and said" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-aside-taken") { d =>
+            let u = linked(d)?
+            put(d, "other.txt", "o")?
+            let o = undo_at(u) { stage, p => match stage {
+                .BeforeAside => relink(p, at(d, "other.txt")),
+                .Aside => assert (try satchel.fs.write(p, "took the name")) is .Ok(_),
+                .BeforeUnlink => {},
+            } }
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("couldn't go back to its name") && o.errors[0].contains("now named “.satchel-")
+            assert text(d, "a link.txt") == "took the name"
+            let aside = [n.clone() for n in names(d, "") if n.starts_with(".satchel-")]
+            assert aside.len() == 1
+            // The newcomer, whole.
+            assert leads(d, aside[0]) == .Some(at(d, "other.txt"))
+        }?
+    }
+}
+
+test "a link is made only to the item chosen" {
+    provide { satchel.Live, std.Unsafe } {
+        if no_links() { return }
+        std.r#test.with_temp_dir("satchel-ops-links-checked") { d =>
+            put(d, "a.txt", "a")?
+            put(d, "b.txt", "b")?
+            let expect: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = [(p.clone(), satchel.fs.ident_at(p)) for p in paths(d, ["a.txt", "b.txt"])]
+            gone(at(d, "b.txt"))
+            mkdir(d, "b.txt")?
+            let o = go(.Checked { expect: Checks.new(.Listing, expect), op: Box.new(.MakeLinks(paths(d, ["a.txt", "b.txt"]))) })
+            assert rel(d, o.results) == ["a link.txt"]
+            assert o.errors.len() == 1
+            assert !there(d, "b.txt link") && !there(d, "b link.txt")
+        }?
+    }
+}
+
+/// A symbolic link where Windows allows one (Developer Mode, an administrator), else a shortcut; and
+/// a shortcut made directly, which never replaces what's at its name.
+test "Windows makes links where it may, and shortcuts elsewhere" {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Windows) { return }
+        std.r#test.with_temp_dir("satchel-ops-win-links") { d =>
+            put(d, "a.txt", "a")?
+            mkdir(d, "Docs")?
+            let o = go(.MakeLinks(paths(d, ["a.txt", "Docs"])))
+            assert o.errors == []
+            let u = the(o.undo)
+            for s in u.steps {
+                let .Some(link) = s.link.clone() else { assert false; continue }
+                if link.shortcut { assert name_of(s.at).ends_with(".lnk") && o.notes.any { n => n.contains("shortcuts") } } else {
+                    assert (try satchel.fs.read_link(s.at)).ok() == .Some(link.target.clone())
+                }
+            }
+            let redo = reverse(u)
+            // Only the originals are left.
+            assert names(d, "") == ["Docs", "a.txt"]
+            assert text(d, "a.txt") == "a"
+            let _ = reverse(redo)
+            assert names(d, "").len() == 4
+            // A shortcut, directly: a .lnk file (header size 0x4C), and never over a taken name.
+            let link = Link { target: at(d, "a.txt"), dir: false, shortcut: true }
+            make_link_at(at(d, "short.lnk"), link, { _, _ => {} })?
+            let bytes = satchel.fs.read(at(d, "short.lnk"))?
+            assert bytes.view_of().starts_with([0x4cu8, 0, 0, 0])
+            put(d, "taken.lnk", "mine")?
+            assert (try make_link_at(at(d, "taken.lnk"), link, { _, _ => {} })) is .Err(e) && e.kind == .AlreadyExists
+            assert text(d, "taken.lnk") == "mine"
+            assert !names(d, "").any { n => n.starts_with(".satchel-") }
+            // Its staging file is told of while it exists, and gone when it's in place (what the leftovers
+            // record names if Satchel quits mid-write).
+            let told: Vec<(std.path.OsPath, bool, bool)> = []
+            make_link_at(at(d, "again.lnk"), link, { tmp, there => told.push((tmp.clone(), there, is_there(tmp))) })?
+            assert told.len() == 2
+            let (first, second) = (told[0].clone(), told[1].clone())
+            assert first.1 && first.2 && !second.1 && !second.2
+            assert first.0 == second.0
+        }?
+    }
+}
+
+/// Put at the name right before the removal, after undo's check: told by its file id through the held
+/// handle.
+test "Windows leaves a replacement link alone" {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Windows) { return }
+        std.r#test.with_temp_dir("satchel-ops-win-links-swap") { d =>
+            let u = linked(d)?
+            put(d, "other.txt", "o")?
+            let (p, made) = (u.steps[0].at.clone(), u.steps[0].link.clone() ?? Link { target: at(d, ""), dir: false, shortcut: false })
+            let newcomer = Link { target: at(d, "other.txt"), dir: made.dir, shortcut: made.shortcut }
+            let o = undo_swapping(u) { was =>
+                gone(was)
+                assert (try make_link_at(was, newcomer, { _, _ => {} })) is .Ok(_)
+            }
+            assert o.errors.len() == 1 && o.errors[0].contains("was replaced just now")
+            assert is_there(p)
+            if !made.shortcut { assert (try satchel.fs.read_link(p)).ok() == .Some(at(d, "other.txt")) }
+            assert o.undo is .Some(_)
+        }?
+    }
+}
+
