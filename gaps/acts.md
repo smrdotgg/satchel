@@ -1,0 +1,16 @@
+# What Blood leaves out for the commands on files, and what Satchel does instead
+
+- **No menus of the system's.** `ui` has no context menu and no menu bar (Satchel had no menu bar before
+  either). The right-click menu, which was the system's on macOS and Windows, is Satchel's own card in the
+  window on every platform (`src/menu.blood`, `src/app/menus.blood`), as it was on Linux: same items, same
+  order, same words, same keys. What people notice on macOS and Windows:
+  - It doesn't look like the system's menus, and can't reach past the window's edge.
+  - It's one level deep. "Open With" was a submenu of the apps on macOS and Windows; now it's one row, "Open
+    With…", which opens the box that lists them (on Windows, the system's own dialog).
+  - What a screen reader loses is in `gaps/panels.md`.
+- **A dialog left open while the item is renamed** can only come about in a listing of more than 50,000 items
+  now: each pane has a listing of its own, which takes a rename at once. The identity taken when the dialog
+  opened is what keeps the wrong item from being deleted, and says so.
+- **No stand-in for a disk that stalls halfway through a file.** What quitting does to such a copy is tested
+  with a desk that never answers (`src/app/job_tests.blood`) and, in the worker, with steps told and refused
+  (`src/leftovers_tests.blood`). Nothing to notice.
