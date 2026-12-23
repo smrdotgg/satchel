@@ -1,0 +1,146 @@
+/// Whether the system wants its windows dark, and hearing when it changes its mind.
+///
+/// Nothing asks again and again: a thread sleeps in the kernel until the desktop's portal or Windows'
+/// registry has something new, and on a Mac the notification comes to the main thread by itself.
+namespace satchel.host
+
+/// Nobody has said yet, light, and dark.
+priv const UNSAID: i32 = -1
+priv const LIGHT: i32 = 0
+priv const DARK: i32 = 1
+
+pub linear struct Tone { priv said: Shared<Mutex<i32>>, priv bell: Bell, priv last: i32 = UNSAID }
+
+/// What the listening side holds.
+pub linear struct ToneTo { priv said: Shared<Mutex<i32>>, priv bell: Bell }
+
+pub fn ToneTo.release(move t: ToneTo) {
+    let ToneTo { said, bell: _ } = move t
+    Shared.release_mutex(move said)
+}
+
+priv fn ToneTo.tell(t: ToneTo, dark: bool) needs { satchel.Os } {
+    let now = if dark { DARK } else { LIGHT }
+    let new = Shared.with_mutex(t.said) { mut s => let new = s != now; s = now; new }
+    if new { t.bell.ring(0) }
+}
+
+/// Starts listening; `bell` rings for every change. On Linux call it before a window is being made.
+pub fn Tone.open(bus: satchel.incoming.Bus, bell: Bell) -> Tone needs { satchel.Os } {
+    let said = Shared.new_mutex(UNSAID)
+    let to = ToneTo { said: said.share(), bell }
+    if std.os.target() is .MacOs { to.tell(mac_dark()); mac_follow(move to) }
+    else if std.os.target() is .Windows { to.tell(win_dark()); hear_tone(satchel.incoming.no_link(), move to) }
+    else { hear_tone(satchel.incoming.reach_scheme(bus), move to) }
+    Tone { said: move said, bell }
+}
+
+/// Waits `limit_ms` at most for the first answer: the first window isn't to come up light and turn dark. Dark
+/// when there's none.
+pub fn Tone.first(mut t: Tone, limit_ms: i32) -> bool needs { satchel.Os } {
+    let from = std.sys.Clock.now()
+    loop {
+        if Shared.with_mutex(t.said, { mut s => s }) != UNSAID { break }
+        let left = limit_ms - ((std.sys.Clock.now() - from) / 1_000_000).to_i32()
+        if left <= 0 { break }
+        wait(t.bell, [], left)
+    }
+    t.changed() ?? true
+}
+
+/// Whether windows are to be dark from now on, when that isn't what was answered last.
+pub fn Tone.changed(mut t: Tone) -> Option<bool> {
+    let now = Shared.with_mutex(t.said) { mut s => s }
+    if now == t.last || now == UNSAID { return .None }
+    t.last = now
+    .Some(now == DARK)
+}
+
+pub fn Tone.release(move t: Tone) {
+    let Tone { said, bell: _, last: _ } = move t
+    Shared.release_mutex(move said)
+}
+
+/// What the listening thread does.
+fn ToneTo.run(t: ToneTo, move l: satchel.incoming.Link) needs { satchel.Os } {
+    if std.os.target() is .Linux { satchel.incoming.follow_scheme(move l) { n => t.tell(n != 2) } }
+    if std.os.target() is .Windows { win_follow(t) }
+}
+
+/// Where Windows keeps what the user chose for apps.
+priv const PERSONALIZE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+/// `HKEY_CURRENT_USER`; `KEY_READ`, which is also the right to be told.
+priv const USER: u64 = 0xffff_ffff_8000_0001
+priv const MAY_READ: u32 = 0x20019
+
+/// Light only when the registry says so.
+priv fn win_dark() -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return true }
+    let key: u64 = 0
+    if satchel.handler.Registry.open(USER, wide(PERSONALIZE), 0, MAY_READ, mut key) != 0 { return true }
+    let dark = read_dark(key)
+    let _ = satchel.handler.Registry.close(key)
+    dark
+}
+
+priv fn read_dark(key: u64) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return true }
+    let (kind, len): (u32, u32) = (0, 4)
+    let got: [u8; 4] = [0u8; 4]
+    let ok = satchel.handler.Registry.query(key, wide("AppsUseLightTheme"), 0, mut kind, mut got, mut len) == 0
+    // `REG_DWORD`.
+    !(ok && kind == 4 && len == 4 && (got[0] | got[1] | got[2] | got[3]) != 0)
+}
+
+/// Each call sleeps until something in the key changes.
+priv fn win_follow(t: ToneTo) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    let key: u64 = 0
+    if satchel.handler.Registry.open(USER, wide(PERSONALIZE), 0, MAY_READ, mut key) != 0 { return }
+    // `REG_NOTIFY_CHANGE_LAST_SET`.
+    while Win32.key_changes(key, 0, 4, 0, 0) == 0 { t.tell(read_dark(key)) }
+    let _ = satchel.handler.Registry.close(key)
+}
+
+/// "Dark" is the only style with a name; with none it's light. In the automatic setting it's what it is now.
+priv fn mac_dark() -> bool needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return true }
+    let pool = pool()
+    defer drain(pool)
+    let has = Cocoa.get1(Cocoa.get(class(c"NSUserDefaults"), sel(c"standardUserDefaults")), sel(c"stringForKey:"), ns("AppleInterfaceStyle"))
+    has != 0 && Cocoa.yes1(has, sel(c"isEqualToString:"), ns("Dark")) != 0
+}
+
+/// Has the main thread told when the style changes, by an object that carries where to say so.
+priv fn mac_follow(move to: ToneTo) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { to.release(); return }
+    let pool = pool()
+    defer drain(pool)
+    let kind = Cocoa.new_class(class(c"NSObject"), c"SatchelTone", 0)
+    if kind == 0 { to.release(); return }
+    let how = sel(c"toneChanged:")
+    let _ = Cocoa.add_method(kind, how, ToneTaught.changed(), c"v@:@")
+    Cocoa.finish_class(kind)
+    // Both are kept for as long as Satchel runs.
+    let who = Cocoa.get(kind, sel(c"new"))
+    match move std.hot.try_box_new_shared<ToneTo>(move to) {
+        .Ok(at) => Cocoa.attach(who, post_key(), at, 0)
+        .Err(back) => { ToneTo.release(move back); return }
+    }
+    let center = Cocoa.get(class(c"NSDistributedNotificationCenter"), sel(c"defaultCenter"))
+    let _ = Cocoa.get4(center, sel(c"addObserver:selector:name:object:"), who, how, ns("AppleInterfaceThemeChangedNotification"), 0)
+}
+
+@target(os: "macos")
+pub shareable extern service ToneTaught {
+    @c_symbol("satchel_tone_changed") fn changed() -> std.ffi.CFn<u64>;
+}
+
+@target(os: "macos")
+@c_fn("satchel_tone_changed")
+pub fn tone_changed(who: u64, cmd: u64, note: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let at = Cocoa.attached(who, post_key())
+        if at != 0 { std.hot.with_box<ToneTo, ()>(at) { t => t.tell(mac_dark()) } }
+    }
+}

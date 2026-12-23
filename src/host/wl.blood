@@ -48,6 +48,7 @@ pub shareable extern service WlHeard {
     @c_symbol("satchel_wl_offer_actions") fn offer_actions() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_wl_offer_action") fn offer_action() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_wl_pointer_in") fn pointer_in() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_wl_pointer_out") fn pointer_out() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_wl_pointer_moved") fn pointer_moved() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_wl_button") fn button() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_wl_axis") fn axis() -> std.ffi.CFn<u64>;
@@ -100,6 +101,9 @@ struct Line {
     pointer: u64 = 0
     keyboard: u64 = 0
     surface: u64 = 0
+    /// The window's own surface, and what brings windows forward, by its number in the registry.
+    main: u64 = 0
+    activation_name: u32 = 0
     /// Of the last press, which is what lets a drag begin.
     serial: u32 = 0
     x: i32 = 0
@@ -206,7 +210,7 @@ priv fn new_line() -> u64 needs { satchel.Os } {
     all.append_copy([WlHeard.offer().raw(), WlHeard.enter().raw(), WlHeard.leave().raw(), WlHeard.motion().raw(), WlHeard.drop().raw(), WlHeard.selection().raw()])
     all.append_copy([WlHeard.mime().raw(), WlHeard.offer_actions().raw(), WlHeard.offer_action().raw()])
     // Enter, leave, motion, button, axis, frame, axis source, axis stop, axis discrete.
-    all.append_copy([WlHeard.pointer_in().raw(), none, WlHeard.pointer_moved().raw(), WlHeard.button().raw(), WlHeard.axis().raw(), none, WlHeard.axis_source().raw(), none, none])
+    all.append_copy([WlHeard.pointer_in().raw(), WlHeard.pointer_out().raw(), WlHeard.pointer_moved().raw(), WlHeard.button().raw(), WlHeard.axis().raw(), none, WlHeard.axis_source().raw(), none, none])
     // Keymap, enter, leave, key, modifiers, repeat.
     all.append_copy([WlHeard.keymap().raw(), none, WlHeard.keyboard_left().raw(), WlHeard.key().raw(), WlHeard.modifiers().raw(), WlHeard.repeat().raw()])
     // Target, send, cancelled, dropped, finished, action.
@@ -228,6 +232,11 @@ pub fn listen_instead(proxy: u64, table: u64, data: u64) -> i32 {
         if real == 0 { return -1 }
         let kind = Wl.class(proxy)
         let which = if is_named(kind, "wl_registry") { OF_REGISTRY } else if is_named(kind, "wl_seat") { OF_SEAT } else if is_named(kind, "wl_data_device") { OF_DEVICE } else if is_named(kind, "wl_data_offer") { OF_OFFER } else { ALL_TABLES }
+        if is_named(kind, "wl_surface") && Posix.thread() == Posix.getpid() {
+            let line = take_slot()
+            fill_slot(line)
+            if line > OPENING { std.hot.with_box_mut<Line, ()>(line) { mut l => if l.main == 0 { l.main = proxy } } }
+        }
         // The driver's threads come by here as well.
         let line = if which == ALL_TABLES || Posix.thread() != Posix.getpid() { 0u64 } else { take_slot() }
         if which == OF_REGISTRY {
@@ -260,6 +269,7 @@ pub fn heard_global(line: u64, registry: u64, name: u32, kind: u64, version: u32
     provide { satchel.Live, std.Unsafe } {
         // The first version in which a drag says what it may do.
         if version >= 3 && is_named(kind, "wl_data_device_manager") { std.hot.with_box_mut<Line, ()>(line) { mut l => l.manager_name = name } }
+        if is_named(kind, "xdg_activation_v1") { std.hot.with_box_mut<Line, ()>(line) { mut l => l.activation_name = name } }
         let m = std.hot.with_box<Line, Meant>(line) { l => l.of_registry }
         let f = meant(m, 0)
         let was = take_slot()
