@@ -480,3 +480,53 @@ test "the places that are there" {
         }?
     }
 }
+
+/// An item renamed onto a name another left moments before is still the item it was. On Windows it
+/// takes that one's creation time (NTFS's name tunnelling); its volume and file id stay.
+test "an item renamed onto a freed name keeps its identity" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-tunnel-rename") { d =>
+            for n in ["a", "b"] {
+                write(at(d, n), n)?
+                std.time.sleep(std.time.millis(20))
+            }
+            let before = ident_at(at(d, "a"))
+            assert before is .Some(_)
+            remove_file(at(d, "b"))?
+            rename(at(d, "a"), at(d, "b"))?
+            assert ident_at(at(d, "b")) == before
+            // A newcomer under its old name isn't it.
+            write(at(d, "a"), "newcomer")?
+            assert ident_at(at(d, "a")) != before
+        }?
+    }
+}
+
+/// Windows reads folders with file ids ([`win_dir_each`]): each entry is what the older way gives,
+/// and its identity, file id and all, is what a check right before acting reads.
+test "Windows' listing with file ids agrees with the older one" {
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-win-dir") { d =>
+            create_dir(at(d, "folder"))?
+            write(at(d, "file.txt"), "12345")?
+            write(at(d, ".dot"), "")?
+            write(at(d, "hidden"), "")?
+            set_attributes(at(d, "hidden"), WIN_HIDDEN)?
+            for i in 0..3000 { write(at(d, "many $i"), "x")? }
+            let (ours, theirs): (Vec<Entry>, Vec<Entry>) = ([], [])
+            win_dir_each(path(d)) { move e => ours.push(move e); true }?
+            assert win_find_each(path(d), { move e => theirs.push(move e); true })? == .None
+            sort_entries(mut ours, plain())
+            sort_entries(mut theirs, plain())
+            assert ours.len() == 3004 && theirs.len() == 3004
+            for i in 0..ours.len() {
+                let (a, b) = (ours[i].clone(), theirs[i].clone())
+                assert a.os == b.os && a.is_dir == b.is_dir && a.is_link == b.is_link && a.hidden == b.hidden
+                assert a.size == b.size && a.mtime_ms == b.mtime_ms && a.born_ms() == b.born_ms() && a.mode == b.mode
+                assert a.id is .Some(id) && id.object_key() is .Some(_)
+                assert a.id == ident_at(at(d, a.name))
+            }
+        }?
+    }
+}

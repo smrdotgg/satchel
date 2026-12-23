@@ -1,0 +1,89 @@
+/// Deleting on Linux and macOS: through open folders, never by path.
+namespace satchel.delete
+
+/// What every folder in one delete is checked against.
+priv struct Walk {
+    /// The item's device: a folder on another is a mount.
+    dev: u64
+    /// macOS: the item's volume; a folder on another is a mount or behind a firmlink.
+    vol: Option<std.path.OsPath>
+    /// Mount points inside the item, by canonical path (usually none).
+    inside: Vec<std.path.OsPath>
+    /// Walk and check, but remove nothing ([`dry_run`]).
+    dry: bool
+}
+
+priv fn unix_remove_tree(path: std.path.OsPath, mounts: satchel.mounts.Mounts, go: (std.path.OsPath) -> bool, mut removed: u64, dry: bool) needs { satchel.Os } fails { Halt } {
+    let .Some(name) = satchel.fs.file_name(path) else { fail failed(path, satchel.fs.IoError.of(.InvalidInput, "no file name")) }
+    let parent = match satchel.fs.parent(path) { .Some(p) => if p.is_empty() { std.path.OsPath.from_str(".") } else { p }, .None => std.path.OsPath.from_str(".") }
+    // The parent is reached as the user reached it, links and all; only what's below it
+    // is never followed.
+    let dir = try { satchel.dirfd.open_dir(satchel.dirfd.CWD, parent, true)? } catch { e => fail failed(parent, e) }
+    defer satchel.fs.File.close(move dir)
+    remove_in_dir(dir, name, path, mounts, go, mut removed, dry)?
+}
+
+/// [`remove_tree`] for `name` in the open folder `dir`, which the caller has checked is the
+/// folder it means (Empty Trash's `files/`): nothing is reached by its path. `path` is where it
+/// is, for messages and the mount table. Unix only.
+pub fn remove_in(dir: satchel.fs.File, name: std.path.OsPath, path: std.path.OsPath, mounts: satchel.mounts.Mounts, go: (std.path.OsPath) -> bool, mut removed: u64) needs { satchel.Os } fails { Halt } {
+    remove_in_dir(dir, name, path, mounts, go, mut removed, false)?
+}
+
+priv fn remove_in_dir(dir: satchel.fs.File, name: std.path.OsPath, path: std.path.OsPath, mounts: satchel.mounts.Mounts, go: (std.path.OsPath) -> bool, mut removed: u64, dry: bool) needs { satchel.Os } fails { Halt } {
+    let st = about(path, try satchel.dirfd.stat_at(dir, name))?
+    let up = match satchel.fs.parent(path) { .Some(p) => p, .None => path.clone() }
+    let parent_dev = about(up, try dir.metadata())?.dev
+    let canon = satchel.mounts.canonical(path)
+    // An item on another device than its folder is itself a mount point.
+    if st.is_dir() && st.dev != parent_dev { fail Halt.Mounted { at: path.clone() } }
+    // macOS: a folder on another volume than its folder (a mount point sharing the device
+    // number, or a firmlink such as /Users) is one too.
+    let vol: Option<std.path.OsPath> = .None
+    if st.is_dir() && satchel.mounts.volume.of_fd(dir) is .Some(parent_vol) {
+        vol = volume_in(dir, name)
+        if vol is .Some(v) && v != parent_vol { fail Halt.Mounted { at: path.clone() } }
+    }
+    remove_at(dir, name, path, canon, Walk { dev: st.dev, vol, inside: mounts.under(canon), dry }, go, mut removed)?
+}
+
+/// The volume of the folder `name` in the open folder `dir`; `None` when it can't be opened.
+priv fn volume_in(dir: satchel.fs.File, name: std.path.OsPath) -> Option<std.path.OsPath> needs { satchel.Os } {
+    let .Ok(item) = (try satchel.dirfd.open_dir(dir.fd(), name, false)) else { return .None }
+    defer satchel.fs.File.close(move item)
+    satchel.mounts.volume.of_fd(item)
+}
+
+/// What `r` holds, or that it failed at `at`.
+priv fn about<T>(at: std.path.OsPath, move r: Result<T, satchel.fs.IoError>) -> T fails { Halt } { match move r { .Ok(v) => v, .Err(e) => fail failed(at, e) } }
+
+priv fn remove_at(dir: satchel.fs.File, name: std.path.OsPath, shown: std.path.OsPath, canon: std.path.OsPath, w: Walk, go: (std.path.OsPath) -> bool, mut removed: u64) needs { satchel.Os } fails { Halt } {
+    if !go(shown) { fail .Cancelled }
+    let st = about(shown, try satchel.dirfd.stat_at(dir, name))?
+    // A bind mount (same device), or anything mounted over a file.
+    for m in w.inside { if m == canon { fail Halt.Mounted { at: shown.clone() } } }
+    if st.is_dir() {
+        if st.dev != w.dev { fail Halt.Mounted { at: shown.clone() } }
+        remove_folder(dir, name, st, shown, canon, w, go, mut removed)?
+    } else if !w.dry {
+        about(shown, try satchel.dirfd.unlink_at(dir, name))?
+    }
+    removed += 1
+}
+
+/// Removes the folder `name` of the open folder `dir`, which was `st` when it was checked, and
+/// everything in it. It's held open to the end, so nothing made meanwhile can have its inode.
+priv fn remove_folder(dir: satchel.fs.File, name: std.path.OsPath, st: satchel.fs.Meta, shown: std.path.OsPath, canon: std.path.OsPath, w: Walk, go: (std.path.OsPath) -> bool, mut removed: u64) needs { satchel.Os } fails { Halt } {
+    // O_NOFOLLOW: a link put here since the check above is refused, not followed.
+    let sub = try { satchel.dirfd.open_dir(dir.fd(), name, false)? } catch { e => fail failed(shown, e) }
+    defer satchel.fs.File.close(move sub)
+    // And a folder swapped in since is refused too.
+    if !satchel.dirfd.same(about(shown, try sub.metadata())?, st) { fail Halt.Changed { at: shown.clone() } }
+    if w.vol is .Some(_) && satchel.mounts.volume.of_fd(sub) != w.vol { fail Halt.Mounted { at: shown.clone() } }
+    let names = about(shown, try satchel.dirfd.names(sub))?
+    for child in names { remove_at(sub, child, shown.join_path(child), canon.join_path(child), w, go, mut removed)? }
+    // Its name must still lead to it: one moved aside meanwhile (and maybe replaced by
+    // another folder) is left alone.
+    if !((try satchel.dirfd.stat_at(dir, name)) is .Ok(now) && satchel.dirfd.same(now, st)) { fail Halt.Changed { at: shown.clone() } }
+    if !w.dry { about(shown, try satchel.dirfd.rmdir_at(dir, name))? }
+}

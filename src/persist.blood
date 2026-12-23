@@ -1,0 +1,119 @@
+/// Writing user data (NORTHSTAR: "User data is not a cache"): the Jump history, the sidebar's
+/// favorites and the folder-handler backup. What their writers share:
+///
+/// - [`replace`]: a file is rewritten through a temporary file beside it ([`temp_beside`])
+///   renamed over it, so a crash never leaves half a file. `Durable` also flushes it to the
+///   disk first, for a backup that must be there before what it records changes.
+/// - [`locked`]: a read-then-write of a file holds its lock file, so two Satchel processes never
+///   interleave theirs.
+/// - [`Failures`]: the first failure of a run is said in the status bar, once, until a write works
+///   again.
+///
+/// Quitting gives each writer up to [`DRAIN_WAIT`] to finish what's queued.
+namespace satchel.persist
+
+/// How long quitting waits for each writer's queued writes, in nanoseconds.
+pub const DRAIN_WAIT: u64 = 100_000_000
+
+/// A temporary name beside `p`, which nobody else has or can guess: `<name>.<random>.tmp`.
+pub fn temp_beside(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    let b: Vec<u8> = []
+    for x in p.view_of() { b.push(x) }
+    b.push_str(".${satchel.fs.random_hex()?}.tmp")
+    std.path.OsPath.from_bytes(b.view_of())
+}
+
+/// Whether [`replace`] waits for the disk.
+@derive(Copy, Eq, Show)
+pub enum Durability {
+    /// Renamed into place as soon as it's written (the system flushes it later).
+    Plain,
+    /// Flushed to the disk before it's renamed into place, and the folder after (Unix).
+    Durable,
+}
+
+/// Replaces `p` with `data` through a temporary file beside it renamed over it, so `p` is
+/// always either the old file or the new one. Makes the folder if needed. The temporary file
+/// is removed if anything fails.
+pub fn replace(p: std.path.OsPath, data: [u8], how: Durability) needs { satchel.Os } fails { satchel.fs.IoError } {
+    make_folder(p)?
+    let tmp = temp_beside(p)?
+    try {
+        write_new(tmp, data, how)?
+        satchel.fs.rename(tmp, p)?
+    } catch { e => {
+        let _ = try satchel.fs.remove_file(tmp)
+        fail e
+    } }
+    if how == .Durable && !(std.os.target() is .Windows) && satchel.fs.parent(p) is .Some(dir) {
+        // The new name is there either way; not every file system lets a folder be flushed.
+        let _ = try sync_folder(dir)
+    }
+}
+
+priv fn write_new(tmp: std.path.OsPath, data: [u8], how: Durability) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let f = satchel.fs.File.create_new(tmp)?
+    defer satchel.fs.File.close(move f)
+    f.write_all(data)?
+    if how == .Durable { f.sync_all()? }
+}
+
+priv fn sync_folder(dir: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let d = satchel.fs.File.open(if dir.is_empty() { std.path.OsPath.from_str(".") } else { dir.clone() })?
+    defer satchel.fs.File.close(move d)
+    d.sync_all()?
+}
+
+/// Makes the folder `p` goes in, if it isn't there.
+priv fn make_folder(p: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } { if satchel.fs.parent(p) is .Some(dir) { satchel.fs.create_dir_all(dir)? } }
+
+/// Where [`locked`] keeps `p`'s lock: `p` with the extension `.lock`.
+pub fn lock_of(p: std.path.OsPath) -> std.path.OsPath fails { satchel.fs.IoError } {
+    match p.with_extension_str("lock") { .Some(l) => l, .None => fail satchel.fs.IoError.of(.InvalidInput, "no file name") }
+}
+
+/// Runs `f` holding `p`'s lock file ([`lock_of`], made if needed, as is its folder), so two
+/// Satchel processes never interleave a read-then-write of `p`: one waits for the other. The lock
+/// is the operating system's (`flock`, `LockFileEx`), released when the file closes, even if the
+/// process dies.
+pub fn locked<T>(p: std.path.OsPath, f: () -> Result<T, satchel.fs.IoError>) -> T needs { satchel.Os } fails { satchel.fs.IoError } {
+    make_folder(p)?
+    let lock = satchel.fs.File.open_how(lock_of(p)?, satchel.fs.How { write: true, create: true })?
+    defer satchel.fs.File.close(move lock)
+    hold(lock)?
+    (move f())?
+}
+
+/// Waits for the lock on `f`, and takes it.
+priv fn hold(f: satchel.fs.File) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .Windows {
+        let at = satchel.ffi.Overlapped { internal: 0, internal_high: 0, at_lo: 0, at_hi: 0, event: 0 }
+        // LOCKFILE_EXCLUSIVE_LOCK
+        if satchel.ffi.Win.lock(f.handle(), 2, 0, std.u32.MAX, std.u32.MAX, mut at) == 0 { fail satchel.fs.IoError.last_win() }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        // LOCK_EX
+        while (try satchel.ffi.Unix.flock(f.fd(), 2)) is .Err(e) { satchel.fs.retry(e)? }
+    }
+}
+
+/// A writer's failures, said once per run: the first failure after a success (or since it
+/// started) is told; the rest of the run is quiet.
+pub struct Failures {
+    priv failing: bool
+}
+
+pub fn Failures.new() -> Failures { Failures { failing: false } }
+
+/// Notes how a write went. What to tell the user, worded by `say`, when it's a failure that starts
+/// a run.
+pub fn Failures.note<T, E>(mut f: Failures, r: Result<T, E>, say: (E) -> str) -> Option<str> {
+    match r {
+        .Ok(_) => { f.failing = false; .None },
+        .Err(e) => {
+            if f.failing { return .None }
+            f.failing = true
+            .Some(say(e))
+        },
+    }
+}
