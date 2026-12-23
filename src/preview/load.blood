@@ -1,0 +1,197 @@
+/// Reading one item and deciding what to show for it. Everything here runs off the UI thread.
+namespace satchel.preview
+
+/// What one preview reads: `None` when stopped (the selection moved or the panel closed). `bell`
+/// is rung with every stop, for a wait on the OS's thumbnailer.
+pub fn load_with(job: Job, stop: satchel.Stop, bell: satchel.thumb.Bell) -> Option<Loaded> needs { satchel.Os } {
+    let link: Option<str> = .None
+    if job.is_link {
+        link = match (try satchel.fs.read_link(job.path)) { .Ok(to) => .Some("Link to ${satchel.fs.pretty(to)}"), .Err(_) => .Some("Link") }
+        if (try std.sys.Fs.stat_follow_os(job.path)) is .Err(_) { return .Some(Loaded { body: .Error("The link's target is missing"), link: move link }) }
+    }
+    let got: Option<Loaded> = if job.is_dir {
+        count(job.path, stop)
+    } else if platform_kind(job.ext) is .Some(what) {
+        // Straight to the OS: these are never text or an image Satchel decodes (and a PDF's first
+        // bytes can pass for text).
+        match move satchel.thumb.thumbnail(job.path, job.fit, stop, bell) {
+            .Some(.Image(px)) => .Some(thumbnail(move px))
+            .Some(.Stopped) => .None
+            // The OS has nothing to show (a broken file, no thumbnailer for it, out of time): the
+            // card, saying so, never a blank panel.
+            .Some(.Nothing) => .Some(noted(CANT))
+            .None => .Some(noted(no_preview_here(what)))
+        }
+    } else {
+        file(job, stop, bell)
+    }
+    let .Some(out) = move got else { return .None }
+    if stop.now() { return .None }
+    out.link = move link
+    .Some(move out)
+}
+
+/// A folder's item count: one listing, stopped as soon as the selection moves.
+priv fn count(path: std.path.OsPath, stop: satchel.Stop) -> Option<Loaded> needs { satchel.Os } {
+    let n = 0u64
+    let why: Option<str> = try {
+        if std.os.target() is .Windows {
+            satchel.fs.each(path, { move _ => n += 1; !stop.now() })?
+        } else {
+            // Names alone: asking about each item would cost more than the listing.
+            let dir = satchel.dirfd.open_dir(satchel.dirfd.CWD, path, true)?
+            defer satchel.fs.File.close(move dir)
+            let names = satchel.dirfd.Names.new()
+            // Cut short, it's what was there to read.
+            while !stop.now() && ((try names.step(dir.fd())).ok() ?? false) { n += 1 }
+        }
+        .None
+    } catch { e => .Some(e.say) }
+    if stop.now() { return .None }
+    .Some(match move why {
+        .Some(why) => Loaded { body: couldnt(why) }
+        .None => Loaded { body: .Card(Card { items: .Some(n) }) }
+    })
+}
+
+/// Formats that go straight to the OS's thumbnailer, by extension, and what to call them. Anything
+/// else that isn't text or an image Satchel decodes (found by its bytes) goes to it too, after
+/// Satchel's own look at its first bytes; this list is for what that look could take for text (PDF,
+/// RTF) and for the card's note where the OS has no thumbnailer. Extensions that are also common
+/// text files (`.key` for Keynote and for keys, `.ts` for video and TypeScript) aren't here: their
+/// bytes decide.
+pub fn platform_kind(ext: str) -> Option<str> {
+    match ext {
+        "pdf" => .Some("PDF")
+        "mp4" | "m4v" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "mpg" | "mpeg" | "3gp" => .Some("Video")
+        "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aif" | "aiff" | "wma" => .Some("Audio")
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" | "rtf" | "epub" => .Some("A document")
+        "ttf" | "otf" | "ttc" | "woff" | "woff2" => .Some("A font")
+        "heic" | "heif" | "avif" | "tif" | "tiff" | "psd" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "ico" | "icns" => .Some("This image format")
+        _ => .None
+    }
+}
+
+/// The card's note when the OS's thumbnailer has nothing for a file it should know.
+const CANT: str = "Can't preview this file."
+const NOT_REGULAR: str = "Not a regular file (a pipe, socket or device): it isn't opened."
+const BINARY: str = "Binary file: there's no preview for its contents."
+
+/// The card's note where the OS has no thumbnailer Satchel uses (Linux).
+fn no_preview_here(what: str) -> str { "$what: no preview on this system. Its thumbnailers keep a thumbnail cache, and Satchel keeps no caches." }
+
+priv fn noted(note: str) -> Loaded { Loaded { body: .Card(Card { note: .Some(note.clone()) }) } }
+
+priv fn couldnt(why: str) -> Body { .Error("Couldn't read it: $why") }
+
+/// An OS thumbnail, shown as an image at its own size (the OS fitted it to the panel).
+priv fn thumbnail(move px: satchel.thumb.Rgba) -> Loaded {
+    let picture = Picture { width: px.w, height: px.h, format: .Thumbnail, shown: [px.w, px.h] }
+    Loaded { body: .Image(picture), rgba: .Some(move px) }
+}
+
+/// Opens `p` only if it's a regular file, without ever blocking on the open (a FIFO swapped in
+/// after the check would otherwise wait for a writer), then the opened file's own type is checked.
+/// `None` when it isn't a regular file. (A regular file's reads wait for the disk either way.)
+fn open_regular(p: std.path.OsPath) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(p, .ReadNonBlock)?
+    let regular = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(m) => m.kind is .File
+        .Err(e) => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    if regular { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+/// A file: an image by its first bytes, else text if it looks like text, else the OS's thumbnail,
+/// else a card.
+priv fn file(job: Job, stop: satchel.Stop, bell: satchel.thumb.Bell) -> Option<Loaded> needs { satchel.Os } {
+    // A pipe would block the read until something writes to it; a device may never end. Neither is
+    // even opened (opening some devices does something).
+    match (try std.sys.Fs.stat_follow_os(job.path)) {
+        .Err(e) => return .Some(Loaded { body: couldnt(reason(e.kind)) })
+        .Ok(m) => if !(m.kind is .File) { return .Some(noted(NOT_REGULAR)) }
+    }
+    // It can be swapped for something else since: the open checks again.
+    let fd = match move (try open_regular(job.path)) {
+        .Ok(.Some(fd)) => move fd
+        .Ok(.None) => return .Some(noted(NOT_REGULAR))
+        .Err(e) => return .Some(Loaded { body: couldnt(reason(e.kind)) })
+    }
+    let s = Source.file(move fd, stop)
+    let kept: Option<Loaded> = .None
+    let found = try { contents(job, mut s, mut kept)? } catch {
+        Halt.Stopped => .Stopped
+        Halt.Read(why) | Halt.Bad(why) => { kept = .Some(Loaded { body: couldnt(why) }); .Known }
+    }
+    // Closed before the OS is asked about it.
+    s.close()
+    if stop.now() { return .None }
+    match found {
+        .Known => move kept
+        .Stopped => .None
+        .Unknown => match move satchel.thumb.thumbnail(job.path, job.fit, stop, bell) {
+            .Some(.Image(px)) => .Some(thumbnail(move px))
+            .Some(.Stopped) => .None
+            .Some(.Nothing) | .None => .Some(noted(BINARY))
+        }
+    }
+}
+
+/// What a file's contents came to: something Satchel shows itself, or not.
+priv enum Found { Known, Unknown, Stopped }
+
+/// Reads the file in `s`. What it shows goes in `out`; nothing does when Satchel can't tell what it is.
+priv fn contents(job: Job, mut s: Source, mut out: Option<Loaded>) -> Found needs { std.sys.Fs } fails { Halt } {
+    let bytes = Vec.zeroed_u8(HEAD)
+    bytes.truncate(s.read(mut bytes, 0, HEAD)?)
+    if sniff_image(bytes) is .Some(format) {
+        s.seek(0)
+        out = try {
+            let .Some(d) = move image(format, mut s, job.fit)? else { return .Stopped }
+            let Decoded { picture, rgba } = move d
+            .Some(Loaded { body: .Image(picture), rgba: .Some(move rgba) })
+        } catch {
+            // Too big isn't an error: the file is fine.
+            satchel.Refused { say } => .Some(if say.starts_with(TOO_LARGE) { noted(say) } else { Loaded { body: .Error(say) } })
+        }
+        return .Known
+    }
+    if job.size == 0 && bytes.len() == 0 {
+        out = .Some(noted("Empty file"))
+        return .Known
+    }
+    // The head was cut at its limit if it filled it (the file may go on).
+    let cut = bytes.len() == HEAD
+    if sniff_text(bytes, cut) is .None { return .Unknown }
+    if cut {
+        bytes.resize_u8(TEXT_MAX + 1, 0)
+        bytes.truncate(HEAD + s.read(mut bytes, HEAD, TEXT_MAX + 1)?)
+    }
+    let truncated = bytes.len() > TEXT_MAX
+    bytes.truncate(TEXT_MAX)
+    let total = std.num.max<u64>(job.size, bytes.len())
+    out = .Some(if text(bytes, truncated, total) is .Some(t) { Loaded { body: .Text(t) } } else { noted(BINARY) })
+    .Known
+}
+
+/// An image file shrunk to `fit` (device pixels) for the icon view's thumbnail: the preview's own
+/// decoders, with the same caps (a too-large image, and WebP over its 4 MP, gives `None`, as does
+/// anything that isn't an image Satchel decodes, or a stop). Only regular files are opened, without
+/// blocking, and each read checks `stop`.
+pub fn image_thumbnail(path: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop) -> Option<satchel.thumb.Rgba> needs { std.sys.Fs } {
+    let fd = match move (try open_regular(path)) { .Ok(.Some(fd)) => move fd, .Ok(.None) | .Err(_) => return .None }
+    let s = Source.file(move fd, stop)
+    defer s.close()
+    try {
+        let head = Vec.zeroed_u8(HEAD)
+        head.truncate(s.read(mut head, 0, HEAD)?)
+        let .Some(format) = sniff_image(head) else { return .None }
+        s.seek(0)
+        let .Some(d) = move image(format, mut s, fit)? else { return .None }
+        if stop.now() { return .None }
+        let Decoded { picture: _, rgba } = move d
+        .Some(move rgba)
+    } catch { Halt.Stopped | Halt.Read(_) | Halt.Bad(_) => .None, satchel.Refused { .. } => .None }
+}

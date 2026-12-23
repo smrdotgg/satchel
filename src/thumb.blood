@@ -1,5 +1,69 @@
+/// Rich previews from the OS's own thumbnailer, for what Satchel's own decoders don't read: PDF,
+/// video (a still frame), audio (its artwork), office and iWork documents, fonts, HEIC, RAW…
+///
+/// - **macOS:** Quick Look's `QLThumbnailGenerator`, asked for the panel's size in device pixels
+///   and its best thumbnail (never a generic icon). Its answer arrives on one of Quick Look's
+///   threads; the preview's worker waits for it or for a stop, whichever comes first, on a
+///   [`Bell`], and a stop calls `cancelRequest:` (true cancellation) and drops any late answer.
+/// - **Windows:** the shell's `IShellItemImageFactory::GetImage`, on the preview's worker. It can't
+///   be cancelled once it starts, so only the shell's own thumbnail cache is asked
+///   (`SIIGBF_INCACHEONLY`: what Explorer already made; instant or nothing). Full generation is
+///   behind [`UNCANCELLABLE_WINDOWS_THUMBNAILS`], off until the owner decides on a NORTHSTAR
+///   exception.
+/// - **Linux:** nothing. Its thumbnailers write their results to a cache, which Satchel doesn't
+///   keep (NORTHSTAR: no caching).
+///
+/// Satchel stores nothing. The OS may keep the thumbnails it makes in its own system cache (the one
+/// Finder and Explorer fill); the owner approved that as the OS's business (DECISIONS.md).
 namespace satchel.thumb
 
-/// Shrunk pixels: width, height and straight-alpha RGBA.
-@derive(Eq, Show)
+/// Shrunk pixels: straight-alpha RGBA, four bytes a pixel, the top row first.
+@derive(Eq)
 pub struct Rgba { pub w: u32, pub h: u32, pub px: Vec<u8> }
+
+/// What the OS's thumbnailer gave.
+@derive(Eq)
+pub enum Thumb {
+    Image(Rgba)
+    /// It has no thumbnail for this file (or failed): the panel shows the metadata card.
+    Nothing
+    /// The selection moved or the panel closed first: the request was cancelled.
+    Stopped
+}
+
+/// Full shell thumbnail generation on Windows (`GetImage` without `SIIGBF_INCACHEONLY`). It runs to
+/// the end once started (a video's frame, a PDF's page, in the thumbnail handler's own process),
+/// which breaks NORTHSTAR's "cancels it immediately" and holds up the next preview behind it, so it
+/// stays off until the owner signs off an exception. Off, Windows shows only thumbnails the shell
+/// already has cached.
+pub const UNCANCELLABLE_WINDOWS_THUMBNAILS: bool = false
+
+/// The OS's thumbnail for `path`, at most `fit` (device pixels). `None` when this OS has no
+/// thumbnailer Satchel uses (Linux). `stop` ends the wait as soon as it's set and `bell` rung.
+pub fn thumbnail(path: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop, bell: Bell) -> Option<Thumb> needs { satchel.Os } {
+    if stop.now() { return .Some(.Stopped) }
+    if move Thumbs.instead(path, stop, bell) is .Some(t) { return .Some(move t) }
+    match std.os.target() {
+        .MacOs => .Some(quick_look(path, fit, stop, bell))
+        .Windows => .Some(shell(path, fit, stop, UNCANCELLABLE_WINDOWS_THUMBNAILS))
+        _ => .None
+    }
+}
+
+/// Answers in place of the OS's thumbnailer. Satchel's own never does; the tests' do, so the
+/// preview's routing, fallback and cancelling are tested on every system.
+pub shareable service Thumbs default Thumbs.System {
+    fn instead(path: std.path.OsPath, stop: satchel.Stop, bell: Bell) -> Option<Thumb>;
+}
+
+pub layer Thumbs.System: Thumbs { fn instead(_path: std.path.OsPath, _stop: satchel.Stop, _bell: Bell) -> Option<Thumb> { .None } }
+
+/// Premultiplied RGBA (or BGRA) to straight alpha, in place.
+fn unpremultiply(mut px: Vec<u8>) {
+    for i in 0..px.len() / 4 {
+        let at = i * 4
+        let a = px[at + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for c in at..at + 3 { px[c] = std.num.min<u32>((px[c].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+}
