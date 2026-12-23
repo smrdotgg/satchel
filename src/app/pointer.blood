@@ -40,7 +40,7 @@ fn State.on_side(mut s: State, mut app: App, move m: satchel.view.SideMsg) needs
         .Place { i, t } => s.place_touched(mut app, i, t)
         .Drives => s.go_drives(mut app)
         .Trash => if s.unavailable(app, .GoTrash) is .None { s.run(mut app, .GoTrash) }
-        .TrashMenu { .. } => ()
+        .TrashMenu { x, y } => s.on_menu(mut app, .Open { on: .Trash, x, y })
     }
 }
 
@@ -64,6 +64,7 @@ priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.
             s.move_place(mut app, i, .Dropped, d.1)
             if inside && !far(d) && !s.clicks.click_over(now) { s.go_place(mut app, i) }
         }
+        .Down { x, y, button: .Right, .. } => s.on_menu(mut app, .Open { on: .Place(i), x, y })
         .Cancel => { s.held = .None; s.move_place(mut app, i, .Cancelled, 0.0) }
         _ => ()
     }
@@ -72,7 +73,7 @@ priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.
 priv fn State.move_place(mut s: State, mut app: App, i: u64, stage: satchel.sidebar.DragStage, dy: f32) {
     if i >= s.places.len() { return }
     let did = s.side.drag_favorite_by(mut s.places, mut app.favorites, i, stage, dy)
-    if did.note is .Some(n) { s.note = .Some(n.clone()) }
+    let _ = s.after_side(mut app, did)
 }
 
 fn State.on_pane(mut s: State, mut app: App, move m: satchel.view.PaneMsg) needs { satchel.Os } {
@@ -141,30 +142,17 @@ priv fn State.tab_over(s: State, id: u64, x: f32, y: f32, d: (f32, f32)) -> Opti
 fn State.on_list(mut s: State, mut app: App, move m: satchel.view.ListMsg) needs { satchel.Os } {
     match move m {
         .Sort { pane, key } => if s.activate_id(pane) { s.set_sort(key); s.reveal() }
-        .HeaderMenu { pane, .. } => { let _ = s.activate_id(pane) }
+        .HeaderMenu { pane, x, y } => s.on_menu(mut app, .Open { on: .Header { pane }, x, y })
         .Edge { pane, field, slack, slide } => s.drag_edge(mut app, pane, field, slack, slide)
         .Ev { pane, version, grab, ev } => s.list_event(mut app, pane, version, grab, ev)
     }
 }
 
-/// A column header's left edge is dragged: `slack` is what the name could give when it was drawn. The
-/// width follows the pointer; it's saved when the drag ends, and put back when it's cancelled.
+/// A column header's left edge is dragged: `slack` is what the name could give when it was drawn.
 priv fn State.drag_edge(mut s: State, mut app: App, id: u64, field: satchel.listcols.Field, slack: f32, slide: satchel.view.Slide) {
-    if slide is .Start {
-        if s.activate_id(id) { s.head_drag = .Some(satchel.listcols.HeadDrag.new(field, app.cols, slack)) }
-        return
-    }
-    let .Some(d) = s.head_drag else { return }
-    match slide {
-        .By { dx, .. } => d.moved(mut app.cols, dx)
-        .End => {
-            s.head_drag = .None
-            let cols = app.cols
-            if d.ended(cols) { app.change_columns(cols) }
-        }
-        .Cancel => { s.head_drag = .None; d.cancel(mut app.cols) }
-        .Start => ()
-    }
+    if slide is .Start && !s.activate_id(id) { return }
+    let (pull, dx): (Pull, f32) = match slide { .Start => (.Start, 0.0), .By { dx, .. } => (.Moved, dx), .End => (.End, 0.0), .Cancel => (.Cancel, 0.0) }
+    s.on_size(mut app, .Head { field, slack, pull, dx })
 }
 
 /// What the pointer did in pane `id`'s list, drawn when it was at `version`. `grab`: on an item where it
@@ -174,7 +162,7 @@ priv fn State.list_event(mut s: State, mut app: App, id: u64, version: u64, grab
     let (ox, oy) = (at.body.x, at.body.y)
     match ev {
         .Down { at: p, button: .Left, .. } => s.list_down(mut app, id, version, p, ox + p.x, oy + p.y, grab, at.body)
-        .Down { button: .Right, .. } => { let _ = s.activate_id(id) }
+        .Down { at: p, button: .Right, .. } => s.on_menu(mut app, .Open { on: if p.item is .Some(i) { .Row { pane: id, i, version } } else { .Space { pane: id } }, x: ox + p.x, y: oy + p.y })
         .Down { .. } => ()
         .Move(p) => if s.held is .None { s.point_at(id, p.item) } else { s.list_drag(mut app, id, ox + p.x, oy + p.y) }
         .Up { at: p, button: .Left } => s.list_up(mut app, id, p, ox + p.x, oy + p.y)
@@ -256,7 +244,7 @@ priv fn State.click_item(mut s: State, mut app: App, ix: u64, i: u64, second: bo
 }
 
 /// A press outside the rename's field.
-priv fn State.press_ends_rename(mut s: State, mut app: App) needs { satchel.Os } { s.end_rename() }
+priv fn State.press_ends_rename(mut s: State, mut app: App) needs { satchel.Os } { s.commit_rename(mut app) }
 
 /// The pointer moved to window point (`x`, `y`) with the button that went down in pane `id`'s list held.
 priv fn State.list_drag(mut s: State, mut app: App, id: u64, x: f32, y: f32) needs { satchel.Os } {
