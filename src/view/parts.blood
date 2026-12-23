@@ -28,14 +28,19 @@ pub fn filled(s: ui.Style, l: Look, fill: ui.Color) -> ui.Style {
 priv fn laid(l: Look, c: Option<ui.Color>) -> Option<ui.Color> { match c { .Some(c) => .Some(l.flat(c)), .None => .None } }
 
 /// A text of `t` in `color`, as a style.
-pub fn inked(l: Look, t: TextStyle, color: ui.Color) -> ui.Style { still(ui.Style { font: l.font(t, .Left), color: .Some(l.flat(color)), ..ui.Style {} }) }
+pub fn inked(l: Look, t: TextStyle, color: ui.Color) -> ui.Style { still(ui.Style { font: l.font(t, .Left), color: .Some(l.flat(color)), pad: l.sit(t), ..ui.Style {} }) }
 
 /// Paints a shape on the open box, and text over the shapes on it. Text on a shape says so with
 /// [`Look.over`].
 pub fn mark<Msg>(mut v: ui.View<Msg>, l: Look, p: ui.PaintRect) {
-    let _ = v.paint_rect(ui.PaintRect { fill: l.flat(p.fill), border_color: l.over(p.fill).flat(p.border_color), ..p })
+    let at = if p.pin_x is .Start && p.pin_y is .Start { l.whole(p.at) } else { p.at }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: l.flat(p.fill), border_w: l.edge(p.border_w), border_color: l.over(p.fill).flat(p.border_color), ..p })
 }
-pub fn print<Msg>(mut v: ui.View<Msg>, l: Look, text: str, p: ui.PaintText) { let _ = v.paint_text(text, ui.PaintText { color: l.flat(p.color), ..p }) }
+pub fn print<Msg>(mut v: ui.View<Msg>, l: Look, text: str, p: ui.PaintText) { 
+    let y = if p.pin_y is .Start { l.px(l.from_y + p.at.y) - l.from_y } else { p.at.y }
+    let up = l.lift(TextStyle { size: p.font.size_pt, face: .Regular })
+    let _ = v.paint_text(text, ui.PaintText { color: l.flat(p.color), at: ui.Rect.new(p.at.x, y - up, p.at.w, p.at.h), ..p })
+}
 
 /// Makes the control just drawn act as the button goes down, when that's the setting.
 pub fn on_down<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, msg: Msg) {

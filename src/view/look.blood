@@ -166,7 +166,55 @@ pub struct Look {
     pub faces: Faces
     /// What's behind what's drawn: the window's own colour, or a card's, a row's, a button's.
     pub on: ui.Color
+    /// How many pixels a point is.
+    pub scale: f32 = 1.0
+    /// Where the box that's painted on starts, when that isn't at a whole pixel: see [`Look.whole`].
+    pub from_x: f32 = 0.0
+    pub from_y: f32 = 0.0
 }
+
+/// `r` of the box that's painted on, moved and sized to whole pixels, so that its edges are sharp. What shows at
+/// all still does.
+pub fn Look.whole(l: Look, r: ui.Rect) -> ui.Rect {
+    let snap = 1.0 / l.scale
+    let (x, y) = (std.f32.round((l.from_x + r.x) * l.scale) * snap, std.f32.round((l.from_y + r.y) * l.scale) * snap)
+    let (right, bottom) = (std.f32.round((l.from_x + r.right()) * l.scale) * snap, std.f32.round((l.from_y + r.bottom()) * l.scale) * snap)
+    ui.Rect.new(x - l.from_x, y - l.from_y, if r.w > 0.0 { std.f32.max(right - x, snap) } else { 0.0 }, if r.h > 0.0 { std.f32.max(bottom - y, snap) } else { 0.0 })
+}
+
+/// The look of what's painted on a box at (`x`, `y`) of the window, or of anything that's at a whole pixel.
+pub fn Look.from(l: Look, x: f32, y: f32) -> Look { Look { from_x: x, from_y: y, ..l } }
+
+/// How far type `t` is to be raised to lie where it belongs in its line, in points. Linux rounds how far
+/// letters reach up and down to whole pixels each, and centres the line by that: at one pixel a point the small
+/// type comes out a pixel too low.
+pub fn Look.lift(l: Look, t: TextStyle) -> f32 {
+    if !(std.os.target() is .Linux) { return 0.0 }
+    let px = t.size * l.scale
+    ((std.f32.ceil(REACH_UP * px) - std.f32.ceil(REACH_DOWN * px)) - (REACH_UP - REACH_DOWN) * px) / 2.0 / l.scale
+}
+
+/// The room around a line of type `t` that raises it so, and that raises it by `up`.
+pub fn Look.sit(l: Look, t: TextStyle) -> ui.Insets { raised(l.lift(t)) }
+pub fn raised(up: f32) -> ui.Insets { ui.Insets { left: 0.0, top: std.f32.max(-2.0 * up, 0.0), right: 0.0, bottom: std.f32.max(2.0 * up, 0.0) } }
+
+/// How far type `t` is to be raised in the middle of something `h` points tall, whose own top is at a whole
+/// pixel: its line starts at one too.
+pub fn Look.lift_in(l: Look, t: TextStyle, h: f32) -> f32 {
+    let top = (h - t.line()) / 2.0
+    l.lift(t) - (l.px(top) - top)
+}
+
+/// How far Inter's letters reach above and below their line, for each point of size.
+priv const REACH_UP: f32 = 0.96875
+priv const REACH_DOWN: f32 = 0.2412
+
+/// `v` points as whole pixels, and an edge's width as no more than it is but at least one.
+pub fn Look.px(l: Look, v: f32) -> f32 { std.f32.round(v * l.scale) / l.scale }
+pub fn Look.edge(l: Look, w: f32) -> f32 { if w > 0.0 { std.f32.max(std.f32.floor(w * l.scale), 1.0) / l.scale } else { 0.0 } }
+
+/// The look for a window of `scale` pixels a point.
+pub fn Look.at_scale(l: Look, scale: f32) -> Look { Look { scale: std.f32.max(scale, 1.0), ..l } }
 
 /// The look of what's drawn on `fill`, itself on this.
 pub fn Look.over(l: Look, fill: ui.Color) -> Look { Look { on: satchel.view.over(fill, l.on), ..l } }
