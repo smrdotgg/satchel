@@ -128,6 +128,7 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
     let env = satchel.incoming.Env.read()
     let desk = satchel.Desk.new()
     let app = satchel.app.App.open(move desk, boot.dirs, boot.user)
+    app.drags = satchel.draglog.Log.open()
     let first = app.first_window(move boot)
     let host = satchel.host.Host.open()
     let quit = satchel.signals.forward(app.desk.bell)
@@ -144,6 +145,8 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
     if !early && opened && !alone { recheck = .Some(satchel.incoming.listen(inbox, env)) }
     let s = Shell { app: move app, host: move host, inbox: move inbox, recheck, quit: move quit, time: move time, tone: move tone, token: move token }
     if opened {
+        s.app.drags.install()
+        s.host.log_drags(s.app.drags)
         s.init_starts()
         let state = s.app.boot(first, satchel.app.FIRST_PAINT_WAIT)
         s.dark = s.tone.first(TONE_WAIT)
@@ -175,6 +178,7 @@ priv fn Shell.add(mut s: Shell, move sh: ui.Window, move state: satchel.app.Stat
 
 /// Once round: `false` when Satchel is to end.
 fn Shell.turn(mut s: Shell, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, satchel.Os } {
+    s.app.drags.poll()
     s.turn_starts()
     let busy = s.answers()
     if s.outside() { busy = true }
@@ -289,7 +293,10 @@ priv fn Shell.does(mut s: Shell, move fx: satchel.app.AppFx) needs { ui.WindowHo
         .PutClip(clip) => s.host.put(move clip)
         .AskClip { win, id } => { s.pastes.push((id, win)); s.host.ask(id) }
         .StartDrag { win, files } => {
-            for w in s.wins { if w.state.win == win && s.host.drag(w.native, files) { s.dragging = .Some(win) } }
+            let .Some(i) = s.wins.find_index({ w => w.state.win == win }) else { return }
+            s.app.drags.begins()
+            // A quick flick is over before the system can take it: nothing took what was dragged.
+            if s.host.drag(s.wins[i].native, files) { s.dragging = .Some(win) } else { s.tell(i, .DragEnded(.None)) }
         }
         .Hover(act) => s.host.hover(act)
         .DefaultChanged => if std.os.target() is .Linux && s.recheck is .Some(r) { satchel.incoming.recheck(r) }
@@ -383,6 +390,8 @@ priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool 
         if !open { s.tell(i, .Close); break }
     }
     s.key_done()
+    // A release and the press it makes come together, in one event.
+    s.wins[i].state.clicks.clicks_landed()
     n > 0
 }
 
