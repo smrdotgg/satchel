@@ -1,0 +1,71 @@
+/// Ejecting: the volume that was picked, and no other, and never under a file operation. Nothing is ejected
+/// here: with no screen, the volume is only checked.
+namespace satchel.app
+
+/// Folders of the home folder stand in for ejectable volumes.
+priv fn Rig.volumes(mut r: Rig, names: [str]) -> Vec<satchel.volumes.Volume> needs { satchel.Os } {
+    let vols = [satchel.volumes.Volume { name: n.clone(), path: r.path("d/$n"), eject: true, device: .None, id: satchel.volumes.identity(r.path("d/$n")) } for n in names]
+    r.s.volumes = vols.clone()
+    vols
+}
+
+/// USB's menu is open when a refresh drops it from the list: Eject ejects USB, not the volume now in its row.
+test "a refresh while the menu is open never moves Eject to another volume" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-eject-menu", ["d/", "d/USB/", "d/Backup/"])?
+        defer rig.close()
+        let vols = rig.volumes(["USB", "Backup"])
+        let at = rig.s.places.len()
+        rig.on(.Menu(.Open { on: .Place(at), x: 1.0, y: 1.0 }))
+        rig.s.volumes = [vols[1].clone()]
+        assert rig.menu_titles().contains("Eject")
+        rig.choose("Eject")
+        assert rig.s.ejecting == .Some("USB")
+        rig.settle()
+        assert rig.s.ejecting is .None && rig.note() == "Ejected “USB”"
+    }
+}
+
+/// Another volume is at the picked one's place by then: nothing is ejected, and it says so.
+test "a volume that changed since it was picked is left alone" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-eject-changed", ["d/", "d/USB/"])?
+        defer rig.close()
+        let vol = rig.volumes(["USB"])[0].clone()
+        vol.id = .Some("another disk")
+        rig.s.volumes = [vol.clone()]
+        rig.on(.Eject(rig.path("d/USB")))
+        rig.settle()
+        assert rig.note() == "“USB” changed since; refresh and try again" && rig.s.alert is .Some(_) && rig.s.ejecting is .None
+    }
+}
+
+/// Any file operation holds Eject off, whatever it's about: which disks one reaches can't be told surely
+/// from its paths. A pane showing the volume goes home before it's ejected.
+test "Eject waits for any file operation, and the panes leave the volume" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-eject-busy", ["d/", "d/USB/", "d/USB/f", "out/", "out/g"])?
+        defer rig.close()
+        let _ = rig.volumes(["USB"])
+        for from in ["d/USB/f", "d", "out/g"] {
+            assert rig.s.start(mut rig.app, .Copy { sources: [rig.path(from)], dest: rig.path("out") })
+            rig.on(.Eject(rig.path("d/USB")))
+            assert rig.s.ejecting is .None && rig.note() == "${satchel.volumes.EJECT_BUSY} “USB”"
+            let at = rig.s.places.len()
+            rig.on(.Menu(.Open { on: .Place(at), x: 1.0, y: 1.0 }))
+            assert rig.menu_titles().contains("Eject (off)")
+            rig.on(.Menu(.Away))
+            rig.settle()
+            let _ = rig.volumes(["USB"])
+        }
+        rig.go(rig.path("d/USB"))
+        let _ = rig.volumes(["USB"])
+        rig.can(.Eject)
+        assert rig.s.ejecting == .Some("USB")
+        // One at a time.
+        rig.on(.Eject(rig.path("d/USB")))
+        assert rig.note() == "Already ejecting a volume"
+        rig.settle()
+        assert rig.at() == rig.home && rig.note() == "Ejected “USB”"
+    }
+}
