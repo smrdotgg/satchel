@@ -13,9 +13,14 @@ struct Rest {
 }
 
 /// Something is under the pointer now: after it moved, and after what's under it was drawn again.
-fn Win.look_under(mut w: Win, app: satchel.app.App) needs { ui.WindowHost, satchel.Os } {
-    let .Some(p) = w.state.pointer else { let _ = w.sh.set_cursor(.Default); w.rest = .None; w.hush(); return }
-    let _ = w.sh.set_cursor(satchel.view.shape_at(w.scene, w.state, app.cols, p[0], p[1]))
+fn Win.look_under(mut w: Win, app: satchel.app.App, host: satchel.host.Host) needs { ui.WindowHost, satchel.Os } {
+    let .Some(p) = w.state.pointer else { w.rest = .None; w.hush(); return }
+    let shape = satchel.view.shape_at(w.scene, w.state, app.cols, p[0], p[1])
+    if shape != w.shape {
+        w.shape = shape
+        let _ = w.sh.set_cursor(shape)
+        host.shape(w.native, shape)
+    }
     let found: Option<satchel.view.Tip> = if w.state.held is .None && w.state.menu is .None { satchel.view.tip_at(w.scene, w.state, app.dirs.home, p[0], p[1]) } else { .None }
     if w.rest is .Some(r) && found is .Some(t) && r.tip == t { return }
     w.hush()
