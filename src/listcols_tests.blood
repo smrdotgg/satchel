@@ -224,16 +224,21 @@ test "every column has a command and an id" {
     for f in Field.ALL { assert (for g in FIRST_TO_GO { if g == f { break true } } else { false }) == !(f is .Size) }
 }
 
+/// What column `f` shows for `e`.
+priv fn cell(f: Field, e: satchel.fs.Entry, now: satchel.fs.LocalTime) -> str needs { satchel.Os } {
+    f.cell_at(e, match f.moment(e) { .Some(ms) => .Some(satchel.fs.LocalTime.at(ms)), .None => .None }, now)
+}
+
 test "the cells" {
     provide { satchel.Live, std.Unsafe } {
         let now = satchel.fs.LocalTime.at(1_700_000_000_000)
         let file = satchel.fs.Entry.test("Photo.JPG", false)
         file.size = 1_234_567
-        assert Field.Kind.cell(file, now) == "jpg" && Field.Extension.cell(file, now) == "JPG" && Field.Size.cell(file, now) == "1.2 MB"
-        assert Field.Modified.cell(file, now) == "—" && Field.Created.cell(file, now) == "—"
+        assert cell(.Kind, file, now) == "jpg" && cell(.Extension, file, now) == "JPG" && cell(.Size, file, now) == "1.2 MB"
+        assert cell(.Modified, file, now) == "—" && cell(.Created, file, now) == "—"
         let dir = satchel.fs.Entry.test("Photos.old", true)
-        assert Field.Kind.cell(dir, now) == "Folder" && Field.Extension.cell(dir, now) == "—" && Field.Size.cell(dir, now) == "—"
+        assert cell(.Kind, dir, now) == "Folder" && cell(.Extension, dir, now) == "—" && cell(.Size, dir, now) == "—"
         file.mtime_ms = 1_700_000_000_000
-        assert Field.Modified.cell(file, now).starts_with("Today ")
+        assert cell(.Modified, file, now).starts_with("Today ")
     }
 }

@@ -2,8 +2,7 @@
 ///
 /// **Where things are.** Rows are all one height, so [`Rows`] is four numbers and everything else is
 /// worked out from them: nothing is kept for a row, and a folder of 100,000 files opens as fast as one
-/// of ten. [`Cells`] is the same for a grid. Rows of several heights, some of them headers that stay at
-/// the top while their group scrolls by, are a `ui.VList` ([`grouped_view`]).
+/// of ten. [`Cells`] is the same for a grid.
 ///
 /// **Input.** A list hears the pointer as a whole and says which item it's on ([`ListEv`]), so a drag
 /// goes on when the row it began on scrolls away. What is on top of a row (a field, a button) hears its
@@ -203,39 +202,6 @@ pub fn grid_view<Msg>(
         let item = c.item(e.x, e.y)
         match told(e, item) { .Some(ev) => answer(ev, send(ev)), .None => .Pass }
     })
-}
-
-/// A list of rows of several heights, its groups' headers staying at the top while their rows go by.
-/// `row` draws each row and header, as tall as `list` says it is.
-pub fn grouped_view<Msg>(
-    mut v: ui.View<Msg>, key: str, name: str, list: ui.VList,
-    row: |mut ui.View<Msg>, u64| -> (), above: |mut ui.View<Msg>| -> (), send: |ListEv| -> Option<Msg>,
-) {
-    let g = v.open_stack(key, view_box(mut v))
-    v.describe(0, name)
-    let at = list.shown()
-    let rows = v.open_list("rows", ui.Box { w: .Fill, h: .Fill }, at)
-    for i in at.first..at.end { row(mut v, i) }
-    if at.sticky is .Some(s) {
-        let pin = v.open_stack("pinned", ui.Box { w: .Fill, h: .Hug })
-        row(mut v, s.row)
-        v.end(move pin)
-    }
-    v.end(move rows)
-    above(mut v)
-    v.end(move g)
-    v.on_input({ move e =>
-        let item = grouped_item(list, e.y)
-        match told(e, item) { .Some(ev) => answer(ev, send(ev)), .None => .Pass }
-    })
-}
-
-/// The row of `list` at `y` of its view: the pinned header is over the rows.
-pub fn grouped_item(list: ui.VList, y: f32) -> Option<u64> {
-    if list.sticky() is .Some(s) && y < s.y + ui.engine.points(list.rows.height(s.row)) { return .Some(s.row) }
-    let at = list.offset() + ui.engine.units(y)
-    if at < 0 || at >= list.rows.total() { return .None }
-    .Some(list.rows.seek(at).row)
 }
 
 /// The part of a selection rectangle that shows in a view `w` by `h` points: `r` is `[x, y, w, h]` in the
