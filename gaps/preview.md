@@ -28,8 +28,8 @@ thumbnail of), at the same limits. Nobody using it notices any of these, unless 
   Satchel. The decoders check every number a file gives before using it, and have been run over
   millions of broken files. (`image`'s WebP decoder too.)
 - **Closures called after a lock.** A function that takes a closure and calls it after a block on a
-  `Mutex` is refused by the compiler ("reading from an already-moved slot"). `Worker.run` keeps the
-  two in separate functions, and `thumb.wait` leaves cancelling to its caller.
+  `Mutex` is refused by the compiler ("reading from an already-moved slot"), so `thumb.wait` leaves
+  cancelling to its caller.
 - **An unsafe service can't be shared.** Whatever needs `std.Unsafe` can't stand behind a service that
   threads share, so the tests' stand-in for the OS's thumbnailer is asked before it, not put in its place.
 - **Calls through an address** (the Windows shell's object) are only allowed in a function that is a
