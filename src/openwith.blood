@@ -1,0 +1,81 @@
+/// Open With: the apps that can open the selected file, the default first, and opening the
+/// selection with the one chosen.
+///
+/// - **macOS:** NSWorkspace's `URLsForApplicationsToOpenURL:` (Launch Services'
+///   `LSCopyApplicationURLsForURL` before macOS 12), the default from
+///   `URLForApplicationToOpenURL:`; opening runs `open -a`.
+/// - **Linux:** the file's MIME type from `xdg-mime query filetype` when it's installed, else
+///   from its name through the shared MIME database's `globs2` (and a look at its first bytes
+///   for text), then the freedesktop.org associations: `mimeapps.list` in the spec's order
+///   (defaults, added and removed associations), each applications folder's `mimeinfo.cache`
+///   (or its `.desktop` files when it has none), and each app's `.desktop` file for its name
+///   and `Exec` line.
+/// - **Windows:** the system's own Open With dialog (`SHOpenWithDialog`), which lists the apps,
+///   the default first, and lets you pick any other.
+///
+/// Nothing is computed until it's asked for: the list is read on a worker when Open With opens
+/// (the command, or the context menu on a file), and dropped when it closes. Opening runs off
+/// the window's thread too.
+namespace satchel.openwith
+
+/// An app that can open the file.
+@derive(Eq, Show)
+pub struct Handler {
+    pub name: str
+    /// The app's bundle path (macOS) or desktop file id (Linux).
+    pub id: str
+    /// It's what opens the file by default.
+    pub default: bool
+    /// Linux: the desktop file's `Exec` line.
+    pub exec: Option<str> = .None
+}
+
+/// The apps for `file`, the default first. Touches the disk: call on a worker.
+pub fn list(file: std.path.OsPath, env: Env) -> Vec<Handler> needs { satchel.Os } fails { satchel.Refused } {
+    match std.os.target() {
+        .Linux => list_linux(file, env)?
+        .MacOs => list_mac(file)?
+        _ => fail satchel.Refused { say: "Windows lists them in its own dialog" }
+    }
+}
+
+/// Opens `files` with `h`. Starts the app and returns: call on a worker. A `headless` run opens
+/// nothing.
+pub fn launch(h: Handler, files: Vec<std.path.OsPath>, env: Env, headless: bool) needs { satchel.Os } fails { satchel.Refused } {
+    if headless || files.is_empty() { return }
+    match std.os.target() {
+        .Linux => launch_linux(h, files, env)?
+        .MacOs => {
+            let argv: Vec<std.path.OsPath> = [std.path.OsPath.from_str("open"), std.path.OsPath.from_str("-a"), std.path.OsPath.from_str(h.id)]
+            for f in files { argv.push(f.clone()) }
+            try { start(argv, env.vars)? } catch { satchel.fs.IoError { say, .. } => fail satchel.Refused { say } }
+        }
+        _ => fail satchel.Refused { say: "use the system's Open With dialog" }
+    }
+}
+
+priv fn launch_linux(h: Handler, files: Vec<std.path.OsPath>, env: Env) needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(exec) = h.exec else { fail satchel.Refused { say: "it has no Exec line" } }
+    let runs = exec_argv(exec, files)
+    if runs.is_empty() { fail satchel.Refused { say: "its Exec line is empty" } }
+    for argv in runs {
+        try { start(argv, env.vars)? } catch {
+            satchel.fs.IoError { say, .. } => fail satchel.Refused { say: "${argv[0].to_str_lossy()}: $say" }
+        }
+    }
+}
+
+/// A file chosen to open, with the identity its listing read.
+pub struct Chosen { pub path: std.path.OsPath, pub id: Option<satchel.fs.Ident> }
+
+/// Why `files` can't be acted on: one isn't the item chosen any more (renamed away, replaced,
+/// gone), by the identity its listing read. Reads the disk: on a worker.
+pub fn changed_since(files: Vec<Chosen>) -> Option<str> needs { satchel.Os } {
+    for f in files {
+        if f.id is .Some(_) && satchel.fs.ident_at(f.path) != f.id {
+            let name = std.text.from_utf8_lossy(f.path.file_name() ?? [])
+            return .Some("“$name” changed since it was chosen, so nothing was opened: choose it again")
+        }
+    }
+    .None
+}

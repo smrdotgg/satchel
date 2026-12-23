@@ -1,0 +1,119 @@
+/// macOS: the "open documents" Apple event, which says which folders to show, whether Satchel was
+/// running or macOS launched it for them. AppKit calls the handler on the main thread.
+namespace satchel.incoming
+
+/// Each `[u8]` ends with a NUL. An object's address in a `u64` is what AppKit passes to the handlers.
+@target(os: "macos")
+pub shareable extern service MacEvents {
+    fn new_class(base: Option<satchel.openwith.MacObj>, @ptr name: [u8], extra: u64) -> Option<satchel.openwith.MacObj> = "objc_allocateClassPair";
+    fn add_handler(class: satchel.openwith.MacObj, name: Option<satchel.openwith.MacObj>, body: std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>, @ptr types: [u8]) -> u8 = "class_addMethod";
+    fn add_observer(class: satchel.openwith.MacObj, name: Option<satchel.openwith.MacObj>, body: std.ffi.CFn<fn(u64, u64, u64) -> ()>, @ptr types: [u8]) -> u8 = "class_addMethod";
+    fn finish_class(class: satchel.openwith.MacObj) = "objc_registerClassPair";
+    fn instance(class: satchel.openwith.MacObj, extra: u64) -> Option<satchel.openwith.MacObj> = "class_createInstance";
+    /// The `extra` bytes of an instance.
+    fn extra(of: satchel.openwith.MacObj) -> Option<std.ffi.MutPtr<u64>> = "object_getIndexedIvars";
+    @c_symbol("satchel_open_documents") fn on_open() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("satchel_will_finish_launching") fn on_launch() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+
+    @objc("defaultCenter") fn center(class: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @objc("addObserver:selector:name:object:") fn observe(center: satchel.openwith.MacObj, who: satchel.openwith.MacObj, how: Option<satchel.openwith.MacObj>, name: Option<satchel.openwith.MacObj>, from: Option<satchel.openwith.MacObj>);
+    @objc("sharedAppleEventManager") fn manager(class: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") fn handle(manager: satchel.openwith.MacObj, who: satchel.openwith.MacObj, how: Option<satchel.openwith.MacObj>, class: u32, id: u32);
+    @objc("paramDescriptorForKeyword:") fn param(event: satchel.openwith.MacObj, key: u32) -> Option<satchel.openwith.MacObj>;
+    @objc("numberOfItems") fn items(list: satchel.openwith.MacObj) -> i64;
+    @objc("descriptorAtIndex:") fn item(list: satchel.openwith.MacObj, i: i64) -> Option<satchel.openwith.MacObj>;
+    @objc("fileURLValue") fn file_url(item: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+}
+
+/// `kCoreEventClass`, 'aevt', and `kAEOpenDocuments`, 'odoc'.
+priv const CORE: u32 = 0x61657674
+priv const OPEN_DOCUMENTS: u32 = 0x6f646f63
+/// `keyDirectObject`, '----': the list of files.
+priv const DIRECT_OBJECT: u32 = 0x2d2d2d2d
+
+priv const ON_OPEN: str = "handleOpenDocuments:withReplyEvent:\0"
+priv const ON_LAUNCH: str = "willFinishLaunching:\0"
+
+/// The file paths in an open-documents event.
+priv fn paths_of(event: satchel.openwith.MacObj) -> Vec<std.path.OsPath> needs { satchel.Os } {
+    let out: Vec<std.path.OsPath> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let .Some(list) = MacEvents.param(event, DIRECT_OBJECT) else { return out }
+    let n = MacEvents.items(list)
+    // One file may come by itself rather than in a list.
+    if n <= 0 { add_path(mut out, list) }
+    let i: i64 = 1
+    while i <= n {
+        if MacEvents.item(list, i) is .Some(one) { add_path(mut out, one) }
+        i += 1
+    }
+    out
+}
+
+priv fn add_path(mut out: Vec<std.path.OsPath>, item: satchel.openwith.MacObj) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    let .Some(url) = MacEvents.file_url(item) else { return }
+    if satchel.openwith.mac_text(satchel.openwith.Mac.path(url)) is .Some(p) { out.push(std.path.OsPath.from_str(p)) }
+}
+
+@target(os: "macos")
+@c_fn("satchel_open_documents")
+pub fn open_documents(this: u64, how: u64, event: u64, answer: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .MacOs) { return }
+        let .Some(me) = satchel.openwith.mac_object(this) else { return }
+        let .Some(what) = satchel.openwith.mac_object(event) else { return }
+        let paths = paths_of(what)
+        // Which are folders is a disk question: not on the main thread.
+        if MacEvents.extra(me) is .Some(slot) { let _ = std.hot.try_with_box<Inbox, ()>(slot.read(), { inbox => satchel.host.sort_paths(paths, inbox.share()) }) }
+    }
+}
+
+/// AppKit installs its own open-documents handler while it launches, so Satchel's goes in after it,
+/// when AppKit is about to finish launching and before it hands over the event that launched the
+/// app.
+@target(os: "macos")
+@c_fn("satchel_will_finish_launching")
+pub fn will_finish_launching(this: u64, how: u64, note: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .MacOs) { return }
+        let pool = satchel.openwith.Mac.pool()
+        defer satchel.openwith.Mac.end_pool(pool)
+        let .Some(me) = satchel.openwith.mac_object(this) else { return }
+        let .Some(class) = satchel.openwith.Mac.class(b"NSAppleEventManager\0") else { return }
+        let .Some(manager) = MacEvents.manager(class) else { return }
+        MacEvents.handle(manager, me, satchel.openwith.Mac.selector(ON_OPEN), CORE, OPEN_DOCUMENTS)
+    }
+}
+
+/// Satchel's handler object, with room for one address, made once and kept for good.
+priv fn handler() -> Option<satchel.openwith.MacObj> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    // Fails when there is one already.
+    let class = MacEvents.new_class(satchel.openwith.Mac.class(b"NSObject\0"), b"SatchelOpenDocuments\0", 0)?
+    // Both return nothing and take the object and the selector, then the event and its answer, or
+    // the notification.
+    let _ = MacEvents.add_handler(class, satchel.openwith.Mac.selector(ON_OPEN), MacEvents.on_open(), b"v@:@@\0")
+    let _ = MacEvents.add_observer(class, satchel.openwith.Mac.selector(ON_LAUNCH), MacEvents.on_launch(), b"v@:@\0")
+    MacEvents.finish_class(class)
+    MacEvents.instance(class, 8)
+}
+
+/// Has AppKit tell the handler that it's about to finish launching. On the main thread, before the
+/// first window: that's when AppKit launches.
+priv fn install(move inbox: Inbox) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { inbox.release(); return }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let .Some(centers) = satchel.openwith.Mac.class(b"NSNotificationCenter\0") else { inbox.release(); return }
+    let .Some(center) = MacEvents.center(centers) else { inbox.release(); return }
+    let .Some(me) = handler() else { inbox.release(); return }
+    let .Some(slot) = MacEvents.extra(me) else { inbox.release(); return }
+    match std.hot.try_box_new_shared<Inbox>(move inbox) {
+        .Ok(at) => slot.write(at)
+        .Err(back) => { back.release(); return }
+    }
+    MacEvents.observe(center, me, satchel.openwith.Mac.selector(ON_LAUNCH), satchel.openwith.mac_string("NSApplicationWillFinishLaunchingNotification"), .None)
+}

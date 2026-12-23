@@ -1,0 +1,447 @@
+namespace satchel.handler
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+priv fn put(path: str, data: [u8]) needs { satchel.Os } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write(path, data.to_vec())?
+    } catch { _ => assert false }
+}
+
+/// What the file holds, as text; `None` when there's none.
+priv fn at(path: str) -> Option<str> needs { satchel.Os } {
+    let b = (try std.sys.Fs.read(path)).ok()?
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn drop_file(path: str) needs { satchel.Os } { let _ = (try std.sys.Fs.remove(path)).ok() }
+
+priv fn count(s: str, of: str) -> u64 { s.split(of).len() - 1 }
+
+// ---- the backup ---------------------------------------------------------------------------------
+
+priv fn read_ok(path: str) -> Option<Backup> needs { satchel.Os } { (try Backup.read(p(path))).ok() ?? .None }
+
+priv fn read_says(path: str) -> str needs { satchel.Os } {
+    try { let _ = Backup.read(p(path))?; "" } catch { satchel.Refused { say } => say }
+}
+
+test "the backup reads back what it wrote" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let b = Backup {}
+        b.put("a key with spaces|Icon", .Some(b"\x00\x01text\xff".to_vec()))
+        b.put("absent", .None)
+        b.put("empty", .Some([]))
+        b.put("a key with spaces|Icon", .Some(b"again".to_vec()))
+        let file = "$tmp/$BACKUP_FILE"
+        b.write(p(file))?
+        let .Some(back) = read_ok(file) else { assert false; return }
+        assert back == b
+        assert back.get("absent") == .Some(.None)
+        // An empty value is a value, not damage.
+        assert back.get("empty") == .Some(.Some([]))
+        assert back.get("missing") is .None
+        assert back.get("a key with spaces|Icon") == .Some(.Some(b"again".to_vec()))
+        assert Backup.read(p("$tmp/none"))? is .None
+        // A damaged backup is said, not guessed at.
+        put(file, "zz\tkey\n")
+        assert read_says(file).ends_with(", so nothing was changed")
+        put(file, "$BACKUP_HEADER\n61\tkey\n-\tkey\n")
+        assert read_says(file).contains("records key again")
+        put(file, b"\xff")
+        assert read_says(file).ends_with(", so nothing was changed")
+    }
+}
+
+priv fn accepted(text: str) -> Option<Backup> { (try Backup.decode(text)).ok() }
+
+/// Whether what `text` decodes to, if anything, is what `encode` writes: each value whole bytes of
+/// hex, or `-`.
+priv fn decodes_honestly(text: str) -> bool {
+    let .Some(b) = accepted(text) else { return true }
+    let lines = lines_of(text)
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("#") || satchel.openwith.trim(line).is_empty() { continue }
+        let hex = line.split("\t")[0].clone()
+        if hex != "-" && (hex.len() % 2 != 0 || !all_hex(hex)) { return false }
+    }
+    if accepted(b.encode()) is .Some(again) { again == b } else { false }
+}
+
+priv fn all_hex(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+test "any backup text decodes to what encode writes or an error" {
+    assert satchel.prop.check("backup_decode", 2000) { mut r =>
+        let body = if r.one_in(3) { r.string(40) } else {
+            r.joined(["\n", "\r\n", "\t", "-", "#", " ", "0", "9", "a", "f", "F", "g", "+", "é", "\u{301}", "\0", "key", "61", "+a", "-1"], 30)
+        }
+        decodes_honestly(if r.one_in(5) { body } else { "$BACKUP_HEADER\n$body" })
+    } is .None
+}
+
+/// A name for an entry: never blank or a comment (Satchel's are fixed words), never with a line
+/// break.
+priv fn any_key(mut r: satchel.prop.Rng) -> str {
+    loop {
+        let k = r.string(12).replace("\n", "").replace("\r", "")
+        if !satchel.openwith.trim(k).is_empty() && !k.starts_with("#") { return k }
+    }
+}
+
+test "any backup round trips" {
+    assert satchel.prop.check("backup_round_trip", 500) { mut r =>
+        let b = Backup {}
+        for _ in 0..r.len(6) {
+            let key = any_key(mut r)
+            b.put(key, if r.one_in(4) { .None } else { .Some(r.bytes(30)) })
+        }
+        if accepted(b.encode()) is .Some(back) { back == b } else { false }
+    } is .None
+}
+
+// A value with a multi-byte character in it was once split between pairs of hex digits, and one
+// with "+a" was read as the byte 0x0a. Both are damage.
+test "a value that isn't hex is damage, not a trap or a guess" {
+    for hex in ["a\u{e9}b", "+a", "0x", " 1", "-1", "0"] { assert accepted("$BACKUP_HEADER\n$hex\tkey\n") is .None }
+    let .Some(b) = accepted("$BACKUP_HEADER\n0aFf\tkey\n") else { assert false; return }
+    assert b.value("key") == .Some(b"\x0a\xff".to_vec())
+    // A lone CR is damage in a name, even at the end of the file.
+    assert accepted("$BACKUP_HEADER\n61\tkey\r") is .None
+    assert accepted("$BACKUP_HEADER\r\n61\tkey\r\n") is .Some(_)
+}
+
+// ---- Linux --------------------------------------------------------------------------------------
+
+priv fn linux_dirs(tmp: str, install: bool) -> Dirs needs { satchel.Os } {
+    if install { put("$tmp/data/applications/satchel.desktop", "[Desktop Entry]\n") }
+    Dirs {
+        home: p("$tmp/home"), config_home: p("$tmp/config"), data_home: p("$tmp/data"), data_dirs: [p("$tmp/system")]
+        exe: .Some(p("/home/me/.local/bin/satchel")), desktops: ["gnome"], reload_bus: .None
+    }
+}
+
+/// What the command says, with "no: " before a refusal.
+priv fn linux(change: Change, d: Dirs, backup: str) -> str needs { satchel.Os } {
+    try { run_linux(change, d, p(backup))? } catch { satchel.Refused { say } => "no: $say" }
+}
+
+priv const NAUTILUS: str = "[Default Applications]\ninode/directory=org.gnome.Nautilus.desktop\ntext/plain=gedit.desktop\n"
+priv const OTHER_SERVICE: str = "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/other\n"
+priv const SERVICE: str = "data/dbus-1/services/org.freedesktop.FileManager1.service"
+
+test "the folder default is set and removed, leaving every other line" {
+    let text = "[Added Associations]\ninode/directory=x.desktop;\n\n[Default Applications]\ntext/plain=gedit.desktop\ninode/directory=old.desktop;fallback.desktop\n# note\n"
+    assert default_app(text, MIME) == .Some("old.desktop;fallback.desktop")
+    let set = set_default_app(text, MIME, .Some(DESKTOP_ID))
+    assert set == "[Added Associations]\ninode/directory=x.desktop;\n\n[Default Applications]\ninode/directory=satchel.desktop\ntext/plain=gedit.desktop\n# note\n"
+    let removed = set_default_app(set, MIME, .None)
+    assert removed == "[Added Associations]\ninode/directory=x.desktop;\n\n[Default Applications]\ntext/plain=gedit.desktop\n# note\n"
+    assert set_default_app("", MIME, .Some(DESKTOP_ID)) == "[Default Applications]\ninode/directory=satchel.desktop\n"
+    assert set_default_app("[Other]\na=b", MIME, .Some(DESKTOP_ID)) == "[Other]\na=b\n\n[Default Applications]\ninode/directory=satchel.desktop\n"
+}
+
+test "Linux: make and restore put back exactly what was there" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let d = linux_dirs(tmp, true)
+        let backup = "$tmp/satchel/$BACKUP_FILE"
+        put("$tmp/config/mimeapps.list", NAUTILUS)
+        put("$tmp/$SERVICE", OTHER_SERVICE)
+        assert linux(.Make, d, backup).starts_with("Satchel is now the default for folders")
+        assert default_app(at("$tmp/config/mimeapps.list") ?? "", MIME) == .Some("satchel.desktop")
+        let s = at("$tmp/$SERVICE") ?? ""
+        assert is_ours(s) && s.contains("Exec=/home/me/.local/bin/satchel\n") && s.contains("Name=org.freedesktop.FileManager1")
+        // Again: the first backup stays (it isn't overwritten with Satchel's own settings).
+        let _ = linux(.Make, d, backup)
+        assert linux(.Restore, d, backup) == "Folders open in org.gnome.Nautilus.desktop again"
+        assert at("$tmp/config/mimeapps.list") == .Some(NAUTILUS)
+        assert at("$tmp/$SERVICE") == .Some(OTHER_SERVICE)
+        // The backup goes once it's put back.
+        assert at(backup) is .None
+    }
+}
+
+test "Linux: restore with nothing before removes what Satchel wrote" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let d = linux_dirs(tmp, true)
+        let backup = "$tmp/satchel/$BACKUP_FILE"
+        let _ = linux(.Make, d, backup)
+        assert linux(.Restore, d, backup) == "Folders open in the desktop's own file manager again"
+        let .Some(text) = at("$tmp/config/mimeapps.list") else { assert false; return }
+        assert default_app(text, MIME) is .None
+        assert at("$tmp/$SERVICE") is .None
+        // Without a backup at all, Restore still takes back what Satchel wrote.
+        assert linux(.Make, d, backup).starts_with("Satchel is now")
+        drop_file(backup)
+        assert linux(.Restore, d, backup).starts_with("Folders open in")
+        assert at("$tmp/$SERVICE") is .None
+        assert linux(.Restore, d, backup) == NOT_DEFAULT
+    }
+}
+
+test "Linux: restore leaves settings changed since, and make needs the desktop file" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let backup = "$tmp/satchel/$BACKUP_FILE"
+        assert linux(.Make, linux_dirs(tmp, false), backup).starts_with("no: Install Satchel first")
+        assert at(backup) is .None && at("$tmp/config/mimeapps.list") is .None
+        let d = linux_dirs(tmp, true)
+        let _ = linux(.Make, d, backup)
+        let theirs = "[Default Applications]\ninode/directory=thunar.desktop\n"
+        put("$tmp/config/mimeapps.list", theirs)
+        assert linux(.Restore, d, backup).contains("was changed since, so it was left as it is")
+        assert at("$tmp/config/mimeapps.list") == .Some(theirs)
+    }
+}
+
+test "Linux: a desktop's own list that wins is said" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        put("$tmp/config/gnome-mimeapps.list", "[Default Applications]\ninode/directory=nautilus.desktop\n")
+        assert linux(.Make, linux_dirs(tmp, true), "$tmp/$BACKUP_FILE").contains("gnome-mimeapps.list names nautilus.desktop for folders and wins over it")
+    }
+}
+
+// A write failing midway (the activation file's folder can't be written): the folder default goes
+// back as it was, and the backup made for it goes.
+test "Linux: make puts the folder default back when a write fails" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let d = linux_dirs(tmp, true)
+        let before = "[Default Applications]\ninode/directory=old.desktop\n# kept\n"
+        put("$tmp/config/mimeapps.list", before)
+        std.sys.Fs.make_dir_all("$tmp/data/dbus-1")?
+        std.sys.Fs.create_dir_mode("$tmp/data/dbus-1/services", 0o555)?
+        let backup = "$tmp/$BACKUP_FILE"
+        let said = linux(.Make, d, backup)
+        assert said.starts_with("no: ") && said.ends_with("so nothing was changed")
+        assert at("$tmp/config/mimeapps.list") == .Some(before)
+        assert at(backup) is .None
+        // With no mimeapps.list before, none after.
+        drop_file("$tmp/config/mimeapps.list")
+        assert linux(.Make, d, backup).starts_with("no: ")
+        assert at("$tmp/config/mimeapps.list") is .None
+    }
+}
+
+test "the activation file's Exec is quoted for the bus" {
+    assert service_text(p("/opt/my apps/satchel")).contains("Exec=\"/opt/my apps/satchel\"\n")
+    assert service_text(p("/a\"b$$c`d\\e")).contains("Exec=\"/a\\\"b\\$$c\\`d\\\\e\"\n")
+    // A folder named outside ASCII: quoted, and written as it is.
+    assert service_text(p("/home/été/satchel")).contains("Exec=\"/home/été/satchel\"\n")
+}
+
+/// The lines of `t` that aren't about the folder default, without white space around them.
+priv fn others(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines_of(t) {
+        let line = satchel.openwith.trim(l).to_owned()
+        let about = line.contains("=") && satchel.openwith.trim(line.split("=")[0]) == MIME
+        if about || line == "[Default Applications]" || line.is_empty() { continue }
+        out.push(move line)
+    }
+    out
+}
+
+priv fn takes(text: str, v: str) -> bool {
+    let set = set_default_app(text, MIME, .Some(v.clone()))
+    let gone = set_default_app(set, MIME, .None)
+    default_app(set, MIME) == .Some(v.clone()) && default_app(gone, MIME) is .None && others(gone) == others(text)
+}
+
+// Any mimeapps.list text: setting the folder default reads back as what was set, removing it
+// leaves none, and every line not about it stays as it was (line breaks aside).
+test "any mimeapps text takes the folder default and keeps the rest" {
+    assert satchel.prop.check("mimeapps_edit", 3000) { mut r =>
+        let text = if r.one_in(4) { r.string(60) } else {
+            r.joined(["[Default Applications]", "[Added Associations]", "[Other]", "\n", "\r\n", "inode/directory", "=", " = ", "x.desktop", ";", "#", " ", "text/plain=a.desktop", "[", "é"], 30)
+        }
+        takes(text, if r.one_in(2) { "satchel.desktop" } else { "old.desktop;fallback.desktop;" })
+    } is .None
+}
+
+// mimeapps.list was once read with U+FFFD for bytes that aren't UTF-8 and written back, so Make
+// changed the user's other lines (a comment in Latin-1, say). Such a file is refused, untouched;
+// and another file manager's activation file is kept and put back byte for byte, whatever it holds.
+test "Linux: a file that can't be read exactly is never rewritten" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let d = linux_dirs(tmp, true)
+        let backup = "$tmp/satchel/$BACKUP_FILE"
+        let latin1 = b"# caf\xe9\n[Default Applications]\ninode/directory=old.desktop\n"
+        put("$tmp/config/mimeapps.list", latin1)
+        assert linux(.Make, d, backup).contains("isn't text (UTF-8)")
+        assert std.sys.Fs.read("$tmp/config/mimeapps.list")? == latin1.to_vec()
+        assert at(backup) is .None
+        put("$tmp/config/mimeapps.list", "[Default Applications]\ninode/directory=old.desktop\n")
+        let theirs = b"[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/opt/caf\xe9/fm\n"
+        put("$tmp/$SERVICE", theirs)
+        assert linux(.Make, d, backup).starts_with("Satchel is now")
+        assert linux(.Restore, d, backup).starts_with("Folders open in old.desktop")
+        assert std.sys.Fs.read("$tmp/$SERVICE")? == theirs.to_vec()
+    }
+}
+
+// A backup whose folder default holds a line break (damaged, or crafted) would write lines of its
+// own into mimeapps.list on Restore.
+test "Linux: restore refuses a folder default with a line break" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let d = linux_dirs(tmp, true)
+        let backup = "$tmp/satchel/$BACKUP_FILE"
+        put("$tmp/config/mimeapps.list", "[Default Applications]\ninode/directory=old.desktop\n")
+        let _ = linux(.Make, d, backup)
+        let ours = at("$tmp/config/mimeapps.list")
+        for bad in [b"x.desktop\n[Default Applications]\ntext/html=evil.desktop".to_vec(), b"a\rb".to_vec(), b"a\0b".to_vec(), b"caf\xe9".to_vec(), b"a\xc2\x85b".to_vec()] {
+            let b = read_ok(backup) ?? Backup {}
+            b.put("mimeapps.list inode/directory", .Some(bad.clone()))
+            b.write(p(backup))?
+            let said = linux(.Restore, d, backup)
+            assert said.contains("damaged") && said.contains("nothing was changed")
+            assert at("$tmp/config/mimeapps.list") == ours
+            assert at(backup) is .Some(_)
+        }
+    }
+}
+
+test "a headless run never changes the default" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        let d = linux_dirs(tmp, true)
+        let said = try { run(.Make, d, .Some(p("$tmp/satchel/settings.json")), true)? } catch { satchel.Refused { say } => say }
+        assert said == "The default for folders isn't changed in tests or headless runs"
+        assert at("$tmp/config/mimeapps.list") is .None
+        let nowhere = try { run(.Make, d, .None, false)? } catch { satchel.Refused { say } => say }
+        assert nowhere == "There's no settings folder to keep the backup in"
+        // The backup goes beside the settings file.
+        if std.os.target() is .Linux {
+            assert run(.Make, d, .Some(p("$tmp/satchel/settings.json")), false)?.starts_with("Satchel is now")
+            assert at("$tmp/satchel/$BACKUP_FILE") is .Some(_)
+        }
+    }
+}
+
+test "where the desktop keeps things comes from the environment" {
+    let map = std.sys.EnvMap.from([("HOME", "/h"), ("XDG_CONFIG_HOME", "relative"), ("XDG_DATA_HOME", "/d"), ("XDG_DATA_DIRS", "/a:rel:/b"), ("XDG_CURRENT_DESKTOP", "KDE")])?
+    provide { satchel.Live, std.Unsafe } {
+        provide { std.sys.Env.Fixed(map) } {
+            let d = Dirs.from_env()?
+            assert d.config_home == p("/h/.config") && d.data_home == p("/d") && d.data_dirs == [p("/a"), p("/b")]
+            assert d.desktops == ["kde"] && d.exe is .Some(_)
+        }
+        provide { std.sys.Env.Empty } {
+            assert (try { let _ = Dirs.from_env()?; "" } catch { satchel.Refused { say } => say }) == (if std.os.windows() { "" } else { "HOME isn't set" })
+        }
+    }
+}
+
+// ---- macOS --------------------------------------------------------------------------------------
+
+/// What LaunchServices answers now, and whether that was chosen (or is its guess).
+priv struct FakeViewer { now: Option<str> = .None, chosen: bool = false }
+
+pub service ViewerControl {
+    fn becomes(id: Option<str>, chosen: bool);
+}
+
+pub layer FakeServices: Handlers, ViewerControl {
+    let state: Shared<Mutex<FakeViewer>> = Shared.new_mutex(FakeViewer {})
+    fn current() -> Option<str> { Shared.with_mutex(state) { mut s => s.now.clone() } }
+    fn chosen() -> Option<str> { Shared.with_mutex(state) { mut s => if s.chosen { s.now.clone() } else { .None } } }
+    fn choose(bundle_id: str) { Shared.with_mutex(state) { mut s => s.now = .Some(bundle_id.clone()); s.chosen = true } }
+    fn becomes(id: Option<str>, chosen: bool) { Shared.with_mutex(state) { mut s => s.now = id.clone(); s.chosen = chosen } }
+}
+
+priv fn mac(change: Change, bundle: Option<str>, backup: str) -> str needs { Handlers, satchel.Os } {
+    try { run_mac(change, bundle, p(backup))? } catch { satchel.Refused { say } => "no: $say" }
+}
+
+test "macOS: make needs the bundle, and restore puts back the old viewer" {
+    provide { satchel.Live, FakeServices, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let backup = "${dir.path()}/$BACKUP_FILE"
+        let us: Option<str> = .Some(BUNDLE_ID)
+        ViewerControl.becomes(.Some("com.cocoatech.PathFinder"), true)
+        assert mac(.Make, .None, backup).starts_with("no: Only Satchel.app can be the default for folders")
+        assert Handlers.current() == .Some("com.cocoatech.PathFinder")
+        assert mac(.Make, us, backup).starts_with("Satchel is now")
+        assert Handlers.current() == us
+        let _ = mac(.Make, us, backup)
+        assert mac(.Restore, us, backup) == "Folders open in com.cocoatech.PathFinder again"
+        assert Handlers.current() == .Some("com.cocoatech.PathFinder")
+        // Only LaunchServices' guess (Archive Utility): Finder, never the guess.
+        ViewerControl.becomes(.Some("com.apple.archiveutility"), false)
+        let _ = mac(.Make, us, backup)
+        assert mac(.Restore, us, backup) == "Folders open in Finder again"
+        assert Handlers.current() == .Some(FINDER)
+        // Nothing at all: Finder.
+        ViewerControl.becomes(.None, false)
+        let _ = mac(.Make, us, backup)
+        assert mac(.Restore, us, backup) == "Folders open in Finder again"
+        assert Handlers.current() == .Some(FINDER)
+        // Changed since by something else: left alone.
+        let _ = mac(.Make, us, backup)
+        ViewerControl.becomes(.Some("com.other"), true)
+        assert mac(.Restore, us, backup).contains("com.other is, set since")
+        assert Handlers.current() == .Some("com.other")
+        // Satchel chosen already, by hand and in other letters: nothing of anyone else's to keep.
+        ViewerControl.becomes(.Some("GG.SMR.Satchel"), true)
+        let _ = mac(.Make, us, backup)
+        assert mac(.Restore, us, backup) == "Folders open in Finder again"
+    }
+}
+
+test "macOS: restore refuses a viewer that isn't a bundle id" {
+    provide { satchel.Live, FakeServices, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let backup = "${dir.path()}/$BACKUP_FILE"
+        for bad in [Vec.new<u8>(), b"com.caf\xe9".to_vec(), b"com.a com.b".to_vec(), b"com.a\n".to_vec()] {
+            ViewerControl.becomes(.Some("com.cocoatech.PathFinder"), true)
+            let _ = mac(.Make, .Some(BUNDLE_ID), backup)
+            let b = read_ok(backup) ?? Backup {}
+            b.put("public.folder viewer", .Some(bad.clone()))
+            b.write(p(backup))?
+            assert mac(.Restore, .Some(BUNDLE_ID), backup).contains("damaged")
+            assert Handlers.current() == .Some(BUNDLE_ID)
+            drop_file(backup)
+        }
+    }
+}
+
+priv fn real_viewer() -> Option<str> needs { satchel.Os } {
+    provide { Handlers.LaunchServices(p("/nowhere")) } { let _ = Handlers.current(); Handlers.chosen() }
+}
+
+// Read-only: what LaunchServices says the folder viewer is.
+test "macOS: this program isn't an app bundle" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { satchel.Live, std.Unsafe } { assert real_viewer() is .None && bundle_id() is .None }
+}

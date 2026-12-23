@@ -1,0 +1,237 @@
+namespace satchel.openwith
+
+priv const GLOBS: str = """
+    # This file was automatically generated
+    50:text/plain:*.txt
+    50:text/x-csrc:*.c
+    50:text/x-c++src:*.C:cs
+    50:image/png:*.png
+    60:application/x-compressed-tar:*.tar.gz
+    50:application/gzip:*.gz
+    55:text/x-makefile:makefile
+    10:text/x-readme:README*
+    """
+
+priv fn mime(name: str) -> str { if mime_from_globs(GLOBS, name) is .Some(m) { m.1.clone() } else { "" } }
+
+test "globs2 picks the weightiest then longest match" {
+    assert mime("notes.TXT") == "text/plain"
+    assert mime("a.tar.gz") == "application/x-compressed-tar"
+    assert mime("a.gz") == "application/gzip"
+    // A case-sensitive line.
+    assert mime("x.C") == "text/x-c++src"
+    assert mime("x.c") == "text/x-csrc"
+    assert mime("Makefile") == "text/x-makefile"
+    assert mime("README.md") == "text/x-readme"
+    assert mime_from_globs(GLOBS, "photo.jpeg") is .None
+}
+
+priv const USER_LIST: str = """
+    [Default Applications]
+    text/plain=gone.desktop;org.gnome.TextEditor.desktop;
+    image/png=org.gnome.Loupe.desktop
+
+    [Added Associations]
+    text/plain=vim.desktop;code.desktop;
+
+    [Removed Associations]
+    text/plain=nano.desktop;
+    """
+priv const SYSTEM_LIST: str = "[Default Applications]\ntext/plain=gedit.desktop\n"
+priv const CACHE: str = "[MIME Cache]\ntext/plain=gedit.desktop;nano.desktop;hidden.desktop;org.gnome.TextEditor.desktop;\nimage/png=gimp.desktop;\n"
+
+priv fn desktop(id: str) -> Option<Desktop> {
+    let text = match id {
+        "org.gnome.TextEditor.desktop" => "[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Texteditor\nExec=gnome-text-editor %U\nMimeType=text/plain;\n"
+        "vim.desktop" => "[Desktop Entry]\nName=Vim\nExec=vim %F\nTerminal=true\n"
+        "code.desktop" => "[Desktop Entry]\nName=Visual Studio Code\nExec=/usr/share/code/code --unity-launch %F\n[Desktop Action new]\nName=New Window\nExec=code --new-window\n"
+        "gedit.desktop" => "[Desktop Entry]\nName=gedit\nExec=gedit %U\n"
+        "nano.desktop" => "[Desktop Entry]\nName=GNU nano\nExec=nano %F\n"
+        "hidden.desktop" => "[Desktop Entry]\nName=Hidden\nExec=hidden %f\nHidden=true\n"
+        "gimp.desktop" => "[Desktop Entry]\nName=GIMP\nExec=gimp-2.10 %U\n"
+        _ => return .None
+    }
+    parse_desktop(text, "en_US.UTF-8")
+}
+
+// The default from the user's list (skipping one whose file is gone), then the added
+// associations, then the cache, without removed or hidden apps or the same app twice.
+test "Linux handlers follow the spec order" {
+    let lists: Vec<MimeApps> = [parse_mimeapps(USER_LIST), parse_mimeapps(SYSTEM_LIST)]
+    let caches: Vec<Vec<(str, Vec<str>)>> = [parse_mimeinfo_cache(CACHE)]
+    let got = resolve("text/plain", lists, caches, desktop)
+    let names: Vec<(str, bool)> = [(h.name.clone(), h.default) for h in got]
+    let want: Vec<(str, bool)> = [("Text Editor", true), ("Vim", false), ("Visual Studio Code", false), ("gedit", false)]
+    assert names == want
+    // The main entry's Exec, not an action's.
+    assert got[2].exec == Option.Some("/usr/share/code/code --unity-launch %F")
+    // A default whose file is missing is skipped.
+    let png = resolve("image/png", lists, caches, desktop)
+    assert png.len() == 1 && png[0].name == "GIMP" && !png[0].default
+    assert resolve("video/mp4", lists, caches, desktop).is_empty()
+}
+
+priv fn name_in(text: str, lang: str) -> str { if parse_desktop(text, lang) is .Some(d) { d.name.clone() } else { "" } }
+
+test "desktop files give a translated name" {
+    let text = "[Desktop Entry]\nName=Text Editor\nName[de]=Texteditor\nName[de_AT]=Texteditor (AT)\nExec=te %U\n"
+    assert name_in(text, "de_DE.UTF-8") == "Texteditor"
+    assert name_in(text, "de_AT.UTF-8") == "Texteditor (AT)"
+    assert name_in(text, "C") == "Text Editor"
+    assert parse_desktop("[Desktop Entry]\nName=Link\nType=Link\nExec=x\n", "C") is .None
+    assert parse_desktop("[Desktop Entry]\nName=No exec\n", "C") is .None
+}
+
+priv fn paths(names: [str]) -> Vec<std.path.OsPath> { [std.path.OsPath.from_str(n) for n in names] }
+
+/// [`exec_argv`] as text (every name here is UTF-8), each run joined with bars.
+priv fn runs(exec: str, files: Vec<std.path.OsPath>) -> Vec<str> {
+    [std.text.join([a.to_str() ?? "not UTF-8" for a in run], "|") for run in exec_argv(exec, files)]
+}
+
+test "Exec lines expand their field codes" {
+    assert runs("gedit %U", paths(["/a b.txt", "/c"])) == ["gedit|/a b.txt|/c"]
+    assert runs("viewer --one %f", paths(["/a", "/b"])) == ["viewer|--one|/a", "viewer|--one|/b"]
+    assert runs("\"/opt/My App/run\" --file=%f %i %c", paths(["/a"])) == ["/opt/My App/run|--file=/a"]
+    assert runs("sh -c \"echo \\\"hi\\\" 100%%\" %F", paths(["/a"])) == ["sh|-c|echo \"hi\" 100%|/a"]
+    // No field code: files at the end.
+    assert runs("plain", paths(["/a"])) == ["plain|/a"]
+    assert unescape_value("a\\sb\\\\c") == "a b\\c"
+    assert unescape_value("a\\qb\\") == "a\\qb\\"
+}
+
+// ---- robustness of desktop files and Exec lines ----
+
+/// A file name with anything in it: spaces, quotes, newlines, `%`, a leading `-`.
+priv fn any_file(mut r: satchel.prop.Rng) -> str {
+    "/${r.joined(["a", " ", "\"", "'", "\n", "%", "%f", "%F", "%%", "-", "--x", "\\", "$", "`", "é", ";", "\t", "*"], 8)}"
+}
+
+priv fn any_files(mut r: satchel.prop.Rng, least: u64, most: u64) -> Vec<std.path.OsPath> {
+    let n = least + r.below(most - least + 1)
+    let out: Vec<std.path.OsPath> = []
+    for _ in 0..n { out.push(std.path.OsPath.from_str(any_file(mut r))) }
+    out
+}
+
+/// Whether `exec` gives one run: `head`, then every file.
+priv fn all_in_one(exec: str, head: [str], files: Vec<std.path.OsPath>) -> bool {
+    let want = paths(head)
+    for f in files { want.push(f.clone()) }
+    exec_argv(exec, files) == [want]
+}
+
+/// Whether `exec` gives a run for each file: `app`, then `before` and the file as one argument.
+priv fn one_each(exec: str, before: str, files: Vec<std.path.OsPath>) -> bool {
+    let got = exec_argv(exec, files)
+    if got.len() != files.len() { return false }
+    for i in 0..files.len() {
+        let last = std.bytes.Bytes.new()
+        last.push_str(before)
+        last.push_bytes(files[i].view_of())
+        if got[i].len() != 2 || !got[i][0].eq_bytes("app") || !got[i][1].eq_bytes(last) { return false }
+    }
+    true
+}
+
+// Whatever the file names, each lands as one argument, exactly as it is, as many times as its
+// field code says: `%F`/`%U` all of them in one run, `%f`/`%u` one per run, none at the end.
+test "every file is one argument whatever its name" {
+    assert satchel.prop.check("exec_argv_files", 2000) { mut r =>
+        let files = any_files(mut r, 1, 4)
+        all_in_one("app %F", ["app"], files)
+            && all_in_one("app %U", ["app"], files)
+            && all_in_one("app", ["app"], files)
+            && all_in_one("\"/opt/My App/run\" -n %F", ["/opt/My App/run", "-n"], files)
+            && one_each("app %f", "", files)
+            && one_each("app --file=%u %i", "--file=", files)
+            && all_in_one("app 100%% %F", ["app", "100%"], files)
+            && all_in_one("app %%f %F", ["app", "%f"], files)
+            && all_in_one("app --literal=%%f", ["app", "--literal=%f"], files)
+    } is .None
+}
+
+// Any Exec line: never a trap, never an empty command, never a NUL.
+test "any Exec line runs something sane" {
+    assert satchel.prop.check("exec_argv_any", 3000) { mut r =>
+        let exec = r.joined(["app", " ", "\"", "\\\"", "\\\\", "\\", "%f", "%F", "%u", "%U", "%%", "%", "%i", "%c", "%k", "--x=", "'", "\t", "é"], 12)
+        let files = any_files(mut r, 0, 2)
+        let ok = true
+        for run in exec_argv(exec, files) {
+            if run.is_empty() || run.any({ a => a.has_nul() }) { ok = false }
+        }
+        ok
+    } is .None
+}
+
+// A literal "%%f" (the text "%f") was once taken for the field code, so the app ran once per file
+// and was given none of them.
+test "a literal percent f isn't a field code" {
+    assert runs("app --x=%%f", paths(["/a", "/b"])) == ["app|--x=%f|/a|/b"]
+    // A stray %f with %F is dropped, not an empty argument.
+    assert runs("app %f %F", paths(["/a", "/b"])) == ["app|/a|/b"]
+}
+
+// A file whose name isn't UTF-8 has to reach the app byte for byte: with U+FFFD in its place the
+// app is asked to open a file that doesn't exist, or another one.
+test "a name that isn't UTF-8 is passed exactly" {
+    let f: Vec<std.path.OsPath> = [std.path.OsPath.from_bytes(b"/caf\xe9.txt")]
+    for exec in ["app %f", "app %F", "app", "app --file=%u"] {
+        let got = exec_argv(exec, f)
+        assert got.len() == 1 && got[0][got[0].len() - 1].ends_with_bytes(b"/caf\xe9.txt")
+    }
+}
+
+/// Whether `p` is in `dir` or a folder of it, with no way out of it on the way.
+priv fn stays_in(p: std.path.OsPath, dir: str) -> bool {
+    let s = p.to_str() ?? ""
+    let parts = s.split("/")
+    s.starts_with("$dir/") && !parts.contains("..") && parts.len() <= dir.split("/").len() + 2
+}
+
+priv fn all_stay_in(found: Vec<std.path.OsPath>, dir: str) -> bool {
+    for p in found { if !stays_in(p, dir) { return false } }
+    true
+}
+
+// An id from `mimeapps.list` joined to the applications folder as it was would read a desktop file
+// from anywhere ("../../x.desktop", "/tmp/x.desktop"), and run its Exec line. Only a file name
+// ending in `.desktop` is looked up.
+test "a desktop id never reaches outside the applications folders" {
+    let dir = "/usr/share/applications"
+    let apps = paths(["/usr/share/applications"])
+    for id in ["../../tmp/x.desktop", "/tmp/x.desktop", "a/../../b.desktop", "..desktop", ".hidden.desktop", "x\0.desktop", "", "x.sh", "kde-../x.desktop", ".desktop"] {
+        assert desktop_paths(apps, id).is_empty()
+    }
+    assert desktop_paths(apps, "org.gnome.gedit.desktop") == paths(["$dir/org.gnome.gedit.desktop"])
+    assert desktop_paths(apps, "kde-dolphin.desktop") == paths(["$dir/kde-dolphin.desktop", "$dir/kde/dolphin.desktop"])
+    assert satchel.prop.check("desktop_ids", 2000) { mut r =>
+        let id = r.joined(["a", "-", ".", "..", "/", "\\", ".desktop", "é", "\0", " "], 8)
+        all_stay_in(desktop_paths(apps, id), dir)
+    } is .None
+}
+
+priv fn sane(list: Vec<(str, Vec<str>)>) -> bool {
+    !list.any({ e => e.0.contains("\n") || e.1.any({ id => id.is_empty() || id.contains(";") }) })
+}
+
+// Any key file: parsing never traps (desktop files, mimeapps.list, mimeinfo.cache).
+test "any key file parses" {
+    assert satchel.prop.check("key_files_any", 2000) { mut r =>
+        let text = if r.one_in(4) { r.string(100) } else {
+            r.joined([
+                "[Desktop Entry]", "[Default Applications]", "[Added Associations]", "[Removed Associations]", "[MIME Cache]", "[", "]", "\n", "\r\n", "=", ";",
+                "Name", "Name[de]", "Exec", "Type=Application", "MimeType", "Hidden=true", "text/plain", "a.desktop", " ", "#", "\\s", "\\", "é",
+            ], 40)
+        }
+        let _ = parse_desktop(text, "de_DE.UTF-8")
+        let m = parse_mimeapps(text)
+        let _ = unescape_value(text)
+        sane(m.defaults) && sane(m.added) && sane(m.removed) && sane(parse_mimeinfo_cache(text))
+    } is .None
+}
+
+test "trim takes any white space off both ends" {
+    assert trim(" \t a b\u{a0}\u{2028}\r\n") == "a b"
+    assert trim("\u{85}") == "" && trim("") == "" && trim("é") == "é"
+}

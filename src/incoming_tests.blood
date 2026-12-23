@@ -1,0 +1,143 @@
+namespace satchel.incoming
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+test "file URIs become paths" {
+    assert file_uri_path("file:///home/me/a%20b/c%C3%A9") == .Some(p("/home/me/a b/cé"))
+    assert file_uri_path("file://localhost/tmp/x") == .Some(p("/tmp/x"))
+    assert file_uri_path("file://server/share/x") is .None
+    assert file_uri_path("https://example.com/x") is .None
+    // A stray % stays.
+    assert file_uri_path("file:///100%") == .Some(p("/100%"))
+    assert file_uri_path("file:///") == .Some(p("/"))
+    assert file_uri_path("file://") is .None
+    assert file_uri_path("") is .None
+}
+
+/// Percent-encodes a path's bytes as a file manager's caller would (unreserved and `/` as they
+/// are).
+priv fn encoded(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain { out.push_byte(c) } else { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Upper) }
+    }
+    out.into_str_lossy()
+}
+
+/// Any path (any bytes but NUL) sent as a `file://` URI comes back exactly.
+test "any path round-trips through a file URI" {
+    let bad = satchel.prop.check("file_uri_round_trip", 3000) { mut r =>
+        let b: Vec<u8> = ['/']
+        for c in r.bytes(30) { if c != 0u8 { b.push(c) } }
+        let host: str = r.pick(["", "localhost"])
+        let uri = "file://$host${encoded(b)}"
+        if file_uri_path(uri) is .Some(got) { got.eq_bytes(b) } else { false }
+    }
+    assert bad is .None
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn digit(c: u8) -> u8 { ("0123456789abcdef".find(std.text.from_utf8_lossy([c | 0x20u8])) ?? 0).to_u8() }
+
+/// What a `file://` URI names, the plain way: a local host, no fragment, each `%` and two hex
+/// digits a byte (never a NUL or a `/`, which no name holds), anything else as it is.
+priv fn reference(uri: str) -> Option<Vec<u8>> {
+    if !uri.starts_with("file://") { return .None }
+    let rest = uri[7..]
+    let at = (try rest.find("/")).ok()?
+    let host = rest[0..at]
+    if !(host == "" || host == "localhost") || rest[at..].contains("#") { return .None }
+    let b: [u8] = rest[at..]
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && is_hex(b[i + 1]) && is_hex(b[i + 2]) {
+            let v = digit(b[i + 1]) * 16u8 + digit(b[i + 2])
+            if v == 0u8 || v == '/' { return .None }
+            out.push(v)
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv const BITS: [str; 20] = [
+    "file://", "file:", "localhost", "server", "/", "%", "%2F", "%2f", "%00", "%+f", "%-1", "%41",
+    "%C3%A9", "%zz", "#", "?", "a", "é", " ", "%é",
+]
+
+/// Any text: never a trap, and what's read is what the URI names, the plain way.
+test "any URI gives what it names or nothing" {
+    let bad = satchel.prop.check("file_uri_any", 5000) { mut r =>
+        let uri = r.joined(BITS, 10)
+        match (file_uri_path(uri), reference(uri)) {
+            (.Some(got), .Some(want)) => got.eq_bytes(want)
+            (.None, .None) => true
+            _ => false
+        }
+    }
+    assert bad is .None
+}
+
+/// Found by the test above in its time: "%+f" was read as the byte 0x0f, "%2F" became a separator
+/// inside a name, "%00" a NUL, and a fragment ("#…") part of the path; a "%" before a character that
+/// isn't ASCII threw the whole URI away. GLib refuses the first four too; the last is a literal "%".
+test "a file URI never hides a separator, a NUL or a fragment" {
+    for uri in ["file:///a%2Fb", "file:///a%2fb", "file:///a%00b", "file:///a#frag", "file:///a%2F..%2Fetc"] {
+        assert file_uri_path(uri) is .None
+    }
+    assert file_uri_path("file:///a%+fb") == .Some(p("/a%+fb"))
+    assert file_uri_path("file:///a%-1b") == .Some(p("/a%-1b"))
+    assert file_uri_path("file:///caf%é") == .Some(p("/caf%é"))
+}
+
+test "folders open and items are selected in theirs" {
+    provide { satchel.Live, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-incoming")?
+        defer dir.close_quiet()
+        let d = p(dir.path())
+        std.sys.Fs.make_dir_all("${dir.path()}/sub")?
+        std.sys.Fs.write("${dir.path()}/a.txt", b"a".to_vec())?
+        std.sys.Fs.write("${dir.path()}/sub/b.txt", b"b".to_vec())?
+        let shows = classify([d.join_str("sub"), d.join_str("a.txt"), d.join_str("sub/b.txt"), d.join_str("missing")], false)
+        assert shows == [
+            Show.Folder(d.join_str("sub")),
+            Show.Items(d.clone(), [p("a.txt"), p("missing")]),
+            Show.Items(d.join_str("sub"), [p("b.txt")]),
+        ]
+        // ShowItems: a folder is shown selected in its parent.
+        let sub: Vec<Show> = [Show.Items(d.clone(), [p("sub")])]
+        assert classify([d.join_str("sub")], true) == sub
+        assert classify([p("${dir.path()}/sub/")], true) == sub
+        assert classify([p("${dir.path()}/sub/.")], true) == sub
+        assert classify([p("${dir.path()}//sub")], true) == sub
+        // One with no folder of its own can only be opened.
+        let top: Vec<Show> = [Show.Folder(p("/")), Show.Folder(p("/a/.."))]
+        assert classify([p("/"), p("/a/..")], true) == top
+        assert classify([], false).is_empty()
+        // A name that isn't text keeps its bytes.
+        let odd: Vec<Show> = [Show.Items(p("/nowhere"), [std.path.OsPath.from_bytes(b"\xff")])]
+        assert classify([std.path.OsPath.from_bytes(b"/nowhere/\xff")], false) == odd
+    }
+}
+
+test "requests wait in the inbox in order, and empty ones don't" {
+    provide { satchel.Live, std.Unsafe } {
+        let inbox = Inbox.new(satchel.host.Bell.new())
+        let other = inbox.share()
+        other.post([], .None)
+        assert inbox.take() is .None
+        other.post([.Folder(p("/a"))], .Some("t"))
+        other.post([.Folder(p("/b"))], .None)
+        other.release()
+        assert inbox.take() == .Some(Ask { shows: [.Folder(p("/a"))], token: .Some("t") })
+        assert inbox.take() == .Some(Ask { shows: [.Folder(p("/b"))], token: .None })
+        assert inbox.take() is .None
+        inbox.release()
+    }
+}
