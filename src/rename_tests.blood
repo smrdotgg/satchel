@@ -1,0 +1,138 @@
+namespace satchel.rename
+
+priv fn rule(find: str, replace: str) -> Rule { Rule { find: find.clone(), replace: replace.clone() } }
+
+/// The same with Find a regular expression.
+priv fn re(find: str, replace: str) -> Rule { Rule { find: find.clone(), replace: replace.clone(), regex: true } }
+
+priv fn one(r: Rule, name: str) -> str fails { satchel.Refused } { r.compile()?.apply(name, false, "Photos", 0).0 }
+
+/// Why a rule can't be used ("" when it can).
+priv fn refusal(r: Rule) -> str { try { let _ = r.compile()?; "" } catch { satchel.Refused { say } => say } }
+
+priv fn items(names: [str]) -> Vec<Item> { [Item { name: n.clone() } for n in names] }
+
+priv fn dir(others: [str], ignores_case: bool) -> Dir { Dir.of("Photos", [o.clone() for o in others], ignores_case) }
+
+priv fn run(r: Rule, names: [str], move d: Dir) -> Plan fails { satchel.Refused } { plan(r.compile()?, items(names), [d], .Linux) }
+
+priv fn problem(s: Status, about: str) -> bool { if s is .Problem(why) { why.contains(about) } else { false } }
+
+test "plain text replaces every occurrence and ignores capitals unless asked" {
+    assert one(rule("a", "o"), "banana.txt")? == "bonono.txt"
+    assert one(rule("IMG", "Photo"), "img_IMG.jpg")? == "Photo_Photo.jpg"
+    assert one(Rule { find: "IMG", replace: "Photo", case_sensitive: true }, "img_IMG.jpg")? == "img_Photo.jpg"
+    // Regex characters are plain text here, and so is `$1`.
+    assert one(rule("(1)", "$$1"), "copy (1).txt")? == "copy $$1.txt"
+    assert one(rule("x", ""), "xax")? == "a"
+}
+
+test "regex captures" {
+    assert one(re("^IMG_(\\d+)$$", "Photo $$1"), "IMG_0042.JPG")? == "Photo 0042.JPG"
+    assert one(re("(?<y>\\d{4})-(?<m>\\d\\d)", "$${m}.$${y}"), "report 2024-03.pdf")? == "report 03.2024.pdf"
+    assert one(re("(\\w+) (\\w+)", "$${2}_$$1"), "hello world.md")? == "world_hello.md"
+    assert one(re("\\d", "$$$$"), "a1b2")? == "a$$b$$"
+    // Capitals: ignored unless asked, also in regex mode.
+    assert one(re("^img", "x"), "IMG_1.jpg")? == "x_1.jpg"
+    assert one(Rule { find: "^img", replace: "x", regex: true, case_sensitive: true }, "IMG_1.jpg")? == "IMG_1.jpg"
+    // A bad pattern says why, in a line.
+    assert refusal(re("(unclosed", "")) == "Regex: found open group without closing ')'"
+}
+
+/// The counter counts the items Find matches, so ones it leaves alone don't use a number.
+test "the counter counts only matches" {
+    let p = run(re("^IMG_\\d+", "Rome {n}"), ["IMG_trip", "IMG_01.jpg", "notes.txt", "IMG_02.jpg"], dir([], false))?
+    assert p.new == ["IMG_trip", "Rome 1.jpg", "notes.txt", "Rome 2.jpg"]
+    assert run(rule("IMG", "{n}"), ["a", "IMG_1", "IMG_2"], dir([], false))?.new == ["a", "1_1", "2_2"]
+    // With nothing to find, every item counts.
+    assert run(rule("", "{n}"), ["a", "b"], dir([], false))?.new == ["1", "2"]
+}
+
+test "plain text is byte-safe and folds only ASCII" {
+    assert one(rule("é", "e"), "café É.txt")? == "cafe É.txt"
+    // É and é aren't folded, as in a regex here.
+    assert one(rule("CAFÉ", "x"), "café.txt")? == "café.txt"
+    assert one(rule("caf", "x"), "CAFé.txt")? == "xé.txt"
+    // Left to right, no overlaps.
+    assert one(rule("aa", "b"), "aaa")? == "ba"
+}
+
+test "tokens expand and pad" {
+    let c = rule("", "Trip {n:3}").compile()?
+    for (i, want) in [(0u64, "Trip 001.jpg"), (1, "Trip 002.jpg"), (2, "Trip 003.jpg")] { assert c.apply("IMG_9.jpg", false, "Rome", i).0 == want }
+    let r = Rule { replace: "{parent} {n} {name} [{ext}]", start: "10", step: "5" }
+    assert r.compile()?.apply("IMG_9.jpg", false, "Rome", 2).0 == "Rome 20 IMG_9 [jpg].jpg"
+    let below = Rule { replace: "{n:3}", start: "-1" }.compile()?
+    assert below.apply("a", false, "", 0).0 == "-001" && below.apply("a", false, "", 1).0 == "000"
+    // Not a token: stays as typed. Too much padding isn't a token either.
+    assert one(rule("", "{x} {n:99} {n"), "a.txt")? == "{x} {n:99} {n.txt"
+    assert one(rule("", "{n:0}{n:32}"), "a")? == "100000000000000000000000000000001"
+    // Tokens in regex mode are text, not `$` references, even when they hold a `$`.
+    assert re("^(.*)$$", "$$1 {name}").compile()?.apply("a$$1.txt", false, "", 0).0 == "a$$1 a$$1.txt"
+}
+
+test "numbers that aren't whole say so" {
+    assert refusal(Rule { replace: "{n}", start: "x" }) == "Start must be a whole number"
+    assert refusal(Rule { replace: "{n}", step: "1.5" }) == "Step must be a whole number"
+    for bad in ["-", "+", "--1", "1 2", "1099511627776", "-1099511627776", "99999999999999999999999999"] {
+        assert refusal(Rule { start: bad.clone() }) == "Start must be a whole number"
+    }
+    for (typed, first) in [("", "1"), ("  ", "1"), (" 7 ", "7"), ("+7", "7"), ("-0", "0"), ("007", "7"), ("1099511627775", "1099511627775"), ("-1099511627775", "-1099511627775")] {
+        assert one(Rule { replace: "{n}", start: typed.clone() }, "a")? == first
+    }
+    // A counter that would pass the biggest number stops there.
+    let c = Rule { replace: "{n}", start: "1", step: "1099511627775" }.compile()?
+    assert c.apply("a", false, "", 100_000_000).0 == "9223372036854775807"
+}
+
+test "case modes" {
+    // The extension is kept as it was.
+    assert one(Rule { case: .Lower }, "My Photo.JPG")? == "my photo.JPG"
+    assert one(Rule { case: .Upper }, "My Photo.jpg")? == "MY PHOTO.jpg"
+    assert one(Rule { case: .Title }, "my_PHOTO-of rome don't.jpg")? == "My_Photo-Of Rome Don't.jpg"
+    assert one(Rule { case: .Keep }, "MiXeD.txt")? == "MiXeD.txt"
+    assert one(Rule { case: .Lower, include_ext: true }, "My Photo.JPG")? == "my photo.jpg"
+    assert title_case("élan vital") == "Élan Vital" && title_case("it’s ßo ΟΔΟΣ") == "It’s SSo Οδοσ"
+    assert [m.label() for m in ALL] == ["Keep", "lower", "UPPER", "Title"]
+}
+
+test "the extension is kept unless included" {
+    assert one(rule("jpg", "png"), "jpg.jpg")? == "png.jpg"
+    assert one(Rule { find: "jpg", replace: "png", include_ext: true }, "jpg.jpg")? == "png.png"
+    // Only the last extension.
+    assert one(rule("", "x"), "a.tar.gz")? == "x.gz"
+    // A leading dot isn't an extension, and folders have none.
+    assert one(rule("bash", "zsh"), ".bashrc")? == ".zshrc"
+    assert rule("", "new").compile()?.apply("folder.d", true, "", 0).0 == "new"
+    assert one(Rule { replace: "{name}.{ext}.bak", include_ext: true }, "a.txt")? == "a.txt.bak"
+    // Nothing to find or put: nothing changes.
+    assert one(rule("", ""), "a.txt")? == "a.txt"
+    assert split_ext("a.tar.gz", false) == ("a.tar", "gz") && split_ext("a.", false) == ("a", "")
+    assert split_ext(".bashrc", false) == (".bashrc", "") && split_ext("a.b", true) == ("a.b", "") && split_ext("", false) == ("", "")
+}
+
+/// A name ending in a dot keeps it: one Find doesn't match comes out byte for byte the same, and one
+/// it does match keeps its dot.
+test "a trailing dot is kept" {
+    for name in ["a.", "a.b.", "a..", "x.tar."] { assert one(rule("zzzz", "x"), name)? == name }
+    assert one(rule("a", "b"), "a.")? == "b."
+    assert one(rule("", "{name}-{n}"), "a.")? == "a-1."
+    assert one(Rule { find: "zzzz", replace: "x", include_ext: true }, "a.")? == "a."
+    let c = rule("zzzz", "x").compile()?
+    assert c.apply("a.", false, "Photos", 0) == ("a.", false)
+    assert c.apply(".bashrc", false, "Photos", 0).0 == ".bashrc"
+    assert c.apply("folder.", true, "Photos", 0).0 == "folder."
+}
+
+/// In regex mode a named group's reference is the group, before any token: `${name}`, `${ext}` and
+/// `${parent}` are what those groups matched, and tokens beside them still work.
+test "named groups are read before tokens" {
+    assert one(re("^(?<name>a)(.*)$$", "$${name}"), "ab.txt")? == "a.txt"
+    assert one(re("^(?<ext>a)(?<parent>b)$$", "$${parent}$${ext}"), "ab.txt")? == "ba.txt"
+    assert one(re("^(?<name>a)b$$", "$${name}-{name}-{ext}-{parent}"), "ab.txt")? == "a-ab-txt-Photos.txt"
+    assert one(re("^a", "$$$$-{n}"), "ab.txt")? == "$$-1b.txt"
+    // An unclosed `${` is left to the regex, and a `{` after it is still a token.
+    assert one(re("^a", "$${x{n}"), "ab.txt")? == one(re("^a", "$${x1"), "ab.txt")?
+    // Outside regex mode a `$` is just a character.
+    assert one(rule("a", "$${name}"), "ab.txt")? == "$$abb.txt"
+}
