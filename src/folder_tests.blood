@@ -1,0 +1,548 @@
+/// A folder on screen: what a read lands with, whatever happened while it was on its way.
+namespace satchel.folder
+
+test "a folder opens on its first row, and going somewhere keeps the way back" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["sub/", "a", "b"]) { d =>
+            fill(d.join_str("sub"), ["inner"])?
+            let p = Pane.open(d)
+            assert p.names() == " sub a b" && p.picked() == " sub"
+            assert p.fx == [.Reveal { list: "list-1", row: 0 }]
+            p.fx = []
+            p.into()
+            p.settle()
+            assert p.f.cwd == d.join_str("sub") && p.picked() == " inner" && p.f.back == [d.clone()]
+            assert p.fx == [.ScrollTo { list: "list-1", x: 0.0, y: 0.0 }, .Reveal { list: "list-1", row: 0 }]
+            p.go(d, .Back, [os("sub")])
+            p.settle()
+            assert p.f.cwd == d && p.picked() == " sub" && p.f.back.is_empty() && p.f.fwd == [d.join_str("sub")]
+            p.go(d.join_str("sub"), .Forward, [])
+            p.settle()
+            assert p.f.back == [d.clone()] && p.f.fwd.is_empty()
+            // Opened for another app: its history starts here.
+            p.go(d, .Fresh, [])
+            p.settle()
+            assert p.f.cwd == d && p.f.back.is_empty() && p.f.fwd.is_empty()
+        }?
+    }
+}
+
+test "a folder that isn't there leaves the one on screen, and one that went shows why" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a"]) { d =>
+            let p = Pane.open(d)
+            p.go(d.join_str("nowhere"), .New, [])
+            p.settle()
+            assert p.f.cwd == d && p.picked() == " a" && p.f.back.is_empty()
+            assert p.failed is .Some(why) && why.missing && why.path == d.join_str("nowhere") && !why.why.is_empty()
+            // The folder on screen went: what it listed isn't shown or acted on any more.
+            satchel.fs.remove_file(d.join_str("a"))?
+            satchel.fs.remove_dir(d)?
+            p.reload()
+            p.settle()
+            assert p.names() == "" && p.picked() == "" && p.f.dir_id is .None
+            assert p.failed is .Some(why) && why.path == d
+            satchel.fs.create_dir(d)?
+        }?
+    }
+}
+
+/// A new folder is made and its reload asked to select it; the user clicks a file before it lands, then
+/// presses ⌘C. The click stands, and ⌘C copies the file.
+test "a reload keeps a selection made while it was on its way" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["delete-me-1.txt", "other.txt"]) { d =>
+            let p = Pane.open(d)
+            satchel.fs.create_dir(d.join_str("untitled folder"))?
+            let req = p.next()
+            p.f.reload(req, [os("untitled folder")], true)
+            p.click("delete-me-1.txt")
+            p.settle()
+            assert p.names() == " untitled folder delete-me-1.txt other.txt"
+            assert p.picked() == " delete-me-1.txt"
+            // With nothing picked meanwhile, the reload selects the new folder, to rename it.
+            satchel.fs.create_dir(d.join_str("untitled folder 2"))?
+            let req = p.next()
+            p.f.reload(req, [os("untitled folder 2")], true)
+            p.work()
+            let a = p.came.try_pop()
+            assert a is .Some(_)
+            if a is .Some(got) {
+                let next = p.next()
+                let landed = p.f.land(got.1, next, mut p.q, mut p.fx)
+                assert landed is .Shown(s) && s.rename && !s.navigated
+            }
+            assert p.picked() == " untitled folder 2"
+        }?
+    }
+}
+
+/// A reload on its way, Select All, then the cursor's item ⌘-clicked off.
+test "a reload never selects an item the user deselected" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["f0", "f1", "f2"]) { d =>
+            let p = Pane.open(d)
+            p.reload()
+            p.f.select_all()
+            p.f.toggle_mark(p.f.selection.sel)
+            assert p.picked() == " f1 f2"
+            p.settle()
+            assert p.picked() == " f1 f2"
+            // One left selected, the cursor on one deselected: still exactly that one.
+            p.reload()
+            p.click("f0")
+            p.toggle("f1")
+            p.toggle("f1")
+            assert p.picked() == " f0"
+            p.settle()
+            assert p.picked() == " f0" && p.cursor() == "f1"
+        }?
+    }
+}
+
+test "a late listing lands only for its own request" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a/", "b/"]) { d =>
+            let (a, b) = (d.join_str("a"), d.join_str("b"))
+            fill(a, ["one"])?
+            fill(b, ["one", "two", "three"])?
+            let p = Pane.open(a)
+            // Navigated since.
+            p.go(b, .New, [])
+            p.work()
+            let late = p.came.try_pop()
+            p.go(a, .New, [])
+            assert late is .Some(_)
+            if late is .Some(got) { assert !p.land(got.1) }
+            assert p.f.cwd == a && p.f.is_loading()
+            p.settle()
+            assert p.names() == " one"
+            // Another tab shown since: the read for the one hidden again is dropped.
+            p.hide_and_show()
+            p.work()
+            let hidden = p.came.try_pop()
+            let req = p.next()
+            p.f.show(req, TabMemo { path: b.clone(), sort: by_name() }, mut p.q)
+            assert hidden is .Some(_)
+            if hidden is .Some(got) { assert !p.land(got.1) }
+            p.settle()
+            assert p.f.cwd == b && p.names() == " one three two"
+        }?
+    }
+}
+
+test "a listing read under an old sort is sorted again, what's to be selected with it" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder([]) { d =>
+            for (name, size) in [("a", 1u64), ("b", 30u64), ("c", 200u64)] { satchel.fs.write(d.join_str(name), bytes(size))? }
+            let p = Pane.open(d)
+            assert p.names() == " a b c"
+            p.reload()
+            // Largest first, while the read is in flight.
+            p.f.set_sort(.Size)
+            assert p.names() == " c b a" && p.picked() == " a"
+            p.work()
+            p.settle()
+            assert p.names() == " c b a" && p.picked() == " a"
+            // With two selected, marked by the read.
+            p.toggle("c")
+            p.reload()
+            p.f.set_sort(.Name)
+            p.f.set_sort(.Name)
+            assert p.f.sort.desc && p.names() == " c b a"
+            p.settle()
+            assert p.names() == " c b a" && p.picked() == " c a"
+        }?
+    }
+}
+
+/// What a click, a command or a sort says, each in a listing whose names say what they are.
+test "sorting and Folders First keep the selection and the cursor" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["b/", "d/", "a.txt", "c.txt"]) { d =>
+            let p = Pane.open(d)
+            assert p.names() == " b d a.txt c.txt"
+            p.click("d")
+            p.toggle("c.txt")
+            p.f.set_dirs_first(false)
+            assert p.names() == " a.txt b c.txt d" && p.picked() == " c.txt d" && p.cursor() == "c.txt"
+            p.f.set_sort(.Name)
+            assert p.names() == " d c.txt b a.txt" && p.picked() == " d c.txt" && p.cursor() == "c.txt"
+            p.f.set_dirs_first(true)
+            assert p.names() == " d b c.txt a.txt" && p.f.sort.desc && p.f.sort_set
+            p.f.apply_sort(by_name())
+            assert p.names() == " b d a.txt c.txt" && p.picked() == " d c.txt"
+        }?
+    }
+}
+
+/// Two or more selected: how many, the files' total size, and the folders counted apart (their size isn't
+/// walked); worked out again when the selection changes.
+test "the selection's size adds up its files" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["dir/"]) { d =>
+            satchel.fs.write(d.join_str("a"), bytes(1000))?
+            satchel.fs.write(d.join_str("b"), bytes(2500))?
+            satchel.fs.write(d.join_str("dir").join_str("inside"), bytes(9000))?
+            let p = Pane.open(d)
+            assert p.f.picked_size() is .None
+            p.f.select_all()
+            assert p.f.picked_size() == .Some(satchel.marked.Picked { count: 3, bytes: 3500, folders: 1 })
+            p.toggle("dir")
+            assert p.f.picked_size() == .Some(satchel.marked.Picked { count: 2, bytes: 3500, folders: 0 })
+            p.toggle("a")
+            assert p.f.picked_size() is .None
+        }?
+    }
+}
+
+/// The space on a folder's volume is asked for once each time it's read, and an answer about an older read
+/// isn't taken.
+test "free space is asked for when a listing lands, and only the newest answer is taken" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a"]) { d =>
+            let p = Pane.open(d)
+            let started = p.q.start()
+            assert started is .Some(ask) && ask.path == d
+            assert p.f.free() is .None && p.q.start() is .None
+            if started is .Some(ask) {
+                let space = satchel.fs.volume_space(ask.path)
+                assert space is .Some(_)
+                for a in p.q.done(ask.slot, space) { assert p.f.land_free(a) }
+                assert space is .Some(s) && p.f.free() == .Some(s.free)
+            }
+            // Read again: asked again, and what's known stays until it's in.
+            p.reload()
+            p.settle()
+            assert p.f.free() is .Some(_)
+            assert p.q.start() is .Some(ask) && p.q.done(ask.slot, .None).len() == 1
+            // A pane that's gone wants no answer.
+            p.f.ask_free(mut p.q)
+            let last = p.q.start()
+            p.f.leave(mut p.q)
+            if last is .Some(ask) { for a in p.q.done(ask.slot, .None) { assert !p.f.land_free(a) } }
+        }?
+    }
+}
+
+/// A reload that lands after the user picked again keeps their choice, found in the new listing on a worker,
+/// never while it lands.
+test "a reload after a new pick finds it in another read" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["f0", "f1", "f2", "f3", "f4", "f5"]) { d =>
+            let p = Pane.open(d)
+            p.click("f0")
+            p.toggle("f1")
+            p.reload()
+            p.work()
+            // Picked again before it lands.
+            p.toggle("f4")
+            assert p.picked() == " f0 f1 f4"
+            let got = p.came.try_pop()
+            assert got is .Some(_)
+            let next = p.next()
+            if got is .Some(a) { assert p.f.land(a.1, next, mut p.q, mut p.fx) is .Later }
+            assert p.f.is_loading()
+            p.settle()
+            assert p.picked() == " f0 f1 f4" && p.f.picked_size() is .Some(s) && s.count == 3
+        }?
+    }
+}
+
+/// Hiding deselects a hidden item, and that's a change of selection like any other.
+test "a reload never brings back an item hiding deselected" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder([".hidden", "a", "b"]) { d =>
+            let p = Pane.open(d)
+            p.f.set_hidden(true)
+            p.f.select_all()
+            assert p.picked() == " .hidden a b"
+            p.reload()
+            p.f.set_hidden(false)
+            p.f.set_hidden(true)
+            assert p.picked() == " a b"
+            p.settle()
+            assert p.names() == " .hidden a b" && p.picked() == " a b"
+        }?
+    }
+}
+
+/// One item selected with the cursor on another (⌘-click on, ⌘-click off) comes back as that item, not the
+/// cursor's.
+test "a hidden tab keeps its selection exactly" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "c"]) { d =>
+            let p = Pane.open(d)
+            p.click("a")
+            p.toggle("b")
+            p.toggle("b")
+            assert p.picked() == " a"
+            p.f.scroll = 40.0
+            p.fx = []
+            p.hide_and_show()
+            assert p.names() == "" && p.f.is_loading()
+            p.settle()
+            assert p.picked() == " a" && p.cursor() == "b"
+            assert p.fx == [.ScrollTo { list: "list-1", x: 0.0, y: 40.0 }]
+        }?
+    }
+}
+
+/// The go-to field keeps its mode with its text: through a reload, and through its tab being hidden and shown
+/// again.
+test "a tab keeps its filter, its sort and its go-to field while it's hidden" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a1", "a2", "b"]) { d =>
+            let p = Pane.open(d)
+            p.f.type_filter("a")
+            assert p.names() == " a1 a2" && p.picked() == " a1"
+            p.f.set_sort(.Name)
+            p.hide_and_show()
+            p.settle()
+            assert p.names() == " a2 a1" && p.picked() == " a1" && p.f.sort_set
+            p.f.clear_filter()
+            p.f.type_filter("/etc")
+            assert p.f.goto && p.names() == " b a2 a1" && p.picked() == " a1"
+            p.reload()
+            p.settle()
+            assert p.f.goto && p.f.filter == "/etc"
+            p.hide_and_show()
+            p.settle()
+            assert p.f.goto && p.f.filter == "/etc" && p.f.path_mode()
+            // Emptied by Backspace, it's still open.
+            for _ in 0..4u64 { p.f.erase() }
+            assert p.f.filter == "" && p.f.goto && p.names() == " b a2 a1"
+            p.f.type_filter("b")
+            assert !p.f.goto && p.names() == " b"
+        }?
+    }
+}
+
+/// Independent of disk timing: the hidden tab shows the folder it was going to, with the history as landing
+/// would have left it.
+test "a tab hidden on its way somewhere remembers where" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["sub/", "a"]) { d =>
+            let sub = d.join_str("sub")
+            let p = Pane.open(d)
+            p.go(sub, .New, [os("x")])
+            let m = p.f.memo()
+            assert m.path == sub && m.back == [d.clone()] && m.select == [os("x")] && m.filter == ""
+            p.settle()
+            p.go(d, .Back, [os("sub")])
+            let m = p.f.memo()
+            assert m.path == d && m.back.is_empty() && m.fwd == [sub.clone()]
+            // Hidden again before its read landed: what it was going to restore.
+            p.settle()
+            p.click("a")
+            p.f.scroll = 12.0
+            p.hide_and_show()
+            let m = p.f.memo()
+            assert m.path == d && m.select == [os("a")] && m.scroll == 12.0
+            p.hide_and_show()
+            p.settle()
+            assert p.picked() == " a"
+        }?
+    }
+}
+
+/// With the cursor ⌘-clicked off and another item still selected, that one, not the cursor's.
+test "the item is always a selected one" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "c"]) { d =>
+            let p = Pane.open(d)
+            p.click("a")
+            p.toggle("b")
+            p.toggle("b")
+            assert p.cursor() == "b" && p.f.selected() is .Some(e) && e.name == "a"
+            p.f.toggle_mark(0)
+            assert p.f.selected() is .None && p.f.targets().is_empty() && p.f.target_paths().is_empty()
+            // A drag from a row that isn't selected carries that row alone.
+            assert p.f.drag_paths(2) == [d.join_str("c")]
+            p.f.select_all()
+            assert p.f.drag_paths(2).len() == 3
+        }?
+    }
+}
+
+/// Typing to select is a choice like a click.
+test "typing during a reload keeps what typing chose" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["apple", "banana", "blueberry"]) { d =>
+            let p = Pane.open(d)
+            assert p.picked() == " apple"
+            p.reload()
+            p.f.type_filter("b")
+            assert p.picked() == " banana"
+            p.settle()
+            assert p.picked() == " banana"
+            // Nothing matches: nothing selected, and going back selects nothing by itself.
+            p.f.type_filter("zz")
+            assert p.names() == "" && p.picked() == ""
+            p.f.erase()
+            p.f.erase()
+            assert p.f.filter == "b" && p.names() == " banana blueberry" && p.picked() == ""
+        }?
+    }
+}
+
+/// Nobody chose the file.
+test "a file appearing in an empty folder isn't selected" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder([]) { d =>
+            let p = Pane.open(d)
+            assert p.f.targets().is_empty()
+            fill(d, ["new"])?
+            p.reload()
+            p.settle()
+            assert p.names() == " new" && p.picked() == ""
+            fill(d, ["newer"])?
+            p.hide_and_show()
+            p.settle()
+            assert p.names() == " new newer" && p.picked() == ""
+        }?
+    }
+}
+
+test "taking out everything selected leaves nothing selected" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a-dir/", "b-dir/", "c.txt"]) { d =>
+            let p = Pane.open(d)
+            p.click("a-dir")
+            p.toggle("b-dir")
+            p.toggle("b-dir")
+            p.into()
+            p.settle()
+            assert p.f.cwd == d.join_str("a-dir")
+            p.up()
+            p.settle()
+            assert p.picked() == " a-dir"
+            p.f.select_all()
+            let all = satchel.select.matching(p.f.visible, { _i => true })
+            assert p.f.selection.apply_matches(all, .Remove, p.f.visible) == 0
+            assert p.f.targets().is_empty()
+        }?
+    }
+}
+
+/// The folder is read again, never left as it was listed before the change.
+test "a failed navigation keeps the read it replaced" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a"]) { d =>
+            let p = Pane.open(d)
+            fill(d, ["new"])?
+            p.reload()
+            p.go(d.join_str("not-there"), .New, [])
+            p.settle()
+            assert p.f.cwd == d && p.names() == " a new" && p.picked() == " a"
+            // And one asked for after the change, when the change comes while it's on its way.
+            p.go(d.join_str("not-there"), .New, [])
+            fill(d, ["newer"])?
+            let req = p.next()
+            assert !p.f.refresh(req, [(d.clone(), p.f.dir_id)], [])
+            p.settle()
+            assert p.names() == " a new newer"
+        }?
+    }
+}
+
+/// On its way to a folder that changed too: read again, still going there.
+test "a change to the folder it's going to is read, not missed" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["sub/"]) { d =>
+            let sub = d.join_str("sub")
+            for nav in [Nav.New, Nav.Fresh] {
+                let p = Pane.open(d)
+                p.go(sub, nav, [])
+                p.work()
+                fill(sub, ["made"])?
+                let req = p.next()
+                assert p.f.refresh(req, [(sub.clone(), .None)], [sub.join_str("made")])
+                p.send()
+                p.settle()
+                assert p.f.cwd == sub && p.picked() == " made"
+                satchel.fs.remove_file(sub.join_str("made"))?
+            }
+        }?
+    }
+}
+
+/// A pane on a link to the folder shows it by another path: found by its identity.
+test "two panes on one folder by different paths are the same folder" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["real/"]) { d =>
+            fill(d.join_str("real"), ["a"])?
+            satchel.fs.symlink(d.join_str("real"), d.join_str("link"), true)?
+            let (p, o) = (Pane.open(d.join_str("real")), Pane.open(d.join_str("link")))
+            assert p.f.dir_id is .Some(_) && p.f.shows(o.f.cwd, o.f.dir_id) && !p.f.shows(o.f.cwd, .None)
+            fill(d.join_str("real"), ["b"])?
+            let req = o.next()
+            assert o.f.refresh(req, [(p.f.cwd.clone(), p.f.dir_id)], [d.join_str("real").join_str("b")])
+            o.send()
+            o.settle()
+            assert o.names() == " a b" && o.picked() == " b"
+        }?
+    }
+}
+
+test "a second pane shows the same listing at once" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "c", ".dot"]) { d =>
+            let p = Pane.open(d)
+            p.f.type_filter("b")
+            p.f.set_sort(.Name)
+            let q = satchel.volinfo.Queue.new()
+            let f = Folder.same_as(2, 7, p.f, 1, mut q)
+            assert !f.is_loading() && f.lane == 7 && f.list_key() == "list-2" && f.version != p.f.version
+            assert f.visible.len() == 3 && f.filter == "" && f.sort == p.f.sort && f.selected() is .Some(e) && e.name == "b"
+            // One still reading: read here too.
+            p.reload()
+            let f = Folder.same_as(3, 8, p.f, 2, mut q)
+            assert f.is_loading() && f.ask is .Some(a) && a.req() == 2 && f.waits(2) && !f.waits(3)
+        }?
+    }
+}
+
+/// A read carries the selection by identity: an item renamed since is found under its new name, never a newcomer
+/// under its old one; a file saved anew in its place (another file under its name) is kept; another kind of item
+/// under its name (a folder for a file) isn't, nor what's gone.
+test "a read finds the selection by identity" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["a", "b", "c", "e"]) { d =>
+            let chosen = [Named { os: os(n), id: satchel.fs.ident_at(d.join_str(n)) } for n in ["a", "b", "c", "e"]]
+            // An editor's save: a new file put in the old one's place.
+            satchel.fs.write(d.join_str("e.tmp"), "saved")?
+            satchel.fs.rename(d.join_str("e.tmp"), d.join_str("e"))?
+            satchel.fs.rename(d.join_str("a"), d.join_str("renamed"))?
+            satchel.fs.write(d.join_str("a"), "newcomer")?
+            satchel.fs.remove_file(d.join_str("b"))?
+            satchel.fs.create_dir(d.join_str("b"))?
+            satchel.fs.remove_file(d.join_str("c"))?
+            let listing = satchel.fs.list(d, by_name())
+            assert listing.result is .Ok(_)
+            if listing.result is .Ok(entries) {
+                let found = find_named(entries, chosen, .Some(chosen[0].clone()))
+                // b is a folder now, c gone.
+                assert found.select == [os("renamed"), os("e")]
+                assert found.cursor == .Some(os("renamed"))
+                assert mark_named(entries, found.select).count() == 2
+            }
+        }?
+    }
+}
+
+/// What an operation's own change made of an item's identity reaches every row still showing the old one, under
+/// any name (the item renamed, other hard links to it); other rows keep theirs.
+test "rows take the identities Satchel's change gave them" {
+    provide { satchel.Live, std.Unsafe } {
+        with_folder(["f0", "f1", "f2"]) { d =>
+            let p = Pane.open(d)
+            let ids = [e.id for e in p.f.entries]
+            assert ids[0] is .Some(_) && ids[2] is .Some(_)
+            // Any identity will do as what Satchel made of it.
+            if ids[0] is .Some(a) && ids[2] is .Some(c) { p.f.reidentify([(a, c)]) }
+            assert [e.id for e in p.f.entries] == [ids[2], ids[1], ids[2]]
+        }?
+    }
+}

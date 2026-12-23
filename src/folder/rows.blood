@@ -138,15 +138,14 @@ pub fn Folder.set_sort(mut f: Folder, key: satchel.fs.SortKey) {
 /// Folders First turned on or off: the listing (or a search's sorted results) sorted again, keeping the
 /// cursor; results still in the order found keep it, and take it when sorted.
 pub fn Folder.set_dirs_first(mut f: Folder, on: bool) {
-    if std.mem.take(mut f.search) is .Some(took) {
-        let s = move took
-        s.memo.sort.dirs_first = on
-        let sorted = s.sorted
-        f.search = .Some(move s)
-        if !sorted {
-            f.sort.dirs_first = on
-            return
-        }
+    if std.mem.take(mut f.plain) is .Some(took) {
+        let m = move took
+        m.sort.dirs_first = on
+        f.plain = .Some(move m)
+    }
+    if f.search is .Some(s) && !s.sorted {
+        f.sort.dirs_first = on
+        return
     }
     if f.sort.dirs_first != on {
         f.sort.dirs_first = on
@@ -157,10 +156,12 @@ pub fn Folder.set_dirs_first(mut f: Folder, on: bool) {
 /// A new sort from the settings: a search's results keep their order (the listing behind it gets the
 /// sort when the search ends).
 pub fn Folder.apply_sort(mut f: Folder, sort: satchel.fs.Sort) {
-    if std.mem.take(mut f.search) is .Some(took) {
-        let s = move took
-        s.memo.sort = sort
-        f.search = .Some(move s)
+    if f.searching() {
+        if std.mem.take(mut f.plain) is .Some(took) {
+            let m = move took
+            m.sort = sort
+            f.plain = .Some(move m)
+        }
         return
     }
     f.sort = sort
@@ -217,4 +218,20 @@ pub fn Folder.type_filter(mut f: Folder, text: str) {
     let _ = f.refilter_carried(if f.goto { at } else { .None })
     // Nothing matches: nothing selected (backspacing doesn't then select a row of its own).
     f.selection.none = f.visible.is_empty()
+}
+
+/// Backspace: the last character of what's typed goes, the cursor staying on its item.
+pub fn Folder.erase(mut f: Folder) {
+    let n: u64 = f.filter.len()
+    let b: [u8] = f.filter
+    while n > 0 && b[n - 1] & 0xC0 == 0x80 { n -= 1 }
+    f.filter = if n > 0 { f.filter[0..n - 1].clone() } else { "" }
+    f.refilter_here()
+}
+
+/// Nothing is typed any more: every row again, the cursor staying on its item.
+pub fn Folder.clear_filter(mut f: Folder) {
+    f.filter = ""
+    f.goto = false
+    f.refilter_here()
 }
