@@ -121,8 +121,8 @@ pub fn mount_lines(text: [u8]) -> Vec<MountLine> {
         let fields = blank_fields(text[from..end])
         if fields.len() >= 2 {
             out.push(MountLine {
-                from: (try std.text.from_utf8_slice(unescape_bytes(fields[0]))).ok()
-                at: std.path.OsPath.from_bytes(unescape_bytes(fields[1]))
+                from: unescape_mount(fields[0])
+                at: std.path.OsPath.from_bytes(satchel.mounts.unescape_bytes(fields[1]))
                 kind: if fields.len() > 2 { std.text.from_utf8_lossy(fields[2]) } else { "" }
             })
         }
@@ -142,28 +142,8 @@ priv fn blank_fields(line: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// `\040` and the like back to their bytes: the mount table writes a space as `\040`, a tab `\011`,
-/// a newline `\012` and a backslash `\134`.
-priv fn unescape_bytes(b: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(b.len())
-    let i: u64 = 0
-    while i < b.len() {
-        // At most `\377`: a first digit past 3 is no byte, and stays as it is.
-        if b[i] == '\\' && i + 3 < b.len() && octal(b[i + 1], '3') && octal(b[i + 2], '7') && octal(b[i + 3], '7') {
-            out.push((b[i + 1] - '0') * 64 + (b[i + 2] - '0') * 8 + (b[i + 3] - '0'))
-            i += 4
-        } else {
-            out.push(b[i])
-            i += 1
-        }
-    }
-    out
-}
-
-priv fn octal(c: u8, most: u8) -> bool { c >= '0' && c <= most }
-
 /// A field of `/proc/self/mounts`, its escapes undone, as text: `None` when it isn't UTF-8.
-pub fn unescape_mount(s: str) -> Option<str> { (try std.text.from_utf8_slice(unescape_bytes(s))).ok() }
+fn unescape_mount(s: [u8]) -> Option<str> { (try std.text.from_utf8_slice(satchel.mounts.unescape_bytes(s))).ok() }
 
 /// The user-visible volumes in a `/proc/self/mounts` text, in mount order: one level under
 /// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`, skipping kernel file systems. A later
