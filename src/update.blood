@@ -1,0 +1,221 @@
+/// In-app updates: check GitHub Releases on demand, show the current and latest versions,
+/// download the platform package over HTTPS with progress, verify and extract it with Satchel's
+/// own archive reader, swap the app on disk, and restart.
+///
+/// NORTHSTAR's rules for it:
+///
+/// - **No polling, no startup cost:** nothing runs on a timer or as Satchel starts. Network and
+///   disk work start only when the user clicks the version badge or runs "Check for Updates…".
+/// - **No caching:** every check asks GitHub afresh; what's downloaded lives in a temporary
+///   folder only while it's installed and is removed right after.
+/// - **Safe:** nothing is installed without a click. The new files are staged beside the running
+///   ones and checked, then swapped in by renaming, with the old ones put back on an error;
+///   Windows' `satchel.exe.old` is removed on the next launch.
+///
+/// The window holds an [`UpdateBox`]; a worker does what's in an [`Ask`] and answers with
+/// [`Got`]s. Closing the box cancels its lane, which stops a check or a download.
+namespace satchel.update
+
+/// GitHub Releases API endpoint for `smrdotgg/satchel` (includes pre-releases, newest first).
+pub const RELEASES_API: str = "https://api.github.com/repos/smrdotgg/satchel/releases?per_page=10"
+/// Human-facing releases page opened by "Open Releases" / "Release Notes".
+pub const RELEASES_PAGE: str = "https://github.com/smrdotgg/satchel/releases"
+
+@derive(Eq, Show)
+pub struct Asset { pub name: str, pub url: str, pub size: u64 }
+
+@derive(Eq, Show)
+pub struct Release {
+    pub tag: str
+    pub name: str
+    pub html_url: str
+    pub body: str
+    pub draft: bool
+    pub prerelease: bool
+    pub published_at: str
+    pub assets: Vec<Asset>
+}
+
+/// Platform target for picking the right release package.
+@derive(Eq, Show)
+pub struct Target { pub os: str, pub arch: str }
+
+/// The one this Satchel is built for. Windows on Arm runs an x86_64 build too, and tells it so in
+/// its environment.
+pub fn Target.current() -> Target needs { satchel.Os } {
+    let os = match std.os.target() { .Windows => "windows", .MacOs => "macos", _ => "linux" }
+    let arm = if std.os.target() is .Windows { std.sys.Env.var("PROCESSOR_ARCHITECTURE") == .Some("ARM64") } else { std.os.host_arch_raw() is .Some(.Aarch64) }
+    Target { os, arch: if arm { "arm64" } else { "x86_64" } }
+}
+
+/// Whether release asset `name` is the package for this platform.
+pub fn Target.matches_asset(t: Target, name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    match t.os {
+        "windows" => lower.ends_with("-windows-${t.arch}.zip"),
+        "macos" => lower.ends_with("-macos-universal.zip") || lower.ends_with("-macos-${t.arch}.zip"),
+        "linux" => lower.ends_with("-linux-${t.arch}.tar.gz"),
+        _ => false,
+    }
+}
+
+/// An available update picked for this platform.
+@derive(Eq, Show)
+pub struct AvailableRelease {
+    pub version: str
+    pub tag: str
+    pub title: str
+    pub html_url: str
+    pub notes: str
+    pub prerelease: bool
+    pub published: str
+    /// Its package for this platform; `None` when it has none.
+    pub asset: Option<Asset>
+}
+
+/// Result of checking GitHub Releases against the version that's running.
+@derive(Eq, Show)
+pub enum CheckOutcome {
+    UpToDate { latest: Option<str>, url: str }
+    Available(AvailableRelease)
+}
+
+/// Selects the newest applicable release from `releases` for `current` and `target`.
+pub fn pick_release(releases: Vec<Release>, current: str, include_prereleases: bool, target: Target) -> CheckOutcome {
+    let cur = SemVer.parse(current) ?? SemVer { major: 0, minor: 0, patch: 0, pre: [] }
+    let best: Option<(SemVer, u64)> = .None
+    for i in 0..releases.len() {
+        let .Some(r) = releases.get_view(i) else { continue }
+        if r.draft || (!include_prereleases && r.prerelease) { continue }
+        if !r.tag.starts_with("v") && !r.tag.starts_with("V") { continue }
+        let .Some(ver) = SemVer.parse(r.tag) else { continue }
+        let newer = if best is .Some((b, _)) { ver.cmp(b) == .Greater } else { true }
+        if newer { best = .Some((ver, i)) }
+    }
+    let .Some((ver, i)) = best else { return .UpToDate { latest: .None, url: RELEASES_PAGE } }
+    let .Some(rel) = releases.get_view(i) else { return .UpToDate { latest: .None, url: RELEASES_PAGE } }
+    let version: str = rel.tag[1..].clone()
+    let url: str = if rel.html_url.starts_with("https://") { rel.html_url.clone() } else { RELEASES_PAGE }
+    if ver.cmp(cur) != .Greater { return .UpToDate { latest: .Some(version), url } }
+    let asset: Option<Asset> = .None
+    for a in rel.assets { if target.matches_asset(a.name) && is_safe_download_url(a.url) { asset = .Some(a.clone()); break } }
+    .Available(AvailableRelease {
+        version,
+        tag: rel.tag.clone(),
+        title: if std.text.trim_view(rel.name).is_empty() { rel.tag.clone() } else { rel.name.clone() },
+        html_url: url,
+        notes: trim_notes(rel.body),
+        prerelease: rel.prerelease,
+        published: rel.published_at.split("T")[0].clone(),
+        asset,
+    })
+}
+
+/// Only HTTPS URLs on GitHub's release domains are accepted for downloads.
+pub fn is_safe_download_url(url: str) -> bool {
+    url.starts_with("https://github.com/") || url.starts_with("https://objects.githubusercontent.com/")
+}
+
+/// The first ten lines with something in them, 800 bytes at most.
+fn trim_notes(body: str) -> str {
+    let lines: Vec<str> = []
+    for l in std.text.lines(body) {
+        let l = std.text.trim_end(l)
+        if !l.is_empty() && lines.len() < 10 { lines.push(l) }
+    }
+    let s = std.text.join(lines, "\n")
+    if s.len() <= 800 { return s }
+    let b: [u8] = s
+    let end: u64 = 800
+    while b[end] & 0xC0 == 0x80 { end -= 1 }
+    "${s[..end]}…"
+}
+
+/// Parses GitHub's `/repos/.../releases` JSON array.
+pub fn parse_releases(json: str) -> Vec<Release> fails { satchel.Refused } {
+    let val = satchel.json.parse(json) catch { e => fail refused("couldn't read GitHub's answer: ${e.say}") }
+    let .Some(list) = val.as_list() else {
+        fail refused(if text(val, "message") is .Some(msg) { "GitHub API: $msg" } else { "unexpected response from GitHub Releases" })
+    }
+    let out: Vec<Release> = []
+    for i in 0..list.len() {
+        let .Some(item) = list.get_view(i) else { break }
+        let .Some(tag) = text(item, "tag_name") else { continue }
+        let assets: Vec<Asset> = []
+        if item.get("assets") is .Some(l) && l.as_list() is .Some(l) {
+            for k in 0..l.len() {
+                let .Some(a) = l.get_view(k) else { break }
+                if text(a, "name") is .Some(name) && text(a, "browser_download_url") is .Some(url) {
+                    let size = if a.get("size") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+                    assets.push(Asset { name, url, size })
+                }
+            }
+        }
+        out.push(Release {
+            tag,
+            name: text(item, "name") ?? "",
+            html_url: text(item, "html_url") ?? "",
+            body: text(item, "body") ?? "",
+            draft: flag(item, "draft"),
+            prerelease: flag(item, "prerelease"),
+            published_at: text(item, "published_at") ?? "",
+            assets,
+        })
+    }
+    out
+}
+
+priv fn text(n: satchel.json.Node, key: str) -> Option<str> {
+    if n.get(key) is .Some(v) && v.as_str() is .Some(s) { return .Some(s.to_owned()) }
+    .None
+}
+
+priv fn flag(n: satchel.json.Node, key: str) -> bool { if n.get(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+/// What a worker is asked. One lane: a newer one takes the older one's place.
+pub enum Ask {
+    Check { include_prereleases: bool }
+    Install { release: AvailableRelease }
+}
+
+/// What it answers: `Checked` to a check; to an install `Downloaded` again and again, then
+/// `Installing` once it's all here, and `Installed` last (what to start, or why not).
+pub enum Got {
+    Checked(Result<CheckOutcome, satchel.Refused>)
+    Downloaded(u64)
+    Installing(str)
+    Installed(Result<(str, std.path.OsPath), satchel.Refused>)
+}
+
+/// Does what's asked, on a worker.
+pub fn run(move ask: Ask, task: satchel.Task) -> Got needs { satchel.Os } {
+    match move ask {
+        .Check { include_prereleases } => .Checked(try check(Fetcher.system(), include_prereleases, task.stop))
+        .Install { release } => .Installed(try {
+            let exe = current_exe()?
+            install(Fetcher.system(), release, exe, task.stop, { got => task.tell(satchel.Answer.Update(got.clone())) })?
+        })
+    }
+}
+
+/// Asks GitHub for the releases and picks the newest that's for this platform.
+pub fn check(f: Fetcher, include_prereleases: bool, stop: satchel.Stop) -> CheckOutcome needs { satchel.Os } fails { satchel.Refused } {
+    let releases = parse_releases(fetch_json(f, RELEASES_API, stop)?)?
+    pick_release(releases, current_version(), include_prereleases, Target.current())
+}
+
+/// Downloads `release`'s package into a temporary folder and installs it over the Satchel at
+/// `exe`: its version, and what to start.
+pub fn install(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath, stop: satchel.Stop, tell: (Got) -> ()) -> (str, std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(asset) = release.asset else { fail refused(NO_PACKAGE) }
+    // A folder of its own, that nobody else can put anything in.
+    let name = "satchel-update-${std.sys.Process.pid()}-${satchel.fs.random_hex() catch { e => fail refused("Couldn't create temp folder: ${e.say}") }}"
+    let temp = std.path.OsPath.from_str(std.sys.temp_dir()).join_str(name)
+    satchel.fs.create_dir(temp) catch { e => fail refused("Couldn't create temp folder: ${e.say}") }
+    defer remove_tree(temp)
+    satchel.fs.set_mode(temp, 0o700) catch { e => fail refused("Couldn't create temp folder: ${e.say}") }
+    let archive = temp.join_str(if std.os.target() is .Linux { "update.tar.gz" } else { "update.zip" })
+    download_file(f, asset.url, satchel.fs.lossy(archive), stop, { n => tell(.Downloaded(n)) })?
+    tell(.Installing(release.version.clone()))
+    (release.version.clone(), install_downloaded(archive, exe, stop)?)
+}
