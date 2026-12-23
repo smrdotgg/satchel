@@ -306,6 +306,26 @@ test "without birth times a reused inode is still refused" {
     }
 }
 
+/// Windows: a file made under a name within 15 s of one leaving it gets the old one's creation time
+/// (NTFS's tunnelling), so creation time alone took it for the item listed. The listing reads each
+/// entry's file id, which the newcomer doesn't share: trashing the listed row is refused, and the
+/// newcomer stays.
+test "Windows refuses a replacement that took over the creation time" {
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-tunnelled") { d =>
+            put(d, "a", "the item listed")?
+            let row = [e.id for e in satchel.fs.listed(d) if e.name == "a"]
+            assert row.len() == 1 && row[0] is .Some(_)
+            gone(at(d, "a"))
+            put(d, "a", "another item")?
+            let o = go(.Checked { expect: Checks.new(.Listing, [(at(d, "a"), row[0])]), op: Box.new(.Trash(paths(d, ["a"]))) })
+            assert text(d, "a") == "another item"
+            assert (o.refused ?? "").contains("was replaced since the folder was read")
+        }?
+    }
+}
+
 /// Where identity is told by ctime alone, Satchel's own change isn't a replacement: two hard links
 /// to one file trashed (or deleted) together, the first's trash changing their shared ctime; and the
 /// next action on an item Satchel had just renamed, before its folder is read again. Another app's
