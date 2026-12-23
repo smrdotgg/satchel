@@ -103,7 +103,7 @@ fn extras(mut h: satchel.host.Host, mut wins: Vec<Win>, mut busy: bool) needs { 
     }
 }
 
-fn turn(desk: Desk, mut h: satchel.host.Host, mut wins: Vec<Win>, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, Os } {
+fn turn(desk: Desk, quit: satchel.signals.Quit, mut h: satchel.host.Host, mut wins: Vec<Win>, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, Os } {
     while desk.take() is .Some(got) {
         let Done { lane, req: _, answer } = move got
         if lane < wins.len() { land(mut wins[lane].state, move answer); wins[lane].scene.invalidate() }
@@ -113,7 +113,7 @@ fn turn(desk: Desk, mut h: satchel.host.Host, mut wins: Vec<Win>, mut ev: [ui.en
     extras(mut h, mut wins, mut busy)
     for w in mut wins { if !pump(mut w, mut ev, mut busy) { return false } }
     if !busy { h.wait(desk.bell, -1) }
-    true
+    quit.asked() is .None
 }
 
 pub fn main() -> u8 {
@@ -125,10 +125,12 @@ pub fn main() -> u8 {
             desk.ask(wins.len(), 1, .List { dir: dir.clone() })
             if open(State { dir: move dir }, mut h) is .Some(w) { wins.push(move w) } else { break }
         }
+        let quit = satchel.signals.forward(desk.bell)
         let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 32]
-        while turn(desk, mut h, mut wins, mut ev) {}
+        while turn(desk, quit, mut h, mut wins, mut ev) {}
         for w in mut wins { w.sh.close() }
         (move h).close()
+        quit.release()
         Desk.release(move desk)
         0
     }

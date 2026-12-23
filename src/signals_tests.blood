@@ -1,0 +1,18 @@
+namespace satchel.signals
+
+/// Once in the whole program: a second would end it.
+test "a termination signal asks for the quit from its thread" {
+    provide { satchel.Live, std.Unsafe } {
+        let bell = satchel.host.Bell.new()
+        let quit = forward(bell)
+        assert quit.asked() is .None
+        if std.os.target() is .Linux | .MacOs {
+            assert SignalSys.raise(15) == 0
+            satchel.host.wait(bell, [], 5000)
+            assert quit.asked() == .Some(15)
+            // Putting the default back answers what was there.
+            for sig in SIGNALS { assert SignalSys.signal(sig, 0) == 0 }
+        }
+        quit.release()
+    }
+}
