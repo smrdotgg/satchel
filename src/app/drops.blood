@@ -65,7 +65,20 @@ priv fn root_of(p: std.path.OsPath) -> std.path.OsPath {
 /// What's at window point (`x`, `y`) to take files let go there.
 fn State.spot_at(s: State, x: f32, y: f32) -> Option<Spot> {
     if x < satchel.view.SIDEBAR_W { return .Some(.Sidebar) }
-    .Some(.List { pane: s.panes[s.active].f.id })
+    let at = satchel.view.placed(s).pane_over(x, y)?
+    let ix = s.pane_ix(at.id)?
+    let f = s.panes[ix].f
+    if satchel.view.has_columns(f) {
+        let (dest, name) = f.column_drop_at([x, y], satchel.view.ROW_H)?
+        return .Some(.Column { pane: at.id, dest, name })
+    }
+    // A folder's own row or cell, or else the folder they're all in.
+    if satchel.view.holds(at.body, x, y) && !f.is_drives() {
+        let (bx, by) = (x - at.body.x, y - at.body.y)
+        let item = match satchel.view.grid_cells(f, s.icon_size, at.body) { .Some(c) => c.item(bx, by), .None => satchel.view.list_rows(f, at.body.h).item(by) }
+        if item is .Some(i) && f.entry(i) is .Some(e) && e.is_dir { return .Some(.Row { pane: at.id, os: e.os.clone() }) }
+    }
+    .Some(.List { pane: at.id })
 }
 
 /// Files dropped on a folder: every drop, from other apps or Satchel's own rows (each of those checked
