@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Makes a program of Satchel's tests, so they can run where `blood test` can't.
 
-    scripts/tests-exe.py write OUT [linux|macos|windows]
+    scripts/tests-exe.py write OUT [linux|macos|windows [NAME]]
     scripts/tests-exe.py run PROGRAM
 
 `blood test` only runs on the machine it's on, and there is no Blood for Windows yet. A program can
 be exported to Windows though (scripts/windows-exe.sh). So `write` makes a copy of the workspace in
 OUT where every test is a function, and satchel.all.main runs the one it's given the number of.
 Tests for another system than the one named (Windows if none is) are left out, and those tagged
-bench or speed, as in every run on a shared machine.
+bench or speed, as in every run on a shared machine. With NAME, it's only the tests with that in
+their name, whatever their tags.
 
 `run` runs them all, each in a process of its own, as `blood test` does (a failed `assert` ends the
 program), and fails if one does or takes a minute. By hand:
@@ -54,8 +55,11 @@ def tests_of(text):
         i += 1
 
 
-def write(out, system):
+def write(out, system, only):
+    # Only what an earlier run wrote is thrown away, never another folder named by mistake.
     if out.exists():
+        if not (out / "src" / "all.blood").is_file():
+            sys.exit(f"tests-exe.py: {out} is there and isn't something this wrote")
         shutil.rmtree(out)
     skip = shutil.ignore_patterns("*.rs", ".blood")
     shutil.copytree(ROOT / "src", out / "src", ignore=skip)
@@ -86,10 +90,10 @@ def write(out, system):
                     marks = []
                 continue
             name, seeded, body = part
-            slow = any('"bench"' in m or '"speed"' in m for m in marks)
+            other = only not in name if only else any('"bench"' in m or '"speed"' in m for m in marks)
             elsewhere = any(m.startswith("@target(") and f'"{system}"' not in m for m in marks)
             marks = []
-            if slow or elsewhere:
+            if other or elsewhere:
                 continue
             n = len(found)
             found.append((space, name))
@@ -151,8 +155,8 @@ def run(program):
     return 1 if failed or not tests else 0
 
 
-if len(sys.argv) >= 3 and sys.argv[1] == "write":
-    write(Path(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "windows")
+if 3 <= len(sys.argv) <= 5 and sys.argv[1] == "write":
+    write(Path(sys.argv[2]), *(sys.argv[3:] + ["windows", ""][len(sys.argv) - 3 :]))
 elif len(sys.argv) == 3 and sys.argv[1] == "run":
     sys.exit(run(str(Path(sys.argv[2]).resolve())))
 else:
