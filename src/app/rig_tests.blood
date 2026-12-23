@@ -222,13 +222,19 @@ pub fn Rig.settle(mut r: Rig) needs { satchel.Os } {
     assert r.app.desk.waiting() == 0
 }
 
+/// Types `name` over what's in the rename's field, and Return.
+pub fn Rig.enter(mut r: Rig, name: str) needs { satchel.Os } {
+    let all = if r.s.rename is .Some(n) { ui.FieldSelection { anchor: 0, caret: n.edit.value.len() } } else { ui.FieldSelection {} }
+    r.on(.Rename(.Edit(ui.FieldChange { operation: .Type, selection: all, text: name.clone() })))
+    r.on(.Rename(.Done))
+}
+
 /// Renames the selected item to `name`, and stops where the file is renamed and its folder hasn't been read
 /// again: the row shows a label, as in a folder too big to look through.
 pub fn Rig.relabel(mut r: Rig, name: str) needs { satchel.Os } {
     for p in mut r.s.panes { p.f.scan_max = 0 }
     r.run(.Rename)
-    r.on(.Rename(.Edit(name.clone())))
-    r.on(.Rename(.Done))
+    r.enter(name)
     while r.app.busy() && r.app.desk.work() { while r.land() {} }
     assert !r.app.busy() && r.s.panes[r.s.active].f.updating()
 }

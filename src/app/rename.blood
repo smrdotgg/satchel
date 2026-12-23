@@ -52,12 +52,15 @@ pub fn State.start_rename(mut s: State) {
     let .Some(row) = s.panes[ix].f.selected_row() else { return }
     let at = s.panes[ix].f.visible.at(row)
     let e = s.panes[ix].f.entries[at].clone()
-    let stem = e.name.len()
-    if !e.is_dir && std.bytes.rfind_byte(e.name, '.') is .Some(i) && i > 0 { stem = i }
+    let edit = ui.TextField {}
+    edit.set(e.name)
+    let stem = edit.value.len()
+    if !e.is_dir && std.bytes.rfind_byte(edit.value, '.') is .Some(i) && i > 0 { stem = i }
+    edit.select(0, stem)
     // The item renamed is the selection, the cursor on it: what was selected (it, alone), so cancelling
     // leaves exactly that, never a cursor the user had deselected.
     if !(s.panes[ix].f.selection.marked.is_empty() && s.panes[ix].f.selection.sel == row) { s.panes[ix].f.select(row) }
-    s.rename = .Some(Rename { os: e.os.clone(), edit: e.name.clone(), at: .Some(at), stem })
+    s.rename = .Some(Rename { os: e.os.clone(), was: edit.value.clone(), edit: move edit, at: .Some(at) })
     s.fx.push(.Focus("rename"))
 }
 
@@ -67,9 +70,9 @@ pub fn State.cancel_rename(mut s: State) { s.end_rename() }
 /// What happens in the rename's field.
 fn State.on_rename(mut s: State, mut app: App, move m: RenameMsg) needs { satchel.Os } {
     match move m {
-        .Edit(text) => if std.mem.take(mut s.rename) is .Some(took) {
+        .Edit(change) => if std.mem.take(mut s.rename) is .Some(took) {
             let r = move took
-            r.edit = move text
+            let _ = r.edit.apply_change(change)
             s.rename = .Some(move r)
         }
         .Done => s.commit_rename(mut app)
@@ -87,11 +90,12 @@ pub fn State.commit_rename(mut s: State, mut app: App) needs { satchel.Os } {
     let .Some(r) = s.rename.clone() else { return }
     s.end_rename()
     let ix = s.active
-    let new = satchel.words.trim(r.edit).clone()
+    let new = satchel.words.trim(r.edit.value).clone()
     // The item's own name (in a search, `os` is a path below the root).
     let from = s.panes[ix].f.cwd.join_path(r.os)
     let (.Some(old), .Some(dir)) = (satchel.fs.file_name(from), satchel.fs.parent(from)) else { return }
-    if new.is_empty() || new == satchel.fs.lossy(old) { return }
+    // Untouched, it renames nothing, even where the field can't show the name as it is (a line break in it).
+    if new.is_empty() || new == satchel.fs.lossy(old) || r.edit.value == r.was { return }
     if !can_name(new) { s.note = .Some("“$new” isn't a valid name"); return }
     // It must still be the item its listing (or the search's walk) found there, edited or not (checked on the
     // worker).

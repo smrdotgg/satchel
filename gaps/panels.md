@@ -99,13 +99,15 @@ and the settings are focused in turn as the arrows move; every command is in the
 What would mend the most, all of it in `ui`: names for groups, lists and list items on Windows; SelectionItem; the
 Linux adapter; active descendant; presses on list items; roles for option, menu item, radio, checkbox and tab.
 
+`gaps/look.md` says nothing can be announced. On macOS and Windows it can (`Window.a11y_announce`), and
+`src/view/heard.blood` does. The README's Accessibility section describes the Rust version and isn't true of this one.
+
 ## `ui`'s input
 
 - **A left press reaches only the topmost control under the pointer**, whether that control listens or not. So a row
   that's a button hears the press itself, and what it's in hears none. Nothing to notice.
 - **The wheel and the other buttons reach only the nearest thing that listens for anything**, and are lost if that has
-  no use for them. Rows on cards pass the wheel on by hand, and column titles the right button. A right click on
-  the narrow edge between two column titles does nothing; it opened the header's menu before.
+  no use for them. Rows on cards pass the wheel on by hand, and column titles the right button. Nothing to notice.
 - **What's under the pointer is what the last frame drew.** If the wheel turns past everything that was on screen
   (seven or eight rows of a card) before the next frame, the rest of that turn is lost. It takes a very fast wheel.
 - **`View.describe`** is about the last thing declared inside, not about what's just been closed. Nothing to notice.

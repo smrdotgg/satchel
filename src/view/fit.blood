@@ -87,25 +87,34 @@ pub fn fit_middle_with(text: str, room: f32, adv: |std.text.Char| -> f32) -> Opt
 
 priv fn blank(s: str) -> bool { std.text.trim(s).len == 0 }
 
-/// How wide each character is in one text style, in points: printable ASCII as the font says, and
-/// anything else as wide as the widest of those, which errs on the safe side.
-pub struct Advances { priv ascii: [f32; 95], priv other: f32 }
+/// How wide each character is in one text style, in points: printable ASCII and the signs Satchel's own
+/// words have as the font says, and anything else as wide as the widest of those, which errs on the safe side.
+pub struct Advances { priv ascii: [f32; 95], priv signs: [f32; 6], priv other: f32 }
+
+priv const SIGNS: [str; 6] = ["“", "”", "’", "…", "—", "·"]
+priv const SIGN_CODES: [u64; 6] = [0x201c, 0x201d, 0x2019, 0x2026, 0x2014, 0xb7]
 
 /// The advances of `t`. `ui` keeps each once it has asked the font for it, so after the first frame
 /// this is 95 look-ups: get them once for a list, not for each of its rows.
 pub fn advances<Msg>(mut v: ui.View<Msg>, l: Look, t: TextStyle) -> Advances {
     let font = l.font(t, .Left)
-    let a = Advances { ascii: [0.0; 95], other: 0.0 }
+    let a = Advances { ascii: [0.0; 95], signs: [0.0; 6], other: 0.0 }
     for i in 0..95 {
         let one: [u8; 1] = [(32 + i).to_u8()]
         let w = v.measure_bytes(one, font)
         a.ascii[i] = w
         a.other = std.f32.max(a.other, w)
     }
+    for i in 0..SIGNS.len { a.signs[i] = v.measure_bytes(SIGNS[i], font) }
     a
 }
 
-pub fn Advances.of(a: Advances, c: std.text.Char) -> f32 { if c >= ' ' && c <= '~' { a.ascii[c.to_u64() - 32] } else { a.other } }
+pub fn Advances.of(a: Advances, c: std.text.Char) -> f32 {
+    if c >= ' ' && c <= '~' { return a.ascii[c.to_u64() - 32] }
+    let code = c.to_u64()
+    for i in 0..SIGN_CODES.len { if SIGN_CODES[i] == code { return a.signs[i] } }
+    a.other
+}
 
 /// How wide `s` is, from its characters.
 pub fn Advances.width(a: Advances, s: str) -> f32 {
@@ -123,13 +132,14 @@ pub fn Advances.fit_middle(a: Advances, text: str, room: f32) -> Option<str> { f
 /// Where `text` breaks into lines of `room` points: see [`wrap_with`].
 pub fn Advances.wrap(a: Advances, text: str, room: f32) -> Vec<(u64, u64)> { wrap_with(text, room, { c => a.of(c) }) }
 
-/// Where each line of `text` starts and ends when none may be wider than `room`: broken at spaces, and
-/// inside a word only when that alone is too long.
+/// Where each line of `text` starts and ends when none may be wider than `room`: broken at spaces and after
+/// a hyphen between letters, and inside a word only when that alone is too long.
 pub fn wrap_with(text: str, room: f32, adv: |std.text.Char| -> f32) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
+    let b: [u8] = text
     let start: u64 = 0
-    // The last space on this line, and how wide the line is up to after it.
-    let space: Option<(u64, f32)> = .None
+    // Where this line can break last: its end, where the next one starts, and how wide it is up to there.
+    let gap: Option<(u64, u64, f32)> = .None
     let w: f32 = 0.0
     let at: u64 = 0
     while at < text.len {
@@ -138,23 +148,26 @@ pub fn wrap_with(text: str, room: f32, adv: |std.text.Char| -> f32) -> Vec<(u64,
         if c.c == '\n' {
             out.push((start, at))
             start = next
-            space = .None
+            gap = .None
             w = 0.0
             at = next
             continue
         }
         let cw = adv(c.c)
         if c.c != ' ' && w + cw > room && at > start {
-            match space {
-                .Some((sp, upto)) => { out.push((start, sp)); start = sp + 1; w -= upto }
+            match gap {
+                .Some((end, from, upto)) => { out.push((start, end)); start = from; w -= upto }
                 .None => { out.push((start, at)); start = at; w = 0.0 }
             }
-            space = .None
+            gap = .None
         }
         w += cw
-        if c.c == ' ' { space = .Some((at, w)) }
+        if c.c == ' ' { gap = .Some((at, next, w)) }
+        else if c.c == '-' && at > start && b[at - 1] != ' ' && next < b.len && is_letter(b[next]) { gap = .Some((next, next, w)) }
         at = next
     }
     out.push((start, text.len))
     out
 }
+
+priv fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c >= 128 }
