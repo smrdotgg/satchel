@@ -1,0 +1,507 @@
+/// Lists and grids of any length, of which only what's on screen is built.
+///
+/// **Where things are.** Rows are all one height, so [`Rows`] is four numbers and everything else is
+/// worked out from them: nothing is kept for a row, and a folder of 100,000 files opens as fast as one
+/// of ten. [`Cells`] is the same for a grid. Rows of several heights, some of them headers that stay at
+/// the top while their group scrolls by, are a `ui.VList` ([`grouped_view`]).
+///
+/// **Input.** A list hears the pointer as a whole and says which item it's on ([`ListEv`]), so a drag
+/// goes on when the row it began on scrolls away. What is on top of a row (a field, a button) hears its
+/// own presses first.
+namespace satchel.view
+
+/// `n` rows, each `h` points tall, in a view `view` points tall that's scrolled down by `at`.
+@derive(Copy, Eq, Show)
+pub struct Rows {
+    pub n: u64
+    pub h: f32
+    pub view: f32
+    /// An `f64`: a million rows are 24 million points, where an `f32` can't hold a slow turn of the wheel.
+    pub at: f64
+}
+
+/// The rows, scrolled to `at` or as near as they go.
+pub fn Rows.new(n: u64, h: f32, view: f32, at: f64) -> Rows {
+    let r = Rows { n, h: std.f32.max(h, 1.0), view: std.f32.max(view, 0.0), at: 0.0 }
+    r.to(at)
+}
+
+/// How tall all of it is.
+pub fn Rows.height(r: Rows) -> f64 { r.n.to_f64() * r.h.to_f64() }
+
+/// Scrolled to `at`, never past an end.
+pub fn Rows.to(r: Rows, at: f64) -> Rows {
+    let most = std.f64.max(r.height() - r.view.to_f64(), 0.0)
+    Rows { at: if at > 0.0 { std.f64.min(at, most) } else { 0.0 }, ..r }
+}
+
+pub fn Rows.by(r: Rows, dy: f32) -> Rows { r.to(r.at + dy.to_f64()) }
+
+/// Scrolled just enough to show all of row `i`.
+pub fn Rows.reveal(r: Rows, i: u64) -> Rows {
+    if i >= r.n { return r }
+    let top = i.to_f64() * r.h.to_f64()
+    let end = top + r.h.to_f64() - r.view.to_f64()
+    if top < r.at { r.to(top) } else if end > r.at { r.to(std.f64.min(end, top)) } else { r }
+}
+
+/// The row at `y`, from the view's top edge.
+pub fn Rows.item(r: Rows, y: f32) -> Option<u64> {
+    let at = (r.at + y.to_f64()) / r.h.to_f64()
+    if !(at >= 0.0) { return .None }
+    let i = at.to_u64()
+    if i < r.n { .Some(i) } else { .None }
+}
+
+/// Where row `i`'s top is, from the view's.
+pub fn Rows.top(r: Rows, i: u64) -> f32 { (i.to_f64() * r.h.to_f64() - r.at).to_f32() }
+
+/// The first row that shows, and the one after the last.
+pub fn Rows.shown(r: Rows) -> (u64, u64) {
+    if r.n == 0 { return (0, 0) }
+    let first = std.num.min((r.at / r.h.to_f64()).to_u64(), r.n - 1)
+    let end = std.f64.ceil((r.at + r.view.to_f64()) / r.h.to_f64()).to_u64()
+    (first, std.num.min(std.num.max(end, first + 1), r.n))
+}
+
+priv fn Rows.list(r: Rows) -> ui.ListAt {
+    let (first, end) = r.shown()
+    ui.ListAt { first, end, anchor: first, top: r.top(first), sticky: .None, count: r.n }
+}
+
+/// `n` items in a grid laid out as `g`, in a view `view` points tall that's scrolled down by `at`.
+@derive(Copy, Eq, Show)
+pub struct Cells { pub g: satchel.grid.Geom, pub n: u64, pub view: f32, pub at: f64 }
+
+/// The grid's rows of items, as rows.
+pub fn Cells.rows(c: Cells) -> Rows { Rows.new(c.g.rows(c.n), c.g.cell[1], c.view, c.at) }
+
+/// The items that show: the first, and the one after the last.
+pub fn Cells.shown(c: Cells) -> (u64, u64) {
+    let (first, end) = c.rows().shown()
+    (std.num.min(first * cols(c), c.n), std.num.min(end * cols(c), c.n))
+}
+
+/// Scrolled just enough to show all of item `i`.
+pub fn Cells.reveal(c: Cells, i: u64) -> Cells { Cells { at: c.rows().reveal(i / cols(c)).at, ..c } }
+
+/// The item at (`x`, `y`) of the view: none in the gutters between them.
+pub fn Cells.item(c: Cells, x: f32, y: f32) -> Option<u64> {
+    let r = c.rows()
+    let .Some(row) = r.item(y) else { return .None }
+    let across = (x - satchel.grid.PAD) / c.g.cell[0]
+    if !(across >= 0.0) { return .None }
+    let col = across.to_u64()
+    let i = row * cols(c) + col
+    if col >= cols(c) || i >= c.n { return .None }
+    let b = c.rect(i)
+    if x >= b.x && x < b.right() && y >= b.y && y < b.bottom() { .Some(i) } else { .None }
+}
+
+/// Where item `i` is in the view: its cell less the gutters.
+pub fn Cells.rect(c: Cells, i: u64) -> ui.Rect {
+    let (w, h) = (c.g.cell[0], c.g.cell[1])
+    let inset = satchel.grid.INSET
+    ui.Rect.new(satchel.grid.PAD + (i % cols(c)).to_f32() * w + inset, c.rows().top(i / cols(c)) + inset, w - 2.0 * inset, h - 2.0 * inset)
+}
+
+priv fn cols(c: Cells) -> u64 { std.num.max(c.g.cols, 1) }
+
+/// Where the pointer is in a list.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    /// The item under it.
+    pub item: Option<u64>
+    /// From the view's top left corner; outside it while a button that went down in it is held.
+    pub x: f32
+    pub y: f32
+    pub mods: ui.Mods
+    /// The event's own time, in nanoseconds.
+    pub now: u64
+}
+
+/// What the pointer did in a list.
+@derive(Copy, Eq, Show)
+pub enum ListEv {
+    /// `clicks` counts presses close together in time and place, on whatever they landed: the second one
+    /// of a double-click on an item is one only if the first was on that item too.
+    Down { at: Spot, button: ui.Button, clicks: u32 }
+    /// The pointer moved, with a button held or not.
+    Move(Spot)
+    Up { at: Spot, button: ui.Button }
+    /// The pointer was taken away while a button was held: what the press began is off.
+    Cancel
+    Leave
+    Wheel { at: Spot, dx: f32, dy: f32, precise: bool }
+}
+
+/// `e` as a list says it, with `item` under the pointer; `None` for what isn't the pointer's.
+priv fn told(e: ui.InputEvent, item: Option<u64>) -> Option<ListEv> {
+    let within = e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h
+    let at = Spot { item: if within { item } else { .None }, x: e.x, y: e.y, mods: e.mods, now: e.time_ns }
+    match e.kind {
+        .Down { button, clicks } => .Some(ListEv.Down { at, button, clicks })
+        .Move => .Some(ListEv.Move(at))
+        .Up { button } => .Some(ListEv.Up { at, button })
+        .Cancel => .Some(ListEv.Cancel)
+        .Leave => .Some(ListEv.Leave)
+        .Wheel { dx, dy, precise } => .Some(ListEv.Wheel { at, dx, dy, precise })
+        _ => .None
+    }
+}
+
+/// What a list answers when the caller has `msg` to send, or nothing: a press is the list's either way,
+/// so the moves and the release after it are too.
+priv fn answer<Msg>(ev: ListEv, move msg: Option<Msg>) -> ui.Reply<Msg> {
+    match move msg {
+        .Some(m) => .Send(move m)
+        .None => if ev is .Down { .. } | .Up { .. } { .Take } else { .Pass }
+    }
+}
+
+priv fn view_box<Msg>(mut v: ui.View<Msg>) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fill, style: v.style(still(ui.Style { clip_children: true, ..ui.Style {} })) }
+}
+
+/// A list of `r`. `row` draws one, `r.h` points tall, as one box; `over` draws what lies on top of them
+/// all (the selection rectangle, a field at [`Rows.top`]). `name` is what a reader calls the list.
+pub fn list_view<Msg>(
+    mut v: ui.View<Msg>, key: str, name: str, r: Rows,
+    row: |mut ui.View<Msg>, u64| -> (), over: |mut ui.View<Msg>| -> (), send: |ListEv| -> Option<Msg>,
+) {
+    let g = v.open_stack(key, view_box(mut v))
+    v.describe(0, name)
+    let at = r.list()
+    let list = v.open_list("rows", ui.Box { w: .Fill, h: .Fill }, at)
+    for i in at.first..at.end { row(mut v, i) }
+    v.end(move list)
+    over(mut v)
+    v.end(move g)
+    v.on_input({ move e =>
+        let item = r.item(e.y)
+        match told(e, item) { .Some(ev) => answer(ev, send(ev)), .None => .Pass }
+    })
+}
+
+/// A grid of `c`. `cell` draws one item, filling a box `w` by `h` points; `over` as in [`list_view`].
+pub fn grid_view<Msg>(
+    mut v: ui.View<Msg>, key: str, name: str, c: Cells,
+    cell: |mut ui.View<Msg>, u64| -> (), over: |mut ui.View<Msg>| -> (), send: |ListEv| -> Option<Msg>,
+) {
+    let g = v.open_stack(key, view_box(mut v))
+    v.describe(0, name)
+    let at = c.rows().list()
+    let inset = satchel.grid.INSET
+    let list = v.open_list("rows", ui.Box { w: .Fill, h: .Fill }, at)
+    for r in at.first..at.end {
+        let row = v.open_row_ix(r, ui.Box {
+            w: .Fill, h: .Fixed(c.g.cell[1]), gap: 2.0 * inset, pad: ui.Insets { left: satchel.grid.PAD + inset, top: inset, right: 0.0, bottom: inset }
+        })
+        for i in r * cols(c)..std.num.min((r + 1) * cols(c), c.n) { cell(mut v, i) }
+        v.end(move row)
+    }
+    v.end(move list)
+    over(mut v)
+    v.end(move g)
+    v.on_input({ move e =>
+        let item = c.item(e.x, e.y)
+        match told(e, item) { .Some(ev) => answer(ev, send(ev)), .None => .Pass }
+    })
+}
+
+/// A list of rows of several heights, its groups' headers staying at the top while their rows go by.
+/// `row` draws each row and header, as tall as `list` says it is.
+pub fn grouped_view<Msg>(
+    mut v: ui.View<Msg>, key: str, name: str, list: ui.VList,
+    row: |mut ui.View<Msg>, u64| -> (), over: |mut ui.View<Msg>| -> (), send: |ListEv| -> Option<Msg>,
+) {
+    let g = v.open_stack(key, view_box(mut v))
+    v.describe(0, name)
+    let at = list.shown()
+    let rows = v.open_list("rows", ui.Box { w: .Fill, h: .Fill }, at)
+    for i in at.first..at.end { row(mut v, i) }
+    if at.sticky is .Some(s) {
+        let pin = v.open_stack("pinned", ui.Box { w: .Fill, h: .Hug })
+        row(mut v, s.row)
+        v.end(move pin)
+    }
+    v.end(move rows)
+    over(mut v)
+    v.end(move g)
+    v.on_input({ move e =>
+        let item = grouped_item(list, e.y)
+        match told(e, item) { .Some(ev) => answer(ev, send(ev)), .None => .Pass }
+    })
+}
+
+/// The row of `list` at `y` of its view: the pinned header is over the rows.
+pub fn grouped_item(list: ui.VList, y: f32) -> Option<u64> {
+    if list.sticky() is .Some(s) && y < s.y + ui.engine.points(list.rows.height(s.row)) { return .Some(s.row) }
+    let at = list.offset() + ui.engine.units(y)
+    if at < 0 || at >= list.rows.total() { return .None }
+    .Some(list.rows.seek(at).row)
+}
+
+/// The part of a selection rectangle that shows in a view `w` by `h` points: `r` is `[x, y, w, h]` in the
+/// content, which is scrolled down by `at`.
+pub fn band_shown(r: [f32; 4], at: f32, w: f32, h: f32) -> Option<ui.Rect> {
+    let (left, right) = (std.f32.max(r[0], 0.0), std.f32.min(r[0] + r[2], w))
+    let (top, bottom) = (std.f32.max(r[1] - at, 0.0), std.f32.min(r[1] + r[3] - at, h))
+    if bottom <= top || right <= left { return .None }
+    .Some(ui.Rect.new(left, top, std.f32.max(right - left, 1.0), std.f32.max(bottom - top, 1.0)))
+}
+
+/// Draws a selection rectangle at `r` of the view. It isn't the accent colour: it lies over the rows it
+/// selects, which are.
+pub fn band_mark<Msg>(mut v: ui.View<Msg>, r: ui.Rect, l: Look) {
+    let g = v.open_stack("band", ui.Box { w: .Fill, h: .Fill })
+    let _ = v.paint_rect(ui.PaintRect { at: r, fill: l.t.text.with_alpha(0.12), border_w: 1.0, border_color: l.t.text.with_alpha(0.6) })
+    v.end(move g)
+    v.decorative()
+}
+
+/// What an item is just now, for how it looks.
+@derive(Copy, Eq, Show, Default)
+pub struct Mark {
+    pub selected: bool
+    /// Its list is the one the keys go to.
+    pub focused: bool
+    /// The keys are on it, while other items are selected.
+    pub cursor: bool
+    /// Every other row.
+    pub odd: bool
+    /// Letting go of what's dragged drops it here.
+    pub drop: bool
+    /// The pointer is on it.
+    pub hover: bool
+}
+
+/// An item's colours: what's behind it, its edge, its name and the rest of its text.
+@derive(Copy)
+pub struct Shade { pub fill: ui.Color, pub edge_w: f32, pub edge: ui.Color, pub ink: ui.Color, pub dim: ui.Color }
+
+/// A list row's colours. The selection of a list the keys don't go to is grey.
+pub fn row_shade(m: Mark, l: Look) -> Shade {
+    let lit = m.selected && m.focused
+    let (ink, dim) = if lit { (l.sel_text, l.sel_text.with_alpha(0.8)) } else { (l.t.text, l.t.text_secondary) }
+    if m.drop { return Shade { fill: l.accent.with_alpha(0.25), edge_w: 1.5, edge: l.accent, ink, dim } }
+    let fill = if lit { l.accent } else if m.selected { l.t.control_off } else if m.cursor { l.accent.with_alpha(0.18) } else if m.odd { l.stripe } else { CLEAR }
+    Shade { fill: if m.hover && !m.selected { over(l.t.hover, fill) } else { fill }, edge_w: 0.0, edge: CLEAR, ink, dim }
+}
+
+/// One cell of a row, `w` points wide.
+pub struct Col { pub text: str, pub w: f32, pub end: bool = false, pub t: TextStyle = NUM }
+
+/// The gap between a row's cells.
+pub const COL_GAP: f32 = 12.0
+/// What a folder's ▸ and the gap after it take before every name.
+pub const MARK_W: f32 = 16.0
+
+/// A file in a list.
+pub struct FileRow {
+    pub name: str
+    pub folder: bool = false
+    pub link: bool = false
+    pub hidden: bool = false
+    /// The room at each side: less in the narrow columns of the column view.
+    pub px: f32 = 12.0
+    /// Its name is being changed, in a field over it: it isn't drawn.
+    pub renaming: bool = false
+    pub mark: Mark
+}
+
+/// What a link's name ends with.
+priv const LINK: str = "  ↗"
+
+/// How wide the name of `f` can be in a row `w` points wide with `cols` after it.
+pub fn FileRow.room(f: FileRow, w: f32, cols: [Col]) -> f32 {
+    let used = 2.0 * f.px + MARK_W
+    for c in cols { used += c.w + COL_GAP }
+    std.f32.max(w - used, 0.0)
+}
+
+/// How far from the row's left edge its name goes, in `room`: what a press acts on as the item in a row
+/// that isn't selected.
+pub fn FileRow.name_end(f: FileRow, room: f32, names: Advances) -> f32 {
+    f.px + MARK_W + std.f32.min(names.width(f.name) + (if f.link { names.width(LINK) } else { 0.0 }), room)
+}
+
+/// Draws `f` as row `i`, `w` points wide: its ▸, its name cut in the middle to the room it has, and
+/// `cols` after it. `names` measures the name's text ([`advances`] of [`BODY`]). `says` is what a reader
+/// hears for all of it.
+pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says: str, w: f32, names: Advances, l: Look) {
+    let c = row_shade(f.mark, l)
+    let lit = f.mark.selected && f.mark.focused
+    let g = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW_H) })
+    v.describe(ui.SELECTABLE | (if f.mark.selected { ui.SELECTED } else { 0 }), says)
+    if c.fill.a > 0.0 || c.edge_w > 0.0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: c.fill, radius: 4.0, border_w: c.edge_w, border_color: c.edge })
+    }
+    let mid = (ROW_H - BODY.line()) / 2.0
+    if f.folder {
+        let _ = v.paint_text("▸", ui.PaintText { at: ui.Rect.new(f.px, mid, MARK_W, BODY.line()), color: if lit { c.ink } else { l.accent }, font: l.font(BODY, .Left) })
+    }
+    if !f.renaming {
+        let room = f.room(w, cols)
+        let ink = if f.hidden && !f.mark.selected { c.ink.with_alpha(0.55) } else { c.ink }
+        let name = if f.link { "${f.name}$LINK" } else { f.name }
+        let name = names.fit_middle(name, room) ?? name
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(f.px + MARK_W, mid, room + 1.0, BODY.line()), color: ink, font: l.font(BODY, .Left) })
+    }
+    let x = w - f.px
+    for k in 0..cols.len {
+        let col = cols[cols.len - 1 - k]
+        x -= col.w
+        let _ = v.paint_text(col.text, ui.PaintText {
+            at: ui.Rect.new(x, (ROW_H - col.t.line()) / 2.0, col.w, col.t.line()), color: c.dim, font: l.font(col.t, if col.end { .Right } else { .Left })
+        })
+        x -= COL_GAP
+    }
+    v.end(move g)
+}
+
+/// A column's heading: its name, and which way the list is sorted by it (`desc`), if it is. Pressing it
+/// sends `msg`, when there's something to sort by.
+pub fn column_head<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, desc: Option<bool>, w: ui.Sizing, end: bool, l: Look, msg: Option<Msg>) {
+    let color = if desc is .Some(_) { l.t.text } else { l.t.text_secondary }
+    let text = match desc { .Some(d) => if d { "$name ↓" } else { "$name ↑" }, .None => name.clone() }
+    let s = v.style(still(ui.Style { font: l.font(SMALL, if end { .Right } else { .Left }), color: .Some(color), ..ui.Style {} }))
+    match msg {
+        .Some(m) => {
+            v.button_box(key, text, w, .Fixed(SMALL.line()), s, m.clone())
+            on_down(mut v, l, m)
+        }
+        .None => v.text_box(key, text, w, .Fixed(SMALL.line()), s)
+    }
+}
+
+/// A file in a grid.
+pub struct FileCell {
+    pub name: str
+    pub link: bool = false
+    pub hidden: bool = false
+    pub renaming: bool = false
+    pub mark: Mark
+}
+
+/// What an item's cell in a grid has behind it, and its edge.
+pub fn cell_shade(m: Mark, l: Look) -> Shade {
+    let lit = m.selected && m.focused
+    let ink = if lit { l.sel_text } else { l.t.text }
+    // The name alone is on the accent colour: the lines under it aren't.
+    let dim = if lit { l.t.text } else { l.t.text_secondary }
+    if m.drop { return Shade { fill: l.accent.with_alpha(0.25), edge_w: 1.5, edge: l.accent, ink, dim } }
+    if m.selected { return Shade { fill: l.t.text.with_alpha(0.06), edge_w: 0.0, edge: CLEAR, ink, dim } }
+    let fill = if m.hover { l.t.hover } else { CLEAR }
+    if m.cursor { return Shade { fill, edge_w: 1.0, edge: l.accent.with_alpha(0.5), ink, dim } }
+    Shade { fill, edge_w: 0.0, edge: CLEAR, ink, dim }
+}
+
+/// What's behind an item's name in a grid.
+priv fn name_fill(m: Mark, l: Look) -> ui.Color { if !m.selected { CLEAR } else if m.focused { l.accent } else { l.t.control_off } }
+
+/// What a cell shows above or beside its name: the item's drawn icon, or a picture of it that's `w` by
+/// `h` points.
+@derive(Copy)
+pub enum Picture { Icon, Image { id: ui.ImageId, w: f32, h: f32 } }
+
+priv fn picture<Msg>(mut v: ui.View<Msg>, e: satchel.fs.Entry, p: Picture, x: f32, y: f32, s: f32, l: Look) {
+    match p {
+        .Icon => paint_type_icon(mut v, e, x, y, s, l)
+        .Image { id, w, h } => {
+            let k = std.f32.min(std.f32.min(s / std.f32.max(w, 1.0), s / std.f32.max(h, 1.0)), 1.0)
+            let (w, h) = (std.f32.max(w * k, 1.0), std.f32.max(h * k, 1.0))
+            let look = v.style(still(ui.Style { radius: 2.0, ..ui.Style {} }))
+            let g = v.open_col("at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x + (s - w) / 2.0, top: y + (s - h) / 2.0, right: 0.0, bottom: 0.0 } })
+            v.image_styled("picture", ui.Size { w, h }, id, look)
+            v.end(move g)
+            v.decorative()
+        }
+    }
+}
+
+priv fn open_cell<Msg>(mut v: ui.View<Msg>, i: u64, m: Mark, says: str, w: f32, h: f32, c: Shade) -> ui.Group {
+    let g = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h) })
+    v.describe(ui.SELECTABLE | (if m.selected { ui.SELECTED } else { 0 }), says)
+    if c.fill.a > 0.0 || c.edge_w > 0.0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: c.fill, radius: 6.0, border_w: c.edge_w, border_color: c.edge })
+    }
+    g
+}
+
+/// Where an icon cell's name starts, `size` being the icon's.
+pub fn icon_name_top(size: f32) -> f32 { size + 4.0 }
+
+/// Item `i` of an icon grid, in a cell `w` by `h` points: its icon, `size` points square, over its name on
+/// up to two lines. `small` measures the name ([`advances`] of [`SMALL`]).
+pub fn icon_cell<Msg>(mut v: ui.View<Msg>, i: u64, f: FileCell, e: satchel.fs.Entry, p: Picture, size: f32, says: str, w: f32, h: f32, small: Advances, l: Look) {
+    let c = cell_shade(f.mark, l)
+    let g = open_cell(mut v, i, f.mark, says, w, h, c)
+    picture(mut v, e, p, (w - size) / 2.0, 0.0, size, l)
+    if !f.renaming {
+        let name = if f.link { "${f.name} ↗" } else { f.name }
+        let ink = if f.hidden && !f.mark.selected { c.ink.with_alpha(0.55) } else { c.ink }
+        let lines = two_lines(name, w - 8.0, small)
+        let wide: f32 = 0.0
+        for s in lines { wide = std.f32.max(wide, small.width(s)) }
+        let (top, lh) = (icon_name_top(size), SMALL.line())
+        let fill = name_fill(f.mark, l)
+        if fill.a > 0.0 {
+            let bw = std.f32.min(wide + 8.0, w)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((w - bw) / 2.0, top, bw, lh * lines.len().to_f32() + 2.0), fill, radius: 4.0 })
+        }
+        for k in 0..lines.len() {
+            let _ = v.paint_text(lines[k], ui.PaintText { at: ui.Rect.new(0.0, top + 1.0 + lh * k.to_f32(), w, lh), color: ink, font: l.font(SMALL, .Center) })
+        }
+    }
+    v.end(move g)
+}
+
+/// `name` on one line, or two when it doesn't fit in `room` points, the second cut at its end.
+pub fn two_lines(name: str, room: f32, a: Advances) -> Vec<str> {
+    let at = a.wrap(name, room)
+    if at.len() <= 1 { return [name.clone()] }
+    let rest = name[at[1].0..name.len]
+    if at.len() == 2 { return [name[at[0].0..at[0].1].clone(), rest.clone()] }
+    let w: f32 = a.of(DOTS)
+    let end: u64 = 0
+    while end < rest.len {
+        let c = std.text.decode_char(rest, end)
+        w += a.of(c.c)
+        if w > room { break }
+        end += c.len
+    }
+    [name[at[0].0..at[0].1].clone(), "${std.text.trim_end(rest[0..end])}…"]
+}
+
+/// Item `i` as a tile, in a cell `w` by `h` points: its icon, and beside that its name, its kind and a line
+/// of its size and date. `names` measures the name ([`advances`] of [`BODY`]).
+pub fn tile_cell<Msg>(
+    mut v: ui.View<Msg>, i: u64, f: FileCell, e: satchel.fs.Entry, p: Picture, size: f32, more: str, says: str, w: f32, h: f32, names: Advances, l: Look,
+) {
+    let c = cell_shade(f.mark, l)
+    let g = open_cell(mut v, i, f.mark, says, w, h, c)
+    picture(mut v, e, p, 6.0, (h - size) / 2.0, size, l)
+    let (x, y) = tile_name(size, h)
+    let room = std.f32.max(w - x - 6.0 - 8.0, 0.0)
+    if !f.renaming {
+        let full = if f.link { "${f.name} ↗" } else { f.name }
+        let ink = if f.hidden && !f.mark.selected { c.ink.with_alpha(0.55) } else { c.ink }
+        let name = names.fit_middle(full, room) ?? full
+        let fill = name_fill(f.mark, l)
+        if fill.a > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, std.f32.min(names.width(name), room) + 8.0, BODY.line() + 2.0), fill, radius: 4.0 })
+        }
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(x + 4.0, y + 1.0, room + 1.0, BODY.line()), color: ink, font: l.font(BODY, .Left) })
+    }
+    let y = y + BODY.line() + 3.0
+    let _ = v.paint_text(tile_kind(e), ui.PaintText { at: ui.Rect.new(x + 4.0, y, room, SMALL.line()), color: c.dim, font: l.font(SMALL, .Left) })
+    let _ = v.paint_text(more, ui.PaintText { at: ui.Rect.new(x + 4.0, y + SMALL.line() + 1.0, room, NUM.line()), color: c.dim, font: l.font(NUM, .Left) })
+    v.end(move g)
+}
+
+/// Where a tile's name is, with an icon of `size` in a tile `h` points tall.
+pub fn tile_name(size: f32, h: f32) -> (f32, f32) {
+    let tall = BODY.line() + 2.0 + 1.0 + SMALL.line() + 1.0 + NUM.line()
+    (6.0 + size + 8.0, (h - tall) / 2.0)
+}
