@@ -1,0 +1,173 @@
+/// Jump to Folder's box (⌘J): a field over the window that ranks the folders you've been to by how well
+/// they match what's typed, how often you went and how lately. Enter goes to the best one.
+///
+/// The history is read when the box first opens, never before. The box waits [`satchel.jump.OPEN_WAIT`]
+/// for it at most, then says "Loading…" until it's in. A path typed here goes there, as in the go-to
+/// field. Folders that are gone aren't looked for: going to one says so, and forgets it.
+namespace satchel.app
+
+/// Rows ↑↓ skip with Page Up / Page Down.
+priv const JUMP_PAGE: i64 = 8
+
+pub struct JumpBox {
+    /// What's in the field.
+    pub text: str = ""
+    /// The rows for `hits_for`.
+    pub hits: Vec<satchel.jump.Hit> = []
+    priv hits_for: Option<str> = .None
+    /// The words the rows matched, for their marks ([`satchel.jump.Hit.marks`]).
+    pub words: Vec<Vec<std.text.Char>> = []
+    /// Every folder the last query matched, not only the rows shown: a query that narrows it ranks among
+    /// these alone.
+    priv matched: Option<Matched> = .None
+    /// The cursor's row, for the query `sel_for`; a new query starts it over at the top.
+    priv at: u64 = 0
+    priv at_for: str = ""
+    /// Waiting for the history.
+    pub loading: bool = false
+}
+
+/// The folders matching `query`, by their places in the history as of `generation`.
+priv struct Matched { query: str, generation: u64, folders: Vec<u64> }
+
+/// Whether what's typed is a path to go to, rather than words to match.
+pub fn JumpBox.path_mode(j: JumpBox) -> bool { is_path_like(j.text.trim_start()) }
+
+/// The cursor's row.
+pub fn JumpBox.sel(j: JumpBox) -> u64 { if j.at_for == j.text && !j.hits.is_empty() { std.num.min(j.at, j.hits.len() - 1) } else { 0 } }
+
+/// Ranks again if what's typed changed, or the history landed, since.
+priv fn JumpBox.refresh(mut j: JumpBox, history: satchel.jump.History, home: std.path.OsPath) needs { satchel.Os } {
+    j.loading = history.agg is .None
+    if j.hits_for == .Some(j.text.clone()) { return }
+    let q = j.text.trim()
+    let now = satchel.jump.now()
+    j.words = satchel.jump.words(q)
+    let old = std.mem.take(mut j.matched)
+    j.hits = []
+    if is_path_like(q) {
+        let typed = satchel.fs.expand_in(q, home)
+        j.hits.push(satchel.jump.Hit { path: typed.clone(), shown: q.clone(), tail: .None, score: std.f64.INFINITY })
+        if history.agg is .Some(a) { for h in move a.under(typed, now, satchel.jump.LIMIT) { if h.path != typed { j.hits.push(move h) } } }
+    } else if history.agg is .Some(a) {
+        // Typing on narrows what matched before: only those can match now.
+        let within = old is .Some(m) && m.generation == a.generation() && satchel.jump.narrows(m.query, q)
+        let (hits, folders) = if within && old is .Some(m) { a.rank_in(q, now, satchel.jump.LIMIT, .Some(m.folders.view_of())) } else { a.rank_in(q, now, satchel.jump.LIMIT, .None) }
+        j.hits = move hits
+        j.matched = .Some(Matched { query: q.clone(), generation: a.generation(), folders: move folders })
+    }
+    j.hits_for = .Some(j.text.clone())
+}
+
+pub fn State.open_jump(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(app)
+    if !app.history.load() { app.wait_for_history() }
+    if std.mem.take(mut app.history.error) is .Some(why) { s.note = .Some(why) }
+    s.jump = .Some(JumpBox {})
+    s.fx.push(.Focus(JUMP_FIELD))
+    s.rank_jump(app)
+}
+
+/// Gives the history [`satchel.jump.OPEN_WAIT`] to be read; after that it lands like any other answer.
+priv fn App.wait_for_history(mut app: App) needs { satchel.Os } {
+    let until = std.sys.Clock.now() + satchel.jump.OPEN_WAIT * 1_000_000
+    // Writes asked for before it go first, in the same lane.
+    while app.history.is_loading() {
+        app.errands()
+        let Some(answer) = app.history_answer(until) else { return }
+        app.land(move answer)
+    }
+}
+
+/// Ranks for what's typed now.
+fn State.rank_jump(mut s: State, app: App) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.jump) else { return }
+    let j = move took
+    j.refresh(app.history, app.dirs.home)
+    s.jump = .Some(move j)
+}
+
+/// The history is in, or was cleared: an open box ranks with it.
+fn State.history_landed(mut s: State, mut app: App) needs { satchel.Os } {
+    if std.mem.take(mut app.history.error) is .Some(why) { s.note = .Some(why) }
+    let .Some(took) = std.mem.take(mut s.jump) else { return }
+    let j = move took
+    j.hits_for = .None
+    s.jump = .Some(move j)
+    s.rank_jump(app)
+}
+
+/// What's in the field changed: ranks again, and shows the top row.
+fn State.jump_text(mut s: State, app: App, text: str) needs { satchel.Os } {
+    let .Some(took) = std.mem.take(mut s.jump) else { return }
+    let j = move took
+    j.text = text.clone()
+    let any = false
+    j.refresh(app.history, app.dirs.home)
+    any = !j.hits.is_empty()
+    s.jump = .Some(move j)
+    if any { s.fx.push(.Reveal { list: JUMP_LIST, row: 0 }) }
+}
+
+/// The box's keys while its field has them, before it edits: ↑↓ and Page Up/Down move, Enter goes, Esc
+/// closes.
+fn State.jump_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    if mods.cmd || mods.ctrl || mods.opt { return false }
+    match key {
+        .Up => s.step_jump(-1)
+        .Down => s.step_jump(1)
+        .PageUp => s.step_jump(-JUMP_PAGE)
+        .PageDown => s.step_jump(JUMP_PAGE)
+        .Enter => if s.jump is .Some(j) { s.pick_jump(mut app, j.sel()) }
+        .Escape => s.close_jump()
+        _ => return false
+    }
+    true
+}
+
+priv fn State.step_jump(mut s: State, by: i64) {
+    let .Some(took) = std.mem.take(mut s.jump) else { return }
+    let j = move took
+    if !j.hits.is_empty() {
+        j.at = std.num.clamp(j.sel().to_i64() + by, 0, j.hits.len().to_i64() - 1).to_u64()
+        j.at_for = j.text.clone()
+        s.fx.push(.Reveal { list: JUMP_LIST, row: j.at })
+    }
+    s.jump = .Some(move j)
+}
+
+/// Enter on row `i`, or a click on it: goes there.
+pub fn State.pick_jump(mut s: State, mut app: App, i: u64) needs { satchel.Os } {
+    let (path, typed) = if s.jump is .Some(j) && i < j.hits.len() { (j.hits[i].path.clone(), j.path_mode() && i == 0) } else { return }
+    s.close_jump()
+    // A path goes as one typed in the folder does.
+    if typed { s.go_path(mut app, path); return }
+    if path == s.panes[s.active].f.cwd { return }
+    s.go(mut app, path, .New, .None)
+    s.jump_req = if s.panes[s.active].f.pending is .Some(p) { .Some(p.req) } else { .None }
+}
+
+fn State.close_jump(mut s: State) {
+    if s.jump is .Some(_) { s.fx.push(.Blur) }
+    s.jump = .None
+}
+
+/// Forgets every folder visited, once the question about it is answered with yes. It says "cleared" only
+/// when they're gone from the disk ([`State.say_cleared`]).
+pub fn State.clear_jump_history(mut s: State, mut app: App) {
+    app.history.clear()
+    s.clearing_jump = true
+    s.note = .Some("Clearing Jump history…")
+}
+
+/// How clearing the history went, in the window that asked for it.
+fn State.say_cleared(mut s: State, mut app: App) -> bool {
+    if !s.clearing_jump { return false }
+    let .Some(r) = app.history.cleared() else { return false }
+    s.clearing_jump = false
+    s.note = .Some(match r {
+        .Ok(_) => "Jump history cleared"
+        .Err(why) => "Couldn't clear the Jump history, so it's still there: $why"
+    })
+    true
+}

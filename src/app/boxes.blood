@@ -1,0 +1,273 @@
+/// The cards that open over the panes, one at a time: the command palette, Jump to Folder, Select by Pattern,
+/// Updates and Settings.
+///
+/// An open card has every key. Its field, when it has one, edits its own text; the card's keys (↑↓, Enter,
+/// Esc, the shortcut that opened it) come here whether the field has the keyboard or not, and a character that
+/// comes here too (a click on the card took the keyboard from the field) is typed into the field, which gets
+/// the keyboard back.
+namespace satchel.app
+
+/// The fields' and lists' keys in the view.
+pub const PALETTE_FIELD: str = "palette-field"
+pub const JUMP_FIELD: str = "jump-field"
+pub const PICK_FIELD: str = "pick-field"
+pub const PALETTE_LIST: str = "palette-list"
+pub const JUMP_LIST: str = "jump-list"
+
+/// Closes whatever is open over the panes: only one card is open at a time.
+pub fn State.close_overlays(mut s: State, app: App) {
+    s.asking = .None
+    s.menu = .None
+    s.batch = .None
+    s.open_with = .None
+    s.close_palette()
+    s.close_jump()
+    s.close_pick()
+    s.close_updates(app)
+    s.prefs = .None
+    s.card_paste = .None
+}
+
+/// Whether a card is open that has every key.
+pub fn State.card_open(s: State) -> bool {
+    s.palette is .Some(_) || s.jump is .Some(_) || s.pick is .Some(_) || s.updates is .Some(_) || s.prefs is .Some(_)
+}
+
+/// A key while a card is open: it's the card's, whatever it is. False with none open.
+fn State.card_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    if s.palette is .Some(_) { s.palette_key(mut app, key, mods) }
+    else if s.jump is .Some(_) { s.jump_key(mut app, key, mods) }
+    else if s.pick is .Some(_) { s.pick_key(mut app, key, mods) }
+    else if s.updates is .Some(_) { s.update_key(mut app, key) }
+    else if s.prefs is .Some(at) { s.prefs_key(mut app, at, key, mods) }
+    else { return false }
+    true
+}
+
+/// Something on a card, or on the panel beside the panes. What a card that has closed meanwhile still says is
+/// nothing.
+fn State.on_box(mut s: State, mut app: App, move m: satchel.view.BoxMsg) needs { satchel.Os } {
+    match move m {
+        .Typed { field, text } => match field {
+            .Palette => s.palette_text(app, text)
+            .Jump => s.jump_text(app, text)
+            .Pattern => s.pick_text(text)
+        }
+        .Close(over) => match over {
+            .Palette => s.close_palette()
+            .Jump => s.close_jump()
+            .Pattern => s.close_pick()
+            .Updates => s.close_updates(app)
+            .Settings => s.prefs = .None
+        }
+        .Command(cmd) => if s.palette is .Some(_) { s.pick_command(mut app, cmd) }
+        .Go(i) => s.pick_jump(mut app, i)
+        .Set(p, v) => s.set_pref(mut app, p, v)
+        .OpenSettings => { s.prefs = .None; s.open_settings(mut app) }
+        .CheckAgain => if s.updates is .Some(_) { s.check_updates(mut app) }
+        .Install => if s.updates is .Some(u) && u.phase is .Available(_) { s.update_does(mut app, .Install) }
+        .Restart => if s.updates is .Some(u) && u.phase is .ReadyToRestart { launch_target, .. } { s.update_does(mut app, .Restart(launch_target.clone())) }
+        .OpenPage(url) => s.open_page(mut app, url)
+        .CopyPath => s.copy_info_path()
+        .RenameItem => if s.unavailable(app, .Rename) is .Some(why) { s.note = .Some(why) } else { s.run(mut app, .Rename) }
+        .ListTo { list, at } => s.scroll_card(list, at)
+        .Scroll { x, y } => s.scroll_preview(x, y)
+    }
+}
+
+/// The clipboard, for the field of the card that's open. False when it isn't what that asked for.
+fn State.card_pasted(mut s: State, app: App, id: u64, text: Option<str>) -> bool needs { satchel.Os } {
+    if s.card_paste != .Some(id) { return false }
+    s.card_paste = .None
+    let .Some(t) = text else { return true }
+    // A field is one line.
+    s.type_in_card(app, t.replace("\r\n", " ").replace("\n", " ").replace("\r", " "))
+    true
+}
+
+/// Asks what's on the clipboard, for the open card's field, which gets the keyboard back.
+priv fn State.paste_in_card(mut s: State, mut app: App) {
+    let id = app.next_request()
+    s.card_paste = .Some(id)
+    app.fx.push(.AskClip { win: s.win, id })
+    s.focus_card()
+}
+
+priv fn State.focus_card(mut s: State) {
+    if s.palette is .Some(_) { s.fx.push(.Focus(PALETTE_FIELD)) }
+    if s.jump is .Some(_) { s.fx.push(.Focus(JUMP_FIELD)) }
+    if s.pick is .Some(_) { s.fx.push(.Focus(PICK_FIELD)) }
+}
+
+/// Text typed while the open card's field didn't have the keyboard: it goes at its end, and the field gets the
+/// keyboard back.
+priv fn State.type_in_card(mut s: State, app: App, text: str) needs { satchel.Os } {
+    if s.palette is .Some(p) { s.palette_text(app, "${p.text}$text") }
+    else if s.jump is .Some(j) { s.jump_text(app, "${j.text}$text") }
+    else if s.pick is .Some(p) { s.pick_text("${p.edit}$text") }
+    s.focus_card()
+}
+
+// ---- the command palette ------------------------------------------------------------------------
+
+pub fn State.open_palette(mut s: State, app: App) {
+    s.close_overlays(app)
+    s.palette = .Some(satchel.palette.Palette.new())
+    s.fx.push(.Focus(PALETTE_FIELD))
+}
+
+pub fn State.close_palette(mut s: State) {
+    if s.palette is .Some(_) { s.fx.push(.Blur) }
+    s.palette = .None
+}
+
+/// The commands matching what's typed, best first; none when it isn't open.
+pub fn State.palette_hits(s: State, app: App) -> Vec<satchel.palette.Hit> {
+    let .Some(p) = s.palette else { return [] }
+    satchel.palette.hits(p.text, s.places.len(), s.keymap, { c => s.title(app, c) }, { c => s.unavailable(app, c) })
+}
+
+/// What's typed changed: the cursor starts over on the best match, and its row shows.
+priv fn State.palette_text(mut s: State, app: App, text: str) {
+    let .Some(took) = std.mem.take(mut s.palette) else { return }
+    let p = move took
+    p.text = text.clone()
+    s.palette = .Some(move p)
+    let hits = s.palette_hits(app)
+    if std.mem.take(mut s.palette) is .Some(took) {
+        let p = move took
+        let to = p.follow(hits)
+        let row = p.row(hits)
+        s.palette = .Some(move p)
+        if to is .Some(_) { s.fx.push(.Reveal { list: PALETTE_LIST, row }) }
+    }
+}
+
+priv fn State.palette_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    let hits = s.palette_hits(app)
+    let .Some(took) = std.mem.take(mut s.palette) else { return }
+    let p = move took
+    let did = p.key(key, mods, s.keymap, hits)
+    let row = p.row(hits)
+    s.palette = .Some(move p)
+    match did {
+        .Pass | .Done => ()
+        .Close => s.close_palette()
+        .Reveal(_) => s.fx.push(.Reveal { list: PALETTE_LIST, row })
+        .Pick(cmd) => s.pick_command(mut app, cmd)
+        .Paste => s.paste_in_card(mut app)
+        .Type(ch) => s.type_in_card(app, std.text.from_scalar(ch))
+    }
+}
+
+/// Enter on a command, or a click on it: the palette closes and it runs, or it says why it can't.
+priv fn State.pick_command(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    if s.unavailable(app, cmd) is .Some(why) {
+        let hits = s.palette_hits(app)
+        if std.mem.take(mut s.palette) is .Some(took) {
+            let p = move took
+            p.refuse(hits, cmd, why)
+            s.palette = .Some(move p)
+        }
+        return
+    }
+    s.close_palette()
+    s.run(mut app, cmd)
+}
+
+// ---- Select by Pattern --------------------------------------------------------------------------
+
+/// The case Select by Pattern matches with.
+pub fn State.pick_case(s: State) -> satchel.pattern.Case { satchel.pattern.Case.from_setting(s.settings.case_sensitive) }
+
+pub fn State.open_pick(mut s: State, app: App) {
+    s.close_overlays(app)
+    s.pick = .Some(satchel.select.PickBox.new())
+    s.fx.push(.Focus(PICK_FIELD))
+    let _ = s.count_pick()
+}
+
+pub fn State.close_pick(mut s: State) {
+    if s.pick is .Some(_) { s.fx.push(.Blur) }
+    s.pick = .None
+}
+
+/// Counts again if the pattern, the rows or the case changed since: never touches the selection. True when it
+/// counted.
+fn State.count_pick(mut s: State) -> bool {
+    let .Some(took) = std.mem.take(mut s.pick) else { return false }
+    let p = move took
+    let f = s.panes[s.active].f
+    let did = p.refresh(f.version, f.visible.len(), s.pick_case(), { g => f.count_matching(g) })
+    s.pick = .Some(move p)
+    did
+}
+
+priv fn State.pick_text(mut s: State, text: str) {
+    let .Some(took) = std.mem.take(mut s.pick) else { return }
+    let p = move took
+    p.edit = text.clone()
+    s.pick = .Some(move p)
+    let _ = s.count_pick()
+}
+
+/// Enter, ⇧Enter and ⌥Enter select, add and take out what matches; Esc closes, as does the box's own
+/// shortcut.
+priv fn State.pick_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    match s.keymap.pressed(key, mods) {
+        .Some(.SelectPattern) => { s.close_pick(); return }
+        .Some(.Paste) => { s.paste_in_card(mut app); return }
+        _ => ()
+    }
+    if mods.cmd || mods.ctrl { return }
+    if key is .Enter { s.apply_pick(satchel.select.How.of(mods.opt, mods.shift)); return }
+    if key is .Escape && !mods.opt { s.close_pick(); return }
+    if typed(key, mods) is .Some(text) { s.type_in_card(app, text) }
+}
+
+/// The matches replace, join or leave the selection, and the box closes. With no pattern, or one that can't be
+/// used or finds nothing, it stays open.
+pub fn State.apply_pick(mut s: State, how: satchel.select.How) {
+    let case = s.pick_case()
+    let said: Option<str> = .None
+    if s.pick is .Some(p) {
+        let ix = s.active
+        let sel = s.panes[ix].f.selection.clone()
+        let f = s.panes[ix].f
+        said = p.apply(how, case, mut sel, f.visible, { g, i => f.hit(g, i) })
+        if said is .Some(_) { s.panes[ix].f.selection = move sel }
+    }
+    if said is .None { return }
+    s.note = said
+    s.close_pick()
+    s.reveal()
+}
+
+// ---- the Settings page --------------------------------------------------------------------------
+
+pub fn State.open_prefs(mut s: State, app: App) {
+    s.close_overlays(app)
+    s.prefs = .Some(0)
+}
+
+priv fn State.prefs_key(mut s: State, mut app: App, at: u64, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    match satchel.settings.act(at, key, mods, s.keymap, s.settings) {
+        .Nothing => ()
+        .Close => s.prefs = .None
+        .Move(to) => s.prefs = .Some(to)
+        .Set(p, v) => s.set_pref(mut app, p, v)
+    }
+}
+
+/// Sets `p` to `v`, from the page: now, in every window, and in the settings file.
+pub fn State.set_pref(mut s: State, mut app: App, p: satchel.settings.Pref, v: satchel.settings.Value) needs { satchel.Os } {
+    if s.prefs is .None { return }
+    if satchel.settings.Pref.ALL.find_index({ q => q == p }) is .Some(i) { s.prefs = .Some(i) }
+    let new = s.settings.clone()
+    let .Some(change) = p.set(mut new, v) else { return }
+    if new == s.settings { return }
+    let all = satchel.config.Config { settings: move new, keymap: s.keymap.clone(), errors: [] }
+    app.tell_others(s.win, .Settings(all.clone()))
+    s.apply_settings(mut app, all, false)
+    app.settings_saver.save(change)
+}

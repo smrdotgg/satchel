@@ -18,6 +18,8 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
     s.clicks.clicks_done()
     s.forget_leftovers(mut app)
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    // A card over the panes has every key.
+    if s.card_key(mut app, key, mods) { return true }
     let ix = s.active
     // In a search with the results focused, ⌫ edits the query (as typing does, below).
     if s.panes[ix].f.searching() && key is .Backspace && plain { s.type_in_search(mut app, ix, .None); return true }
@@ -33,7 +35,8 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
         if drives { s.step_drives(dx, 0) } else { s.panes[ix].f.step_grid(dx, 0, mods.shift, mut s.fx) }
         return true
     }
-    if s.keymap.pressed(key, mods) is .Some(cmd) {
+    if s.keymap.pressed(key, mods) is .Some(pressed) {
+        let cmd = s.escapes(pressed)
         // A running file operation comes first; then in a search, Esc stops the walk or leaves.
         if cmd is .Clear && !app.owns_op(s.win) && s.panes[ix].f.searching() { s.search_escape(mut app, ix); return true }
         if s.unavailable(app, cmd) is .Some(why) {
@@ -59,7 +62,7 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
 }
 
 /// What `key` types, when it types anything.
-priv fn typed(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
+fn typed(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
     if mods.cmd || mods.ctrl { return .None }
     match key { .Space => .Some(" "), .Char { ch } => .Some(std.text.from_scalar(ch)), _ => .None }
 }
@@ -86,6 +89,7 @@ priv fn State.edit_filter(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mo
         s.reveal()
         return true
     }
+    if key is .Tab && !mods.opt && s.panes[ix].f.path_mode() { s.complete_path(mut app, mods.shift); return true }
     if key is .Enter && !mods.opt && s.panes[ix].f.path_mode() { s.submit_path(mut app); return true }
     if typed(key, mods) is .Some(text) { s.type_filter(text); return true }
     false
@@ -113,6 +117,7 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     let nothing = if drives { f.selected_drive() is .None } else { f.selected_row() is .None }
     let empty = if f.drives is .Some(d) { d.visible.is_empty() } else { f.visible.is_empty() }
     let pick = if drives { "Select a drive first" } else { "Select an item first" }
+    if boxed(cmd) { return s.box_unavailable(app, cmd) }
     if cmd is .Open | .Into | .Reveal | .OpenInNewWindow | .ShowOriginal && f.updating() { return .Some(UPDATING) }
     match cmd {
         .Open => no(nothing, pick)
@@ -154,7 +159,7 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     }
 }
 
-priv fn no(yes: bool, why: str) -> Option<str> { if yes { .Some(why.clone()) } else { .None } }
+fn no(yes: bool, why: str) -> Option<str> { if yes { .Some(why.clone()) } else { .None } }
 
 priv fn sorted(f: satchel.folder.Folder, key: satchel.fs.SortKey, by: str) -> Option<str> {
     if f.is_drives() { return .Some("Open a drive first") }
@@ -164,6 +169,7 @@ priv fn sorted(f: satchel.folder.Folder, key: satchel.fs.SortKey, by: str) -> Op
 /// Runs `cmd`, from a key, the palette or a menu. Check [`State.unavailable`] first.
 pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
     let ix = s.active
+    if boxed(cmd) { s.run_boxed(mut app, cmd); return }
     match cmd {
         .Open | .Into => s.open_selected(mut app)
         .Parent => s.parent(mut app)
