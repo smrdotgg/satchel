@@ -1,0 +1,470 @@
+namespace satchel.info
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+priv fn at(d: str, name: str) -> std.path.OsPath { p(d).join_str(name) }
+
+priv fn folder(d: str, name: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.create_dir_all(at(d, name))? }
+
+/// A file of `n` bytes.
+priv fn put(d: str, name: str, n: u64) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(at(d, name), "x".repeat(n))? }
+
+priv fn windows() -> bool { std.os.target() is .Windows }
+
+/// Permissions don't stop root.
+priv fn is_root() -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs { return satchel.ffi.Unix.geteuid() == 0 }
+    false
+}
+
+/// The walk of `roots` with these mounts and `seen`, never stopped.
+priv fn count(roots: [Root], mounts: satchel.mounts.Mounts, seen: (std.path.OsPath, u64) -> ()) -> Total needs { satchel.Os } {
+    let stop = satchel.Stop.new()
+    defer satchel.Stop.release(move stop)
+    walk_with(roots, Total {}, stop, mounts, { _ => }, seen)
+}
+
+priv fn total_of(root: std.path.OsPath) -> Total needs { satchel.Os } { count([.Here(root.clone(), .None)], satchel.mounts.Mounts.read(), { _, _ => }) }
+
+/// The panel on what's called `names` in `dir` as it's listed now, and what it asks for.
+priv fn panel(dir: std.path.OsPath, names: [str]) -> (Info, Asks) needs { satchel.Os } {
+    let l = satchel.fs.list(dir, satchel.fs.Sort.new(.Name, false))
+    let none: Vec<satchel.fs.Entry> = []
+    let entries = match move l.result { .Ok(v) => move v, .Err(_) => move none }
+    let picked: Vec<u32> = []
+    for i in 0..entries.len() { if names.any({ n => n == entries[i].name }) { picked.push(i.to_u32()) } }
+    Info.of(KEY, dir, l.dir_id, "on screen", entries, picked)
+}
+
+priv const KEY: Key = Key { folder: 1, version: 1, picks: 1, row: 0, marked: 0 }
+
+/// Does what `asks` says and hands the panel the answers, as the window would.
+priv fn read(mut i: Info, move asks: Asks) needs { satchel.Os } {
+    let Asks { meta: m, total: t } = move asks
+    i.meta_req = 1
+    i.total_req = 2
+    if move m is .Some(ask) { let _ = i.land(1, answer(move ask)) }
+    if move t is .Some(ask) { let _ = i.land(2, answer(move ask)) }
+}
+
+priv fn answer(move ask: Ask) -> Got needs { satchel.Os } {
+    match move ask {
+        .Meta(at) => .Meta(try meta(at))
+        .Total { roots, seed } => {
+            let stop = satchel.Stop.new()
+            defer satchel.Stop.release(move stop)
+            .Total(walk(roots, seed, stop, { _ => }))
+        }
+    }
+}
+
+/// The panel's total line for what's called `names` in `dir`, once it's counted.
+priv fn line(dir: std.path.OsPath, names: [str]) -> str needs { satchel.Os } {
+    let (i, asks) = panel(dir, names)
+    read(mut i, move asks)
+    if i.total is .Some(t) { t.line() } else { "no total" }
+}
+
+test "a folder's total counts everything inside once" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-total") { d =>
+            folder(d, "a/b")?
+            put(d, "x", 1000)?
+            put(d, "a/y", 500)?
+            put(d, "a/b/z", 25)?
+            if !windows() { satchel.fs.symlink(p(d), at(d, "a/loop"), true)? }
+            let links: u64 = if windows() { 0 } else { 1 }
+            let t = total_of(p(d))
+            assert t.folders == 2 && t.files == 3 + links && t.done
+            // A link counts as itself, never followed.
+            assert t.bytes >= 1525 && t.bytes < 1525 + 4096
+            assert t.line() == "${5 + links} items · ${satchel.fs.fmt_size(t.bytes)}"
+            // Another name for a file is a file too, its bytes counted with each.
+            satchel.fs.hard_link(at(d, "x"), at(d, "a/x again"))?
+            let more = total_of(p(d))
+            assert more.files == t.files + 1 && more.bytes == t.bytes + 1000
+        }?
+    }
+}
+
+/// A folder it can't read is counted as such, and the walk goes on.
+test "unreadable folders are counted, not guessed" {
+    if windows() { return }
+    provide { satchel.Live, std.Unsafe } {
+        // Root can read anything (CI containers).
+        if is_root() { return }
+        std.r#test.with_temp_dir("satchel-info-perm") { d =>
+            folder(d, "locked")?
+            put(d, "locked/secret", 1)?
+            put(d, "open", 2)?
+            satchel.fs.set_mode(at(d, "locked"), 0)?
+            let t = total_of(p(d))
+            satchel.fs.set_mode(at(d, "locked"), 0o755)?
+            assert t.unreadable == 1 && t.files == 1 && t.folders == 1 && t.done
+            assert t.caveats() == .Some("1 folder couldn't be read")
+        }?
+    }
+}
+
+/// A file system mounted inside isn't entered or counted, only noted (a bind mount on the
+/// same device too: the mount table says so).
+test "a walk never crosses into another mount" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-mount") { d =>
+            folder(d, "disk/deep")?
+            put(d, "disk/deep/big", 5000)?
+            put(d, "mine", 3)?
+            let canon = satchel.fs.canonicalize(p(d))?
+            let t = count([.Here(p(d), .None)], satchel.mounts.Mounts.of([canon.join_str("disk")]), { _, _ => })
+            assert t == Total { bytes: 3, files: 1, mounts: 1, done: true }
+            assert t.caveats() == .Some("1 mounted disk inside not counted")
+        }?
+    }
+}
+
+/// Get Info on a mount point itself (`/`, a volume's top folder): what's on it counts; only
+/// mounts below it are left out (it used to count one folder).
+test "a mount's root counts what is on it" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-mount-root") { d =>
+            folder(d, "a/b")?
+            folder(d, "disk")?
+            put(d, "a/f", 4)?
+            let canon = satchel.fs.canonicalize(p(d))?
+            let t = count([.Here(p(d), .None)], satchel.mounts.Mounts.of([canon, canon.join_str("disk")]), { _, _ => })
+            assert t == Total { bytes: 4, files: 1, folders: 2, mounts: 1, done: true }
+        }?
+    }
+}
+
+/// A folder that can be listed but whose entries can't be looked at (read, not search,
+/// permission) is one that couldn't be read, not a quiet zero.
+test "a folder whose entries can't be described is said" {
+    if windows() { return }
+    provide { satchel.Live, std.Unsafe } {
+        if is_root() { return }
+        std.r#test.with_temp_dir("satchel-info-unsearchable") { d =>
+            folder(d, "list-only")?
+            put(d, "list-only/secret", 6)?
+            satchel.fs.set_mode(at(d, "list-only"), 0o444)?
+            let t = total_of(p(d))
+            satchel.fs.set_mode(at(d, "list-only"), 0o755)?
+            assert t.unreadable == 1 && t.files == 0
+            assert t.caveats() == .Some("1 folder couldn't be read")
+        }?
+    }
+}
+
+/// A folder swapped for a link to somewhere else while the walk waits to enter it is never
+/// followed, whether it's the root or a folder below it.
+test "a folder swapped for a link mid-walk isn't followed" {
+    if windows() { return }
+    provide { satchel.Live, std.Unsafe } {
+        for at_root in [false, true] {
+            std.r#test.with_temp_dir("satchel-info-swap") { d =>
+                let queued = if at_root { at(d, "root") } else { at(d, "root/sub") }
+                satchel.fs.create_dir_all(queued)?
+                folder(d, "other")?
+                put(d, "other/outside", 12345)?
+                let swapped = false
+                let t = count([.Here(at(d, "root"), .None)], satchel.mounts.Mounts.of([]), { dir, n =>
+                    if dir == queued && n == 0 {
+                        let moved = (try satchel.fs.rename(queued, at(d, "aside"))) is .Ok(_)
+                        swapped = moved && (try satchel.fs.symlink(at(d, "other"), queued, true)) is .Ok(_)
+                    }
+                })
+                assert swapped
+                assert t.bytes == 0 && t.done
+            }?
+        }
+    }
+}
+
+/// A stop while a big folder waits to be read: nothing more of it is read, and the total never
+/// says it's done.
+test "a stop reads nothing more of a folder" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-stop") { d =>
+            folder(d, "big")?
+            for i in 0..300 { put(d, "big/f$i", 1)? }
+            let big = at(d, "big")
+            let stop = satchel.Stop.new()
+            defer satchel.Stop.release(move stop)
+            let after = 0u64
+            let t = walk_with([.Here(p(d), .None)], Total {}, stop, satchel.mounts.Mounts.of([]), { _ => }, { dir, n =>
+                if dir == big && n == 0 { stop.set() } else if stop.now() { after += 1 }
+            })
+            assert after == 0
+            assert !t.done && t.files == 0 && t.unreadable == 0 && t.folders == 1
+            // And between one entry and the next.
+            let half = satchel.Stop.new()
+            defer satchel.Stop.release(move half)
+            let u = walk_with([.Here(big, .None)], Total {}, half, satchel.mounts.Mounts.of([]), { _ => }, { _, n => if n == 100 { half.set() } })
+            assert !u.done && u.files == 100
+        }?
+    }
+}
+
+/// A read error partway through a folder: it counts as one that couldn't be read, not as one
+/// that ended there. (Linux won't read on in a folder that was removed.)
+test "a read error is unreadable, not the end" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-cut") { d =>
+            folder(d, "cut")?
+            for i in 0..10 { put(d, "cut/f$i", 1)? }
+            let cut = at(d, "cut")
+            let gone = false
+            let t = count([.Here(cut.clone(), .None)], satchel.mounts.Mounts.of([]), { _, n =>
+                if n == 4 {
+                    for i in 0..10 { let _ = try satchel.fs.remove_file(cut.join_str("f$i")) }
+                    gone = (try satchel.fs.remove_dir(cut)) is .Ok(_)
+                }
+            })
+            assert gone
+            assert t.done && t.unreadable == 1 && t.files == 4
+            assert t.caveats() == .Some("1 folder couldn't be read")
+        }?
+    }
+}
+
+/// A selected folder replaced by another made at its path, which got its inode back (ext4), isn't
+/// the one selected: its birth time (or, without one, its handle or ctime) tells them apart.
+test "a selected folder whose inode was reused isn't counted" {
+    if windows() { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-reuse") { d =>
+            let f = at(d, "folder")
+            for _ in 0..20 {
+                satchel.fs.create_dir_all(f)?
+                let (id, ino) = (satchel.fs.ident_at(f), satchel.fs.symlink_metadata(f)?.ino)
+                std.sys.Clock.sleep(std.time.millis(20))
+                satchel.fs.remove_dir(f)?
+                satchel.fs.create_dir(f)?
+                if satchel.fs.symlink_metadata(f)?.ino == ino {
+                    satchel.fs.write(f.join_str("only in the newcomer"), "x")?
+                    let t = count([.Picked(f.clone(), id)], satchel.mounts.Mounts.of([]), { _, _ => })
+                    assert t.files == 0 && t.unreadable == 1
+                    // The folder chosen, with something put in it since: counted.
+                    let now = satchel.fs.ident_at(f)
+                    satchel.fs.write(f.join_str("added since"), "y")?
+                    assert count([.Picked(f.clone(), now)], satchel.mounts.Mounts.of([]), { _, _ => }).files == 2
+                    return
+                }
+                satchel.fs.remove_dir(f)?
+            }
+        }?
+    }
+}
+
+/// A selected folder replaced by a link after it was listed is opened without following a link
+/// and only while it's the item listed, so it counts as unreadable. The folder on screen, reached
+/// through a link to it, is still counted (that's how the user got there).
+test "a selected folder replaced by a link isn't followed" {
+    if windows() { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-root-link") { d =>
+            folder(d, "here/sub")?
+            put(d, "here/sub/mine", 3)?
+            folder(d, "other")?
+            put(d, "other/outside", 12345)?
+            let (i, asks) = panel(at(d, "here"), ["sub"])
+            satchel.fs.rename(at(d, "here/sub"), at(d, "aside"))?
+            satchel.fs.symlink(at(d, "other"), at(d, "here/sub"), true)?
+            read(mut i, move asks)
+            assert i.total is .Some(t) && t.bytes == 0 && t.unreadable == 1 && t.done
+            // On screen through a link: counted.
+            satchel.fs.symlink(at(d, "aside"), at(d, "alias"), true)?
+            let (shown, ask) = panel(at(d, "alias"), [])
+            read(mut shown, move ask)
+            assert shown.total == .Some(Total { bytes: 3, files: 1, done: true })
+            // Another folder put on screen's path since: not the one listed.
+            let (old, late) = panel(at(d, "alias"), [])
+            satchel.fs.remove_file(at(d, "alias"))?
+            satchel.fs.symlink(at(d, "other"), at(d, "alias"), true)?
+            read(mut old, move late)
+            assert old.total is .Some(t) && t.bytes == 0 && t.unreadable == 1
+        }?
+    }
+}
+
+/// Opening the panel (or moving its selection) reads nothing from the disk, which its signature
+/// says: it shows at once with what the listing knows, and the item's details land when they come,
+/// never for another item than the one asked about.
+test "the panel shows what the listing knows until the details land" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-known") { d =>
+            put(d, "f.txt", 1)?
+            let (i, asks) = panel(p(d), ["f.txt"])
+            assert i.name == "f.txt" && i.meta is .None && asks.total is .None
+            assert i.known is .Some(k) && k.kind == "TXT file" && k.size == 1 && k.modified is .Some(_) && k.created is .None
+            assert i.shows(KEY, p(d))
+            assert !i.shows(Key { picks: 2, ..KEY }, p(d)) && !i.shows(KEY, at(d, "sub"))
+            i.meta_req = 7
+            // The last item's answer, late.
+            assert !i.land(6, .Meta(.Ok(Meta { kind: "PNG file" }))) && i.meta is .None
+            assert !i.land(7, .Total(Total { files: 9 })) && i.total is .None
+            // One that failed says why.
+            satchel.fs.remove_file(at(d, "f.txt"))?
+            let Asks { meta: m, total: _ } = move asks
+            if move m is .Some(ask) { assert i.land(7, answer(move ask)) }
+            assert i.meta is .Some(r) && r is .Err(e) && e.say.contains("os error 2")
+        }?
+    }
+}
+
+/// On Linux, a real one: walking `/dev` never goes into `/dev/pts` and the like.
+test "a walk of /dev stops at its mounts" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let t = total_of(p("/dev"))
+        let other = (try satchel.fs.metadata(p("/dev/pts"))) is .Ok(a) && (try satchel.fs.metadata(p("/dev"))) is .Ok(b) && a.dev != b.dev
+        assert t.done && (t.mounts > 0 || !other)
+    }
+}
+
+/// The panel follows the selection: a file's details land (size, mode), a folder's total
+/// comes, several items add up.
+test "info follows the selection" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-follow") { d =>
+            put(d, "a.txt", 300)?
+            folder(d, "sub")?
+            put(d, "sub/b", 200)?
+            let (file, ask) = panel(p(d), ["a.txt"])
+            read(mut file, move ask)
+            assert file.meta is .Some(r) && r is .Ok(m) && m.kind == "TXT file" && m.size == 300 && m.modified is .Some(_)
+            if windows() {
+                assert file.meta is .Some(r) && r is .Ok(m) && m.attrs is .Some(_) && m.mode is .None && m.owner is .None
+            } else {
+                assert file.meta is .Some(r) && r is .Ok(m) && m.mode is .Some(how) && how.starts_with("-rw") && m.attrs is .None
+                assert file.meta is .Some(r) && r is .Ok(m) && m.owner is .Some(who) && who.contains(":")
+            }
+            // A single file isn't walked.
+            assert file.total is .None
+            let (sub, sub_ask) = panel(p(d), ["sub"])
+            read(mut sub, move sub_ask)
+            assert sub.dirs == 1 && sub.files == 0 && sub.total is .Some(t) && t.bytes == 200 && t.done
+            let (both, both_ask) = panel(p(d), ["a.txt", "sub"])
+            assert both.name == "2 items" && both.dirs == 1 && both.files == 1 && both_ask.meta is .None
+            read(mut both, move both_ask)
+            assert both.meta is .None && both.known is .None
+            assert both.total == .Some(Total { bytes: 500, files: 1, selected: 2, selected_dirs: 1, done: true })
+            assert both.total is .Some(t) && t.line() == "2 selected · 1 item inside · 500 B"
+            assert both.paths_text() == "${at(d, "a.txt").display_safe()}\n${at(d, "sub").display_safe()}" || both.paths_text() == "${at(d, "sub").display_safe()}\n${at(d, "a.txt").display_safe()}"
+        }?
+    }
+}
+
+/// Links say where they point, and whether that's a folder.
+test "a link says what it is and where it leads" {
+    if windows() { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-link") { d =>
+            folder(d, "sub")?
+            satchel.fs.symlink(p("sub"), at(d, "in"), true)?
+            satchel.fs.symlink(p("nowhere"), at(d, "lost"), false)?
+            let one = meta(at(d, "in"))?
+            assert one.kind == "Link to a folder" && one.link == .Some("sub") && !one.is_dir
+            let two = meta(at(d, "lost"))?
+            assert two.kind == "Link" && two.link == .Some("nowhere")
+            let three = meta(at(d, "sub"))?
+            assert three.kind == "Folder" && three.size == 0 && three.link is .None && three.is_dir
+        }?
+    }
+}
+
+/// One folder shows what's in it, not itself, as Finder and Explorer do; several items say what's
+/// selected and what's inside them, apart.
+test "a folder counts its contents, not itself" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-contents") { d =>
+            folder(d, "big")?
+            folder(d, "empty")?
+            for i in 0..2000 { put(d, "big/f$i", 1)? }
+            put(d, "loose.txt", 3)?
+            assert line(p(d), ["big"]) == "2,000 items · ${satchel.fs.fmt_size(2000)}"
+            assert line(p(d), ["empty"]) == "Empty"
+            assert line(p(d), ["big", "empty", "loose.txt"]) == "3 selected · 2,000 items inside · ${satchel.fs.fmt_size(2003)}"
+            // Nothing selected: the folder on screen, its contents.
+            folder(d, "quiet")?
+            put(d, "quiet/.a", 1)?
+            put(d, "quiet/.b", 1)?
+            assert line(at(d, "quiet"), []) == "2 items · 2 B"
+        }?
+    }
+}
+
+/// While it counts, the window hears of it at most every 30 ms.
+test "a long walk tells how far it is, every 30 ms at most" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-tell") { d =>
+            for i in 0..640 { put(d, "f$i", 1)? }
+            let stop = satchel.Stop.new()
+            defer satchel.Stop.release(move stop)
+            provide { std.sys.Clock.Test } {
+                let told: Vec<u64> = []
+                // Each entry takes 200 µs, so every 64th comes 12.8 ms after the last.
+                let t = walk_with([.Here(p(d), .None)], Total {}, stop, satchel.mounts.Mounts.of([]), { t => assert !t.done; told.push(t.files) }, { _, _ => std.sys.Clock.Test.advance(std.time.nanos(200_000)) })
+                assert t.done && t.files == 640
+                assert told == [192, 384, 576]
+            }
+        }?
+    }
+}
+
+/// Asked of the desk, a walk answers once it's done; the details have a lane of their own.
+test "the desk answers with the details and the total" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-info-desk") { d =>
+            put(d, "sub.txt", 5)?
+            let desk = satchel.Desk.new()
+            defer satchel.Desk.release(move desk)
+            let (i, asks) = panel(p(d), [])
+            let Asks { meta: m, total: t } = move asks
+            i.meta_req = 1
+            i.total_req = 2
+            if move m is .Some(ask) { desk.ask(0, 1, .Info(move ask)) }
+            if move t is .Some(ask) { desk.ask(1, 2, .Info(move ask)) }
+            for _ in 0..2 {
+                if desk.take_within(5000) is .Some(done) {
+                    let satchel.Done { lane: _, req, answer: a } = move done
+                    if move a is .Info(got) { assert i.land(req, move got) }
+                }
+            }
+            assert i.meta is .Some(r) && r is .Ok(m) && m.kind == "Folder" && m.is_dir
+            assert i.total == .Some(Total { bytes: 5, files: 1, done: true })
+        }?
+    }
+}
+
+test "several files say how many are selected" {
+    assert Total { bytes: 62, selected: 3, done: true }.line() == "3 selected · 62 B"
+    assert Total { files: 1, selected: 2, selected_dirs: 1 }.line() == "2 selected · 1 item inside · 0 B so far…"
+    // A folder it couldn't read isn't called empty.
+    assert Total { unreadable: 1, done: true }.line() == "0 items · 0 B"
+    assert Total { unreadable: 1200, mounts: 2, done: true }.caveats() == .Some("1,200 folders couldn't be read · 2 mounted disks inside not counted")
+    assert Total { done: true }.caveats() is .None
+}
+
+test "modes and attributes read as ls and Explorer say" {
+    assert mode_string(0o100644) == "-rw-r--r-- (644)"
+    assert mode_string(0o040755) == "drwxr-xr-x (755)"
+    assert mode_string(0o104755) == "-rwsr-xr-x (4755)"
+    assert mode_string(0o041777) == "drwxrwxrwt (1777)"
+    assert mode_string(0o120777) == "lrwxrwxrwx (777)"
+    assert mode_string(0o100000) == "---------- (0)" && mode_string(0o100007) == "-------rwx (7)"
+    assert attr_string(0x1 | 0x2) == "Read-only, Hidden"
+    assert attr_string(0x80) == "Normal"
+    assert group(1234567) == "1,234,567"
+    assert group(999) == "999" && group(1000) == "1,000" && group(0) == "0"
+    assert kind_name("a.tar.gz") == "GZ file" && kind_name("Makefile") == "File" && kind_name("straße.maß") == "MASS file"
+}
+
+test "a full date reads as one" {
+    provide { satchel.Live, std.Unsafe } {
+        assert fmt_date(.None) == "—" && fmt_date(.Some(0)) == "—"
+        // The year whatever the time zone.
+        assert fmt_date(.Some(1_794_232_980_000)).contains(" Nov 2026, ")
+    }
+}
