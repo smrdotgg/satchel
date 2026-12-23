@@ -1,0 +1,298 @@
+/// Every trash here is a folder in a temp folder; none is the real one.
+namespace satchel.trash
+
+priv fn folder(at: std.path.OsPath) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.create_dir_all(at)? }
+
+/// A macOS trash called `name` in `d`.
+priv fn mac_in(d: str, name: str) -> Bin needs { satchel.Os } { Bin.mac(p(d), [(p(name), Need.Owned)], me()) }
+
+/// What a listing gave, by path.
+priv fn paths(items: [Item]) -> Vec<std.path.OsPath> {
+    let v: Vec<std.path.OsPath> = []
+    for it in items { v.push(it.path.clone()) }
+    v.sort()
+    v
+}
+
+/// What stands in the way of opening `bin`; empty when it opens, `gone` when there's none.
+priv fn problem(bin: Bin) -> str needs { satchel.Os } {
+    match move (try open(bin)) {
+        .Ok(.Some(o)) => {
+            o.close()
+            ""
+        }
+        .Ok(.None) => "gone"
+        .Err(e) => e.say()
+    }
+}
+
+/// The home trash, then each disk's `.Trash/$uid` (only under a sticky `.Trash` that isn't
+/// a link) and `.Trash-$uid` (a real folder, not a link); one reached twice is listed once.
+test "the trashes are the spec's and never an unsafe one" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-bins") { d =>
+            let uid = me()
+            let home = satchel.fs.at(d, "home/Trash")
+            folder(home.join_str("files"))?
+            // A sticky .Trash with this user's folder, and a .Trash-uid beside it.
+            let a = satchel.fs.at(d, "a")
+            folder(a.join_str(".Trash/$uid/files"))?
+            satchel.fs.set_mode(a.join_str(".Trash"), 0o1777)?
+            folder(a.join_str(".Trash-$uid/files"))?
+            // A .Trash that isn't sticky: not safe to share, so not used.
+            let b = satchel.fs.at(d, "b")
+            folder(b.join_str(".Trash/$uid/files"))?
+            satchel.fs.set_mode(b.join_str(".Trash"), 0o777)?
+            // A .Trash-uid that's a link to somewhere else: never followed.
+            let c = satchel.fs.at(d, "c")
+            folder(c.join_str("elsewhere/files"))?
+            satchel.fs.symlink(c.join_str("elsewhere"), c.join_str(".Trash-$uid"), true)?
+            // One with no `files`, and one whose `files` is a link.
+            let e = satchel.fs.at(d, "e")
+            folder(e.join_str(".Trash-$uid"))?
+            let f = satchel.fs.at(d, "f")
+            folder(f.join_str(".Trash-$uid"))?
+            satchel.fs.symlink(c.join_str("elsewhere/files"), f.join_str(".Trash-$uid/files"), true)?
+            let got = bins_in(home, [a.clone(), b, c, e, f, a.clone()], uid)
+            let items = got.map({ b => b.items.clone() })
+            assert items == [home.join_str("files"), a.join_str(".Trash/$uid/files"), a.join_str(".Trash-$uid/files")]
+            assert got[1].info == .Some(a.join_str(".Trash/$uid/info"))
+            // Someone else's are none of ours: only the home trash, which is checked when it's opened.
+            assert bins_in(home, [a], uid + 1).len() == 1
+        }?
+    }
+}
+
+/// macOS keeps one in the home folder, and one per user on each volume.
+test "a Mac's trashes are the home folder's and each volume's own" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let got = mac_bins(p("/Users/ann"), [p("/"), p("/nowhere"), p("/Volumes/no such disk")], 501)
+        assert got.len() == 1
+        assert got[0].items == p("/Users/ann/.Trash") && got[0].info is .None && !got[0].reach.split
+        let b = Bin.mac(p("/Volumes/usb"), [(p(".Trashes"), Need.Folder), (p("501"), Need.Owned)], 501)
+        assert b.items == p("/Volumes/usb/.Trashes/501")
+    }
+}
+
+/// Each entry is an item with its identity and record; a missing trash is an empty one;
+/// macOS's `.DS_Store` (a trash with no records) isn't an item.
+test "the listing finds items and their records" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-list") { d =>
+            folder(satchel.fs.at(d, "t/files/folder"))?
+            put(satchel.fs.at(d, "t/files/a.txt"), "a")?
+            put(satchel.fs.at(d, "t/files/.DS_Store"), "an item here")?
+            folder(satchel.fs.at(d, "mac"))?
+            put(satchel.fs.at(d, "mac/.DS_Store"), "x")?
+            put(satchel.fs.at(d, "mac/b"), "b")?
+            let bins: Vec<Bin> = [Bin.freedesktop(satchel.fs.at(d, "t"), me()), mac_in(d, "mac"), Bin.freedesktop(satchel.fs.at(d, "missing"), me())]
+            let stop = satchel.Stop.new()
+            defer stop.release()
+            let .Some((items, why)) = list(bins, stop) else { assert false; return }
+            assert why is .None
+            assert paths(items) == [satchel.fs.at(d, "mac/b"), satchel.fs.at(d, "t/files/.DS_Store"), satchel.fs.at(d, "t/files/a.txt"), satchel.fs.at(d, "t/files/folder")]
+            for it in items {
+                assert it.id == satchel.fs.ident_at(it.path) && it.id is .Some(_)
+                if it.path == satchel.fs.at(d, "mac/b") { assert it.record() is .None }
+                if it.path == satchel.fs.at(d, "t/files/a.txt") { assert it.record() == .Some(satchel.fs.at(d, "t/info/a.txt.trashinfo")) }
+            }
+            stop.set()
+            assert list(bins, stop) is .None
+        }?
+    }
+}
+
+/// A trash reached through a link, or someone else's, or shared without being sticky, is a problem:
+/// nothing in it is listed, and the others are.
+test "an unsafe trash is never read" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-unsafe") { d =>
+            let uid = me()
+            for name in ["real", "mine", "files-link", "info-link"] { folder(satchel.fs.at(d, "$name/Trash"))? }
+            for sub in ["files", "info"] { folder(satchel.fs.at(d, "real/Trash/$sub"))? }
+            put(satchel.fs.at(d, "real/Trash/files/a"), "a")?
+            let stop = satchel.Stop.new()
+            defer stop.release()
+            let good = Bin.freedesktop(satchel.fs.at(d, "real/Trash"), uid)
+            assert problem(good) == ""
+            // The trash itself, its `files` or its `info` a link.
+            satchel.fs.symlink(satchel.fs.at(d, "real/Trash"), satchel.fs.at(d, "Trash"), true)?
+            assert problem(Bin.freedesktop(satchel.fs.at(d, "Trash"), uid)).contains("isn't a folder of yours")
+            satchel.fs.symlink(satchel.fs.at(d, "real/Trash/files"), satchel.fs.at(d, "files-link/Trash/files"), true)?
+            assert problem(Bin.freedesktop(satchel.fs.at(d, "files-link/Trash"), uid)).contains("files-link/Trash/files” isn't a folder of yours")
+            folder(satchel.fs.at(d, "info-link/Trash/files"))?
+            satchel.fs.symlink(satchel.fs.at(d, "real/Trash/info"), satchel.fs.at(d, "info-link/Trash/info"), true)?
+            assert problem(Bin.freedesktop(satchel.fs.at(d, "info-link/Trash"), uid)).contains("info-link/Trash/info” isn't a folder of yours")
+            // Someone else's.
+            assert problem(Bin.freedesktop(satchel.fs.at(d, "real/Trash"), uid + 1)).contains("isn't a folder of yours")
+            // Shared, but not sticky.
+            folder(satchel.fs.at(d, ".Trash/$uid/files"))?
+            assert problem(Bin.shared(p(d), uid)).contains("/.Trash” isn't a folder of yours")
+            satchel.fs.set_mode(satchel.fs.at(d, ".Trash"), 0o1777)?
+            assert problem(Bin.shared(p(d), uid)) == ""
+            // No folder at all, or none for items yet: an empty trash.
+            assert problem(Bin.freedesktop(satchel.fs.at(d, "gone/Trash"), uid)) == "gone" && problem(Bin.freedesktop(satchel.fs.at(d, "mine/Trash"), uid)) == "gone"
+            // The first problem is told, and the good trash is still listed.
+            let bins: Vec<Bin> = [Bin.freedesktop(satchel.fs.at(d, "Trash"), uid), Bin.freedesktop(satchel.fs.at(d, "files-link/Trash"), uid), good]
+            let .Some((items, why)) = list(bins, stop) else { assert false; return }
+            assert paths(items) == [satchel.fs.at(d, "real/Trash/files/a")]
+            assert why is .Some(w) && w.say().contains("$d/Trash”")
+        }?
+    }
+}
+
+/// A trash is emptied only while each of its folders is the one that was counted.
+test "a trash moved or replaced since it was counted is refused" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-reopen") { d =>
+            let root = satchel.fs.at(d, "Trash")
+            folder(root.join_str("files"))?
+            folder(root.join_str("info"))?
+            let .Some(o) = open(Bin.freedesktop(root, me()))? else { assert false; return }
+            let pin = o.pin.clone()
+            o.close()
+            let again = reopen(pin)?
+            assert again.pin == pin
+            again.close()
+            for name in ["files", "info"] {
+                satchel.fs.rename(root.join_str(name), satchel.fs.at(d, "aside"))?
+                folder(root.join_str(name))?
+                assert says(pin) == "it was moved or replaced since it was counted"
+                satchel.fs.remove_dir(root.join_str(name))?
+                assert says(pin) == "it was moved or replaced since it was counted"
+                satchel.fs.symlink(satchel.fs.at(d, "aside"), root.join_str(name), true)?
+                assert says(pin).contains("isn't a folder of yours")
+                satchel.fs.remove_file(root.join_str(name))?
+                satchel.fs.rename(satchel.fs.at(d, "aside"), root.join_str(name))?
+                assert says(pin) == ""
+            }
+            // The whole trash.
+            satchel.fs.rename(root, satchel.fs.at(d, "aside"))?
+            folder(root.join_str("files"))?
+            folder(root.join_str("info"))?
+            assert says(pin) == "it was moved or replaced since it was counted"
+        }?
+    }
+}
+
+/// Why `pin`'s trash can't be opened again; empty when it can.
+priv fn says(pin: Pin) -> str needs { satchel.Os } {
+    match move (try reopen(pin)) {
+        .Ok(o) => {
+            o.close()
+            ""
+        }
+        .Err(e) => e.say
+    }
+}
+
+/// The size counts what's in the items, never what a link inside one points to, nor another disk
+/// mounted in one.
+test "sizes never follow a link" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-bytes") { d =>
+            folder(satchel.fs.at(d, "files/f"))?
+            satchel.fs.write(satchel.fs.at(d, "files/f/x"), Vec.zeroed_u8(1000))?
+            satchel.fs.write(satchel.fs.at(d, "files/y"), Vec.zeroed_u8(24))?
+            satchel.fs.write(satchel.fs.at(d, "big"), Vec.zeroed_u8(100_000))?
+            satchel.fs.symlink(satchel.fs.at(d, "big"), satchel.fs.at(d, "files/f/link"), false)?
+            let stop = satchel.Stop.new()
+            defer stop.release()
+            let .Some((items, _)) = list([mac_in(d, "files")], stop) else { assert false; return }
+            let all = paths(items)
+            assert bytes(all, stop) == .Some((1024, true))
+            // What's gone since can't be read: at least that much.
+            satchel.fs.remove_file(satchel.fs.at(d, "files/y"))?
+            assert bytes(all, stop) == .Some((1000, false))
+            stop.set()
+            assert bytes(all, stop) is .None
+        }?
+    }
+}
+
+/// How many first, how big after; and nothing once the dialog closed.
+test "the count tells how many, then how big" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-count") { d =>
+            folder(satchel.fs.at(d, "files"))?
+            put(satchel.fs.at(d, "files/a"), "abc")?
+            put(satchel.fs.at(d, "files/b"), "de")?
+            let which = Trashes.Only([mac_in(d, "files")])
+            let stop = satchel.Stop.new()
+            defer stop.release()
+            let (s, steps) = (Summary {}, "")
+            count(which, stop) { move c =>
+                steps.push(match c { .Listed { .. } => "listed ", .Bytes { .. } => "bytes ", .Totals { .. } => "totals " })
+                s.add(move c)
+            }
+            assert steps == "listed bytes "
+            assert s.count == .Some(2) && s.bytes == .Some((5, true)) && s.problem is .None
+            assert s.items is .Some(v) && v.len() == 2
+            // Stopped between the two: the size is never told.
+            steps = ""
+            count(which, stop) { move c =>
+                steps.push(if c is .Listed { .. } { "listed " } else { "more " })
+                stop.set()
+            }
+            assert steps == "listed "
+            // And stopped before it began.
+            steps = ""
+            count(which, stop) { move c => steps.push("told ") }
+            assert steps == ""
+        }?
+    }
+}
+
+/// A trash folder whose listing fails partway (after some entries) is left out whole, so
+/// the dialog's count and what's emptied are only the trashes read to the end, and its
+/// "… can't be read, so what's in it stays" is true of everything in it.
+test "a trash whose listing fails partway is left out whole" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-partway") { d =>
+            for name in ["good/.Trash-1000/files/a", "good/.Trash-1000/files/b", "bad/.Trash-1000/files/x", "bad/.Trash-1000/files/y", "bad/.Trash-1000/files/z"] {
+                let at = satchel.fs.at(d, name)
+                folder(satchel.fs.parent(at) ?? at.clone())?
+                put(at, "x")?
+            }
+            let bins: Vec<Bin> = [Bin.freedesktop(satchel.fs.at(d, "good/.Trash-1000"), me()), Bin.freedesktop(satchel.fs.at(d, "bad/.Trash-1000"), me())]
+            let stop = satchel.Stop.new()
+            defer stop.release()
+            let bad = satchel.fs.at(d, "bad/.Trash-1000/files")
+            let .Some((items, why)) = list_with(bins, stop, { at, n => at == bad && n >= 1 }) else { assert false; return }
+            assert paths(items) == [satchel.fs.at(d, "good/.Trash-1000/files/a"), satchel.fs.at(d, "good/.Trash-1000/files/b")]
+            let words = ask_words(.Some(Summary { count: .Some(2), problem: why }))
+            assert words.body.contains("The 2 items Satchel can read") && words.body.contains("so what's in it stays")
+            assert words.body.contains("bad/.Trash-1000/files”")
+        }?
+    }
+}
+
+test "a refusal on macOS means Full Disk Access" {
+    provide { satchel.Live, std.Unsafe } {
+        let no = satchel.fs.IoError.of(.PermissionDenied, "denied")
+        assert problem_of(p("/x/.Trash"), no, true) == .NeedsAccess(p("/x/.Trash"))
+        assert problem_of(p("/x/.Trash"), no, false) == .Unreadable("Satchel couldn't read “/x/.Trash” (denied)")
+        assert problem_of(p("/x"), satchel.fs.IoError.of(.Other, "broken"), true) == .Unreadable("Satchel couldn't read “/x” (broken)")
+    }
+}
+
+/// The sidebar's Trash is where the environment says; no disk is looked at.
+test "the sidebar's Trash is the home trash" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let env = std.sys.EnvMap.from([("HOME", "/h"), ("XDG_DATA_HOME", "/d")])?
+        provide { std.sys.Env.Fixed(env) } {
+            assert place() == .Some(p("/d/Trash/files"))
+            assert can_put_back_in(p("/d/Trash/files")) && can_put_back_in(p("/usb/.Trash-1000/files"))
+            assert !can_put_back_in(p("/h/Trash/files")) && !can_put_back_in(p("/d/Trash"))
+        }
+    }
+}
