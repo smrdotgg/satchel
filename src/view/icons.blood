@@ -1,0 +1,143 @@
+/// The icons of files and drives, drawn from plain shapes: as few as tell them apart, since a grid
+/// builds a few screens of them. They're painted on the box that's open, so an icon costs no part of
+/// its own; what it's of is said in words beside it.
+namespace satchel.view
+
+/// The broad kinds an item gets its own icon for.
+@derive(Copy, Eq, Show)
+pub enum Kind { Folder, Image, Video, Audio, Text, Code, Archive, Document, App, Other }
+
+/// An item's broad kind, from its extension (nothing is read).
+pub fn kind(e: satchel.fs.Entry) -> Kind {
+    let ext = satchel.fs.ext(e.lower)
+    if e.is_dir { return if ext == "app" { .App } else { .Folder } }
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "svg" | "ico" | "icns" | "psd" => .Image
+        "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" => .Image
+        "mp4" | "m4v" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "mpg" | "mpeg" | "3gp" => .Video
+        "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aif" | "aiff" | "wma" | "mid" | "midi" => .Audio
+        "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" => .Text
+        "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "go" | "java" | "kt" | "swift" | "rb" => .Code
+        "php" | "sh" | "zsh" | "bash" | "fish" | "ps1" | "toml" | "yaml" | "yml" | "json" | "xml" | "html" | "htm" | "css" | "scss" => .Code
+        "sql" | "lua" | "zig" | "cs" | "m" | "mm" => .Code
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "dmg" | "iso" | "jar" => .Archive
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" | "key" | "epub" | "rtf" => .Document
+        "exe" | "msi" | "deb" | "rpm" | "appimage" | "apk" | "pkg" => .App
+        _ => .Other
+    }
+}
+
+/// A tile's kind line: the broad kind in words, then the extension ("Image · PNG").
+pub fn tile_kind(e: satchel.fs.Entry) -> str {
+    let k = kind(e)
+    if e.is_dir { return if k is .App { "Application" } else { "Folder" } }
+    let word = match k {
+        .Folder => "Folder"
+        .Image => "Image"
+        .Video => "Video"
+        .Audio => "Audio"
+        .Text => "Text"
+        .Code => "Code"
+        .Archive => "Archive"
+        .Document => "Document"
+        .App => "Application"
+        .Other => "File"
+    }
+    let ext = satchel.fs.ext(e.lower)
+    if ext.len == 0 { word } else { "$word · ${std.text.upper(ext)}" }
+}
+
+/// Each kind's colour: what tells them apart at a glance.
+pub fn kind_color(k: Kind) -> ui.Color {
+    match k {
+        .Folder => oklch(0.70, 0.12, 250.0)
+        .Image => oklch(0.64, 0.14, 155.0)
+        .Video => oklch(0.60, 0.17, 25.0)
+        .Audio => oklch(0.60, 0.15, 310.0)
+        .Text => oklch(0.62, 0.02, 250.0)
+        .Code => oklch(0.56, 0.15, 265.0)
+        .Archive => oklch(0.70, 0.12, 75.0)
+        .Document => oklch(0.65, 0.15, 45.0)
+        .App => oklch(0.50, 0.16, 280.0)
+        .Other => oklch(0.72, 0.01, 250.0)
+    }
+}
+
+/// One shape with an edge of its own.
+priv fn edged<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color, l: Look) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius, border_w: 1.0, border_color: l.t.separator })
+}
+
+/// Paints an item's icon, `s` points square, at (`x`, `y`) of the open box: a folder is a tab over a
+/// body; a file is a page with a band of its kind's colour carrying its extension (from medium size up);
+/// an app is a rounded tile with a dot.
+pub fn paint_type_icon<Msg>(mut v: ui.View<Msg>, e: satchel.fs.Entry, x: f32, y: f32, s: f32, l: Look) {
+    let k = kind(e)
+    let color = kind_color(k)
+    match k {
+        .Folder => {
+            shape(mut v, x + s * 0.06, y + s * 0.14, s * 0.4, s * 0.16, s * 0.05, color.with_alpha(0.75))
+            shape(mut v, x + s * 0.06, y + s * 0.24, s * 0.88, s * 0.62, s * 0.07, color)
+        }
+        .App => {
+            shape(mut v, x + s * 0.12, y + s * 0.12, s * 0.76, s * 0.76, s * 0.18, color)
+            shape(mut v, x + s * 0.34, y + s * 0.34, s * 0.32, s * 0.32, s * 0.16, WHITE.with_alpha(0.85))
+        }
+        _ => {
+            let (pw, ph) = (s * 0.7, s * 0.9)
+            let (px, py) = (x + (s - pw) / 2.0, y + (s - ph) / 2.0)
+            edged(mut v, px, py, pw, ph, s * 0.05, l.t.card, l)
+            shape(mut v, px, py + ph * 0.58, pw, ph * 0.24, 0.0, color)
+            let ext = satchel.fs.ext(e.lower)
+            if s >= 48.0 && ext.len > 0 && ext.len <= 5 {
+                let t = TextStyle { size: std.f32.round(s * 0.15), face: .SemiBold }
+                let _ = v.paint_text(std.text.upper(ext), ui.PaintText {
+                    at: ui.Rect.new(px, py + ph * 0.7 - t.line() / 2.0, pw, t.line()), color: WHITE, font: l.font(t, .Center)
+                })
+            }
+        }
+    }
+}
+
+/// An item's icon as a part of its own.
+pub fn type_icon<Msg>(mut v: ui.View<Msg>, key: str, e: satchel.fs.Entry, s: f32, l: Look) {
+    let g = v.open_stack(key, ui.Box { w: .Fixed(s), h: .Fixed(s) })
+    paint_type_icon(mut v, e, 0.0, 0.0, s, l)
+    v.end(move g)
+    v.decorative()
+}
+
+/// A drive's icon is this many points square.
+pub const DRIVE_ICON: f32 = 42.0
+
+/// Paints a drive's icon at (`x`, `y`) of the open box: a disc, a stick, a box on a cable or a plain box,
+/// with a light that turns red when the drive is nearly full (`low`).
+pub fn paint_drive_icon<Msg>(mut v: ui.View<Msg>, kind: satchel.drives.DriveKind, low: bool, x: f32, y: f32, l: Look) {
+    let body = oklch(if l.dark { 0.36 } else { 0.84 }, 0.015, 250.0)
+    let face = oklch(if l.dark { 0.28 } else { 0.72 }, 0.015, 250.0)
+    let led = if low { bar_red(l.dark) } else { bar_blue(l.dark) }
+    match kind {
+        .Optical => {
+            edged(mut v, x + 4.0, y + 4.0, 34.0, 34.0, 17.0, body, l)
+            edged(mut v, x + 15.0, y + 15.0, 12.0, 12.0, 6.0, l.t.card, l)
+        }
+        .Removable => {
+            edged(mut v, x + 13.0, y + 4.0, 16.0, 10.0, 2.0, face, l)
+            edged(mut v, x + 10.0, y + 12.0, 22.0, 25.0, 4.0, body, l)
+            shape(mut v, x + 18.0, y + 28.0, 6.0, 3.0, 1.5, led)
+        }
+        .Network => {
+            edged(mut v, x + 3.0, y + 7.0, 36.0, 22.0, 5.0, body, l)
+            shape(mut v, x + 5.0, y + 21.0, 32.0, 6.0, 2.0, face)
+            shape(mut v, x + 30.0, y + 22.5, 4.0, 3.0, 1.5, led)
+            shape(mut v, x + 20.0, y + 29.0, 2.0, 6.0, 0.0, l.t.text_secondary)
+            shape(mut v, x + 10.0, y + 34.0, 22.0, 2.0, 1.0, l.t.text_secondary)
+        }
+        .Fixed | .RamDisk | .Other => {
+            edged(mut v, x + 3.0, y + 9.0, 36.0, 24.0, 5.0, body, l)
+            shape(mut v, x + 5.0, y + 24.0, 32.0, 7.0, 2.0, face)
+            shape(mut v, x + 8.0, y + 26.5, 14.0, 2.0, 1.0, l.t.text_secondary.with_alpha(0.5))
+            shape(mut v, x + 30.0, y + 26.0, 4.0, 3.0, 1.5, led)
+        }
+    }
+}
