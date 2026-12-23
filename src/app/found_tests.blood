@@ -1,0 +1,299 @@
+/// What's done to a search's results: to each where it is, in its own folder, and only while it's still what
+/// the search found.
+namespace satchel.app
+
+/// Selects the result at `path` below the search's root.
+priv fn Rig.find(mut r: Rig, path: str) needs { satchel.Os } {
+    let ix = r.s.active
+    let at: Option<u64> = .None
+    for i in 0..r.s.panes[ix].f.visible.len() { if satchel.fs.lossy(r.s.panes[ix].f.entries[r.s.panes[ix].f.visible.at(i)].os).replace("\\", "/") == path { at = .Some(i) } }
+    assert at is .Some(_)
+    if at is .Some(i) { r.s.panes[ix].f.select(i) }
+}
+
+/// Satchel on `~/d`, with `files` made in it, searched for `query`.
+priv fn searched(name: str, files: [str], query: str) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = on_d(name, files)?
+    rig.search(query)
+    rig.settle()
+    rig
+}
+
+/// Pastes what's on Satchel's clipboard into `~/into`, asked for from the other pane.
+priv fn Rig.paste_beside(mut r: Rig) needs { satchel.Os } {
+    let .Some(c) = r.app.clip else { assert false; return }
+    let files = c.paths.clone()
+    r.can(.OtherPane)
+    r.can(.Paste)
+    r.can(.OtherPane)
+    r.clip(files)
+    r.settle()
+}
+
+test "an action reaches each result's own path" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = searched("satchel-found-same", ["d/", "d/one/", "d/one/report.txt", "d/two/", "d/two/report.txt", "d/two/keep.txt"], "report")?
+        defer rig.close()
+        rig.find("two/report.txt")
+        assert rig.s.target_paths() == [rig.path("d/two/report.txt")]
+        assert rig.s.cur().drag_paths(rig.s.cur().selection.sel) == [rig.path("d/two/report.txt")]
+        rig.can(.Trash)
+        rig.finish()
+        rig.carry()
+        assert !rig.walking()
+        rig.settle()
+        assert !rig.has("d/two/report.txt") && rig.has("d/one/report.txt") && rig.found() == " one/report.txt"
+        // Undone, it's back among the results.
+        rig.did(.Undo)
+        assert rig.found() == " one/report.txt two/report.txt" && rig.text("d/two/report.txt") == "d/two/report.txt"
+    }
+}
+
+test "a result is renamed in its own folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = searched("satchel-found-rename", ["d/", "d/deep/", "d/deep/er/", "d/deep/er/target.txt", "d/target.txt.bak", "d/deep/er/inner/", "d/deep/er/inner/target-notes"], "target")?
+        defer rig.close()
+        rig.find("deep/er/target.txt")
+        rig.retitle("renamed.txt")
+        rig.settle()
+        assert rig.has("d/deep/er/renamed.txt") && !rig.has("d/renamed.txt") && !rig.has("d/deep/er/target.txt")
+        assert rig.cursor() == "renamed.txt" && rig.s.target_paths() == [rig.path("d/deep/er/renamed.txt")]
+        // A folder: the results inside it follow it.
+        rig.search("e")
+        rig.settle()
+        rig.find("deep/er")
+        rig.retitle("moved")
+        rig.finish()
+        let shown = rig.found()
+        assert shown.contains(" deep/moved ") && shown.contains(" deep/moved/renamed.txt") && !shown.contains(" deep/er")
+        rig.settle()
+        rig.find("deep/moved/renamed.txt")
+        assert rig.s.target_paths() == [rig.path("d/deep/moved/renamed.txt")] && rig.has("d/deep/moved/renamed.txt")
+    }
+}
+
+test "results are duplicated beside themselves, copied to the other pane, and opened" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-found-ops", ["d/", "d/a/", "d/a/x.txt", "d/b/", "d/b/x.txt", "d/b/inner/", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.search("x")
+        rig.settle()
+        rig.find("b/x.txt")
+        rig.did(.Duplicate)
+        assert rig.has("d/b/x copy.txt") && !rig.has("d/x copy.txt") && rig.found() == " a/x.txt b/x copy.txt b/x.txt"
+        // From several folders at once there's no one place to put them.
+        rig.run(.SelectAll)
+        assert rig.s.unavailable(rig.app, .Duplicate) == .Some("Duplicate items from one folder at a time")
+        rig.find("a/x.txt")
+        rig.did(.CopyToOther)
+        assert rig.text("into/x.txt") == "d/a/x.txt"
+        // Nothing goes into a pane that shows results, nor is anything pasted or made there.
+        for cmd in [satchel.commands.Cmd.Paste, .NewFolder, .NewFile] { assert rig.s.unavailable(rig.app, cmd) is .Some(_) }
+        rig.can(.OtherPane)
+        assert rig.s.unavailable(rig.app, .CopyToOther) == .Some(IN_OTHER_SEARCH)
+        rig.can(.OtherPane)
+        rig.search("inner")
+        rig.settle()
+        rig.find("b/inner")
+        rig.did(.Open)
+        assert !rig.s.cur().searching() && rig.at() == rig.path("d/b/inner")
+        rig.did(.Back)
+        assert rig.at() == rig.path("d")
+    }
+}
+
+/// Batch Rename on results: each in its own folder, where two of one name are no clash, and the results show
+/// the new names, still selected.
+test "Batch Rename renames results in their own folders" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = searched("satchel-found-batch", ["d/", "d/one/", "d/one/report.txt", "d/two/", "d/two/report.txt", "d/two/report-old.txt", "d/x.md"], "report")?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.on(.Batch(.Edit { field: .Find, text: "report" }))
+        rig.on(.Batch(.Edit { field: .Replace, text: "{parent}" }))
+        rig.settle()
+        assert planned(rig) == ["report-old.txt > two-old.txt", "report.txt > one.txt", "report.txt > two.txt"]
+        rig.on(.Batch(.Apply))
+        rig.settle()
+        for (path, was) in [("one/one.txt", "one/report.txt"), ("two/two.txt", "two/report.txt"), ("two/two-old.txt", "two/report-old.txt")] { assert rig.text("d/$path") == "d/$was" }
+        assert rig.found() == " one/one.txt two/two-old.txt two/two.txt" && rig.s.cur().targets().len() == 3
+        // Onto another of the batch, which keeps its name; and onto one beside it that isn't in the batch.
+        for (alone, why) in [(false, "Same new name as “two.txt”"), (true, "“two.txt” already exists here")] {
+            if alone { rig.find("two/two-old.txt") }
+            rig.run(.BatchRename)
+            rig.on(.Batch(.Edit { field: .Find, text: "two-old" }))
+            rig.on(.Batch(.Edit { field: .Replace, text: "two" }))
+            rig.settle()
+            let .Some(b) = rig.s.batch else { assert false; return }
+            let at = b.items.find_index({ i => i.name == "two-old.txt" }) ?? 0
+            assert b.plan.status[at] == .Problem(why.clone())
+            assert rig.key("escape")
+        }
+    }
+}
+
+/// A folder and a folder inside it: renamed together, the inner one would move with the outer one's rename
+/// and undo couldn't find it, so it's refused; one at a time works.
+test "Batch Rename refuses a folder and something inside it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = searched("satchel-found-nested", ["d/", "d/hit-z/", "d/hit-z/hit-a/", "d/hit-z/hit-a/payload.txt"], "hit")?
+        defer rig.close()
+        assert rig.found() == " hit-z hit-z/hit-a"
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.on(.Batch(.Edit { field: .Replace, text: "new-{name}" }))
+        rig.settle()
+        let .Some(b) = rig.s.batch else { assert false; return }
+        let at = b.items.find_index({ i => i.name == "hit-a" }) ?? 0
+        assert b.plan.status[at] == .Problem("Inside “hit-z”, which is being renamed too: rename them separately") && b.blocked() is .Some(_)
+        rig.on(.Batch(.Apply))
+        assert !rig.app.busy() && rig.has("d/hit-z/hit-a/payload.txt")
+        rig.on(.Batch(.Edit { field: .Find, text: "hit-a" }))
+        rig.on(.Batch(.Edit { field: .Replace, text: "new-a" }))
+        rig.settle()
+        assert rig.s.batch is .Some(b) && b.blocked() is .None
+        rig.on(.Batch(.Apply))
+        rig.settle()
+        assert rig.has("d/hit-z/new-a/payload.txt")
+    }
+}
+
+/// Another file took a result's place since the search found it: nothing moves, renames or removes it, each
+/// saying why.
+test "every action on a replaced result is refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-found-replaced", ["d/", "d/a/", "d/a/report.txt", "d/b/", "d/b/other.txt", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.search("report")
+        rig.settle()
+        rig.replace("d/a/report.txt")?
+        let say = "isn't the item the search found"
+        rig.find("a/report.txt")
+        // The recheck after an operation would drop the row, so each action is tried on a new search's.
+        for what in ["trash", "cut", "f6", "rename", "drag", "delete"] {
+            rig.s.note = .None
+            if what == "trash" { rig.can(.Trash) }
+            else if what == "cut" { rig.can(.Cut); rig.paste_beside() }
+            else if what == "f6" { rig.can(.MoveToOther) }
+            else if what == "rename" { rig.retitle("renamed.txt") }
+            else if what == "drag" { rig.let_go("report.txt", .Some(.List { pane: rig.s.panes[1].f.id }), false) }
+            else { rig.run(.Delete); rig.on(.Answer(.Action)) }
+            rig.finish()
+            rig.carry()
+            assert rig.text("d/a/report.txt") == "someone else's" && rig.inside("into") == "" && rig.inside("d/a") == " report.txt"
+            assert rig.note().contains(if what == "delete" { "isn't the item you chose" } else { say })
+            rig.search("other")
+            rig.search("report")
+            rig.settle()
+            rig.find("a/report.txt")
+            let _ = satchel.fs.rename(rig.path("d/a/report.txt"), rig.path("d/a/aside"))?
+            rig.write("d/a/report.txt", "someone else's")?
+            satchel.fs.remove_file(rig.path("d/a/aside"))?
+        }
+        rig.can(.BatchRename)
+        rig.settle()
+        assert rig.s.batch is .Some(b) && b.plan.status[0] is .Problem(why) && why.contains(say)
+        assert rig.key("escape")
+        // One that's still what was found goes, beside one that isn't.
+        rig.search("t")
+        rig.settle()
+        rig.replace("d/a/report.txt")?
+        rig.run(.SelectAll)
+        rig.did(.Trash)
+        assert !rig.has("d/b/other.txt") && rig.text("d/a/report.txt") == "someone else's"
+    }
+}
+
+/// A result edited since the search found it is still that item: everything goes ahead.
+test "every action on an edited result goes ahead" {
+    provide { satchel.Live, std.Unsafe } {
+        let names = ["a-trash", "b-cut", "c-f6", "d-rename", "e-delete", "f-drag"]
+        let all: Vec<str> = ["d/", "into/"]
+        for n in names { all.push("d/$n/"); all.push("d/$n/report-$n") }
+        let rig = on_d("satchel-found-edited", all)?
+        defer rig.close()
+        rig.beside("into")
+        rig.search("report")
+        rig.settle()
+        for n in names {
+            rig.write("d/$n/report-$n", "edited since the walk, and longer")?
+            satchel.fs.set_times(rig.path("d/$n/report-$n"), .Some(satchel.fs.Time.from_ms(4_000_000_000_000)), .None)?
+        }
+        rig.find("a-trash/report-a-trash")
+        rig.did(.Trash)
+        assert !rig.has("d/a-trash/report-a-trash") && rig.s.alert is .None
+        rig.find("b-cut/report-b-cut")
+        rig.can(.Cut)
+        rig.paste_beside()
+        assert rig.has("into/report-b-cut") && !rig.has("d/b-cut/report-b-cut") && rig.s.alert is .None
+        rig.find("c-f6/report-c-f6")
+        rig.can(.BatchRename)
+        rig.settle()
+        assert rig.s.batch is .Some(b) && !b.plan.status.any({ s => s is .Problem(_) })
+        assert rig.key("escape")
+        rig.did(.MoveToOther)
+        assert rig.has("into/report-c-f6") && rig.s.alert is .None
+        rig.find("d-rename/report-d-rename")
+        rig.retitle("report-renamed")
+        rig.settle()
+        assert rig.has("d/d-rename/report-renamed") && rig.s.alert is .None
+        rig.find("e-delete/report-e-delete")
+        rig.run(.Delete)
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert !rig.has("d/e-delete/report-e-delete") && rig.s.alert is .None
+        rig.find("f-drag/report-f-drag")
+        rig.let_go("report-f-drag", .Some(.List { pane: rig.s.panes[1].f.id }), false)
+        rig.settle()
+        assert rig.has("into/report-f-drag") && rig.s.alert is .None
+    }
+}
+
+/// Delete Permanently on several results, one of them replaced since: the dialog's button deletes the others,
+/// says so, and the row that isn't what was found goes from the results.
+test "Delete Permanently leaves a replaced result alone" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = searched("satchel-found-delete", ["d/", "d/a/", "d/a/report.txt", "d/b/", "d/b/report.txt"], "report")?
+        defer rig.close()
+        rig.replace("d/a/report.txt")?
+        rig.run(.SelectAll)
+        rig.run(.Delete)
+        assert rig.s.asking is .Some(a) && a.body.contains("will be deleted permanently") && a.focus == .Cancel
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert rig.text("d/a/report.txt") == "someone else's" && !rig.has("d/b/report.txt")
+        assert rig.note().contains("Deleted 1 of 2 items permanently") && rig.note().contains("“report.txt” isn't the item you chose")
+        assert rig.found() == ""
+    }
+}
+
+/// Another window renames the folder a result is in, and something else is made at the result's old path
+/// before this one hears: trashing the result leaves the newcomer.
+test "a stale result never acts on what took its path" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-found-stale", ["d/", "d/hit-dir/", "d/hit-dir/hit.txt"])?
+        defer rig.close()
+        rig.run(.NewWindow)
+        rig.settle()
+        rig.search("hit.txt")
+        rig.settle()
+        rig.find("hit-dir/hit.txt")
+        let here = rig.s.win
+        rig.turn_to(rig.more[0].win)
+        rig.pick("hit-dir")
+        rig.retitle("hit-moved")
+        let told = rig.unheard()
+        rig.fill(["d/hit-dir/"])?
+        rig.write("d/hit-dir/hit.txt", "someone else's")?
+        rig.turn_to(here)
+        assert rig.s.unavailable(rig.app, .Trash) is .Some(_)
+        rig.heard(move told)
+        // Heard: the row is where the rename put it.
+        assert rig.found() == " hit-moved/hit.txt"
+        rig.did(.Trash)
+        assert rig.text("d/hit-dir/hit.txt") == "someone else's" && !rig.has("d/hit-moved/hit.txt")
+    }
+}

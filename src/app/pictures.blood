@@ -1,0 +1,56 @@
+/// The decoded pictures on screen: the quick preview's, and the icon view's thumbnails.
+///
+/// The state has their numbers ([`Pic`]); their pixels go to the window, which draws them, just before
+/// the next frame ([`Pictures.settle`]), and aren't kept here. A picture that's no longer shown is let go
+/// of the same way. Nothing outlives the panel or the cell it was for.
+namespace satchel.app
+
+/// A picture on screen: its number, and its size in device pixels.
+@derive(Copy, Eq, Show)
+pub struct Pic { pub no: u64, pub w: u32, pub h: u32 }
+
+priv struct Fresh { no: u64, px: satchel.thumb.Rgba }
+
+pub struct Pictures {
+    priv last: u64 = 0
+    /// Decoded since the last frame.
+    priv fresh: Vec<Fresh> = []
+    /// What the window calls each of the others.
+    priv shown: Map<u64, ui.ImageId> = Map.new()
+    /// No longer on screen, and still to be let go of.
+    priv spent: Vec<ui.ImageId> = []
+}
+
+pub fn Pictures.new() -> Pictures { Pictures {} }
+
+/// Takes in a decoded picture.
+pub fn Pictures.add(mut p: Pictures, move px: satchel.thumb.Rgba) -> Pic {
+    p.last += 1
+    let pic = Pic { no: p.last, w: px.w, h: px.h }
+    p.fresh.push(Fresh { no: p.last, px: move px })
+    pic
+}
+
+/// `pic` isn't on screen any more.
+pub fn Pictures.drop(mut p: Pictures, pic: Pic) {
+    p.fresh.retain { f => f.no != pic.no }
+    if p.shown.remove(pic.no) is .Some(id) && !id.is_none() { p.spent.push(id) }
+}
+
+/// What to draw for `pic`; none when the window has no room for it (it holds 256).
+pub fn Pictures.id(p: Pictures, pic: Pic) -> ui.ImageId { p.shown.lookup(pic.no) ?? ui.ImageId.none() }
+
+/// How many there are, with the window or on their way to it.
+pub fn Pictures.len(p: Pictures) -> u64 { p.fresh.len() + p.shown.len() }
+
+/// Whether the window has something to take or to let go of.
+pub fn Pictures.due(p: Pictures) -> bool { !p.fresh.is_empty() || !p.spent.is_empty() }
+
+/// Hands the new pictures to the window and lets go of the ones no longer shown. The main loop does it
+/// right before it draws.
+pub fn Pictures.settle(mut p: Pictures, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !p.due() { return }
+    for id in p.spent { sh.release_image(id) }
+    p.spent = []
+    for f in move std.mem.take(mut p.fresh) { p.shown.insert(f.no, sh.upload_image(f.px.px.view_of(), f.px.w.to_u64(), f.px.h.to_u64())) }
+}

@@ -1,0 +1,188 @@
+/// The speed log's part of the main loop ([`satchel.timing`]): what the loop tells it, and the bench's steps.
+///
+/// With the log off (`Shell.time` is `None`) each of these is a look at one field: no clock is read and
+/// nothing is worked out.
+namespace satchel.window
+
+/// The log while it's on, and what it follows.
+struct Timed {
+    log: satchel.timing.Timing
+    /// The window it's about: the first.
+    win: u64 = 0
+    /// The key being handled: when it came, and what the window looked like before it.
+    key: Option<(u64, satchel.timing.Seen)> = .None
+    /// What the window looked like before the answers were landed.
+    before: Option<satchel.timing.Seen> = .None
+    /// When something last came from the keyboard or the mouse.
+    input: Option<u64> = .None
+}
+
+/// When a frame began, when it was built and when it was handed over; `sent` is 0 when it wasn't.
+@derive(Copy)
+struct Ticks { began: u64 = 0, built: u64 = 0, sent: u64 = 0 }
+
+/// The start of `main` for the log; `None` when it's off.
+fn follow(move log: Option<satchel.timing.Timing>) -> Option<Timed> { if move log is .Some(t) { .Some(Timed { log: move t }) } else { .None } }
+
+/// Whether the bench drives Satchel: then it takes nothing from other apps, and no keys.
+fn driven(time: Option<Timed>) -> bool { time is .Some(t) && t.log.benching() }
+
+/// The frame starts.
+fn Win.begins(mut w: Win) needs { satchel.Os } { if w.ticks is .Some(_) { w.ticks = .Some(Ticks { began: std.sys.Clock.now() }) } }
+
+/// It's built, and goes to the GPU next.
+fn Win.built(mut w: Win) needs { satchel.Os } { if w.ticks is .Some(t) { w.ticks = .Some(Ticks { built: std.sys.Clock.now(), ..t }) } }
+
+/// It was handed over; `us` is 0 when it reached nothing.
+fn Win.sent(mut w: Win, us: u64) needs { satchel.Os } { if w.ticks is .Some(t) { w.ticks = .Some(Ticks { sent: if us > 0 { std.sys.Clock.now() } else { 0 }, ..t }) } }
+
+/// What the timed window looks like; `None` once it has closed.
+priv fn Shell.look(s: Shell, win: u64) -> Option<satchel.timing.Seen> {
+    for w in s.wins { if w.state.win == win { return .Some(w.state.seen(s.app)) } }
+    .None
+}
+
+/// The first window's state is about to be made.
+fn Shell.init_starts(mut s: Shell) needs { satchel.Os } {
+    if s.time is .None { return }
+    if std.mem.take(mut s.time) is .Some(took) {
+        let t = move took
+        // On the screen's side the window is there already: the first folder's read overlapped its making.
+        t.log.window_created()
+        t.log.init_starts()
+        s.time = .Some(move t)
+    }
+}
+
+/// The first window's state is made.
+fn Shell.init_done(mut s: Shell) needs { satchel.Os } {
+    if s.time is .None || s.wins.is_empty() { return }
+    let (win, dir) = (s.wins[0].state.win, s.wins[0].state.panes[0].f.cwd.clone())
+    let .Some(now) = s.look(win) else { return }
+    if std.mem.take(mut s.time) is .Some(took) {
+        let t = move took
+        t.win = win
+        t.log.setup(now, dir)
+        s.time = .Some(move t)
+    }
+}
+
+/// Something came to window `i`. True when it's dropped: a key while the bench drives.
+fn Shell.comes(mut s: Shell, i: u64, ev: ui.engine.HostEvent) -> bool needs { satchel.Os } {
+    if s.time is .None { return false }
+    s.key_done()
+    let key = ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT
+    if key && driven(s.time) { return true }
+    let win = s.wins[i].state.win
+    let was = s.look(win)
+    if std.mem.take(mut s.time) is .Some(took) {
+        let t = move took
+        let now = std.sys.Clock.now()
+        // The system's own time of the event, where it's on this clock.
+        let at = if ev.t_ns <= now && now - ev.t_ns < 1_000_000_000 { ev.t_ns } else { now }
+        if key || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP { t.input = .Some(at) }
+        if key && win == t.win && was is .Some(seen) { t.key = .Some((at, move seen)) }
+        s.time = .Some(move t)
+    }
+    false
+}
+
+/// The key that came last has been handled.
+fn Shell.key_done(mut s: Shell) {
+    if !(s.time is .Some(t) && t.key is .Some(_)) { return }
+    let .Some(took) = std.mem.take(mut s.time) else { return }
+    let t = move took
+    if std.mem.take(mut t.key) is .Some((at, was)) && s.look(t.win) is .Some(now) { t.log.handled(at, was, now) }
+    s.time = .Some(move t)
+}
+
+/// Another turn of the loop: the answers are about to land.
+fn Shell.turn_starts(mut s: Shell) {
+    if s.time is .None { return }
+    let .Some(took) = std.mem.take(mut s.time) else { return }
+    let t = move took
+    t.before = s.look(t.win)
+    s.time = .Some(move t)
+}
+
+/// They have landed: the bench takes its next step, when it's its turn. True when it did.
+fn Shell.turn_lands(mut s: Shell) -> bool needs { ui.WindowHost, satchel.Os } {
+    if s.time is .None { return false }
+    let .Some(took) = std.mem.take(mut s.time) else { return false }
+    let t = move took
+    if t.log.over() { s.ending = true }
+    let step: Option<satchel.timing.Step> = .None
+    if std.mem.take(mut t.before) is .Some(was) && s.look(t.win) is .Some(now) { step = t.log.polled(t.input, was, now) }
+    for w in s.wins { if w.state.win != t.win { t.log.window_polled(w.state.seen(s.app)) } }
+    let did = false
+    if move step is .Some(x) && s.look(t.win) is .Some(was) {
+        let took = s.step(t.win, x)
+        if s.look(t.win) is .Some(now) { t.log.stepped(x, took, was, now) }
+        did = true
+    }
+    s.time = .Some(move t)
+    // What the step asked for is done before the frame that shows it.
+    if did { let _ = s.settle() }
+    for w in mut s.wins { if w.ticks is .None { w.ticks = .Some(Ticks {}) } }
+    did
+}
+
+/// Does one step of the bench in window `win`. True when the window took the key or could run the command.
+priv fn Shell.step(mut s: Shell, win: u64, step: satchel.timing.Step) -> bool needs { ui.WindowHost, satchel.Os } {
+    let .Some(i) = s.wins.find_index({ w => w.state.win == win }) else { return false }
+    let took = match step {
+        .Key(key) => s.wins[i].state.key(mut s.app, key, ui.Mods {})
+        .Run(cmd) => { let can = s.wins[i].state.unavailable(s.app, cmd) is .None; if can { s.tell(i, .Run(cmd)) }; can }
+        .Go(path) => { s.wins[i].state.go_to(mut s.app, path.clone()); true }
+        .GoInTab(path) => { s.tell(i, .Run(.NewTab)); s.wins[i].state.go_to(mut s.app, path.clone()); true }
+        .FreshRename => {
+            s.wins[i].state.batch_rule = satchel.rename.Rule {}
+            let can = s.wins[i].state.unavailable(s.app, .BatchRename) is .None
+            if can { s.tell(i, .Run(.BatchRename)) }
+            can
+        }
+        .Regex => { s.tell(i, .Batch(.Flip(.Regex))); true }
+        .OpenWindow => { s.tell(i, .Run(.NewWindow)); true }
+        .CloseOthers => { for w in mut s.wins { if w.state.win != win { w.closing = true } }; true }
+        .Quit => { s.ending = true; true }
+    }
+    s.wins[i].scene.invalidate()
+    took
+}
+
+/// Another window's state is made; its window comes next.
+fn Shell.window_opens(mut s: Shell, state: satchel.app.State) needs { satchel.Os } {
+    if s.time is .None { return }
+    let now = state.seen(s.app)
+    if std.mem.take(mut s.time) is .Some(took) {
+        let t = move took
+        t.log.window_opening(now)
+        t.log.window_setup()
+        s.time = .Some(move t)
+    }
+}
+
+/// The windows have been drawn, those that had something to show: what each frame took. True when the loop is
+/// to go round again rather than wait.
+fn Shell.frames_drawn(mut s: Shell) -> bool needs { satchel.Os } {
+    if s.time is .None { return false }
+    let .Some(took) = std.mem.take(mut s.time) else { return false }
+    let t = move took
+    let again = false
+    for w in mut s.wins {
+        let k = w.ticks ?? Ticks {}
+        w.ticks = .Some(Ticks {})
+        if k.built == 0 { continue }
+        let drawn = k.sent > 0
+        let at = if drawn { k.sent } else { k.built }
+        let f = satchel.timing.Frame { drawn, started: k.began, at, update_ms: (k.built - k.began).to_f64() / 1e6, encode_ms: (at - k.built).to_f64() / 1e6 }
+        if if w.state.win == t.win { t.log.frame(f) } else { t.log.window_frame(f) } { again = true }
+    }
+    s.time = .Some(move t)
+    again
+}
+
+/// How long the loop may wait, in milliseconds; -1: until something happens.
+fn Shell.nap(s: Shell) -> i32 needs { satchel.Os } {
+    if s.time is .Some(t) && t.log.sleep_ms() is .Some(ms) { std.num.min(ms, 1_000_000_000).to_i32() } else { -1 }
+}

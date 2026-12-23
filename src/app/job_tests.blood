@@ -13,6 +13,18 @@ priv fn pair(name: str, names: [str]) -> Rig needs { satchel.Os } fails { std.sy
     rig
 }
 
+/// Does what the operation has to do and hands it to the app, before any window hears of it.
+priv fn Rig.work_out(mut r: Rig) needs { satchel.Os } {
+    loop {
+        while r.app.take() is .Some(got) {
+            let satchel.Done { lane, answer, .. } = move got
+            assert r.app.owner(lane) == .Some(NO_WINDOW)
+            r.app.land(move answer)
+        }
+        if !r.app.desk.work() { return }
+    }
+}
+
 /// One operation and one undo stack for the app: while a window's operation runs, no other can start one;
 /// what it came to goes to that window, once; an undo from the other window takes its note away.
 test "one operation and one undo stack for every window" {
@@ -24,7 +36,7 @@ test "one operation and one undo stack for every window" {
         assert rig.app.busy() && rig.app.owns_op(a) && !rig.app.owns_op(b)
         assert !rig.app.start_op(b, asked(.NewFolder { dir: rig.path("d") }), .None)
         assert rig.app.job is .Some(j) && j.verb == satchel.ops.NEW_FOLDER && j.cancellable
-        rig.settle()
+        rig.work_out()
         // Done, and it waits for its window.
         assert rig.app.busy() && rig.app.finished_op(b) is .None
         let got = rig.app.finished_op(a)
@@ -37,7 +49,7 @@ test "one operation and one undo stack for every window" {
         rig.s.note_of = .Some((1, "Made it"))
         let .Some((n, undo)) = rig.app.undo.try_pop() else { assert false; return }
         assert rig.app.start_op(b, asked(.Undo(move undo)), .Some(n))
-        rig.settle()
+        rig.work_out()
         assert rig.app.finished_op(b) is .Some(f) && f.out.refused is .None && f.number == 2
         assert !satchel.fs.is_dir(rig.path("d/untitled folder"))
         rig.settle()
@@ -46,12 +58,12 @@ test "one operation and one undo stack for every window" {
         // Redone, it can be undone again, and a new operation ends what could be redone.
         let .Some((n, redo)) = rig.app.redo.try_pop() else { assert false; return }
         assert rig.app.start_op(a, asked(.Undo(move redo)), .Some(n))
-        rig.settle()
+        rig.work_out()
         assert rig.app.finished_op(a) is .Some(f) && f.out.refused is .None
         assert satchel.fs.is_dir(rig.path("d/untitled folder")) && rig.app.undo.len() == 1 && rig.app.redo.is_empty()
         let .Some((n, undo)) = rig.app.undo.try_pop() else { assert false; return }
         assert rig.app.start_op(a, asked(.Undo(move undo)), .Some(n))
-        rig.settle()
+        rig.work_out()
         let _ = rig.app.finished_op(a)
         assert rig.app.redo.len() == 1
         assert rig.app.start_op(a, asked(.NewFile { dir: rig.path("d") }), .None)
@@ -73,7 +85,7 @@ test "an operation survives its owners closing one after another" {
         assert rig.app.start_op(b, asked(.NewFolder { dir: rig.path("d") }), .None)
         rig.shut(b)
         assert rig.app.owns_op(c)
-        rig.settle()
+        rig.work_out()
         rig.shut(c)
         assert rig.app.owns_op(a)
         // The window that asked has gone: the one that lands it renames nothing.
@@ -90,7 +102,7 @@ test "a cancelled operation still says what it did" {
         assert rig.app.start_op(win, asked(.Copy { sources: [rig.path("d/f")], dest: rig.path("into") }), .None)
         rig.app.cancel_op()
         assert rig.app.job is .Some(j) && j.cancelled
-        rig.settle()
+        rig.work_out()
         assert rig.app.finished_op(win) is .Some(f) && f.out.cancelled && f.out.results.is_empty()
         assert !satchel.fs.exists(rig.path("into/f")) && !rig.app.busy()
     }
@@ -161,5 +173,45 @@ test "quitting with nothing running records nothing" {
         assert rig.s.leave(mut rig.app) && rig.app.windows() == 0
         rig.app.drain()
         assert rig.app.record is .Some(p) && !satchel.fs.exists(p)
+    }
+}
+
+/// Quit from any window stops the operation whichever window owns it: it isn't handed to one that's closing
+/// too. The windows that close after it do nothing more.
+test "a quit stops another window's operation" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-quit-other", ["d/", "d/a/", "d/a/1", "d/a/2", "into/"])?
+        defer rig.close()
+        let owner = rig.more[0].win
+        rig.app.focused(rig.s.win)
+        assert rig.app.start_op(owner, asked(.Copy { sources: [rig.path("d/a")], dest: rig.path("into") }), .None)
+        rig.app.stop_op_for_quit()
+        rig.shut(owner)
+        assert rig.s.leave(mut rig.app) && rig.app.windows() == 0 && rig.app.desk.wanted(rig.app.own.halt) == 0
+        rig.app.drain()
+        assert rig.inside("into") == ""
+        assert rig.app.record is .Some(p) && !satchel.fs.exists(p)
+    }
+}
+
+/// Closing the last window never waits for the operation, and quitting ends on time even when the disks under
+/// it and under the record never answer.
+test "quitting ends on time when nothing answers" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pair("satchel-job-quit-stuck", ["d/", "d/a", "into/"])?
+        defer rig.close()
+        rig.shut(rig.more[0].win)
+        assert rig.app.start_op(rig.s.win, asked(.Copy { sources: [rig.path("d/a")], dest: rig.path("into") }), .None)
+        rig.app.desk.half_made(rig.path("into"), satchel.ops.mark_of(rig.path("into")) ?? "")
+        rig.app.desk.hold(true)
+        rig.app.quit_wait = 300
+        let began = std.sys.Clock.now()
+        assert rig.s.leave(mut rig.app)
+        let left = std.sys.Clock.now()
+        rig.app.drain()
+        let ended = std.sys.Clock.now()
+        assert left - began < 200_000_000
+        assert ended - left >= 300_000_000 && ended - left < (300 + satchel.leftovers.WRITE_MARGIN + 700) * 1_000_000
+        rig.app.desk.hold(false)
     }
 }

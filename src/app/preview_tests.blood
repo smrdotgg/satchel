@@ -1,0 +1,257 @@
+/// The quick preview in the window: what opens and closes it, what it follows, and its one read at a time.
+namespace satchel.app
+
+priv fn png() -> Vec<u8> { satchel.preview.a_png(400, 300, Vec.filled(480_000, 200u8)) }
+
+/// The name in the panel's header.
+priv fn previewed(r: Rig) -> str { if r.s.preview is .Some(p) && p.target is .Some(t) { t.name.clone() } else { "" } }
+
+priv fn loading(r: Rig) -> bool { r.s.preview is .Some(p) && p.body is .Loading }
+
+/// A line of the text it shows.
+priv fn line(r: Rig, i: u64) -> str { if r.s.preview is .Some(p) && p.body is .Text(t) { "${t.line(i)}" } else { "" } }
+
+priv fn format(r: Rig) -> Option<satchel.preview.Format> { if r.s.preview is .Some(p) && p.body is .Image(i) { .Some(i.format) } else { .None } }
+
+/// A pretend system thumbnailer that's still at it when the window stops wanting what it was asked: that does
+/// here what [`Seat.halt`] does, from inside the request.
+priv layer Hangs(wants: Shared<Mutex<Vec<u64>>>, lane: u64, seen: Shared<Mutex<Vec<str>>>): satchel.thumb.Thumbs needs { satchel.host.Posix, std.sys.Clock, satchel.thumb.BellSys } {
+    fn instead(_path: std.path.OsPath, stop: satchel.Stop, bell: satchel.thumb.Bell) -> Option<satchel.thumb.Thumb> {
+        let before = stop.now()
+        Shared.with_mutex(wants) { mut w => w[lane] = 0 }
+        bell.ring()
+        let how = if satchel.thumb.wait(stop, bell, 5000, { move r => r.drop(); true }) is .Stopped(_) { "stopped" } else { "ran out" }
+        Shared.with_mutex(seen) { mut s => s.push(if before { "stopped before" } else { how }) }
+        .Some(.Stopped)
+    }
+}
+
+/// Closed, the preview does nothing at all: moving through files reads none of them.
+test "a closed preview does no work" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-closed")?
+        defer rig.close()
+        rig.fill(["d/", "d/a.txt", "d/b.txt", "d/c.txt"])?
+        rig.go(rig.path("d"))
+        for k in ["down", "down", "up", "end", "home"] { let _ = rig.key(k) }
+        assert !rig.app.desk.work()
+        rig.run(.Reload)
+        rig.settle()
+        assert rig.s.preview is .None && rig.s.preview_reads == 0 && rig.s.preview_lands == 0
+    }
+}
+
+/// Space opens it on the selection, and it follows the selection; moving back reads again.
+test "Space opens the preview and it follows the selection" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-follow")?
+        defer rig.close()
+        rig.fill(["d/", "d/dir/", "d/dir/f0", "d/dir/f1", "d/dir/f2"])?
+        rig.write("d/a.txt", "alpha\nbeta\n")?
+        rig.go(rig.path("d"))
+        assert rig.cursor() == "dir"
+        assert rig.key("space")
+        assert previewed(rig) == "dir" && loading(rig)
+        rig.settle()
+        assert rig.s.preview is .Some(p) && p.body is .Card(c) && c.items == .Some(3) && c.note is .None
+        let _ = rig.key("down")
+        // The header moves at once; the rest follows.
+        assert previewed(rig) == "a.txt" && loading(rig)
+        rig.settle()
+        assert line(rig, 0) == "alpha" && line(rig, 1) == "beta"
+        // Back and forth: nothing is kept, so each visit reads again.
+        let _ = rig.key("up")
+        rig.settle()
+        let _ = rig.key("down")
+        rig.settle()
+        assert line(rig, 0) == "alpha" && rig.s.preview_reads == 4 && rig.s.preview_lands == 4
+        assert rig.key("space")
+        assert rig.s.preview is .None
+    }
+}
+
+/// While a filter has text, Space types a space (names have spaces); with nothing typed it opens the preview.
+test "Space types into a filter" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-filter")?
+        defer rig.close()
+        rig.fill(["d/", "d/my notes.txt"])?
+        rig.go(rig.path("d"))
+        rig.type("my ")
+        assert rig.s.panes[0].f.filter == "my " && rig.s.preview is .None
+        rig.type("n")
+        assert rig.names() == " my notes.txt"
+    }
+}
+
+test "Esc closes the palette, then the preview, then clears the filter" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-esc")?
+        defer rig.close()
+        rig.fill(["d/", "d/x1", "d/x2", "empty/"])?
+        rig.go(rig.path("d"))
+        rig.type("x")
+        rig.can(.TogglePreview)
+        rig.can(.Palette)
+        assert rig.key("escape") && rig.s.palette is .None && rig.s.preview is .Some(_)
+        assert rig.key("escape") && rig.s.preview is .None && rig.s.panes[0].f.filter == "x"
+        assert rig.key("escape") && rig.s.panes[0].f.filter == ""
+        assert rig.s.unavailable(rig.app, .ClosePreview) == .Some("The preview isn't open")
+        rig.go(rig.path("empty"))
+        assert rig.s.unavailable(rig.app, .TogglePreview) == .Some("Select an item first")
+    }
+}
+
+/// A read asked for and passed over before it started never runs.
+test "only the newest read waiting runs" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-newest")?
+        defer rig.close()
+        rig.fill(["d/", "d/b.txt"])?
+        satchel.fs.write(rig.path("d/a.png"), png())?
+        rig.go(rig.path("d"))
+        assert rig.cursor() == "a.png"
+        // Space tapped fast: opened, closed, opened again, and moved on.
+        let _ = rig.key("space")
+        for _ in 0..4 { for k in ["space", "space", "down", "up"] { let _ = rig.key(k) } }
+        assert rig.app.desk.work()
+        // The first read had been stopped before it began, so nothing landed and the newest is asked for.
+        assert loading(rig) && rig.s.preview_lands == 0
+        rig.settle()
+        assert format(rig) == .Some(.Png) && rig.s.preview_lands == 1
+    }
+}
+
+/// The selection moves while a read is on, wherever that has got to: it's told to stop, no other starts beside
+/// it, and only the last one's answer lands.
+test "moving on during a read stops it, and nothing it found lands" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.threaded("satchel-preview-moves")?
+        defer rig.close()
+        rig.fill(["d/", "d/b.txt"])?
+        satchel.fs.write(rig.path("d/a.png"), satchel.preview.a_black_png(6000, 4000))?
+        rig.write("d/c.txt", "gamma")?
+        rig.s.go_to(mut rig.app, rig.path("d"))
+        rig.until { r => r.names() == " a.png b.txt c.txt" }
+        let _ = rig.key("space")
+        // Long enough for the decode to be under way, most times; what's below holds at any time.
+        std.time.sleep(std.time.millis(20))
+        let _ = rig.key("down")
+        assert previewed(rig) == "b.txt" && loading(rig) && !rig.s.preview_seat.free()
+        let _ = rig.key("down")
+        assert previewed(rig) == "c.txt" && rig.s.preview_reads == 3
+        rig.until { r => !loading(r) }
+        assert line(rig, 0) == "gamma" && rig.s.preview_lands == 1 && rig.s.pictures.len() == 0
+        // Closing stops one too.
+        let _ = rig.key("home")
+        std.time.sleep(std.time.millis(20))
+        assert rig.key("escape") && rig.s.preview is .None
+        rig.until { r => r.s.preview_seat.free() }
+        assert rig.s.preview is .None && rig.s.preview_lands == 1 && rig.s.pictures.len() == 0
+    }
+}
+
+/// What the read looks at, and waits on, is what the window tells.
+test "a read hears in the middle of it that nobody wants it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-stop")?
+        defer rig.close()
+        rig.fill(["d/", "d/a.pdf"])?
+        rig.go(rig.path("d"))
+        let _ = rig.key("space")
+        let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move seen)
+        let wants = satchel.wants_of(rig.app.desk)
+        defer Shared.release_mutex(move wants)
+        provide { Hangs(wants, rig.s.preview_seat.want, seen) } { rig.settle() }
+        assert Shared.with_mutex(seen, { mut s => s.clone() }) == ["stopped"]
+        // It ended though the window hadn't moved on: that's said, not asked for for ever.
+        assert !loading(rig) && rig.s.preview_reads == 1
+    }
+}
+
+/// A read stopped from the start does nothing: closing before it begins, nothing lands.
+test "closing before a read drops it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-close")?
+        defer rig.close()
+        rig.fill(["d/", "d/a.txt"])?
+        rig.go(rig.path("d"))
+        let _ = rig.key("space")
+        assert rig.key("escape") && rig.s.preview is .None
+        rig.settle()
+        assert rig.s.preview is .None && rig.s.preview_lands == 0
+    }
+}
+
+test "what can't be read is said, and the next file's preview still lands" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-broken")?
+        defer rig.close()
+        rig.fill(["d/", "d/c.txt"])?
+        rig.write("d/a.gif", "GIF89a")?
+        rig.write("d/b.txt", "fine")?
+        rig.go(rig.path("d"))
+        let _ = rig.key("space")
+        rig.settle()
+        assert rig.s.preview is .Some(p) && p.body is .Error(why) && why.starts_with("Couldn't decode this GIF")
+        let _ = rig.key("down")
+        rig.settle()
+        assert line(rig, 0) == "fine"
+        satchel.fs.remove_file(rig.path("d/c.txt"))?
+        let _ = rig.key("down")
+        rig.settle()
+        assert rig.s.preview is .Some(p) && p.body is .Error(why) && why.starts_with("Couldn't read it")
+    }
+}
+
+/// The panel follows the active pane: switching panes previews the other pane's selection. In a split window
+/// it takes the other pane's place.
+test "the preview follows the active pane" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-panes")?
+        defer rig.close()
+        rig.fill(["a/", "a/in-a.txt", "b/", "b/in-b.txt"])?
+        rig.go(rig.path("a"))
+        rig.run(.Split)
+        rig.settle()
+        rig.go(rig.path("b"))
+        let _ = rig.key("space")
+        assert previewed(rig) == "in-b.txt" && rig.s.panel_docked() && rig.s.covered(1 - rig.s.active)
+        rig.run(.OtherPane)
+        assert previewed(rig) == "in-a.txt" && rig.s.covered(1 - rig.s.active)
+        rig.settle()
+    }
+}
+
+/// In the column view the preview is the last column, on a file, until Space turns it off.
+test "the column view has its own preview" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preview-columns")?
+        defer rig.close()
+        rig.fill(["d/", "d/dir/"])?
+        rig.write("d/a.txt", "alpha")?
+        rig.go(rig.path("d"))
+        rig.run(.AsColumns)
+        rig.settle()
+        assert rig.s.preview is .None
+        rig.pick("a.txt")
+        rig.carry()
+        let _ = rig.key("down")
+        let _ = rig.key("up")
+        rig.pick("a.txt")
+        rig.settle()
+        assert rig.s.col_preview && !rig.s.panel_docked() && line(rig, 0) == "alpha"
+        let _ = rig.key("space")
+        rig.settle()
+        assert rig.s.preview is .None && !rig.s.col_preview
+        assert rig.s.note == .Some("Previews are off in the column view: Space shows them again")
+        let _ = rig.key("space")
+        rig.settle()
+        assert rig.s.col_preview && line(rig, 0) == "alpha"
+        // Back in the list it goes with the columns.
+        rig.run(.AsList)
+        rig.settle()
+        assert rig.s.preview is .None && !rig.s.col_preview
+    }
+}

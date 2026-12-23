@@ -1,0 +1,106 @@
+/// What the window's panels, columns and thumbnails do after anything that can move the selection or change
+/// what's on screen, and the commands of what opens over and beside the panes.
+namespace satchel.app
+
+/// Keeps the columns, Get Info, the preview and the thumbnails to what's on screen now. Nothing open costs a
+/// look at a few fields. True when anything changed.
+fn State.follow(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let docked = s.panel_docked()
+    let changed = s.sync_columns(mut app)
+    if s.sync_info(mut app) { changed = true }
+    if s.sync_preview(mut app) { changed = true }
+    // A panel that opened or closed on its own covers the other pane's columns, or shows them again.
+    if s.panel_docked() != docked && s.sync_columns(mut app) { changed = true }
+    if s.sync_tiles(mut app) { changed = true }
+    if s.count_pick() { changed = true }
+    if s.say_cleared(mut app) { changed = true }
+    changed
+}
+
+/// The boxes', panels' and thumbnails' answers. `None`: it was one, and nothing changed on screen.
+fn State.land_box(mut s: State, mut app: App, lane: u64, req: u64, move answer: satchel.Answer) -> bool needs { satchel.Os } {
+    match move answer {
+        .Info(got) => s.land_info(req, move got)
+        .Update(got) => s.land_update(move got)
+        .Complete(got) => s.completed_late(move got)
+        .Preview(got) => s.land_preview(mut app, req, move got)
+        .Thumb(got) => s.land_thumb(mut app, lane, req, move got)
+        .Dropped(d) => s.land_dropped(mut app, d)
+        _ => false
+    }
+}
+
+/// The window closes: the reads that stop at once are told to.
+fn State.leave_boxes(mut s: State, mut app: App) needs { satchel.Os } {
+    s.preview_seat.leave(mut app)
+    s.thumbs.leave(mut app)
+    s.preview = .None
+}
+
+/// What Esc closes before it clears anything: the preview beside the list, then Get Info. (The column view's
+/// preview follows the selection: Space closes that.)
+fn State.escapes(s: State, cmd: satchel.commands.Cmd) -> satchel.commands.Cmd {
+    if !(cmd is .Clear) { return cmd }
+    if s.info is .Some(_) { .Info } else if s.preview is .Some(_) && !s.col_preview { .ClosePreview } else { cmd }
+}
+
+priv const ICONS_ONLY: str = "Icon sizes are for the icon view (As Icons)"
+
+/// Whether `cmd` is one of these.
+fn boxed(cmd: satchel.commands.Cmd) -> bool {
+    cmd is .Palette | .Jump | .ClearJump | .SelectPattern | .InvertSelection | .SelectKind | .Settings | .CheckUpdates
+        | .TogglePreview | .ClosePreview | .Info | .LargerIcons | .SmallerIcons | .ResetColumns | .SidebarAdd | .SidebarRemove
+        || satchel.listcols.Field.of_cmd(cmd) is .Some(_)
+}
+
+/// Why one of them can't run right now ([`State.unavailable`]).
+fn State.box_unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Option<str> {
+    let f = s.panes[s.active].f
+    let drives = f.is_drives()
+    match cmd {
+        .Palette | .Settings | .CheckUpdates | .ClearJump => .None
+        .Jump => no(!app.history.enabled, "Jump is turned off in the settings (jump.enabled)")
+        .ClosePreview => no(s.preview is .None, "The preview isn't open")
+        .SidebarAdd => if drives { no(f.selected_drive() is .None, "Select a drive first") } else { no(f.updating(), UPDATING) }
+        _ => {
+            if drives { return .Some("Open a drive first") }
+            match cmd {
+                .SelectPattern | .InvertSelection => no(f.visible.is_empty(), "Nothing to select")
+                .SelectKind => no(f.selected_row() is .None, "Select an item first")
+                // Closing always works; opening needs something to show.
+                .TogglePreview => if s.preview is .Some(_) { .None } else if f.updating() { .Some(UPDATING) } else { no(f.selected_row() is .None, "Select an item first") }
+                .Info => no(s.info is .None && f.updating(), UPDATING)
+                .LargerIcons => if !(f.view is .Icons) { .Some(ICONS_ONLY) } else { no(s.icon_size.step(1) is .None, "The icons are as large as they go") }
+                .SmallerIcons => if !(f.view is .Icons) { .Some(ICONS_ONLY) } else { no(s.icon_size.step(-1) is .None, "The icons are as small as they go") }
+                .ResetColumns => no(app.cols == satchel.listcols.ListCols.defaults(), "The columns are already the defaults")
+                .SidebarRemove => no(s.favorite_here() is .None, "This folder isn't in the sidebar")
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Runs one of them.
+fn State.run_boxed(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    let ix = s.active
+    match cmd {
+        .Palette => s.open_palette(app)
+        .Jump => s.open_jump(mut app)
+        // Only the dialog's button clears it ([`State.clear_jump_history`]).
+        .ClearJump => ()
+        .SelectPattern => s.open_pick(app)
+        .InvertSelection => { s.note = .Some(satchel.select.invert_note(s.panes[ix].f.invert_selection())); s.reveal() }
+        .SelectKind => { if s.panes[ix].f.select_kind() is .Some(said) { s.note = .Some(said) }; s.reveal() }
+        .Settings => s.open_prefs(app)
+        .CheckUpdates => s.open_updates(mut app)
+        .TogglePreview => s.toggle_preview(app)
+        .ClosePreview => s.close_preview(app)
+        .Info => s.toggle_info(mut app)
+        .LargerIcons => s.step_icons(1)
+        .SmallerIcons => s.step_icons(-1)
+        .ResetColumns => s.reset_columns(mut app)
+        .SidebarAdd => s.add_to_sidebar(mut app)
+        .SidebarRemove => if s.favorite_here() is .Some(i) { s.remove_favorite(mut app, i) }
+        _ => if satchel.listcols.Field.of_cmd(cmd) is .Some(c) { s.toggle_column(mut app, c) }
+    }
+}

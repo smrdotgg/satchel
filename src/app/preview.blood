@@ -1,0 +1,132 @@
+/// The quick preview (Space) in the window: what it shows, and its reads.
+///
+/// A panel beside the list (in the other pane's place, when the window is split) with the active pane's
+/// selected item, or in the column view the last column. It follows the selection: whatever moves that, the
+/// last read stops at once and the next one starts when it has ended ([`Seat`]). Closed, nothing of it is
+/// left, its picture and its text included.
+namespace satchel.app
+
+/// The panel while it's open.
+pub struct Preview {
+    /// What it shows; `None` with nothing selected.
+    pub target: Option<satchel.preview.Target> = .None
+    pub body: satchel.preview.Body = satchel.preview.Body.Empty
+    /// "Link to …", for a symbolic link.
+    pub link: Option<str> = .None
+    /// The picture, when `body` is one.
+    pub pic: Option<Pic> = .None
+}
+
+/// What a worker is asked.
+pub struct PreviewAsk { pub job: satchel.preview.Job, pub hold: Hold }
+
+pub fn run_preview(ask: PreviewAsk, task: satchel.Task) -> Option<satchel.preview.Loaded> needs { satchel.Os } {
+    let stop = task.stop_of(ask.hold.lane, ask.hold.req)
+    defer stop.release()
+    if stop.now() { return .None }
+    satchel.preview.load_with(ask.job, stop, ask.hold.bell)
+}
+
+/// Space: opens the preview on the active pane's selection, or closes it. The column view shows the selected
+/// file's preview as its last column: there Space turns that off and on.
+pub fn State.toggle_preview(mut s: State, app: App) needs { satchel.Os } {
+    let f = s.panes[s.active].f
+    if f.view is .Columns && !f.searching() {
+        s.col_preview_off = !s.col_preview_off
+        s.note = if s.col_preview_off { .Some("Previews are off in the column view: Space shows them again") } else { .None }
+        return
+    }
+    if s.preview is .Some(_) { s.close_preview(app); return }
+    // It takes Get Info's place.
+    s.close_info(app)
+    s.preview = .Some(Preview {})
+}
+
+/// Closes the panel: the read going on stops, and nothing lands.
+pub fn State.close_preview(mut s: State, app: App) needs { satchel.Os } {
+    // The column view's: it stays closed until Space.
+    if s.col_preview { s.col_preview_off = true }
+    let _ = s.drop_preview(app)
+}
+
+/// The panel goes, with everything it held.
+priv fn State.drop_preview(mut s: State, app: App) -> bool needs { satchel.Os } {
+    s.col_preview = false
+    s.preview_seat.halt(app)
+    let .Some(p) = std.mem.take(mut s.preview) else { return false }
+    if p.pic is .Some(pic) { s.pictures.drop(pic) }
+    true
+}
+
+/// Whether the preview or Get Info is open beside the list (in the other pane's place, when the window is
+/// split). The column view's preview is one of its columns instead.
+pub fn State.panel_docked(s: State) -> bool { (s.preview is .Some(_) && !s.col_preview) || s.info is .Some(_) }
+
+/// Whether the column view's last column is to be the preview of the file its cursor is on.
+fn State.column_preview_wanted(s: State, ix: u64) -> bool { ix == s.active && !s.col_preview_off && s.info is .None && s.panes[ix].f.previews_file() }
+
+/// The column view's preview is open while the cursor is on a file and its column is on screen. True when it
+/// opened or closed.
+priv fn State.sync_column_preview(mut s: State, app: App) -> bool needs { satchel.Os } {
+    let want = s.column_preview_wanted(s.active) && s.panes[s.active].f.cols is .Some(c) && c.preview_shown()
+    if want == s.col_preview { return false }
+    if !want { return s.drop_preview(app) }
+    // One open beside the list when the tab turned to columns moves into them.
+    s.col_preview = true
+    if s.preview is .None { s.preview = .Some(Preview {}) }
+    true
+}
+
+/// Keeps the panel on what's selected, and its read going. After everything that can move the selection;
+/// closed, it's a look at one field. True when what's on screen changed.
+fn State.sync_preview(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let changed = s.sync_column_preview(app)
+    if s.preview is .None { return changed }
+    if s.panes[s.active].f.is_drives() { return s.drop_preview(app) || changed }
+    let f = s.panes[s.active].f
+    let target: Option<satchel.preview.Target> = .None
+    if f.selected() is .Some(e) {
+        // An item showing a label isn't read until the folder is read again.
+        if !f.labelled(e) {
+            if s.preview is .Some(p) && p.target is .Some(t) && t.same(f.id, f.cwd, e) { s.read_preview(mut app); return changed }
+            target = .Some(satchel.preview.Target.of(f.id, f.cwd, e))
+        }
+    }
+    if target is .None && s.preview is .Some(p) && p.target is .None && p.body is .Empty { return changed }
+    s.preview_seat.halt(app)
+    if s.preview is .Some(p) && p.pic is .Some(pic) { s.pictures.drop(pic) }
+    if target is .Some(_) { s.preview_reads += 1 }
+    let body: satchel.preview.Body = if target is .Some(_) { .Loading } else { .Empty }
+    s.preview = .Some(Preview { target, body })
+    s.read_preview(mut app)
+    true
+}
+
+/// Asks for what the panel waits for, unless a read is still ending.
+priv fn State.read_preview(mut s: State, mut app: App) needs { satchel.Os } {
+    if !s.preview_seat.free() { return }
+    let job = if s.preview is .Some(p) && p.body is .Loading && p.target is .Some(t) { t.job(s.preview_fit) } else { return }
+    let hold = s.preview_seat.take(mut app)
+    app.ask_as(s.preview_seat.lane, hold.req, .Preview(PreviewAsk { job, hold }))
+}
+
+/// A read ended: what it found shows, unless the panel moved on or closed meanwhile. Then the next one can
+/// start.
+fn State.land_preview(mut s: State, mut app: App, req: u64, move got: Option<satchel.preview.Loaded>) -> bool needs { satchel.Os } {
+    if !s.preview_seat.ended(app, req) { return false }
+    let .Some(took) = std.mem.take(mut s.preview) else { return false }
+    let p = move took
+    s.preview_lands += 1
+    match move got {
+        .Some(l) => {
+            let satchel.preview.Loaded { body, link, rgba } = move l
+            p.body = move body
+            p.link = move link
+            if move rgba is .Some(px) { p.pic = .Some(s.pictures.add(move px)) }
+        }
+        // It gave up by itself: said, never asked for again and again.
+        .None => p.body = .Error("Couldn't read it")
+    }
+    s.preview = .Some(move p)
+    true
+}

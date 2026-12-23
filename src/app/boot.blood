@@ -15,6 +15,9 @@ pub struct Boot {
     /// Reads the first folder this many milliseconds late, to check that a slow disk doesn't hold the
     /// window up.
     pub slow_ms: u64 = 0
+    /// Removes the Satchel an update replaced, which on Windows can't go while it runs. Only the program's own
+    /// start says so.
+    pub tidy: bool = false
 }
 
 /// The settings and the folder to open.
@@ -45,7 +48,7 @@ pub enum Booted {
 pub fn Boot.read() -> Boot needs { satchel.Os } {
     let dirs = satchel.config.Dirs.read()
     let args = [std.path.OsPath.from_bytes(a) for a in std.os.args_bytes()]
-    Boot { user: satchel.volumes.user_name(std.sys.Env.var("USER"), dirs.home), dirs, args, cwd: current_folder() }
+    Boot { user: satchel.volumes.user_name(std.sys.Env.var("USER"), dirs.home), dirs, args, cwd: current_folder(), tidy: true }
 }
 
 priv fn current_folder() -> Option<std.path.OsPath> needs { satchel.Os } {
@@ -55,6 +58,7 @@ priv fn current_folder() -> Option<std.path.OsPath> needs { satchel.Os } {
 /// Does the startup read: on a worker.
 pub fn run_boot(move ask: Boot, task: satchel.Task) -> Booted needs { satchel.Os } {
     let start = read_start(ask)
+    if ask.tidy { satchel.update.cleanup_old_exe() }
     let dir = start.start.clone()
     let sort = start.config.settings.sort
     task.tell(.Boot(.Start(move start)))
