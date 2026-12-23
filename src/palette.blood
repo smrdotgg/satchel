@@ -13,10 +13,9 @@ namespace satchel.palette
 /// Rows ↑↓ skip with Page Up / Page Down.
 pub const PAGE: i64 = 8
 
-@derive(Eq, Show)
 pub struct Palette {
     /// What's in the field.
-    pub text: str = ""
+    pub edit: ui.TextField = ui.TextField {}
     /// The cursor row, valid while the query is still `sel_for`; a new query starts it over.
     priv sel: u64 = 0
     priv sel_for: str = ""
@@ -61,29 +60,32 @@ pub fn row_key(cmd: satchel.commands.Cmd) -> str { "pc-${cmd.id()}" }
 
 /// The cursor row in `hits`, the ones for what's typed now.
 pub fn Palette.row(p: Palette, hits: Vec<Hit>) -> u64 {
-    if p.sel_for == p.text { return if hits.is_empty() { 0 } else { std.num.min(p.sel, hits.len() - 1) } }
+    if p.sel_for == p.edit.value { return if hits.is_empty() { 0 } else { std.num.min(p.sel, hits.len() - 1) } }
     for i in 0..hits.len() { if hits[i].enabled { break i } } else { 0 }
 }
+
+/// What's typed, and the row the cursor was moved to for it: none while it's on the best match.
+pub fn Palette.place(p: Palette) -> (str, Option<u64>) { (p.edit.value.clone(), if p.sel_for == p.edit.value { .Some(p.sel) } else { .None }) }
 
 /// After the query changed: the cursor has started over on the best match, so its row is to be
 /// revealed. The list would otherwise keep its scroll from the last query, and Enter could run a row
 /// out of sight. Gives the row to reveal: none when the query is what was last revealed.
 pub fn Palette.follow(mut p: Palette, hits: Vec<Hit>) -> Option<satchel.commands.Cmd> {
-    if p.shown_for == p.text { return .None }
-    p.shown_for = p.text.clone()
+    if p.shown_for == p.edit.value { return .None }
+    p.shown_for = p.edit.value.clone()
     let at = p.row(hits)
     if at < hits.len() { .Some(hits[at].cmd) } else { .None }
 }
 
 /// Why the chosen command couldn't run, if that's still the latest news.
-pub fn Palette.why(p: Palette) -> Option<str> { if p.sel_for == p.text { p.why_not.clone() } else { .None } }
+pub fn Palette.why(p: Palette) -> Option<str> { if p.sel_for == p.edit.value { p.why_not.clone() } else { .None } }
 
 /// Moves the cursor `by` rows, stopping at the ends. Gives the row to reveal.
 pub fn Palette.step(mut p: Palette, hits: Vec<Hit>, by: i64) -> Option<satchel.commands.Cmd> {
     if hits.is_empty() { return .None }
     let to = std.num.clamp(p.row(hits).to_i64() + by, 0, hits.len().to_i64() - 1).to_u64()
     p.sel = to
-    p.sel_for = p.text.clone()
+    p.sel_for = p.edit.value.clone()
     p.why_not = .None
     .Some(hits[to].cmd)
 }
@@ -91,7 +93,7 @@ pub fn Palette.step(mut p: Palette, hits: Vec<Hit>, by: i64) -> Option<satchel.c
 /// `cmd` was chosen and can't run, because of `why`: the cursor goes to it and says so.
 pub fn Palette.refuse(mut p: Palette, hits: Vec<Hit>, cmd: satchel.commands.Cmd, why: str) {
     p.sel = for i in 0..hits.len() { if hits[i].cmd == cmd { break i } } else { 0 }
-    p.sel_for = p.text.clone()
+    p.sel_for = p.edit.value.clone()
     p.why_not = .Some(why.clone())
 }
 

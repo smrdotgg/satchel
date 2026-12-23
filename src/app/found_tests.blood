@@ -111,8 +111,8 @@ test "Batch Rename renames results in their own folders" {
         defer rig.close()
         rig.run(.SelectAll)
         rig.run(.Rename)
-        rig.on(.Batch(.Edit { field: .Find, text: "report" }))
-        rig.on(.Batch(.Edit { field: .Replace, text: "{parent}" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("report") }))
+        rig.on(.Batch(.Edit { field: .Replace, change: says("{parent}") }))
         rig.settle()
         assert planned(rig) == ["report-old.txt > two-old.txt", "report.txt > one.txt", "report.txt > two.txt"]
         rig.on(.Batch(.Apply))
@@ -123,8 +123,8 @@ test "Batch Rename renames results in their own folders" {
         for (alone, why) in [(false, "Same new name as “two.txt”"), (true, "“two.txt” already exists here")] {
             if alone { rig.find("two/two-old.txt") }
             rig.run(.BatchRename)
-            rig.on(.Batch(.Edit { field: .Find, text: "two-old" }))
-            rig.on(.Batch(.Edit { field: .Replace, text: "two" }))
+            rig.on(.Batch(.Edit { field: .Find, change: says("two-old") }))
+            rig.on(.Batch(.Edit { field: .Replace, change: says("two") }))
             rig.settle()
             let .Some(b) = rig.s.batch else { assert false; return }
             let at = b.items.find_index({ i => i.name == "two-old.txt" }) ?? 0
@@ -143,15 +143,15 @@ test "Batch Rename refuses a folder and something inside it" {
         assert rig.found() == " hit-z hit-z/hit-a"
         rig.run(.SelectAll)
         rig.run(.Rename)
-        rig.on(.Batch(.Edit { field: .Replace, text: "new-{name}" }))
+        rig.on(.Batch(.Edit { field: .Replace, change: says("new-{name}") }))
         rig.settle()
         let .Some(b) = rig.s.batch else { assert false; return }
         let at = b.items.find_index({ i => i.name == "hit-a" }) ?? 0
         assert b.plan.status[at] == .Problem("Inside “hit-z”, which is being renamed too: rename them separately") && b.blocked() is .Some(_)
         rig.on(.Batch(.Apply))
         assert !rig.app.busy() && rig.has("d/hit-z/hit-a/payload.txt")
-        rig.on(.Batch(.Edit { field: .Find, text: "hit-a" }))
-        rig.on(.Batch(.Edit { field: .Replace, text: "new-a" }))
+        rig.on(.Batch(.Edit { field: .Find, change: says("hit-a") }))
+        rig.on(.Batch(.Edit { field: .Replace, change: says("new-a") }))
         rig.settle()
         assert rig.s.batch is .Some(b) && b.blocked() is .None
         rig.on(.Batch(.Apply))

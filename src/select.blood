@@ -220,8 +220,8 @@ pub fn Selection.select_kind(mut s: Selection, dir: bool, ext: str, rows: satche
 
 /// Select by Pattern's box, while it's open.
 pub struct PickBox {
-    /// What's typed.
-    pub edit: str
+    /// What's in the field.
+    pub edit: ui.TextField
     /// The live count for `counted_for`: matches and rows, or why the pattern can't be used.
     pub count: Result<(u64, u64), str>
     /// What it was counted for. `None` counts again at the next [`PickBox.refresh`].
@@ -234,15 +234,15 @@ pub struct PickBox {
 @derive(Eq)
 pub struct Counted { pub text: str, pub version: u64, pub rows: u64, pub case: satchel.pattern.Case }
 
-pub fn PickBox.new() -> PickBox { PickBox { edit: "", count: .Ok((0, 0)), counted_for: .None } }
+pub fn PickBox.new() -> PickBox { PickBox { edit: ui.TextField {}, count: .Ok((0, 0)), counted_for: .None } }
 
 /// Counts again (`count`: how many rows on screen the pattern matches) if the pattern, the rows or
 /// the case changed since: never touches the selection. True when it counted.
 pub fn PickBox.refresh(mut p: PickBox, version: u64, rows: u64, case: satchel.pattern.Case, count: (satchel.pattern.Glob) -> u64) -> bool {
-    let now = Counted { text: p.edit.clone(), version: version, rows: rows, case: case }
+    let now = Counted { text: p.edit.value.clone(), version: version, rows: rows, case: case }
     if p.counted_for is .Some(was) && was == now { return false }
     p.counted_for = .Some(now)
-    let q = p.edit.trim()
+    let q = p.edit.value.trim()
     p.count = if q == "" {
         .Ok((0, rows))
     } else {
@@ -255,7 +255,7 @@ pub fn PickBox.refresh(mut p: PickBox, version: u64, rows: u64, case: satchel.pa
 /// box closes. What the status bar says then; `None` with no pattern, one that can't be used, or one
 /// that finds nothing to select: the box stays open.
 pub fn PickBox.apply(p: PickBox, how: How, case: satchel.pattern.Case, mut s: Selection, rows: satchel.marked.Rows, hit: (satchel.pattern.Glob, u64) -> bool) -> Option<str> {
-    let q = p.edit.trim()
+    let q = p.edit.value.trim()
     if q == "" { return .None }
     let g = try { satchel.pattern.Glob.name(q, case)? } catch { satchel.Refused { .. } => return .None }
     let matches = matching(rows) { i => hit(g, i) }
