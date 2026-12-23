@@ -192,6 +192,24 @@ test "a sideways wheel turns in whole steps" {
     assert steps_in(FINGER - 1, FINGER) == (0, FINGER - 1)
 }
 
+@target(os: "linux")
+test "a finger says how far it scrolls, and a wheel only that it turned" {
+    provide { satchel.Live, std.Unsafe } {
+        let line = std.hot.box_new<Line>(Line {})
+        let w = Wayland { post: 0, lines: [line] }
+        assert !w.smooth(line)
+        // Finger, wheel, and something that goes on and on, by the protocol's numbers.
+        heard_axis_source(line, 0, 1)
+        assert w.smooth(line) && !w.smooth(line + 1)
+        heard_axis_source(line, 0, 0)
+        assert !w.smooth(line)
+        heard_axis_source(line, 0, 2)
+        assert w.smooth(line)
+        let Wayland { .. } = move w
+        let _ = std.hot.box_into_inner<Line>(line)
+    }
+}
+
 test "a held key's next repeat" {
     assert repeat_in(0, 25, 400) == 401
     assert repeat_in(399, 25, 400) == 2
