@@ -395,3 +395,23 @@ test "New File starts no rename on a row that isn't it" {
         assert rig.s.rename is .None && rig.text("d/untitled.txt") == "someone else's"
     }
 }
+
+/// An item renamed in one window while another trashes it: the rename ends once the folder is read again.
+/// Its field went with the row, and would otherwise keep every key.
+test "a rename of an item another window removed ends" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-gone", ["d/", "d/file.txt", "d/other"])?
+        defer rig.close()
+        rig.run(.NewWindow)
+        rig.settle()
+        rig.pick("file.txt")
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(_)
+        let here = rig.s.win
+        rig.turn_to(rig.more[0].win)
+        rig.pick("file.txt")
+        rig.did(.Trash)
+        rig.turn_to(here)
+        assert rig.s.rename is .None && rig.names() == " other"
+    }
+}
