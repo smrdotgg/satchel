@@ -183,6 +183,11 @@ pub fn State.reveal_selected(mut s: State, mut app: App) needs { satchel.Os } {
         let .Some(d) = f.selected_drive() else { return }
         path = d.path.clone()
     } else if f.selected() is .Some(e) { path = f.cwd.join_path(e.os) }
+    s.reveal_path(mut app, path)
+}
+
+/// Shows `path` in the platform's own file manager.
+fn State.reveal_path(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } {
     if app.opens(path) { return }
     match (try satchel.fs.reveal(path)) { .Ok(pid) => satchel.host.reap(pid), .Err(e) => s.note = .Some("Couldn't reveal: ${e.say}") }
 }
@@ -245,6 +250,7 @@ priv fn State.shown(mut s: State, mut app: App, ix: u64, shown: satchel.folder.S
     // reload) ends: its field went with the row, and would otherwise keep every key.
     if s.rename is .Some(r) && (shown.drives || s.panes[ix].f.entry_at(r.os, r.at) is .None) { s.rename = .None }
     if shown.navigated { s.note = .None }
+    if shown.rename { s.rename_made() }
     s.fx.push(.Title(title(s.panes[ix].f.cwd)))
 }
 
