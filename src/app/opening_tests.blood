@@ -1,0 +1,77 @@
+/// Open With: its list and its keys, and that what opens is what was chosen. Nothing is ever opened here:
+/// with no screen, the files are only checked.
+namespace satchel.app
+
+priv fn some_app(name: str) -> satchel.openwith.Handler { satchel.openwith.Handler { name: name.clone(), id: name.clone(), default: false, exec: .Some("true %f") } }
+
+/// Opens the box on what's selected, as if the disk had answered with `apps`.
+priv fn Rig.offer(mut r: Rig, apps: [str]) needs { satchel.Os } {
+    r.run(.OpenWith)
+    r.settle()
+    let .Some(took) = std.mem.take(mut r.s.open_with) else { assert false; return }
+    let b = move took
+    b.apps = .Some(.Ok([some_app(n) for n in apps]))
+    r.s.open_with = .Some(move b)
+}
+
+test "Open With lists the apps, and its keys pick one" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-with-keys", ["d/", "d/a.txt", "d/b.txt", "d/sub/"])?
+        defer rig.close()
+        // Not for folders.
+        rig.pick("sub")
+        assert rig.s.unavailable(rig.app, .OpenWith) is .Some(_)
+        rig.pick("a.txt")
+        rig.offer(["One", "Two", "Three"])
+        for (key, want) in [("down", 1u64), ("down", 2), ("down", 0), ("up", 2), ("home", 0), ("end", 2)] {
+            assert rig.key(key) && rig.s.open_with is .Some(b) && b.sel == want
+        }
+        // Every key is its own while it's open.
+        rig.type("b")
+        assert rig.cursor() == "a.txt" && rig.s.open_with is .Some(_)
+        assert rig.key("escape") && rig.s.open_with is .None
+        rig.offer(["One", "Two"])
+        let _ = rig.key("down")
+        assert rig.key("enter") && rig.s.open_with is .None && rig.note() == "Opening “a.txt” with Two"
+        rig.settle()
+        assert rig.note() == "Opening “a.txt” with Two" && rig.s.alert is .None
+        // Several files open together, and folders among them don't.
+        rig.pick_all(["a.txt", "b.txt", "sub"])
+        rig.offer(["One"])
+        assert rig.s.open_with is .Some(b) && b.files.len() == 2
+        rig.on(.OpenWith(.Pick(0)))
+        assert rig.note() == "Opening 2 files with One"
+        rig.settle()
+        assert rig.s.alert is .None
+    }
+}
+
+/// An app picked in the box for a file whose name is on its way to the disk: refused, saying so. On
+/// one that another file took the place of since: the worker finds out, and nothing opens.
+test "a box open on an item checks it again before opening" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-with-changed", ["d/", "d/old", "d/other"])?
+        defer rig.close()
+        rig.pick("old")
+        rig.offer(["One"])
+        let .Some(box) = std.mem.take(mut rig.s.open_with) else { assert false; return }
+        let files = [satchel.openwith.Chosen { path: f.path.clone(), id: f.id } for f in box.files]
+        rig.retitle("renamed")
+        let told = rig.unheard()
+        rig.write("d/old", "someone else's")?
+        rig.s.open_with = .Some(move box)
+        rig.on(.OpenWith(.Pick(0)))
+        assert rig.note() == UPDATING && rig.s.open_with is .None
+        rig.heard(move told)
+        rig.settle()
+        // The folder is read again, and nothing shows that `old` isn't the file chosen: its identity does.
+        rig.s.note = .None
+        rig.s.open_with = .Some(satchel.openwith.OpenWithBox { files: move files, apps: .Some(.Ok([some_app("One")])) })
+        rig.on(.OpenWith(.Pick(0)))
+        assert rig.note() == "Opening “old” with One"
+        rig.settle()
+        assert rig.note().contains("changed since it was chosen") && rig.s.alert is .Some(_)
+    }
+}

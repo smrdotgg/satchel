@@ -1,0 +1,196 @@
+/// Files dragged: between panes, onto folders, out of the window and back, and in from other apps. What's
+/// Satchel's own is checked against what its list knew; a folder that took another's place takes nothing.
+namespace satchel.app
+
+priv fn list_of(r: Rig, ix: u64) -> Option<Spot> { .Some(.List { pane: r.s.panes[ix].f.id }) }
+
+priv fn row_of(r: Rig, ix: u64, name: str) -> Option<Spot> { .Some(.Row { pane: r.s.panes[ix].f.id, os: std.path.OsPath.from_str(name) }) }
+
+/// Files let go in the window at `x`, `y`.
+priv fn Rig.let_in(mut r: Rig, move files: Vec<std.path.OsPath>, x: f32, y: f32, own: bool, mods: u32) needs { satchel.Os } {
+    r.on(.Drop(satchel.host.Drop { win: r.s.win, files: move files, x, y, act: .Move, mods, own }))
+    r.settle()
+}
+
+/// A point in pane `ix`'s list, below its rows.
+priv fn inside_of(r: Rig, ix: u64) -> (f32, f32) {
+    let at = satchel.view.placed(r.s).panes[ix].body
+    (at.x + at.w / 2.0, at.bottom() - 4.0)
+}
+
+/// A drag no app took says how to move files here. One that moved them reads the folder again.
+test "a drag nothing took says how to move files" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drag-end", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        rig.on(.DragEnded(.Some(.Copy)))
+        assert rig.s.note is .None && !rig.s.is_loading()
+        rig.on(.DragEnded(.None))
+        assert rig.note() == DRAG_NOT_TAKEN
+        rig.on(.DragEnded(.Some(.Move)))
+        assert rig.s.is_loading()
+        rig.settle()
+    }
+}
+
+/// Starting a drag takes what the list says and asks the disk nothing: a slow one would freeze the window.
+/// Here nothing it lists is there any more, and nothing is asked of a worker.
+test "starting a drag reads nothing from the disk" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drag-start", ["d/", "d/a", "d/b", "d/c"])?
+        defer rig.close()
+        rig.run(.SelectAll)
+        for n in ["a", "b", "c"] { satchel.fs.remove_file(rig.path("d/$n"))? }
+        satchel.fs.remove_dir(rig.path("d"))?
+        let (pane, i, version) = (rig.s.cur().id, rig.s.cur().selection.sel, rig.s.cur().version)
+        rig.on(.Rows(RowDrag { pane, i, version, stage: .Out }))
+        let want = [rig.path("d/$n") for n in ["a", "b", "c"]]
+        assert rig.asked[rig.asked.len() - 1] is .StartDrag { win, files } && win == rig.s.win && files == want
+        assert rig.app.dragged is .Some(d) && d.files == want && !rig.app.desk.work() && rig.s.note is .None
+        // A list drawn before the one there is now starts none.
+        let n = rig.asked.len()
+        rig.on(.Rows(RowDrag { pane, i, version: version + 1, stage: .Out }))
+        assert rig.asked.len() == n
+        rig.on(.DragEnded(.None))
+        assert rig.app.dragged is .None
+    }
+}
+
+/// From one pane to the other: moved on the same disk, copied with Alt held; into the folder, or a folder's
+/// row in it. What it's over lights up, and nothing does once it's let go.
+test "rows dropped on the other pane go into its folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drop-pane", ["d/", "d/a", "d/b", "d/c", "d/sub/", "into/", "into/deep/"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.pick("a")
+        let (pane, i, version) = (rig.s.cur().id, rig.s.cur().selection.sel, rig.s.cur().version)
+        rig.on(.Rows(RowDrag { pane, i, version, stage: .Over(list_of(rig, 1)) }))
+        assert rig.s.pane_drop == .Some(rig.s.panes[1].f.id)
+        rig.on(.Rows(RowDrag { pane, i, version, stage: .Over(row_of(rig, 1, "deep")) }))
+        assert rig.s.pane_drop is .None && rig.s.panes[1].f.drop_target == .Some(std.path.OsPath.from_str("deep"))
+        rig.let_go("a", list_of(rig, 1), false)
+        assert rig.s.drop_spot is .None && rig.s.pane_drop is .None && rig.s.panes[1].f.drop_target is .None
+        rig.settle()
+        assert rig.inside("into") == " a deep" && !rig.has("d/a") && rig.note() == "Moved 1 item"
+        rig.let_go("b", list_of(rig, 1), true)
+        rig.settle()
+        assert rig.inside("into") == " a b deep" && rig.has("d/b") && rig.note() == "Copied 1 item"
+        rig.let_go("c", row_of(rig, 1, "deep"), false)
+        rig.settle()
+        assert rig.inside("into/deep") == " c" && !rig.has("d/c")
+        // Into a folder of its own pane, by its row there. On its own list, and on nothing, it stays.
+        rig.let_go("b", row_of(rig, 0, "sub"), false)
+        rig.settle()
+        assert rig.inside("d/sub") == " b"
+        rig.go(rig.path("d/sub"))
+        rig.let_go("b", list_of(rig, 0), false)
+        rig.let_go("b", .None, false)
+        assert !rig.app.busy() && rig.has("d/sub/b")
+        // A folder never goes into itself.
+        rig.go(rig.path("d"))
+        rig.let_go("sub", row_of(rig, 0, "sub"), false)
+        rig.settle()
+        assert rig.inside("d/sub") == " b" && rig.inside("d") == " sub"
+        for _ in 0..3 { rig.did(.Undo) }
+        assert rig.inside("d") == " b c sub" && rig.inside("into/deep") == "" && !rig.has("into/b") && rig.has("into/a")
+    }
+}
+
+/// What's dropped was replaced since it was listed: left alone. So is anything for a folder that was.
+test "a drop acts only on what the list showed" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drop-replaced", ["d/", "d/a", "d/b", "d/sub/", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.replace("d/a")?
+        rig.let_go("a", list_of(rig, 1), false)
+        rig.settle()
+        assert rig.text("d/a") == "someone else's" && rig.inside("into") == "" && rig.note().contains("left alone")
+        satchel.fs.rename(rig.path("d/sub"), rig.path("moved"))?
+        satchel.fs.create_dir(rig.path("d/sub"))?
+        rig.let_go("b", row_of(rig, 0, "sub"), false)
+        rig.settle()
+        assert rig.has("d/b") && rig.inside("d/sub") == "" && rig.inside("moved") == ""
+        assert rig.note().starts_with("Nothing was dropped") && rig.note().contains("another folder now")
+        satchel.fs.rename(rig.path("into"), rig.path("into-moved"))?
+        satchel.fs.create_dir(rig.path("into"))?
+        rig.let_go("b", list_of(rig, 1), false)
+        rig.settle()
+        assert rig.has("d/b") && rig.inside("into") == "" && rig.inside("into-moved") == ""
+        // A row that's no folder, or isn't there, takes nothing.
+        rig.let_go("b", row_of(rig, 0, "a"), false)
+        rig.let_go("b", row_of(rig, 0, "nothing"), false)
+        assert !rig.app.busy()
+    }
+}
+
+/// Files from another app: moved on the same disk, or copied with Alt, into the folder under the pointer.
+test "files dropped from another app go where the pointer is" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drop-in", ["d/", "d/sub/", "into/", "from/", "from/f0", "from/f1", "from/f2"])?
+        defer rig.close()
+        rig.beside("into")
+        let (x, y) = inside_of(rig, 1)
+        rig.on(.Hover(satchel.host.Hover { win: rig.s.win, x, y, act: .Move, mods: 0, own: false }))
+        assert rig.asked[rig.asked.len() - 1] is .Hover(.Some(.Move)) && rig.s.drop_spot == list_of(rig, 1)
+        rig.let_in([rig.path("from/f0")], x, y, false, 0)
+        assert rig.inside("into") == " f0" && !rig.has("from/f0") && rig.s.drop_spot is .None
+        rig.let_in([rig.path("from/f1")], x, y, false, satchel.host.MOD_ALT)
+        assert rig.inside("into") == " f0 f1" && rig.has("from/f1")
+        // The first row of the first pane: the folder `sub`.
+        let at = satchel.view.placed(rig.s).panes[0].body
+        rig.let_in([rig.path("from/f2")], at.x + 40.0, at.y + satchel.view.ROW_H / 2.0, false, 0)
+        assert rig.inside("d/sub") == " f2"
+        // The sidebar takes folders, as favorites, and moves nothing.
+        let n = rig.s.places.len()
+        rig.let_in([rig.path("d/sub"), rig.path("from/f1")], 20.0, 300.0, false, 0)
+        assert rig.s.places.len() == n + 1 && rig.has("d/sub") && rig.has("from/f1")
+    }
+}
+
+/// Satchel's own files dragged out of a window and let go in one: checked as a drag inside it is. A drag it
+/// doesn't know of, said to be its own, does nothing.
+test "Satchel's own files coming back are checked" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drop-own", ["d/", "d/a", "d/b", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        let (x, y) = inside_of(rig, 1)
+        rig.let_in([rig.path("d/a")], x, y, true, 0)
+        assert rig.has("d/a") && rig.inside("into") == ""
+        rig.run(.SelectAll)
+        let (pane, i, version) = (rig.s.cur().id, rig.s.cur().selection.sel, rig.s.cur().version)
+        rig.on(.Rows(RowDrag { pane, i, version, stage: .Out }))
+        rig.replace("d/a")?
+        rig.let_in([rig.path("d/a")], x, y, true, 0)
+        assert rig.has("d/a") && rig.inside("into") == ""
+        rig.let_in([rig.path("d/a"), rig.path("d/b")], x, y, true, 0)
+        assert rig.text("d/a") == "someone else's" && rig.inside("into") == " b" && rig.note().contains("left alone")
+        rig.on(.DragEnded(.Some(.Copy)))
+        assert rig.app.dragged is .None
+    }
+}
+
+/// Results come from many folders, so a search's list takes no files, but a folder found does.
+test "a search's results take files only on a folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-drop-search", ["d/", "d/one/", "d/one/hit-dir/", "d/hit.txt", "into/", "into/f", "into/g"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.search("hit")
+        rig.settle()
+        let (x, y) = inside_of(rig, 0)
+        rig.let_in([rig.path("into/f")], x, y, false, 0)
+        assert rig.has("into/f") && rig.note().starts_with("Drop onto a folder in the results")
+        rig.can(.OtherPane)
+        rig.let_go("f", list_of(rig, 0), false)
+        assert !rig.app.busy() && rig.note() == IN_OTHER_SEARCH
+        let os: Option<std.path.OsPath> = .None
+        for e in rig.s.panes[0].f.entries { if e.name == "hit-dir" { os = .Some(e.os.clone()) } }
+        let .Some(row) = os else { assert false; return }
+        rig.let_go("f", .Some(.Row { pane: rig.s.panes[0].f.id, os: row }), false)
+        rig.settle()
+        assert rig.inside("d/one/hit-dir") == " f" && !rig.has("into/f")
+    }
+}
