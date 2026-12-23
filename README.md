@@ -2,8 +2,8 @@
 
 _The project was called Arbor until 14 November 2026._
 
-A small, fast file manager for macOS, Linux and Windows, built on [Rune](https://github.com/anomalyco/rune)
-(native GPU UI in Rust).
+A small, fast file manager for macOS, Linux and Windows, written in
+[Blood](https://github.com/anomalyco/blood) with its `ui` package (native windows, drawn on the GPU).
 
 ![Satchel](shots/dark.png)
 
@@ -12,10 +12,10 @@ A small, fast file manager for macOS, Linux and Windows, built on [Rune](https:/
 - **No caching.** Every navigation reads the folder fresh. There's no index, thumbnail store or
   prefetch. It's fast because it does very little work.
 - **One read per navigation.** It runs `read_dir` plus one `lstat` per entry on a worker
-  (`rune::Latest`), so a slow or network disk never freezes the window. The newest request wins,
+  (`src/desk.blood`), so a slow or network disk never freezes the window. The newest request wins,
   and the old listing stays on screen until the new one arrives, so there's no blank flash.
-- **Build only what's visible.** Rows are `virtual_rows`: a 50k-file folder lays out about 30 rows.
-- **No animation.** Every change lands with `tx.instant()`.
+- **Build only what's visible.** A 50k-file folder builds only the rows on screen, about 30.
+- **No animation.** Every change is on screen whole in the next frame.
 - **Idle means idle.** No timers and no polling. Nothing redraws until you do something.
 
 - **File operations never block and never overwrite.** Copies and moves run on a worker with
@@ -24,7 +24,7 @@ A small, fast file manager for macOS, Linux and Windows, built on [Rune](https:/
   "rename unless the name is taken" (`renameat2(RENAME_NOREPLACE)` on Linux,
   `renamex_np(RENAME_EXCL)` on macOS, `MoveFileExW` without replace on Windows), and copies
   create each file and folder exclusively, so a name another app takes at the same instant is
-  never replaced (`src/noclobber.rs`). A case-only rename (`a.txt` to `A.txt` on a
+  never replaced (`src/noclobber.blood`). A case-only rename (`a.txt` to `A.txt` on a
   case-insensitive disk) that the no-replace rename refuses takes two such steps through a
   temporary name. On a disk without a no-replace rename, files move by hard link and folders
   can't be moved or renamed at all, since every way to do it there could replace an empty folder. On APFS, copies are clones (instant). A move to another
@@ -278,7 +278,7 @@ and sorting alone. Results are in [`BENCH.md`](BENCH.md).
 ## Keys and the command palette
 
 Every action is a command with an id, a title and default keys, in one table
-(`src/commands.rs`). Keys, the palette, the context menu and the settings file all read it.
+(`src/commands/table.blood`). Keys, the palette, the context menu and the settings file all read it.
 
 **⌘K** (or **⇧⌘P**) opens the command palette: type part of a command's name, see its keys,
 press Enter (or click) to run it. ↑↓ and Page Up/Down move, Esc or a click outside closes it.
@@ -307,17 +307,15 @@ Typing, outside the palette:
 
 Off macOS, ⌘ is Ctrl. **Clicks act as the button goes down**, not when you let go; "Click on mouse
 down" in the [settings](#settings) turns that off. (What still waits for the release: the buttons of a
-dialog that asks before something that can't be undone, ⌘-click on a selected item, the Back and
-Forward buttons, and on macOS, in a single pane, a file's name or icon and a selected row, because they
-drag out to other apps: `RUNE-GAPS.md`.) Mouse: click to select, ⇧-click and ⌘-click to select several,
+dialog that asks before something that can't be undone, and ⌘-click on a selected item, which may be the
+start of a drag.) Mouse: click to select, ⇧-click and ⌘-click to select several,
 double-click to open, click a breadcrumb or place to jump there (in a narrow pane the
 leading folders fold into “…”, which opens the deepest hidden one), click a column header to sort
 (click again to reverse). The mouse's **Back** and **Forward** side buttons go back and forward
 in the active pane's history, exactly as Go Back and Go Forward do (including returning to This PC
-from a drive root opened from it). Right-click opens a context menu: native on macOS and Windows, and on
-Linux, where Rune has none, Satchel's own in the window with the same items (↑↓, Home, End or a
-letter move, Enter or Space runs, Esc or a click outside closes; see `RUNE-GAPS.md`). Drag rows
-out to Finder or other apps (macOS). A row let go where nothing takes it (a folder row in the same
+from a drive root opened from it). Right-click opens a context menu, Satchel's own in the window on
+every system (↑↓, Home, End or a letter move, Enter or Space runs, Esc or a click outside closes; the
+system's own menus are out of reach: `BLOOD-GAPS.md`). Drag rows out of the window to other apps. A row let go where nothing takes it (a folder row in the same
 window, one pane) says how to move it instead: ⌘X, ⌘V, or split view. Drop files on a folder row
 or on the list: same disk moves, another disk copies, and ⌥ forces a copy.
 
@@ -426,8 +424,7 @@ strip it goes where you let go, anywhere else in the pane at the end. **Move Tab
 Other Pane** (⇧⌘\\) the second. A moved tab keeps its folder, history, selection, scroll,
 filter and sort (the same lightweight state a hidden tab keeps); moved into the other pane it's
 shown there, read fresh, and that pane becomes active. Moving a pane's only tab closes that
-pane. The drag is Satchel's own inside the window, so it works the same on every platform (see
-`RUNE-GAPS.md`).
+pane. The drag is Satchel's own inside the window, so it works the same on every platform.
 When they don't all fit, the bar shows the tabs around the active one, with "‹ 3" and "5 ›"
 for how many are hidden on each side (click one to show the nearest).
 
@@ -492,9 +489,7 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   Music, Movies or Videos, Applications on macOS, and the root outside Windows), or the
   settings file's `places`. **"Add to Sidebar"** (palette, or a right-click on a folder or on
   empty space) adds the selected folders, or the folder on screen; dropping folders on the
-  sidebar from another app, or dragging rows there from the list, adds them too (on macOS,
-  rows dragged from the list go out to other apps unless the window is split; see
-  `RUNE-GAPS.md`). Right-click a favorite for **Open**, **Open in New Tab**, **Remove from
+  sidebar from another app, or dragging rows there from the list, adds them too. Right-click a favorite for **Open**, **Open in New Tab**, **Remove from
   Sidebar** (the folder itself stays), **Move Up** and **Move Down**; or drag it up or down
   the list. "Remove from Sidebar" in the palette removes the folder on screen.
 - The list is yours (user data, not a cache), kept in `sidebar.toml` beside the settings file
@@ -586,7 +581,7 @@ wheel, Shift + the wheel, or ← → once it has focus), lines over 1,000 charac
   decoding.
 - **PDF, video, audio, office and iWork documents, fonts, HEIC, TIFF, RAW, and any other file
   that isn't text or one of the images above**: the OS's own thumbnail, sized to the panel in
-  device pixels, shown like an image under the same header (`src/thumb.rs`). Video shows a still
+  device pixels, shown like an image under the same header (`src/thumb.blood`). Video shows a still
   frame and audio its artwork, whatever the OS's thumbnailer gives; nothing plays. Satchel stores
   nothing; the OS may keep what it makes in its own thumbnail cache, the one Finder and Explorer
   fill. When the OS has nothing (a broken file, nothing that reads it), the card says "Can't
@@ -598,7 +593,7 @@ wheel, Shift + the wheel, or ← → once it has focus), lines over 1,000 charac
   - **Windows:** the shell's thumbnails (`IShellItemImageFactory`), **only those the shell has
     already cached** (what Explorer made when it showed the folder), which come back at once.
     Making a new one can't be cancelled once it starts, so it's off until the owner decides on a
-    NORTHSTAR exception: `UNCANCELLABLE_WINDOWS_THUMBNAILS` in `src/thumb.rs` (a build-time
+    NORTHSTAR exception: `UNCANCELLABLE_WINDOWS_THUMBNAILS` in `src/thumb.blood` (a build-time
     flag, `false`) turns it on, after the cache is asked.
   - **Linux:** none. Its thumbnailers keep a thumbnail cache, and Satchel keeps no caches, so the
     card says there's no preview for these formats.
@@ -662,9 +657,8 @@ runs off the window's thread too.
 
 - **macOS:** Launch Services' list (`URLsForApplicationsToOpenURL:`, or
   `LSCopyApplicationURLsForURL` before macOS 12), the default from
-  `URLForApplicationToOpenURL:`; the context menu has an **Open With** submenu when the list is
-  read within a frame of the right-click (a native menu can't change once open), and "Open
-  With…" otherwise. Opening runs `open -a`. There's no "Other…" to pick any app yet (see
+  `URLForApplicationToOpenURL:`; "Open With…" in the context menu opens the same list as the
+  command. Opening runs `open -a`. There's no "Other…" to pick any app yet (see
   `DECISIONS.md`).
 - **Linux:** the file's MIME type from `xdg-mime query filetype` when it's installed, otherwise
   from its name through the shared MIME database's `globs2` (and a look at its first bytes for
@@ -766,7 +760,7 @@ Renaming is one file operation on the worker, with progress, and Esc cancels it:
 - Swaps and chains (a → b and b → a; a → b and b → c) work: an item whose new name is another
   item's old one (or its own in another case) first steps aside to a temporary `.satchel-…` name
   in its folder, the others take their new names, then it takes its own. Every step is a
-  no-replace rename (`src/noclobber.rs`).
+  no-replace rename (`src/noclobber.blood`).
 - Each item is checked against that fingerprint again right before each of its own steps: one
   replaced or edited by another app while the batch runs (a big batch takes a while) is never
   renamed, and the batch is put back, saying which item changed.
@@ -993,9 +987,7 @@ search walks again, and nothing is kept once it ends.
   click a header to sort them (results found after that join the order when the walk ends).
   The status bar says "Searching… 1,234 found in 18,000 items", then "1,234 found in 52,113
   items · 1.8 s". While the walk goes on, the list holds the first 1,000 results, and the rest
-  join when it ends or Esc stops it: Rune reads every row's key again whenever a list grows, so
-  a list growing every frame would slow the window in proportion to the results (see
-  `RUNE-GAPS.md`).
+  join when it ends or Esc stops it, so what a frame costs doesn't grow with the results.
 - **Keys:** typing edits the query; ↑↓ and Page Up/Down move through the results while you
   type; Enter or Tab hands the keys to the results, so Space previews, ⌫ goes back to the query
   and everything else works as in a folder: open, Show in Finder, copy, cut, Move to Trash,
@@ -1043,8 +1035,8 @@ search walks again, and nothing is kept once it ends.
   folder as soon as the cap is reached in it. Closing the window stops walks and rechecks
   before the Jump history's last write.
 
-Every command, with its default keys (generated from `src/commands.rs`; a test keeps it in sync,
-`SATCHEL_WRITE_README=1 cargo test readme` rewrites it):
+Every command, with its default keys (generated from `src/commands/table.blood`; a test keeps it in
+sync, `SATCHEL_WRITE_README=1 blood test src/commands_tests.blood` rewrites it):
 
 <!-- commands:start -->
 | Command | macOS | Windows, Linux | Id |
@@ -1378,9 +1370,9 @@ On the Mac, check:
       another app (Preview), Eject says it's in use and nothing is ejected. A disk image
       (`.dmg`) and a network share eject too.
 - [ ] With a pane inside the stick, ⌘E ejects it and the pane goes to Home first.
-- [ ] Right-click a `.txt` file: the Open With submenu lists TextEdit (default) first and the
-      other editors; picking one opens the file in it. "Open With…" from the palette lists the
-      same apps.
+- [ ] Right-click a `.txt` file, Open With…: TextEdit (default) comes first, then the other
+      editors; picking one opens the file in it. "Open With…" from the palette lists the same
+      apps.
 - [ ] Get Info (⌘I) on `~/Library`: the total streams in, and moving the selection stops it.
       Created and accessed dates show; permissions and owner look like `ls -l`.
 - [ ] Add a folder to the sidebar, quit, reopen: it's still there. Drag a favorite up and down.
@@ -1398,7 +1390,7 @@ On the Mac, check:
       terminal) to log the drag's events: each drag-out asked, started (with the buttons down
       then, and "released" when Satchel gave the session its release) and ended, the run loop's
       mode as it changes, every key and click AppKit dispatches, and every key that reaches
-      Satchel (`src/draglog.rs`).
+      Satchel (`src/draglog.blood`).
 
 ### Test by hand on Windows
 
@@ -1415,7 +1407,7 @@ one through `\\localhost\C$`), but nobody has run Satchel there. On a real machi
       size"): the question, and the file is still there after Cancel.
 - [ ] Shift+Delete asks, names the items, and deletes; a read-only file and a folder with a
       junction inside (the junction's target stays) go too.
-- [ ] Right-click opens the native menu with the same items as on macOS.
+- [ ] Right-click opens Satchel's menu with the same items as on macOS.
 - [ ] With Satchel running, `satchel.exe C:\Users` from a terminal (and a folder opened from
       Explorer once Satchel is the default) opens a tab in the running window, which comes to
       the front, and no second window opens.
@@ -1446,5 +1438,5 @@ in Get Info, rich previews and icon-view thumbnails
 new (uncached) thumbnails on Windows (see Quick preview), syntax highlighting in the text
 preview, regular expressions in Select by Pattern, more than one operation
 at a time, dragging a tab out into a window of its own, windows remembered across launches,
-notarized and signed packages, and dragging rows out to Finder while the window is split or in
-the column view on macOS (see `RUNE-GAPS.md`).
+and notarized and signed packages. What Blood's `ui` holds back is in
+[`BLOOD-GAPS.md`](BLOOD-GAPS.md).
