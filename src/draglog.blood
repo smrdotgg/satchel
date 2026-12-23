@@ -1,0 +1,170 @@
+/// `SATCHEL_DRAG_LOG=1`: what happens around a row's drag, one line per event on stderr, for a
+/// run on a real Mac (where a drag can't be driven from a test):
+///
+/// ```text
+/// satchel-drag t=1234.5 drag-out ask row="a.txt" ev=LeftMouseDragged pressed=1 mode=kCFRunLoopDefaultMode -> offered
+/// satchel-drag t=1250.9 drag-out row="a.txt"
+/// satchel-drag t=1250.9 drag-out started pressed=0 -> released (posted a left-mouse-up)
+/// satchel-drag t=1251.3 drag-out end row="a.txt" outcome=Cancelled ev=LeftMouseUp pressed=0 mode=kCFRunLoopDefaultMode
+/// satchel-drag t=1803.0 loop mode=kCFRunLoopDefaultMode
+/// satchel-drag t=2101.4 appkit KeyDown chars="j" mode=kCFRunLoopDefaultMode
+/// satchel-drag t=2101.6 key Command('j') cmd -> Jump
+/// ```
+///
+/// - `drag-out ask`: a row was asked what to drag (the pointer crossed the threshold), with the
+///   AppKit event being handled, the mouse buttons the window server says are down (`pressed`, a
+///   bit mask; synthetic input from automation tools may not set it) and the run loop's mode.
+///   `drag-out started` (the system's session began, with the buttons down then, and whether
+///   Satchel gave a session left behind by its release that release again) and `drag-out end`
+///   bracket the session.
+/// - `loop`: the main run loop's mode, each time it changes, seen each time round the main loop.
+///   `NSEventTrackingRunLoopMode` is a tracking loop running (a drag session, a menu).
+/// - `appkit`: every key press and left-button press, drag and release AppKit dispatches to the
+///   app (a local event monitor). A nested tracking loop takes its events without dispatching
+///   them, so a key typed while a drag session is still running shows no `appkit` line.
+/// - `key`: a key that reached Satchel, and the command it ran (or `unhandled`).
+/// - `drop-hover` and `drop`: a drag over a folder row or the list, and a drop on one.
+/// - `note`: the status bar told about a drag nothing took, for a drag-out that was refused.
+///
+/// There's one [`Log`], made as Satchel starts. Off, nothing here runs but one check of a field.
+namespace satchel.draglog
+
+@target(os: "macos")
+pub shareable extern service MacInput {
+    @c_symbol("satchel_drag_event") fn on_event() -> std.ffi.CFn<fn(u64, u64) -> u64>;
+    /// The monitor's token.
+    fn monitor(class: satchel.openwith.MacObj, how: Option<satchel.openwith.MacObj>, mask: u64, @ptr handler: [u64]) -> Option<satchel.openwith.MacObj> = "objc_msgSend";
+    fn keep(object: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj> = "objc_retain";
+
+    @objc("isMainThread") fn main_thread(class: satchel.openwith.MacObj) -> bool;
+    @objc("currentRunLoop") fn run_loop(class: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @objc("currentMode") fn mode(run_loop: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @objc("sharedApplication") fn app(class: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @objc("currentEvent") fn event(app: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+    @objc("pressedMouseButtons") fn pressed(class: satchel.openwith.MacObj) -> u64;
+    @objc("type") fn kind(event: satchel.openwith.MacObj) -> u64;
+    @objc("charactersIgnoringModifiers") fn chars(event: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
+}
+
+/// The drag log. `Log {}` is one that's off.
+pub struct Log {
+    /// When it started, if it's on.
+    priv start: Option<u64> = .None
+    /// The run loop mode last logged, so `loop` lines show only changes.
+    priv mode: str = ""
+}
+
+/// Reads `SATCHEL_DRAG_LOG`.
+pub fn Log.open() -> Log needs { satchel.Os } {
+    let on = std.sys.Env.var_bytes("SATCHEL_DRAG_LOG") is .Some(v) && v.len() > 0 && !std.bytes.eq(v, "0")
+    Log { start: if on { .Some(std.sys.Clock.now()) } else { .None } }
+}
+
+pub fn Log.on(l: Log) -> bool { l.start is .Some(_) }
+
+/// Logs a line (built only when on).
+pub fn Log.log(l: Log, line: () -> str) needs { satchel.Os } { if l.start is .Some(at) { say(at, line()) } }
+
+/// `line`, for a log that started at `start`.
+priv fn say(start: u64, line: str) needs { satchel.Os } {
+    let ms = (std.sys.Clock.now() - start).to_f64() / 1e6
+    satchel.coldstart.err("satchel-drag t=${std.text.fmt_f64_fixed_ties_even(ms, 1)} $line")
+}
+
+/// Each time round the main loop: the run loop's mode, when it changed.
+pub fn Log.poll(mut l: Log) needs { satchel.Os } {
+    let start = l.start ?? return
+    let mode = run_loop_mode()
+    if l.mode == mode { return }
+    say(start, "loop mode=$mode")
+    l.mode = move mode
+}
+
+/// The AppKit event being handled, the mouse buttons down and the run loop's mode.
+pub fn appkit() -> str needs { satchel.Os } { "${event_and_buttons()} mode=${run_loop_mode()}" }
+
+/// Starts the AppKit event monitor (macOS), once the app runs. Nothing when off.
+pub fn Log.install(l: Log) needs { satchel.Os } {
+    let start = l.start ?? return
+    say(start, "logging drags, drops and keys")
+    if on_main() { monitor(start) }
+}
+
+/// An `NSEventType`'s name, for the kinds the log cares about.
+priv fn kind_name(kind: u64) -> str {
+    match kind {
+        1 => "LeftMouseDown"
+        2 => "LeftMouseUp"
+        5 => "MouseMoved"
+        6 => "LeftMouseDragged"
+        10 => "KeyDown"
+        11 => "KeyUp"
+        12 => "FlagsChanged"
+        n => "type$n"
+    }
+}
+
+/// On macOS's main thread, the only one AppKit answers on.
+priv fn on_main() -> bool needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return false }
+    satchel.openwith.Mac.class(b"NSThread\0") is .Some(threads) && MacInput.main_thread(threads)
+}
+
+priv fn event_and_buttons() -> str needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return "ev=- pressed=-" }
+    if !on_main() { return "ev=? pressed=?" }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let kind: str = "none"
+    if satchel.openwith.Mac.class(b"NSApplication\0") is .Some(apps) && MacInput.app(apps) is .Some(app) && MacInput.event(app) is .Some(ev) { kind = kind_name(MacInput.kind(ev)) }
+    let pressed = if satchel.openwith.Mac.class(b"NSEvent\0") is .Some(events) { MacInput.pressed(events) } else { 0 }
+    "ev=$kind pressed=$pressed"
+}
+
+priv fn run_loop_mode() -> str needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return "-" }
+    if !on_main() { return "?" }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let mode: Option<satchel.openwith.MacObj> = .None
+    if satchel.openwith.Mac.class(b"NSRunLoop\0") is .Some(loops) && MacInput.run_loop(loops) is .Some(now) { mode = MacInput.mode(now) }
+    said(mode)
+}
+
+/// What the `NSString` `s` says, or `nil`.
+priv fn said(s: Option<satchel.openwith.MacObj>) -> str needs { satchel.Os } { if s is .None { "nil" } else { satchel.openwith.mac_text(s) ?? "?" } }
+
+/// The words of the block AppKit is handed: its class, flags, the function it calls, what describes
+/// it, and when the log started.
+priv const BLOCK_WORDS: u64 = 5
+/// NSEventMaskLeftMouseDown, LeftMouseUp, LeftMouseDragged and KeyDown.
+priv const HEARD: u64 = (1 << 1) | (1 << 2) | (1 << 6) | (1 << 10)
+
+/// Logs every key press and left-button press, drag and release AppKit dispatches.
+priv fn monitor(start: u64) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    let .Some(events) = satchel.openwith.Mac.class(b"NSEvent\0") else { return }
+    // The description, 0 and the block's size. It stays for the life of the app, as the monitor
+    // and the copy AppKit makes of the block do.
+    let about = satchel.thumb.QuickLook.words(2, 8)
+    if about == 0 { return }
+    std.ffi.MutPtr.from_raw<u64>(about).write_at(1, BLOCK_WORDS * 8)
+    let block: [u64; 5] = [satchel.thumb.QuickLook.block_class().raw(), 0, MacInput.on_event().raw(), about, start]
+    if MacInput.monitor(events, satchel.openwith.Mac.selector(b"addLocalMonitorForEventsMatchingMask:handler:\0"), HEARD, block) is .Some(token) { let _ = MacInput.keep(token) }
+}
+
+/// What AppKit calls with each event before it dispatches it, on the main thread. The event goes on
+/// as it came.
+@target(os: "macos")
+@c_fn("satchel_drag_event")
+pub fn drag_event(block: u64, event: u64) -> u64 {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .MacOs && satchel.openwith.mac_object(event) is .Some(ev) {
+            let start = std.ffi.Ptr.from_raw<u64>(block).read_at(BLOCK_WORDS - 1)
+            let kind = MacInput.kind(ev)
+            let chars: str = if kind == 10 { " chars=${std.text.fmt_quoted(said(MacInput.chars(ev)))}" } else { "" }
+            say(start, "appkit ${kind_name(kind)}$chars mode=${run_loop_mode()}")
+        }
+    }
+    event
+}
