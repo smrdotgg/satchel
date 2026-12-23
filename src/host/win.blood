@@ -120,6 +120,12 @@ priv fn heard(msg: u64) needs { satchel.Os } {
     if !(std.os.target() is .Windows) { return }
     let words = std.ffi.Ptr.from_raw<u64>(msg)
     let w = words.read_at(2)
+    // `WM_MOUSELEAVE`, which `ui` asks for and then does nothing with.
+    if words.read_at(1).to_u32() == 0x2a3 {
+        let post = Win32.prop(words.read_at(0), wide(POST_NAME))
+        if post != 0 { post_put(post, .Away(words.read_at(0))) }
+        return
+    }
     let .Some((knob, down)) = knob_of(words.read_at(1).to_u32(), w) else { return }
     let win = words.read_at(0)
     let post = Win32.prop(win, wide(POST_NAME))

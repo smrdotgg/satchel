@@ -18,6 +18,8 @@ pub linear enum Listen {
     Pipe { name: Vec<u16>, first: u64, to: satchel.incoming.Inbox }
     /// The Satchel already running to take `bytes` off `pipe`.
     HandOver { pipe: u64, bytes: Vec<u8> }
+    /// The desktop to turn light or dark: on Linux it's `link` that says so.
+    Tone { link: satchel.incoming.Link, to: ToneTo }
 }
 
 @target(os: "linux", os: "macos", os: "windows")
@@ -53,6 +55,9 @@ pub fn serve_bus(move to: satchel.incoming.FileManager) needs { satchel.Os } { l
 pub fn sort_paths(paths: Vec<std.path.OsPath>, move to: satchel.incoming.Inbox) needs { satchel.Os } {
     let _ = listen(.Sort { paths: paths.clone(), to: move to })
 }
+
+/// Follows the desktop's light and dark, on a thread of its own.
+fn hear_tone(move link: satchel.incoming.Link, move to: ToneTo) needs { satchel.Os } { let _ = listen(.Tone { link: move link, to: move to }) }
 
 /// Serves Windows' named pipe `name`, whose first instance is `first`, on a thread of its own.
 pub fn serve_pipe(name: Vec<u16>, first: u64, move to: satchel.incoming.Inbox) needs { satchel.Os } {
@@ -125,6 +130,7 @@ priv fn Listen.run(move what: Listen) -> u64 needs { satchel.Os } {
             satchel.incoming.answer_pipe(name, first, inbox)
             inbox.release()
         }
+        .Tone { link, to } => { let t = move to; t.run(move link); t.release() }
         .HandOver { pipe, bytes } => { let all = move bytes; if satchel.incoming.exchange(pipe, all) { return 1 } }
     }
     0
@@ -139,5 +145,6 @@ priv fn Listen.release(move what: Listen) {
         .Sort { paths, to } => { let _ = paths; satchel.incoming.Inbox.release(move to) }
         .Pipe { name, first: _, to } => { let _ = name; satchel.incoming.Inbox.release(move to) }
         .HandOver { pipe: _, bytes } => { let _ = bytes }
+        .Tone { link, to } => { let _ = link; to.release() }
     }
 }
