@@ -1,0 +1,117 @@
+/// Satchel's menus: a small card in the window at the pointer, whose rows are built in
+/// `src/app/menus.blood` and drawn in `src/view`.
+///
+/// As a native menu does: nothing is highlighted when it opens; ↑ ↓ move (skipping separators and what
+/// can't run), Home and End go to the ends, a letter goes to the next item starting with it, Enter or
+/// Space runs the highlighted item, and Esc or a click outside closes it. It takes every key while open.
+/// Nothing animates, and it costs nothing while closed.
+namespace satchel.menu
+
+/// What a menu row does: a command, or something to do with a sidebar item or a drive card.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Cmd(satchel.commands.Cmd)
+    /// Sidebar item (favorites first, then volumes).
+    Place(PlaceAct, u64)
+    /// A drive card in the Drives view (`State.menu_drive`).
+    Drive(DriveAct)
+}
+
+/// What a drive card's menu can do.
+@derive(Copy, Eq, Show)
+pub enum DriveAct { Open, NewTab, NewWindow, AddToSidebar, Eject, CopyPath, Reveal }
+
+/// What a sidebar item's menu can do.
+@derive(Copy, Eq, Show)
+pub enum PlaceAct { Open, NewTab, NewWindow, Remove, Up, Down, Eject, AddToSidebar }
+
+/// The command it runs, if it's one.
+pub fn Act.cmd(a: Act) -> Option<satchel.commands.Cmd> { match a { .Cmd(c) => .Some(c), _ => .None } }
+
+/// One row: what it does (its title for what's selected, whether it can run, its keys as this platform
+/// draws them), or a separator.
+@derive(Eq, Show)
+pub enum Item {
+    /// `checked`: a toggle (a column, Folders First), and whether it's on.
+    Act { act: Act, title: str, on: bool, keys: str, checked: Option<bool> }
+    Separator
+}
+
+/// An open menu: where it was asked for (window points), its rows, the highlighted one.
+@derive(Eq, Show)
+pub struct Menu {
+    pub x: f32
+    pub y: f32
+    pub items: Vec<Item>
+    pub sel: Option<u64> = .None
+}
+
+/// The rows that can run, in order.
+priv fn Menu.live(m: Menu) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.items.len() { if m.items[i] is .Act { on, .. } && on { out.push(i) } }
+    out
+}
+
+/// Highlights the next (`down`) or previous row that can run, wrapping; from nothing, the first or last.
+pub fn Menu.step(mut m: Menu, down: bool) {
+    let live = m.live()
+    if live.is_empty() { return }
+    let (first, last) = (live[0], live[live.len() - 1])
+    let next = if down { first } else { last }
+    if m.sel is .Some(at) {
+        if down { for i in live { if i > at { next = i; break } } }
+        else { for i in live { if i < at { next = i } } }
+    }
+    m.sel = .Some(next)
+}
+
+/// To the first row that can run, or the last.
+pub fn Menu.to_end(mut m: Menu, first: bool) {
+    m.sel = .None
+    m.step(first)
+}
+
+/// Highlights the next row that can run whose title starts with `c` (case aside), after the highlighted
+/// one, wrapping.
+pub fn Menu.jump(mut m: Menu, c: str) {
+    let want = satchel.casing.lower(c)
+    let hits: Vec<u64> = []
+    for i in m.live() { if m.items[i] is .Act { title, .. } && satchel.casing.lower(title).starts_with(want) { hits.push(i) } }
+    if hits.is_empty() { return }
+    let to = hits[0]
+    if m.sel is .Some(at) { for i in hits { if i > at { to = i; break } } }
+    m.sel = .Some(to)
+}
+
+/// What was clicked with the other button.
+@derive(Eq, Show)
+pub enum On {
+    /// Row `i` of pane `pane`'s list as it was at `version`.
+    Row { pane: u64, i: u64, version: u64 }
+    /// Empty space in pane `pane`'s list.
+    Space { pane: u64 }
+    /// The header of pane `pane`'s list.
+    Header { pane: u64 }
+    /// Sidebar item (favorites first, then volumes).
+    Place(u64)
+    /// The sidebar's Trash.
+    Trash
+    /// A card in pane `pane`'s Drives view.
+    Drive { pane: u64, i: u64 }
+    /// Empty space there.
+    Drives { pane: u64 }
+}
+
+/// What happens to menus.
+@derive(Eq, Show)
+pub enum Msg {
+    /// A menu is asked for, at this place in the window.
+    Open { on: On, x: f32, y: f32 }
+    /// The pointer is over this row.
+    Over(u64)
+    /// This row was clicked.
+    Pick(u64)
+    /// A click outside it.
+    Away
+}

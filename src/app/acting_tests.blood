@@ -1,0 +1,140 @@
+/// What the tests of the commands that act on files share: Satchel on a folder of its own, and ways to say
+/// what the operation has done and who has heard of it.
+namespace satchel.app
+
+/// Satchel on `~/d`, with `names` made in the home folder ([`Rig.fill`]) and nothing on its way.
+pub fn on_d(name: str, names: [str]) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    match (try rig.fill(names)) { .Ok(_) => (), .Err(e) => { rig.close(); fail e } }
+    rig.start(rig.path("d"), 5_000)
+    rig.settle()
+    rig
+}
+
+/// Does the operation and lands what it came to. The reads it asks for are still to do.
+pub fn Rig.finish(mut r: Rig) needs { satchel.Os } {
+    while r.app.busy() { if !r.land() { assert r.app.desk.work() } }
+}
+
+/// Does the operation, and keeps what it came to from every window: it's only on disk.
+pub fn Rig.unheard(mut r: Rig) -> satchel.Answer needs { satchel.Os } {
+    loop {
+        while r.app.take() is .Some(got) {
+            let satchel.Done { lane, last, answer, .. } = move got
+            assert r.app.owner(lane) == .Some(NO_WINDOW)
+            if lane == r.app.own.op && last { return move answer }
+            r.app.land(move answer)
+        }
+        assert r.app.desk.work()
+    }
+}
+
+/// The windows hear what [`Rig.unheard`] kept.
+pub fn Rig.heard(mut r: Rig, move answer: satchel.Answer) needs { satchel.Os } {
+    r.app.land(move answer)
+    while r.app.has_mail() { r.carry() }
+}
+
+/// Runs `cmd`, which can run, to its end.
+pub fn Rig.did(mut r: Rig, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    r.can(cmd)
+    r.settle()
+}
+
+/// What the status bar says.
+pub fn Rig.note(r: Rig) -> str { r.s.note.clone() ?? "" }
+
+/// Whether anything at all is at `name` in the home folder.
+pub fn Rig.has(r: Rig, name: str) -> bool needs { satchel.Os } { (try satchel.fs.symlink_metadata(r.path(name))) is .Ok(_) }
+
+/// What the file `name` of the home folder holds.
+pub fn Rig.text(r: Rig, name: str) -> str needs { satchel.Os } { match (try satchel.fs.read_to_string(r.path(name))) { .Ok(s) => s, .Err(e) => "(${e.say})" } }
+
+/// What's in the folder `name` of the home folder, sorted, a space before each.
+pub fn Rig.inside(r: Rig, name: str) -> str needs { satchel.Os } {
+    let all = [satchel.fs.lossy(n) for n in (try satchel.fs.names_in(r.path(name))).ok() ?? []]
+    all.sort()
+    let out = ""
+    for n in all { out.push(" "); out.push(n) }
+    out
+}
+
+/// The selected items' names, sorted, a space before each.
+pub fn Rig.picked(r: Rig) -> str {
+    let all = [satchel.ops.name_of(p) for p in r.s.target_paths()]
+    all.sort()
+    let out = ""
+    for n in all { out.push(" "); out.push(n) }
+    out
+}
+
+/// Selects exactly `names`.
+pub fn Rig.pick_all(mut r: Rig, names: [str]) needs { satchel.Os } {
+    r.pick(names[0])
+    for i in 1..names.len { if r.row(names[i]) is .Some(at) { r.s.panes[r.s.active].f.toggle_mark(at) } else { assert false } }
+}
+
+/// The row of the item called `name`.
+pub fn Rig.row(r: Rig, name: str) -> Option<u64> {
+    let f = r.s.panes[r.s.active].f
+    for i in 0..f.visible.len() { if f.entries[f.visible.at(i)].name == name { return .Some(i) } }
+    .None
+}
+
+/// Starts renaming the selected item, and types `new`.
+pub fn Rig.retitle(mut r: Rig, new: str) needs { satchel.Os } {
+    r.run(.Rename)
+    r.on(.Rename(.Edit(new.clone())))
+    r.on(.Rename(.Done))
+}
+
+/// What the selected item's row says.
+pub fn Rig.says(r: Rig) -> str { if r.s.cur().selected() is .Some(e) { r.s.cur().label(e) } else { "" } }
+
+/// Another app puts another file in the place of `name`, as an editor saves one.
+pub fn Rig.replace(r: Rig, name: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    r.write("$name.new", "someone else's")?
+    satchel.fs.rename(r.path("$name.new"), r.path(name))?
+}
+
+/// The clipboard answers the oldest paste still waiting: `files` are on it.
+pub fn Rig.clip(mut r: Rig, files: Vec<std.path.OsPath>) needs { satchel.Os } {
+    assert !r.s.paste_reqs.is_empty()
+    r.on(.Clip { id: r.s.paste_reqs[0].id, clip: satchel.host.Clip { files: files.clone() } })
+}
+
+/// The other pane, on `~/into`, with this one active.
+pub fn Rig.beside(mut r: Rig, name: str) needs { satchel.Os } {
+    r.did(.Split)
+    r.go(r.path(name))
+    r.did(.OtherPane)
+}
+
+/// The menu for the item called `name`, or for the empty space around the items.
+pub fn Rig.menu_on(mut r: Rig, name: Option<str>) needs { satchel.Os } {
+    let (pane, version) = (r.s.cur().id, r.s.cur().version)
+    let on: satchel.menu.On = match name {
+        .None => .Space { pane }
+        .Some(n) => .Row { pane, i: r.row(n) ?? r.s.cur().visible.len(), version }
+    }
+    r.on(.Menu(.Open { on, x: 300.0, y: 200.0 }))
+}
+
+/// The open menu's titles, `—` for a separator and `(off)` after what can't run.
+pub fn Rig.menu_titles(r: Rig) -> Vec<str> {
+    let .Some(m) = r.s.menu else { return ["no menu"] }
+    [match it { .Act { title, on, .. } => if on { title.clone() } else { "$title (off)" }, .Separator => "—" } for it in m.items]
+}
+
+/// Clicks the open menu's row called `title`.
+pub fn Rig.choose(mut r: Rig, title: str) needs { satchel.Os } {
+    let at = r.menu_titles().find_index({ t => t == title })
+    assert at is .Some(_)
+    if at is .Some(i) { r.on(.Menu(.Pick(i))) }
+}
+
+/// Lets go of the active pane's row called `name` over `on`, dragged there inside the window.
+pub fn Rig.let_go(mut r: Rig, name: str, move on: Option<Spot>, copy: bool) needs { satchel.Os } {
+    let (pane, i, version) = (r.s.cur().id, r.row(name) ?? r.s.cur().visible.len(), r.s.cur().version)
+    r.on(.Rows(RowDrag { pane, i, version, stage: .Drop { on: move on, copy } }))
+}

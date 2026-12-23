@@ -201,7 +201,11 @@ priv fn user(uid: u32) -> str needs { satchel.Os } {
         let entry: Vec<u64> = Vec.filled(ENTRY, 0)
         let room: Vec<u8> = Vec.filled(ROOM, 0)
         let found = 0u64
-        if Accounts.user(uid, mut entry, mut room, mut found) == 0 && found != 0 && entry[0] != 0 { return c_text(entry[0]) }
+        if Accounts.user(uid, mut entry, mut room, mut found) == 0 && found != 0 && entry[0] != 0 {
+            let name = c_text(entry[0])
+            // The name is in `room`: asked for something after the reading, it isn't let go before.
+            if !room.is_empty() { return name }
+        }
     }
     "$uid"
 }
@@ -212,7 +216,11 @@ priv fn group_name(gid: u32) -> str needs { satchel.Os } {
         let entry: Vec<u64> = Vec.filled(ENTRY, 0)
         let room: Vec<u8> = Vec.filled(ROOM, 0)
         let found = 0u64
-        if Accounts.of_group(gid, mut entry, mut room, mut found) == 0 && found != 0 && entry[0] != 0 { return c_text(entry[0]) }
+        if Accounts.of_group(gid, mut entry, mut room, mut found) == 0 && found != 0 && entry[0] != 0 {
+            let name = c_text(entry[0])
+            // The name is in `room`: asked for something after the reading, it isn't let go before.
+            if !room.is_empty() { return name }
+        }
     }
     "$gid"
 }
@@ -233,9 +241,12 @@ priv fn c_text(addr: u64) -> str needs { satchel.Os } {
 /// A full date: "9 Nov 2026, 14:03".
 pub fn fmt_date(ms: Option<i64>) -> str needs { satchel.Os } {
     let .Some(at) = ms else { return "—" }
-    if at == 0 { return "—" }
+    if at == 0 { "—" } else { fmt_moment(satchel.fs.LocalTime.at(at)) }
+}
+
+/// [`fmt_date`] for a moment already on the wall clock.
+pub fn fmt_moment(t: satchel.fs.LocalTime) -> str {
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let t = satchel.fs.LocalTime.at(at)
     let month = months[if t.month < 1 { 0u64 } else if t.month > 12 { 11 } else { t.month.to_u64() - 1 }]
     let out = "${t.day} $month ${t.year}, "
     out.push_u64_pad_start(t.hour.to_u64(), 2, std.text.Char('0'))

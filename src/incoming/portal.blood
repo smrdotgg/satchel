@@ -1,0 +1,45 @@
+/// The desktop portal, which is where a Linux desktop says whether programs are to be light or dark.
+namespace satchel.incoming
+
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const SETTINGS: str = "org.freedesktop.portal.Settings"
+priv const LOOKS: str = "org.freedesktop.appearance"
+priv const SCHEME: str = "color-scheme"
+
+/// A connection for [`follow_scheme`], made on the main thread so that nobody takes its socket for a new
+/// window's.
+pub fn reach_scheme(bus: Bus) -> Link needs { satchel.Os } { Link.reach(bus) }
+
+/// Tells what the desktop prefers (1 dark, 2 light, 0 neither or nobody to ask) now and whenever it changes,
+/// until the bus goes. It sleeps in the kernel in between.
+pub fn follow_scheme(move l: Link, tell: |u32| -> ()) needs { satchel.Os } {
+    let l = move l
+    if !l.is_open() || !l.greet() { tell(0); l.close(); return }
+    // Before the question, so that no change falls between the two.
+    let rule = Message { path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", destination: "org.freedesktop.DBus", member: "AddMatch", signature: "s" }
+    let text = std.bytes.Bytes.new()
+    push_text(mut text, "type='signal',sender='$PORTAL',interface='$SETTINGS',member='SettingChanged',arg0='$LOOKS'")
+    rule.body = text.into_vec()
+    let _ = l.call(move rule)
+    // The first desktops with a portal know only the older question.
+    let now = l.setting("ReadOne")
+    if now is .None { now = l.setting("Read") }
+    tell(now ?? 0)
+    loop {
+        match move l.next() {
+            .Got(m, _) => if m.interface == SETTINGS && m.member == "SettingChanged" && wrapped_number(m, .Some((LOOKS, SCHEME))) is .Some(n) { tell(n) }
+            .More => if !l.more() { break }
+            .Bad => break
+        }
+    }
+    l.close()
+}
+
+priv fn Link.setting(mut l: Link, how: str) -> Option<u32> needs { satchel.Os } {
+    let text = std.bytes.Bytes.new()
+    push_text(mut text, LOOKS)
+    push_text(mut text, SCHEME)
+    let m = Message { path: PORTAL_PATH, interface: SETTINGS, destination: PORTAL, member: how.clone(), signature: "ss", body: text.into_vec() }
+    wrapped_number(l.call(move m)?, .None)
+}
