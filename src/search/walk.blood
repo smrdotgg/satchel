@@ -212,7 +212,7 @@ priv struct Hands {
     /// The folder's path, with the NUL that ends it.
     path: std.bytes.Bytes
     /// The name looked at, in lower case.
-    low: std.bytes.Bytes
+    low: Vec<u8>
     /// Found and not handed over yet, and how many items were looked at since it last was.
     found: Vec<satchel.fs.Entry>
     seen: u64
@@ -227,7 +227,7 @@ priv struct Hands {
 
 priv fn new_hands() -> Hands {
     Hands {
-        names: satchel.dirfd.Names.new(), path: std.bytes.Bytes.with_capacity(256), low: std.bytes.Bytes.with_capacity(256)
+        names: satchel.dirfd.Names.new(), path: std.bytes.Bytes.with_capacity(256), low: Vec.filled(256, 0)
         found: [], seen: 0, folders: [], error: .None, room: 0, devices: .None
     }
 }
@@ -498,7 +498,7 @@ priv fn look_at(spec: Spec, dir: i32, rel: std.path.OsPath, skips: [std.path.OsP
             h.folders.push(Folder { rel: below(rel, name), id: folder_id(meta) })
         }
     }
-    if !hits(spec.query, name, mut h.low) { return }
+    if !spec.query.matches_raw(name, mut h.low) { return }
     if meta is .None { meta = own_meta(dir, raw) }
     let text = satchel.fs.lossy_of(name)
     if mac_hides && satchel.fs.is_hidden(text, meta) { return }
@@ -514,12 +514,6 @@ priv fn look_at(spec: Spec, dir: i32, rel: std.path.OsPath, skips: [std.path.OsP
 
 priv fn own_meta(dir: i32, name: [u8]) -> Option<satchel.fs.Meta> needs { satchel.Os } {
     (try satchel.fs.unix_meta(dir, name, std.os.AT_SYMLINK_NOFOLLOW)).ok()
-}
-
-/// Whether the item called `name` is a match; `low` is for its lower case.
-priv fn hits(q: Query, name: [u8], mut low: std.bytes.Bytes) -> bool {
-    let text = satchel.fs.lossy_of(name)
-    q.matches_name(text)
 }
 
 /// Windows: the listing that gives each item's volume and file id, so a result's identity is never
