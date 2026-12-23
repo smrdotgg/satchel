@@ -176,6 +176,8 @@ def shown(said):
 
 
 def run(program):
+    # Tests' names and what they print hold characters a Windows console's own encoding hasn't got.
+    sys.stdout.reconfigure(encoding="utf-8")
     listed = subprocess.run([program, "--list"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
     tests = [line.split("\t", 1) for line in listed.splitlines()]
 
