@@ -1,0 +1,76 @@
+/// Text fields. The window's own text editing (`ui`) keeps the caret, the selection, undo, the
+/// clipboard and what an input method is composing; the state keeps the text.
+namespace satchel.view
+
+/// How a field looks. The focus is `ui`'s to know: it colours the border itself.
+@derive(Copy)
+pub struct Field {
+    pub t: TextStyle = BODY
+    pub w: ui.Sizing = .Fill
+    pub h: f32 = 28.0
+    /// The room at each side of the text.
+    pub x: f32 = 8.0
+    pub radius: f32 = 5.0
+    pub look: FieldLook = .Boxed
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldLook {
+    /// A box of its own, its edge the accent colour with the focus.
+    Boxed
+    /// Over a file's name while it's renamed: small, and always edged with the accent colour.
+    Inline
+    /// Just the text, on a card that is a field's own (the palette).
+    Bare
+}
+
+/// A palette's field, across its card.
+pub const PROMPT_FIELD: Field = Field { t: PROMPT, h: 44.0, x: 14.0, radius: 0.0, look: .Bare }
+/// The one a file's name turns into in a list.
+pub const RENAME_FIELD: Field = Field { h: 20.0, x: 4.0, radius: 3.0, look: .Inline }
+
+priv fn field_style(how: Field, empty: bool, l: Look) -> ui.Style {
+    let edge = if how.look is .Inline { l.accent } else { l.t.card_border }
+    // A click between lines of a tall field still lands on the text: only the caret is this high.
+    let y = std.f32.max((how.h - how.t.line()) / 2.0, 0.0)
+    let bare = how.look is .Bare
+    let base = ui.Style {
+        font: l.font(how.t, .Left), color: .Some(if empty { l.t.text_secondary.with_alpha(0.65) } else { l.t.text }), caret_ink: .Some(l.accent)
+        pad: pad(how.x, y), radius: how.radius, border_w: if bare { 0.0 } else { 1.0 }
+        border: .Some(edge), hover_border: .Some(edge), pressed_border: .Some(l.accent), ..ui.Style {}
+    }
+    filled(base, if bare { CLEAR } else { l.t.bg })
+}
+
+/// What a field is called now. `ui` shows an empty field's name in it, so an empty one goes by its
+/// `hint`.
+priv fn field_name(label: str, hint: str, empty: bool) -> view str { if empty { hint } else { label } }
+
+/// A field holding `value`. `label` says what it's for to who can't see what's around it, and `hint`
+/// shows while it's empty. `send` gets the text after each change.
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, label: str, hint: str, value: str, how: Field, l: Look, send: |move str| -> Msg) {
+    let empty = value.len == 0
+    let style = v.style(field_style(how, empty, l))
+    v.field(key, field_name(label, hint, empty), value, ui.FieldSpec { w: how.w, h: .Fixed(how.h), style }, send)
+}
+
+/// The same over a `ui.TextField` the state keeps, for a field that opens with part of its text
+/// selected (a name without its extension).
+pub fn edit_field<Msg>(mut v: ui.View<Msg>, key: str, label: str, hint: str, text: ui.TextField, how: Field, l: Look, send: |move ui.FieldChange| -> Msg) {
+    let empty = text.value.len == 0
+    let style = v.style(field_style(how, empty, l))
+    v.text_field(key, field_name(label, hint, empty), text, ui.FieldSpec { w: how.w, h: .Fixed(how.h), style }, send)
+}
+
+/// The width of the names before the fields of Batch Rename ("Find", "Replace", "Number").
+pub const BATCH_LABEL_W: f32 = 58.0
+
+/// A field with its name before it, `label_w` points wide. The name isn't read out: the field says it.
+pub fn labelled<Msg>(mut v: ui.View<Msg>, key: str, name: str, label_w: f32, l: Look, body: |mut ui.View<Msg>| -> ()) {
+    let g = v.open_row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
+    let s = v.style(inked(l, SMALL, l.t.text_secondary))
+    v.text_box("name", name, .Fixed(label_w), .Fixed(SMALL.line()), s)
+    v.decorative()
+    body(mut v)
+    v.end(move g)
+}
