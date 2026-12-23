@@ -1,0 +1,311 @@
+/// The registry side: what to write, as data, so the plan and the backup and restore are tested on
+/// every platform against an in-memory registry; [`Hkcu`] is the real one.
+namespace satchel.handler
+
+/// The current user's classes (`HKEY_CURRENT_USER\Software\Classes`): no administrator
+/// rights, and nothing for other users.
+pub const CLASSES: str = "Software\\Classes"
+/// The verb Satchel adds.
+pub const VERB: str = "satchel"
+/// "This PC"'s class: its `opennewwindow` verb is what Win+E and the taskbar's Explorer
+/// button run.
+pub const WIN_E: str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"
+pub const REG_SZ: u32 = 1
+
+/// One string value to write: under `key` (below `HKEY_CURRENT_USER`), `name` ("" is the
+/// key's default value).
+@derive(Eq, Show)
+pub struct RegSet { pub key: str, pub name: str, pub data: str }
+
+/// What "Make Satchel the Default for Folders" writes, the minimal set Explorer replacements
+/// use (Total Commander's and File Pilot's per-user recipes, Files' Win+E key):
+///
+/// - `Directory\shell` and `Drive\shell` get a new verb, `satchel` ("Open in Satchel", running
+///   `"satchel.exe" "%1"`), and it becomes their default verb. So opening a folder or a drive
+///   anywhere (Explorer, the desktop, another app's ShellExecute) runs Satchel. Explorer's own
+///   `open` verb isn't touched and stays in the context menu.
+/// - Win+E (`CLSID\{52205fd8…}\shell\opennewwindow\command`) runs Satchel, with an empty
+///   `DelegateExecute` so the shell runs the command instead of Explorer's handler.
+///
+/// Not `Folder`: it also covers virtual folders (Control Panel, Recycle Bin, libraries,
+/// phones) that Satchel can't show, which would stop opening at all.
+///
+/// In the order it's written: the commands first, then what makes them the default (the
+/// `shell` keys' default verb, and Win+E's `DelegateExecute`), so a write that fails midway
+/// never leaves a default pointing at a command that isn't there.
+pub fn plan(root: str, exe: str) -> Vec<RegSet> {
+    let v: Vec<RegSet> = []
+    for class in ["Directory", "Drive"] {
+        let verb = "$root\\$class\\shell\\$VERB"
+        v.push(RegSet { key: verb.clone(), name: "", data: "Open in Satchel" })
+        v.push(RegSet { key: verb.clone(), name: "Icon", data: "$exe,0" })
+        v.push(RegSet { key: "$verb\\command", name: "", data: "\"$exe\" \"%1\"" })
+    }
+    let win_e = "$root\\CLSID\\$WIN_E\\shell\\opennewwindow\\command"
+    v.push(RegSet { key: win_e.clone(), name: "", data: "\"$exe\"" })
+    for class in ["Directory", "Drive"] { v.push(RegSet { key: "$root\\$class\\shell", name: "", data: VERB }) }
+    v.push(RegSet { key: win_e, name: "DelegateExecute", data: "" })
+    v
+}
+
+/// Every key the plan writes to and the keys between them and `root`, parents first.
+pub fn keys(plan: Vec<RegSet>, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in plan {
+        let rest = if s.key.starts_with(root) { s.key[root.len()..].clone() } else { s.key.clone() }
+        let k = root.clone()
+        for part in rest.split("\\") {
+            if part.is_empty() { continue }
+            k = "$k\\$part"
+            if !out.contains(k) { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+/// A value's type and bytes.
+@derive(Eq, Show)
+pub struct RegValue { pub kind: u32, pub data: Vec<u8> }
+
+/// The registry, as far as this needs it.
+pub service Store {
+    fn get(key: str, name: str) -> Option<RegValue>;
+    /// Creates the key (and its parents) if needed.
+    fn set(key: str, name: str, kind: u32, data: [u8]) fails { satchel.Refused };
+    fn delete_value(key: str, name: str) fails { satchel.Refused };
+    fn exists(key: str) -> bool;
+    /// Deletes the key only if it has no values and no subkeys left.
+    fn delete_key_if_empty(key: str) fails { satchel.Refused };
+}
+
+pub fn utf16z(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in satchel.openwith.wide(s) { out.push((u & 0xff).to_u8()); out.push((u >> 8).to_u8()) }
+    out
+}
+
+/// A string value's text (without its terminating NULs).
+pub fn reg_text(kind: u32, data: [u8]) -> Option<str> {
+    if kind != REG_SZ || data.len() % 2 != 0 { return .None }
+    let units: Vec<u16> = [data[2 * i].to_u16() | (data[2 * i + 1].to_u16() << 8) for i in 0..data.len() / 2]
+    let end = units.len()
+    while end > 0 && units[end - 1] == 0 { end -= 1 }
+    (try std.utf16.utf16_to_utf8_strict(units.view_of()[0..end])).ok()
+}
+
+priv fn before_key(s: RegSet) -> str { "before ${s.key}|${s.name}" }
+priv fn wrote_key(s: RegSet) -> str { "wrote ${s.key}|${s.name}" }
+priv fn existed_key(k: str) -> str { "existed $k" }
+
+/// `HKCU\key\name`, for a person.
+priv fn shown(s: RegSet) -> str { "HKCU\\${s.key}\\${if s.name.is_empty() { "(Default)" } else { s.name.clone() }}" }
+
+/// The backup for writing `plan`: what it replaces (unless `backup` already has it: Satchel
+/// was the default already, and the first backup stays) and what it writes. Changes nothing;
+/// saved before [`apply`] runs.
+pub fn snapshot(plan: Vec<RegSet>, root: str, backup: Option<Backup>) -> Backup needs { Store, satchel.Os } {
+    let b = backup.clone() ?? before(plan, root)
+    for s in plan { b.put_text(wrote_key(s), .Some(s.data.clone())) }
+    b
+}
+
+priv fn before(plan: Vec<RegSet>, root: str) -> Backup needs { Store, satchel.Os } {
+    let b = Backup {}
+    for k in keys(plan, root) { b.put_text(existed_key(k), .Some(if Store.exists(k) { "1" } else { "0" })) }
+    for s in plan {
+        let old: Option<Vec<u8>> = if Store.get(s.key, s.name) is .Some(v) { .Some(recorded(v)) } else { .None }
+        b.put(before_key(s), old)
+    }
+    b
+}
+
+/// A value as the backup keeps it: its type (4 bytes, the lowest first), then its data.
+priv fn recorded(v: RegValue) -> Vec<u8> {
+    let out: Vec<u8> = [((v.kind >> (8 * i)) & 0xff).to_u8() for i in 0u32..4]
+    for b in v.data { out.push(b) }
+    out
+}
+
+/// Writes `plan`, in order.
+pub fn apply(plan: Vec<RegSet>) needs { Store, satchel.Os } fails { satchel.Refused } {
+    for s in plan { Store.set(s.key, s.name, REG_SZ, utf16z(s.data).view_of())? }
+}
+
+/// What every backup Make writes records for `plan`: whether each key existed, and each
+/// value before.
+priv fn required_windows(plan: Vec<RegSet>, root: str) -> Vec<str> {
+    let out = [existed_key(k) for k in keys(plan, root)]
+    for s in plan { out.push(before_key(s)) }
+    out
+}
+
+/// What [`restore`] did: how many values it put back, and the ones left alone because they changed
+/// since.
+@derive(Eq, Show)
+pub struct Restored { pub changed: u64 = 0, pub kept: Vec<str> = [] }
+
+/// Puts back what `backup` recorded, for each value that still holds what Satchel wrote, then
+/// removes the keys Satchel made once they're empty. Without a backup, removes what this plan
+/// writes.
+pub fn restore(plan: Vec<RegSet>, root: str, backup: Option<Backup>) -> Restored needs { Store, satchel.Os } fails { satchel.Refused } {
+    let had = backup is .Some(_)
+    let b = backup.clone() ?? Backup {}
+    // A value Make recorded is its type (4 bytes) and its data: anything shorter is damage, and
+    // taking it for "there was none" would delete the value. Checked before anything changes.
+    for s in plan {
+        if b.value(before_key(s)) is .Some(v) && v.len() < 4 {
+            fail satchel.Refused { say: "The backup is damaged (what it recorded for ${shown(s)} is cut short), so nothing was changed" }
+        }
+    }
+    let done = Restored {}
+    for i in 0..plan.len() {
+        let s = plan[plan.len() - 1 - i].clone()
+        let ours = if b.value(wrote_key(s)) is .Some(v) { std.text.from_utf8_lossy(v.view_of()) } else { s.data.clone() }
+        let .Some(now) = Store.get(s.key, s.name) else { continue }
+        if reg_text(now.kind, now.data.view_of()) == .Some(ours) {
+            if b.value(before_key(s)) is .Some(old) {
+                let kind = old[0].to_u32() | (old[1].to_u32() << 8) | (old[2].to_u32() << 16) | (old[3].to_u32() << 24)
+                Store.set(s.key, s.name, kind, old.view_of()[4..])?
+            } else {
+                Store.delete_value(s.key, s.name)?
+            }
+            done.changed += 1
+        } else if had {
+            done.kept.push(shown(s))
+        }
+    }
+    let made = keys(plan, root)
+    for i in 0..made.len() {
+        let k = made[made.len() - 1 - i].clone()
+        if b.value(existed_key(k)) != .Some(bytes_of("1")) { Store.delete_key_if_empty(k)? }
+    }
+    done
+}
+
+pub fn run_windows(change: Change, root: str, exe: str, backup: std.path.OsPath) -> str needs { Store, satchel.Os } fails { satchel.Refused } {
+    let plan = plan(root, exe)
+    let saved = saved_backup(backup, required_windows(plan, root))?
+    if change is .Restore {
+        let done = restore(plan, root, saved)?
+        remove_backup(backup)?
+        if done.changed == 0 && done.kept.is_empty() { return NOT_DEFAULT }
+        return "Folders open in Explorer again${kept_note(done.kept)}"
+    }
+    // What this attempt replaces, to put back if a write fails: the registry just before it. When
+    // Satchel is the default already (Make again, from another satchel.exe), that's the first
+    // Make's values, not the durable backup's.
+    let attempt = snapshot(plan, root, .None)
+    // The whole snapshot is on the disk before the registry changes at all.
+    snapshot(plan, root, saved).write(backup)?
+    try { apply(plan)? } catch {
+        satchel.Refused { say } => {
+            // Halfway: what this attempt wrote goes back, and so does the backup file (none, or
+            // the first Make's, as it was).
+            try { let _ = restore(plan, root, .Some(attempt))? } catch {
+                satchel.Refused { say: say2 } => fail satchel.Refused { say: "Couldn't make Satchel the default for folders ($say), and putting back what was written failed too ($say2). The backup is kept: run Restore the System Default for Folders once that's fixed" }
+            }
+            let _ = if saved is .Some(first) { (try first.write(backup)).ok() } else { (try remove_backup(backup)).ok() }
+            fail satchel.Refused { say: "Couldn't make Satchel the default for folders ($say), so nothing was changed" }
+        }
+    }
+    "Satchel is now the default for folders and drives, and Win+E opens it. Restore the System Default for Folders undoes it."
+}
+
+// ---- the real registry --------------------------------------------------------------------------
+
+/// Each `[u16]` ends with a NUL. All answer 0 for "done", or the error's number.
+@target(os: "windows")
+pub shareable extern service Registry {
+    fn open(root: u64, @ptr key: [u16], options: u32, access: u32, mut handle: u64) -> i32 = "RegOpenKeyExW";
+    fn create(root: u64, @ptr key: [u16], mut handle: u64) -> i32 = "RegCreateKeyW";
+    fn close(handle: u64) -> i32 = "RegCloseKey";
+    fn size(handle: u64, @ptr name: [u16], reserved: u64, mut kind: u32, data: u64, mut len: u32) -> i32 = "RegQueryValueExW";
+    fn query(handle: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr mut data: [u8], mut len: u32) -> i32 = "RegQueryValueExW";
+    fn set(handle: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], len: u32) -> i32 = "RegSetValueExW";
+    fn delete_value(handle: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW";
+    fn delete_key(root: u64, @ptr key: [u16]) -> i32 = "RegDeleteKeyW";
+    fn info(handle: u64, class: u64, class_len: u64, reserved: u64, mut subkeys: u32, longest: u64, longest_class: u64, mut values: u32, longest_name: u64, longest_value: u64, security: u64, written: u64) -> i32 = "RegQueryInfoKeyW";
+    /// Tells Explorer something changed.
+    fn notify(event: i32, flags: u32, one: u64, two: u64) = "SHChangeNotify";
+}
+
+/// `HKEY_CURRENT_USER`.
+priv const HKEY: u64 = 0xffff_ffff_8000_0001
+priv const KEY_READ: u32 = 0x20019
+priv const KEY_SET_VALUE: u32 = 2
+/// `ERROR_FILE_NOT_FOUND`: already gone.
+priv const GONE: i32 = 2
+
+priv fn open_key(key: str, access: u32) -> Option<u64> needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return .None }
+    let handle: u64 = 0
+    if Registry.open(HKEY, satchel.openwith.wide(key), 0, access, mut handle) == 0 { .Some(handle) } else { .None }
+}
+
+priv fn refused(what: str, key: str, code: i32) -> satchel.Refused needs { satchel.Os } {
+    satchel.Refused { say: "Couldn't $what HKCU\\$key: ${satchel.fs.IoError.from_raw(code).say}" }
+}
+
+/// The current user's registry.
+pub layer Store.Hkcu: Store needs { satchel.Os } {
+    fn get(key: str, name: str) -> Option<RegValue> {
+        if !(std.os.target() is .Windows) { return .None }
+        let handle = open_key(key, KEY_READ)?
+        defer { let _ = Registry.close(handle) }
+        let n = satchel.openwith.wide(name)
+        let kind: u32 = 0
+        let len: u32 = 0
+        if Registry.size(handle, n, 0, mut kind, 0, mut len) != 0 { return .None }
+        let data: Vec<u8> = Vec.filled(len.to_u64(), 0)
+        if len > 0 {
+            if Registry.query(handle, n, 0, mut kind, mut data, mut len) != 0 { return .None }
+            data.truncate(len.to_u64())
+        }
+        .Some(RegValue { kind, data })
+    }
+
+    fn set(key: str, name: str, kind: u32, data: [u8]) fails { satchel.Refused } {
+        if !(std.os.target() is .Windows) { return }
+        let handle: u64 = 0
+        let made = Registry.create(HKEY, satchel.openwith.wide(key), mut handle)
+        if made != 0 { fail refused("create", key, made) }
+        let code = Registry.set(handle, satchel.openwith.wide(name), 0, kind, data, data.len().to_u32())
+        let _ = Registry.close(handle)
+        if code != 0 { fail refused("write", key, code) }
+    }
+
+    fn delete_value(key: str, name: str) fails { satchel.Refused } {
+        if !(std.os.target() is .Windows) { return }
+        let .Some(handle) = open_key(key, KEY_SET_VALUE) else { return }
+        let code = Registry.delete_value(handle, satchel.openwith.wide(name))
+        let _ = Registry.close(handle)
+        if code != 0 && code != GONE { fail refused("change", key, code) }
+    }
+
+    fn exists(key: str) -> bool {
+        if !(std.os.target() is .Windows) { return false }
+        let .Some(handle) = open_key(key, KEY_READ) else { return false }
+        let _ = Registry.close(handle)
+        true
+    }
+
+    fn delete_key_if_empty(key: str) fails { satchel.Refused } {
+        if !(std.os.target() is .Windows) { return }
+        let .Some(handle) = open_key(key, KEY_READ) else { return }
+        let subkeys: u32 = 0
+        let values: u32 = 0
+        let asked = Registry.info(handle, 0, 0, 0, mut subkeys, 0, 0, mut values, 0, 0, 0, 0)
+        let _ = Registry.close(handle)
+        if asked != 0 || subkeys != 0 || values != 0 { return }
+        let code = Registry.delete_key(HKEY, satchel.openwith.wide(key))
+        if code != 0 && code != GONE { fail refused("remove", key, code) }
+    }
+}
+
+/// `SHCNE_ASSOCCHANGED`.
+priv const ASSOCIATIONS: i32 = 0x0800_0000
+
+/// Tells Explorer the associations changed, so it doesn't wait for a restart.
+pub fn notify_shell() needs { satchel.Os } {
+    if std.os.target() is .Windows { Registry.notify(ASSOCIATIONS, 0, 0, 0) }
+}

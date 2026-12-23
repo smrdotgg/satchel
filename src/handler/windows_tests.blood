@@ -1,0 +1,356 @@
+/// The registry plan, made and undone in memory, so every platform tests it.
+namespace satchel.handler
+
+/// The keys that exist, each with its values. Names are kept lowercase: Windows ignores case.
+priv struct FakeReg { keys: Vec<FakeKey> = [], writes: u64 = 0, fail_at: u64 = 0 }
+priv struct FakeKey { path: str, values: Vec<FakeValue> = [] }
+priv struct FakeValue { name: str, value: RegValue }
+
+pub service RegistryControl {
+    fn create(key: str);
+    /// Everything in it, as text to compare.
+    fn image() -> str;
+    /// The `n`th write from now (from 1) fails, as a full or locked hive would; 0 for none.
+    fn fail_write(n: u64);
+}
+
+pub layer FakeRegistry: Store, RegistryControl {
+    let state: Shared<Mutex<FakeReg>> = Shared.new_mutex(FakeReg {})
+    fn get(key: str, name: str) -> Option<RegValue> { Shared.with_mutex(state) { mut r => fake_get(r, key, name) } }
+    fn set(key: str, name: str, kind: u32, data: [u8]) fails { satchel.Refused } {
+        let ok = Shared.with_mutex(state) { mut r => fake_set(mut r, key, name, kind, data) }
+        if !ok { fail satchel.Refused { say: "Couldn't write HKCU\\$key: Access is denied." } }
+    }
+    fn delete_value(key: str, name: str) { Shared.with_mutex(state) { mut r => fake_delete(mut r, key, name) } }
+    fn exists(key: str) -> bool { Shared.with_mutex(state) { mut r => find(r, key.lower()) is .Some(_) } }
+    fn delete_key_if_empty(key: str) { Shared.with_mutex(state) { mut r => fake_tidy(mut r, key.lower()) } }
+    fn create(key: str) { Shared.with_mutex(state) { mut r => fake_create(mut r, key) } }
+    fn image() -> str { Shared.with_mutex(state) { mut r => fake_image(r) } }
+    fn fail_write(n: u64) { Shared.with_mutex(state) { mut r => r.writes = 0; r.fail_at = n } }
+}
+
+priv fn find(r: FakeReg, path: str) -> Option<u64> {
+    for i in 0..r.keys.len() { if r.keys[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn fake_get(r: FakeReg, key: str, name: str) -> Option<RegValue> {
+    let i = find(r, key.lower())?
+    for v in r.keys[i].values { if v.name == name.lower() { return .Some(v.value.clone()) } }
+    .None
+}
+
+priv fn fake_create(mut r: FakeReg, key: str) {
+    let at = ""
+    for part in key.lower().split("\\") {
+        at = if at.is_empty() { part.clone() } else { "$at\\$part" }
+        if find(r, at) is .None { r.keys.push(FakeKey { path: at.clone() }) }
+    }
+}
+
+priv fn fake_set(mut r: FakeReg, key: str, name: str, kind: u32, data: [u8]) -> bool {
+    r.writes += 1
+    if r.writes == r.fail_at { return false }
+    fake_create(mut r, key)
+    fake_delete(mut r, key, name)
+    if find(r, key.lower()) is .Some(i) { r.keys[i].values.push(FakeValue { name: name.lower(), value: RegValue { kind, data: data.to_vec() } }) }
+    true
+}
+
+priv fn fake_delete(mut r: FakeReg, key: str, name: str) {
+    let (at, gone) = (key.lower(), name.lower())
+    let .Some(i) = find(r, at) else { return }
+    let left: Vec<FakeValue> = []
+    for v in r.keys[i].values { if v.name != gone { left.push(v.clone()) } }
+    r.keys[i].values = left
+}
+
+priv fn fake_tidy(mut r: FakeReg, key: str) {
+    let .Some(i) = find(r, key) else { return }
+    let under = "$key\\"
+    if r.keys[i].values.is_empty() && !r.keys.any({ k => k.path.starts_with(under) }) { r.keys.retain { k => k.path != key } }
+}
+
+priv fn fake_image(r: FakeReg) -> str {
+    let lines: Vec<str> = []
+    for k in r.keys {
+        lines.push("[${k.path}]")
+        for v in k.values { lines.push("[${k.path}] ${v.name}=${v.value.kind}:${std.text.to_hex(v.value.data)}") }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+priv const EXE: str = "C:\\Users\\me\\AppData\\Local\\Satchel\\satchel.exe"
+priv const MOVED: str = "D:\\Satchel\\satchel.exe"
+priv const DIR_SHELL: str = "Software\\Classes\\Directory\\shell"
+priv const DRIVE_SHELL: str = "Software\\Classes\\Drive\\shell"
+
+/// `run` stops at the backup file only for real, so the tests that need no file write like this.
+priv fn make(plan: Vec<RegSet>, root: str, backup: Option<Backup>) -> Backup needs { Store, satchel.Os } fails { satchel.Refused } {
+    let b = snapshot(plan, root, backup)
+    apply(plan)?
+    b
+}
+
+priv fn text_of(key: str, name: str) -> Option<str> needs { Store } {
+    let v = Store.get(key, name)?
+    reg_text(v.kind, v.data.view_of())
+}
+
+priv fn write(key: str, kind: u32, text: str) needs { Store } fails { satchel.Refused } { Store.set(key, "", kind, utf16z(text).view_of())? }
+
+priv fn windows(change: Change, exe: str, backup: str) -> str needs { Store, satchel.Os } {
+    try { run_windows(change, CLASSES, exe, std.path.OsPath.from_str(backup))? } catch { satchel.Refused { say } => "no: $say" }
+}
+
+priv fn file(path: str) -> str needs { satchel.Os } { (try std.sys.Fs.read_text(path)).ok() ?? "(none)" }
+
+priv fn lines_in_plan() -> Vec<str> { ["${s.key}\\[${s.name}] = ${s.data}" for s in plan(CLASSES, EXE)] }
+
+test "Windows: the plan is the minimal set for this user" {
+    let shell = "C:\\Users\\me\\AppData\\Local\\Satchel\\satchel.exe"
+    let win_e = "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow\\command"
+    // The commands first, then what makes them the default.
+    assert lines_in_plan() == [
+        "$DIR_SHELL\\satchel\\[] = Open in Satchel",
+        "$DIR_SHELL\\satchel\\[Icon] = $shell,0",
+        "$DIR_SHELL\\satchel\\command\\[] = \"$shell\" \"%1\"",
+        "$DRIVE_SHELL\\satchel\\[] = Open in Satchel",
+        "$DRIVE_SHELL\\satchel\\[Icon] = $shell,0",
+        "$DRIVE_SHELL\\satchel\\command\\[] = \"$shell\" \"%1\"",
+        "$win_e\\[] = \"$shell\"",
+        "$DIR_SHELL\\[] = satchel",
+        "$DRIVE_SHELL\\[] = satchel",
+        "$win_e\\[DelegateExecute] = ",
+    ]
+    let plan = plan(CLASSES, EXE)
+    // Never the Folder class.
+    assert !plan.any({ s => s.key.lower().contains("classes\\folder") })
+    let all = keys(plan, CLASSES)
+    assert all[0] == "Software\\Classes\\Directory"
+    assert all.contains("Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow")
+}
+
+test "Windows: a string value is read as Windows wrote it" {
+    assert reg_text(REG_SZ, utf16z("é \u{1f4c1}").view_of()) == .Some("é \u{1f4c1}")
+    assert reg_text(REG_SZ, []) == .Some("")
+    assert reg_text(2, utf16z("x").view_of()) is .None
+    assert reg_text(REG_SZ, b"abc") is .None
+    // Half a surrogate pair isn't text.
+    assert reg_text(REG_SZ, b"\x00\xd8") is .None
+}
+
+// A backup that can't be saved was once found out only after the registry had changed, leaving
+// Satchel the default with nothing to restore from.
+test "Windows: make saves the backup before touching the registry" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let tmp = dir.path()
+        write(DIR_SHELL, REG_SZ, "other")?
+        let start = RegistryControl.image()
+        std.sys.Fs.write("$tmp/a file", b"x".to_vec())?
+        // Its folder can't be made.
+        let said = windows(.Make, EXE, "$tmp/a file/$BACKUP_FILE")
+        assert said.starts_with("no: ") && said.contains(BACKUP_FILE)
+        assert RegistryControl.image() == start
+    }
+}
+
+// A registry write failing midway: everything written is put back from the snapshot, the backup
+// made for it goes, and it says nothing was changed. Every write position fails once.
+test "Windows: make puts everything back when a write fails midway" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+        defer dir.close_quiet()
+        let backup = "${dir.path()}/$BACKUP_FILE"
+        write(DIR_SHELL, 2, "%SystemRoot%\\other")?
+        RegistryControl.create("Software\\Classes\\CLSID")
+        let start = RegistryControl.image()
+        for n in 1..=plan(CLASSES, EXE).len() {
+            RegistryControl.fail_write(n)
+            let said = windows(.Make, EXE, backup)
+            assert said.starts_with("no: ") && said.ends_with("so nothing was changed")
+            assert RegistryControl.image() == start
+            assert file(backup) == "(none)"
+        }
+        RegistryControl.fail_write(0)
+        // Satchel already the default, and a second Make failing: the first backup stays.
+        let _ = windows(.Make, EXE, backup)
+        let first = file(backup)
+        RegistryControl.fail_write(3)
+        assert windows(.Make, MOVED, backup).starts_with("no: ")
+        assert file(backup) == first
+    }
+}
+
+// Make again (from another `satchel.exe`) failing halfway puts back the state just before that
+// attempt (the first Make's values, still working), not the state before Satchel; the backup on
+// disk is the first one again, and Restore still puts back what Satchel replaced.
+test "Windows: a failed make again leaves the first make in place" {
+    for n in 1..=plan(CLASSES, EXE).len() {
+        provide { satchel.Live, FakeRegistry, std.Unsafe } {
+            let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+            defer dir.close_quiet()
+            let backup = "${dir.path()}/$BACKUP_FILE"
+            write(DIR_SHELL, 2, "%SystemRoot%\\other")?
+            let start = RegistryControl.image()
+            assert windows(.Make, EXE, backup).starts_with("Satchel is now")
+            let made = RegistryControl.image()
+            let first = file(backup)
+            RegistryControl.fail_write(n)
+            assert windows(.Make, MOVED, backup).ends_with("so nothing was changed")
+            assert RegistryControl.image() == made
+            assert file(backup) == first
+            RegistryControl.fail_write(0)
+            assert windows(.Restore, EXE, backup) == "Folders open in Explorer again"
+            assert RegistryControl.image() == start
+        }
+    }
+}
+
+test "Windows: make and restore put back exactly what was there" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } {
+        // A user who had another verb as the default for folders, and a CLSID key already.
+        write(DIR_SHELL, 2, "%SystemRoot%\\other")?
+        write("$DIR_SHELL\\find", REG_SZ, "Find")?
+        RegistryControl.create("Software\\Classes\\CLSID")
+        let start = RegistryControl.image()
+        let plan = plan(CLASSES, EXE)
+        let b = make(plan, CLASSES, .None)?
+        assert text_of(DIR_SHELL, "") == .Some("satchel")
+        assert text_of("$DRIVE_SHELL\\satchel\\command", "") == .Some("\"$EXE\" \"%1\"")
+        // Made twice: the first backup is kept.
+        let again = make(plan, CLASSES, .Some(b))?
+        assert restore(plan, CLASSES, .Some(again))? == Restored { changed: plan.len() }
+        // Everything as it was, the expandable string's type too.
+        assert RegistryControl.image() == start
+        assert restore(plan, CLASSES, .None)? == Restored {}
+    }
+}
+
+// A recorded value shorter than its type (4 bytes) was once taken for "there was none", so Restore
+// deleted the value. It's damage: nothing changes.
+test "Windows: restore refuses a value cut short" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } {
+        write(DIR_SHELL, REG_SZ, "theirs")?
+        let plan = plan(CLASSES, EXE)
+        let b = make(plan, CLASSES, .None)?
+        let key = "before ${plan[0].key}|${plan[0].name}"
+        assert b.get(key) is .Some(_)
+        b.put(key, .Some(b"ab".to_vec()))
+        let before = RegistryControl.image()
+        let said = try { let _ = restore(plan, CLASSES, .Some(b))?; "" } catch { satchel.Refused { say } => say }
+        assert said.contains("damaged") && said.contains("nothing was changed")
+        assert RegistryControl.image() == before
+    }
+}
+
+/// What a backup made in a registry with nothing in it records.
+priv fn from_nothing(plan: Vec<RegSet>) -> Backup needs { satchel.Os } {
+    provide { FakeRegistry } { snapshot(plan, CLASSES, .None) }
+}
+
+test "Windows: restore after other apps changed something" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } {
+        let plan = plan(CLASSES, EXE)
+        let _ = make(plan, CLASSES, .None)?
+        // Another app took over drives since.
+        write(DRIVE_SHELL, REG_SZ, "other")?
+        let done = restore(plan, CLASSES, .Some(from_nothing(plan)))?
+        assert done.kept == ["HKCU\\Software\\Classes\\Drive\\shell\\(Default)"]
+        assert text_of(DRIVE_SHELL, "") == .Some("other")
+        // The keys Satchel made are gone.
+        assert !Store.exists("Software\\Classes\\Directory")
+        assert !Store.exists("Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}")
+        assert !Store.exists("$DRIVE_SHELL\\satchel")
+    }
+}
+
+test "Windows: restore without a backup, and after Satchel moved" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } {
+        RegistryControl.create(CLASSES)
+        let start = RegistryControl.image()
+        let all = plan(CLASSES, EXE)
+        // With no backup at all, what Satchel wrote goes.
+        let _ = make(all, CLASSES, .None)?
+        assert restore(all, CLASSES, .None)? == Restored { changed: all.len() }
+        assert RegistryControl.image() == start
+        // A Satchel that moved since is still recognised: what it wrote is in the backup.
+        let b = make(all, CLASSES, .None)?
+        assert restore(plan(CLASSES, MOVED), CLASSES, .Some(b))?.kept.is_empty()
+        assert RegistryControl.image() == start
+    }
+}
+
+// An empty or cut-short backup is damaged, not a record of "nothing was there": Restore (and Make)
+// refuse it and change nothing.
+test "Windows: damaged backups are refused before anything changes" {
+    for damaged in ["", "\n", "$BACKUP_HEADER\n", "$BACKUP_HEADER\n-\tsomething else\n"] {
+        provide { satchel.Live, FakeRegistry, std.Unsafe } {
+            let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+            defer dir.close_quiet()
+            let backup = "${dir.path()}/$BACKUP_FILE"
+            let _ = windows(.Make, EXE, backup)
+            let made = RegistryControl.image()
+            put(backup, damaged)
+            for change in [Change.Restore, Change.Make] {
+                assert windows(change, EXE, backup).contains("so nothing was changed")
+                assert RegistryControl.image() == made
+            }
+            // And the backup is kept.
+            assert file(backup) == damaged
+        }
+    }
+}
+
+test "Linux and macOS: damaged backups are refused before anything changes" {
+    for damaged in ["", "\n", "$BACKUP_HEADER\n", "$BACKUP_HEADER\n-\tsomething else\n"] {
+        provide { satchel.Live, FakeServices, std.Unsafe } {
+            let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
+            defer dir.close_quiet()
+            let tmp = dir.path()
+            let backup = "$tmp/$BACKUP_FILE"
+            let d = linux_dirs(tmp, true)
+            put("$tmp/config/mimeapps.list", "[Default Applications]\ninode/directory=old.desktop\n")
+            assert linux(.Make, d, backup).starts_with("Satchel is now")
+            let made = file("$tmp/config/mimeapps.list")
+            put(backup, damaged)
+            assert linux(.Restore, d, backup).contains("so nothing was changed")
+            assert file("$tmp/config/mimeapps.list") == made
+            // The activation file stays.
+            assert file("$tmp/$SERVICE") != "(none)"
+            drop_file(backup)
+            ViewerControl.becomes(.Some("com.cocoatech.PathFinder"), true)
+            let _ = mac(.Make, .Some(BUNDLE_ID), backup)
+            put(backup, damaged)
+            assert mac(.Restore, .Some(BUNDLE_ID), backup).contains("so nothing was changed")
+            assert Handlers.current() == .Some(BUNDLE_ID)
+        }
+    }
+}
+
+priv fn round_trip(root: str) needs { Store, satchel.Os } fails { satchel.Refused } {
+    write("$root\\Directory\\shell", REG_SZ, "before")?
+    let plan = plan(root, EXE)
+    let b = make(plan, root, .None)?
+    assert text_of("$root\\Directory\\shell", "") == .Some("satchel")
+    assert text_of("$root\\Drive\\shell\\satchel\\command", "") == .Some("\"$EXE\" \"%1\"")
+    assert text_of("$root\\CLSID\\$WIN_E\\shell\\opennewwindow\\command", "DelegateExecute") == .Some("")
+    assert restore(plan, root, .Some(b))?.kept.is_empty()
+    assert text_of("$root\\Directory\\shell", "") == .Some("before")
+    assert !Store.exists("$root\\Drive") && !Store.exists("$root\\CLSID") && !Store.exists("$root\\Directory\\shell\\satchel")
+    Store.delete_value("$root\\Directory\\shell", "")?
+    for k in ["$root\\Directory\\shell", "$root\\Directory", root.clone()] { Store.delete_key_if_empty(k)? }
+    assert !Store.exists(root)
+}
+
+priv fn in_the_real_registry(root: str) needs { satchel.Os } fails { satchel.Refused } { provide { Store.Hkcu } { round_trip(root)? } }
+
+// The real registry, under a test-only key (never the real classes): write, check, restore.
+test "Windows: a round trip in the real registry, under a test key" {
+    provide { satchel.Live, FakeRegistry, std.Unsafe } { round_trip("Software\\SatchelTest")? }
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } { in_the_real_registry("Software\\SatchelTest-${std.sys.Clock.now()}")? }
+}

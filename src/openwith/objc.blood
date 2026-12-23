@@ -1,0 +1,61 @@
+/// The Cocoa and Launch Services calls Open With, the folder default and incoming folders make.
+namespace satchel.openwith
+
+/// An Objective-C object, class or selector, or a Core Foundation object. Only borrowed: what a
+/// call here makes belongs to the autorelease pool around it, but where it says otherwise.
+@derive(Copy)
+@repr(transparent)
+pub struct MacObj { priv raw: u64 }
+
+/// The object at `raw`, as macOS passes one to a function of Satchel's; `None` for `nil`.
+pub fn mac_object(raw: u64) -> Option<MacObj> { if raw == 0 { .None } else { .Some(MacObj { raw }) } }
+
+/// Each `[u8]` ends with a NUL.
+@target(os: "macos")
+pub shareable extern service Mac {
+    fn pool() -> Option<MacObj> = "objc_autoreleasePoolPush";
+    fn end_pool(pool: Option<MacObj>) = "objc_autoreleasePoolPop";
+    fn class(@ptr name: [u8]) -> Option<MacObj> = "objc_getClass";
+    fn selector(@ptr name: [u8]) -> Option<MacObj> = "sel_registerName";
+
+    fn apps_for_url(url: MacObj, roles: u32) -> Option<MacObj> = "LSCopyApplicationURLsForURL";
+    fn handler_for(content_type: MacObj, role: u32) -> Option<MacObj> = "LSCopyDefaultRoleHandlerForContentType";
+    fn set_handler(content_type: MacObj, role: u32, handler: MacObj) -> i32 = "LSSetDefaultRoleHandlerForContentType";
+    fn release(object: MacObj) = "CFRelease";
+
+    @objc("stringWithUTF8String:") fn string(class: MacObj, @ptr text: [u8]) -> Option<MacObj>;
+    @objc("UTF8String") fn utf8(string: MacObj) -> Option<str>;
+    @objc("isKindOfClass:") fn is_a(object: MacObj, class: MacObj) -> bool;
+    @objc("respondsToSelector:") fn knows(object: MacObj, what: Option<MacObj>) -> bool;
+    @objc("count") fn count(array: MacObj) -> u64;
+    @objc("objectAtIndex:") fn at(array: MacObj, i: u64) -> Option<MacObj>;
+    @objc("objectForKey:") fn value(dictionary: MacObj, key: MacObj) -> Option<MacObj>;
+    @objc("dictionaryWithContentsOfFile:") fn plist(class: MacObj, path: MacObj) -> Option<MacObj>;
+
+    @objc("sharedWorkspace") fn workspace(class: MacObj) -> Option<MacObj>;
+    @objc("URLForApplicationToOpenURL:") fn app_for(workspace: MacObj, url: MacObj) -> Option<MacObj>;
+    @objc("URLsForApplicationsToOpenURL:") fn apps_for(workspace: MacObj, url: MacObj) -> Option<MacObj>;
+    @objc("fileURLWithPath:") fn file_url(class: MacObj, path: MacObj) -> Option<MacObj>;
+    @objc("path") fn path(url: MacObj) -> Option<MacObj>;
+    @objc("defaultManager") fn files(class: MacObj) -> Option<MacObj>;
+    @objc("displayNameAtPath:") fn shown_name(files: MacObj, path: MacObj) -> Option<MacObj>;
+
+    @objc("mainBundle") fn main_bundle(class: MacObj) -> Option<MacObj>;
+    @objc("bundlePath") fn bundle_path(bundle: MacObj) -> Option<MacObj>;
+    @objc("bundleIdentifier") fn bundle_id(bundle: MacObj) -> Option<MacObj>;
+}
+
+/// `text` as an `NSString`, which is also a `CFString`.
+pub fn mac_string(text: str) -> Option<MacObj> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let ended = std.bytes.Bytes.new()
+    ended.push_str(text)
+    ended.push_byte(0)
+    Mac.string(Mac.class(b"NSString\0")?, ended.view_of())
+}
+
+/// What an `NSString` says.
+pub fn mac_text(string: Option<MacObj>) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    Mac.utf8(string?)
+}
