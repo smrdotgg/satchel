@@ -1,0 +1,116 @@
+/// The path bar's crumbs and the tabs, worked out without drawing them, and where each part of the window
+/// is at any size.
+namespace satchel.view
+
+/// 7 points a character, standing in for text measurement.
+priv fn sevens(all: Vec<Crumb>) -> Vec<f32> { [seven(c.label) for c in all] }
+priv fn seven(s: str) -> f32 { let n: f32 = 0.0; for _ in s.chars() { n += 7.0 }; n }
+priv fn shown_in(avail: f32) -> Shown { let c = crumbs_of(at(DEEP)); shown_crumbs(c, avail, sevens(c), 7.0, 7.0) }
+
+priv const DEEP: str = "/home/smr/smoke-tests/m3demo/Photos"
+
+priv fn at(p: str) -> std.path.OsPath { std.path.OsPath.from_str(p) }
+
+test "crumbs are the path, with separators after the root" {
+    if std.os.windows() { return }
+    let c = crumbs_of(at(DEEP))
+    assert [x.label.clone() for x in c] == ["/", "home", "smr", "smoke-tests", "m3demo", "Photos"]
+    assert [x.sep for x in c] == [false, false, true, true, true, true]
+    assert c[2].target == at("/home/smr")
+}
+
+priv fn rooted(parts: Vec<Part>, sep: str) -> str {
+    let out = ""
+    for c in crumbs_from(parts, sep) { out.push("[${c.label}|${c.target.to_str_lossy()}|${c.sep}]") }
+    out
+}
+
+test "a Windows drive's crumb and a share's open their roots" {
+    let c: Part = .Prefix(at("C:"))
+    assert rooted([c.clone(), .Root], "\\") == "[C:|C:\\|false]"
+    assert rooted([c, .Root, .Normal(at("Users")), .Normal(at("x"))], "\\") == "[C:|C:\\|false][Users|C:\\Users|false][x|C:\\Users\\x|true]"
+    assert rooted([.Prefix(at("\\\\server\\share")), .Root, .Normal(at("dir"))], "\\") == "[\\\\server\\share|\\\\server\\share\\|false][dir|\\\\server\\share\\dir|false]"
+    // On Linux and a Mac, the root and then each folder.
+    assert rooted([.Root, .Normal(at("home")), .Normal(at("smr"))], "/") == "[/|/|false][home|/home|false][smr|/home/smr|true]"
+}
+
+priv fn opens(p: str) -> str { let out = ""; for c in crumbs_of(at(p)) { out.push("|${c.target.to_str_lossy()}") }; out }
+
+test "Windows paths crumb to rooted targets" {
+    if !std.os.windows() { return }
+    assert opens("C:\\") == "|C:\\"
+    assert opens("C:\\Users\\x") == "|C:\\|C:\\Users|C:\\Users\\x"
+    assert opens("\\\\server\\share\\dir") == "|\\\\server\\share\\|\\\\server\\share\\dir"
+}
+
+test "narrow breadcrumbs fold from the left and keep the current folder whole" {
+    if std.os.windows() { return }
+    assert shown_in(2000.0) == .All
+    // 311 points of crumbs, and 2 of slack.
+    assert shown_in(313.0) == .All
+    // The right pane of a split window 980 points wide: 404, 302 of them for crumbs.
+    assert shown_in(302.0) == .From { first: 2, ellipsis: true }
+    assert shown_in(100.0) == .From { first: 5, ellipsis: true }
+    // Not even "…" and the current folder: just the folder, which is cut.
+    assert shown_in(60.0) == .From { first: 5, ellipsis: false }
+}
+
+test "any crumbs keep the current folder" {
+    let bad = satchel.prop.check("crumbs_any", 2000) { mut r =>
+        let parts: Vec<Part> = [.Root]
+        for _ in 0..1 + r.below(8) { parts.push(.Normal(std.path.OsPath.from_str(r.joined(["a", "é", "e\u{301}", "👩\u{200d}👧", "\u{202e}", "ש", " ", "中"], 6)))) }
+        let crumbs = crumbs_from(parts, "/")
+        let avail = r.below(400).to_f32()
+        crumbs.len() == parts.len() && match shown_crumbs(crumbs, avail, sevens(crumbs), 7.0, 7.0) { .All => true, .From { first, .. } => first < crumbs.len() }
+    }
+    assert bad is .None
+}
+
+test "Drives is one crumb with its title" {
+    let c = crumbs_of(satchel.drives.path())
+    assert c.len() == 1 && c[0].label == satchel.drives.TITLE && c[0].target == satchel.drives.path() && !c[0].sep
+}
+
+test "the active tab always shows" {
+    // A pane of a split window 640 points wide, and an unsplit one of 980.
+    let (narrow, normal) = (235.0 - TABBAR_CHROME, 811.0 - TABBAR_CHROME)
+    assert tab_window(3, 2, normal) == (0, 3)
+    assert tab_window(8, 0, normal) == (0, 8)
+    for (n, avail) in [(8u64, narrow), (28, normal), (100, normal), (5, 40.0f32)] {
+        for active in 0..n {
+            let (from, to) = tab_window(n, active, avail)
+            assert from <= active && active < to && to - from < n
+            let markers: f32 = (if from > 0 { 1.0 } else { 0.0 }) + (if to < n { 1.0 } else { 0.0 })
+            let used = (to - from).to_f32() * (TAB_MIN + TAB_GAP) + markers * (TAB_MORE + TAB_GAP) - TAB_GAP
+            assert used <= avail || to - from == 1
+        }
+    }
+    assert tab_window(28, 27, normal).1 == 28 && tab_window(28, 0, normal).0 == 0
+}
+
+test "a tab dropped on a pane lands where the pointer is" {
+    // 3 tabs in a pane 600 points wide at x = 100: each 220 wide (the most), from x = 106.
+    let r = ui.Rect.new(100.0, 0.0, 600.0, 400.0)
+    let y = BAR_H + 1.0 + TABS_H / 2.0
+    assert strip_slot(r, 3, 0, 110.0, y) == 0
+    // The right half of the first tab: after it.
+    assert strip_slot(r, 3, 0, 106.0 + 150.0, y) == 1
+    assert strip_slot(r, 3, 0, 106.0 + 224.0 + 50.0, y) == 1
+    // Past the last, and over the list: the end.
+    assert strip_slot(r, 3, 0, 690.0, y) == 3
+    assert strip_slot(r, 3, 0, 300.0, 200.0) == 3
+    // No strip: after its one tab.
+    assert strip_slot(r, 1, 0, 110.0, y) == 1
+}
+
+priv fn pane(id: u64, r: ui.Rect) -> PaneAt { PaneAt { id, r, tabs: .None, search: .None, head: .None, body: r } }
+priv fn pane_under(p: Placed, x: f32, y: f32) -> u64 { if p.pane_over(x, y) is .Some(a) { a.id } else { 0 } }
+
+test "a drag lands only inside a pane" {
+    // A split window of 980 by 620: the sidebar to 169, the panes side by side over the status bar.
+    let main = ui.Rect.new(169.0, 0.0, 811.0, 620.0)
+    let p = Placed { main, panes: [pane(1, ui.Rect.new(169.0, 0.0, 405.0, 591.0)), pane(2, ui.Rect.new(575.0, 0.0, 405.0, 591.0))], panel: .None, status: ui.Rect.new(169.0, 592.0, 811.0, 28.0) }
+    assert pane_under(p, 310.0, 77.0) == 1 && pane_under(p, 700.0, 210.0) == 2
+    // Past the right edge, below, above, over the sidebar, over the status bar.
+    for (x, y) in [(1200.0f32, 210.0f32), (700.0, 900.0), (700.0, -5.0), (100.0, 210.0), (700.0, 600.0), (980.0, 210.0)] { assert pane_under(p, x, y) == 0 }
+}

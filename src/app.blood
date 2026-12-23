@@ -76,12 +76,18 @@ pub linear struct App {
     pub quit_wait: u64 = satchel.leftovers.QUIT_WAIT
     /// The last outcome's number: what a note says was done, and what undoing it takes back.
     pub outcomes: u64 = 0
+    /// Bells closed windows had, for the next one's reads ([`Seat`]).
+    pub bells: Vec<satchel.thumb.Bell> = []
     /// The bell was listened to outside the main loop, which looks at everything it can ring for
     /// before it sleeps again.
     pub heard: bool = false
     /// With no screen (tests): nothing outside Satchel is started, and what would have been opened is
     /// kept here instead.
     pub opened: Option<Vec<std.path.OsPath>> = .None
+    /// The trashes counted and emptied then, in place of the user's own.
+    pub bins: Vec<satchel.trash.Bin> = []
+    /// What's being dragged out of one of the windows.
+    pub dragged: Option<satchel.app.Dragged> = .None
     /// Who has each lane.
     priv lent: Vec<Option<u64>> = []
     /// Answers that came while somebody waited for another.
@@ -236,6 +242,12 @@ pub fn App.wait_until(mut app: App, lane: u64, req: u64, deadline: u64) -> Optio
         if got.lane == lane && got.req == req { return app.answer(move got) }
         app.kept.push(move got)
     }
+}
+
+/// The history's next answer, waited for until `deadline`.
+fn App.history_answer(mut app: App, deadline: u64) -> Option<satchel.Answer> needs { satchel.Os } {
+    let lane = app.own.history
+    app.wait_until(lane, app.desk.wanted(lane), deadline)
 }
 
 priv fn App.answer(app: App, move got: satchel.Done) -> Option<satchel.Answer> {

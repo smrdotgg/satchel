@@ -1,0 +1,208 @@
+/// The panel beside the list: what Get Info and the quick preview say, and how a preview's text scrolls.
+namespace satchel.view
+
+priv const PREVIEW: str = "panel/preview"
+
+/// A window with `name` of its folder selected, and what `cmd` opens on it.
+priv fn panel(name: str, text: str, pick: str, cmd: satchel.commands.Cmd) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let _ = rig.fill(["Photos/", "Photos/a.jpg", "Empty/", "todo.md"]) ?? ()
+    let _ = rig.write("notes.txt", text) ?? ()
+    rig.start(rig.home.clone(), 10_000)
+    rig.settle()
+    rig.pick(pick)
+    let d = deck(move rig)
+    d.run(cmd)
+    d
+}
+
+/// Where the preview's text is scrolled to.
+priv fn scrolled(d: Deck) -> (f32, f32) { d.rig.s.preview_scroll() }
+
+/// Sixty lines, each 304 characters wide.
+priv fn broad() -> str {
+    let out: str = ""
+    for i in 0..60 {
+        out.push("${i / 10}${i % 10}  ")
+        for _ in 0..30 { out.push("abcdefghij") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn tall() -> str {
+    let out: str = ""
+    for i in 0..400 { out.push("line $i\n") }
+    out
+}
+
+test "the preview is a panel named by itself, with the item's name, what it is, and its text" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-preview", tall(), "notes.txt", .TogglePreview)?
+        defer d.close()
+        assert d.says(PREVIEW) == "group, Preview"
+        assert d.says("$PREVIEW/head/name/title") == "notes.txt, text"
+        assert d.says("$PREVIEW/head/meta").starts_with(plain("txt · 3.5 KB · "))
+        assert d.says("$PREVIEW/preview-text/contents") == "Contents, button"
+        let lines = part("$PREVIEW/preview-text/lines")
+        assert d.w.a11y.speak(lines.index(0).child("line")) == "line 0, text"
+        // Only the lines on screen are made.
+        assert d.w.rect_of(lines.index(20)) is .Some(_) && d.w.rect_of(lines.index(60)) is .None
+        assert d.idle()
+    }
+}
+
+test "Tab reaches a preview's text, and then the keys scroll it and not the list" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-keys", tall(), "notes.txt", .TogglePreview)?
+        defer d.close()
+        let contents = part("$PREVIEW/preview-text/contents")
+        for _ in 0..4 { if d.w.focused() != contents { d.input(.Key { key: .Tab }) } }
+        assert d.w.focused() == contents
+        assert text_key(.Down, ui.Mods {}) && !text_key(.Down, ui.Mods { cmd: true }) && !text_key(.Space, ui.Mods {})
+        d.input(.Key { key: .Down })
+        assert scrolled(d) == (0.0, 51.0)
+        assert d.rig.cursor() == "notes.txt"
+        let page = d.rect("$PREVIEW/preview-text").h
+        d.input(.Key { key: .PageDown })
+        assert scrolled(d) == (0.0, 51.0 + page)
+        d.input(.Key { key: .End })
+        let end = 400.0 * LINE_H + 12.0 - page
+        assert scrolled(d) == (0.0, end)
+        // The last line is all there, and the panel's end is under it.
+        let last = d.w.rect_of(part("$PREVIEW/preview-text/lines").index(399))
+        assert last is .Some(r) && r.bottom() <= 620.0 && r.bottom() > 600.0
+        d.input(.Key { key: .Down })
+        assert scrolled(d) == (0.0, end)
+        d.input(.Key { key: .Home })
+        assert scrolled(d) == (0.0, 0.0)
+        // Any other key is the window's: Space closes the preview.
+        d.input(.Key { key: .Space })
+        assert d.rig.s.preview is .None
+    }
+}
+
+test "long lines scroll sideways with a wheel that turns that way and with a trackpad" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-sideways", broad(), "notes.txt", .TogglePreview)?
+        defer d.close()
+        let at = d.mid("$PREVIEW/preview-text")
+        d.point(ui.engine.EV_MOVE, at.0, at.1, 0)
+        assert scrolled(d) == (0.0, 0.0)
+        d.wheel(120.0, 0.0, false, false)
+        d.show()
+        let after = scrolled(d)
+        assert after.0 >= 100.0 && after.1 == 0.0
+        for dx in [8.0f32, 20.0, 30.0, 12.0] { d.wheel(-dx, 0.0, false, true); d.show() }
+        let back = scrolled(d)
+        assert back.0 < after.0 - 60.0 && back.1 == 0.0
+        // The plain wheel still scrolls it down.
+        d.wheel(0.0, 80.0, false, false)
+        d.show()
+        assert scrolled(d).1 > 0.0
+    }
+}
+
+test "Shift and the wheel scroll sideways, two notches in one frame both count, and a trackpad's isn't turned" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-shift", broad(), "notes.txt", .TogglePreview)?
+        defer d.close()
+        let at = d.mid("$PREVIEW/preview-text")
+        d.point(ui.engine.EV_MOVE, at.0, at.1, 0)
+        d.wheel(0.0, 40.0, true, false)
+        d.wheel(0.0, 40.0, true, false)
+        d.show()
+        assert scrolled(d) == (80.0, 0.0)
+        d.wheel(0.0, -30.0, true, false)
+        d.show()
+        assert scrolled(d) == (50.0, 0.0)
+        d.wheel(0.0, 30.0, true, true)
+        d.show()
+        assert scrolled(d).0 == 50.0 && scrolled(d).1 > 0.0
+    }
+}
+
+test "another file starts at its top" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-top", tall(), "notes.txt", .TogglePreview)?
+        defer d.close()
+        d.rig.on(.Box(.TextBy { by: [0.0, 300.0], most: [0.0, 5000.0] }))
+        assert scrolled(d) == (0.0, 300.0)
+        d.rig.pick("todo.md")
+        let _ = d.rig.s.look(mut d.rig.app)
+        d.rig.settle()
+        d.show()
+        assert scrolled(d) == (0.0, 0.0) && d.says("$PREVIEW/head/name/title") == "todo.md, text"
+    }
+}
+
+test "a folder's preview says how many items it holds, and nothing selected says so" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-folder", "x", "Photos", .TogglePreview)?
+        defer d.close()
+        assert d.says("$PREVIEW/head/meta").starts_with(plain("Folder · 1 item · "))
+        d.rig.s.panes[0].f.selection.none = true
+        let _ = d.rig.s.look(mut d.rig.app)
+        d.rig.settle()
+        d.show()
+        assert d.says("$PREVIEW/none") == "Nothing selected, text"
+    }
+}
+
+test "how a text preview lies: as wide as its longest line, and never past an end" {
+    let t = TextAt.of(10, 1000.0, 300.0, 100.0, (5000.0, 5000.0))
+    assert t.most == [724.0, 82.0] && t.at == [724.0, 82.0]
+    assert TextAt.of(2, 100.0, 300.0, 100.0, (10.0, 10.0)).at == [0.0, 0.0]
+    assert t.key(.Left, ui.Mods {}) == .Some([-51.0, 0.0]) && t.key(.PageUp, ui.Mods {}) == .Some([0.0, -100.0])
+    assert t.key(.Home, ui.Mods {}) == .Some([-724.0, -82.0]) && t.key(.Up, ui.Mods { shift: true }) is .None
+}
+
+test "the panel is as wide as it can be without squeezing the list" {
+    assert panel_w(811.0) == 341.0
+    assert panel_w(500.0) == PANEL_MIN_W && panel_w(2000.0) == PANEL_MAX_W && panel_w(400.0) == 160.0
+}
+
+/// What Get Info says of `label`.
+priv fn Deck.info(d: Deck, label: str) -> str {
+    let says = d.says("panel/info/info-body/rows/$label/value/line-0")
+    if says.ends_with(", text") { says[..says.len() - 6].clone() } else { says }
+}
+
+test "Get Info says what the disk does of a file" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-info", "hello", "notes.txt", .Info)?
+        defer d.close()
+        assert d.says("panel/info") == "group, Get Info"
+        assert d.says("panel/info/head/name/title") == "notes.txt, text"
+        assert d.info("Kind") == "TXT file" && d.info("Size") == "5 B (5 bytes)"
+        assert d.info("Modified").len > 8
+        assert (d.info("Permissions").len > 0) == !(std.os.target() is .Windows)
+        assert d.says("panel/info/info-actions/info-copy") == "Copy Path, button"
+        assert d.idle()
+        d.click(d.mid("panel/info/info-actions/info-copy"))
+        assert d.rig.s.note is .Some(n) && n.starts_with("Copied ") && n.ends_with("notes.txt")
+        d.click(d.mid("panel/info/info-actions/info-rename"))
+        assert d.rig.s.rename is .Some(r) && r.edit == "notes.txt"
+    }
+}
+
+test "Get Info's total says what it counts: what's in a folder, and for several what's selected apart from that" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = panel("satchel-panel-total", "hello", "Empty", .Info)?
+        defer d.close()
+        assert d.info("Size") == "Empty" && d.last() == "Size: Empty"
+        d.rig.pick("Photos")
+        let _ = d.rig.s.look(mut d.rig.app)
+        d.rig.settle()
+        d.show()
+        assert d.info("Size").starts_with(plain("1 item · ")) && plain(d.last()) == "Size: ${d.info("Size")}"
+        d.rig.s.panes[0].f.select_all()
+        let _ = d.rig.s.look(mut d.rig.app)
+        d.rig.settle()
+        d.show()
+        assert d.info("Size").starts_with(plain("4 selected · 1 item inside · "))
+        assert d.info("Kind") == "2 files, 2 folders"
+        // Several can't be renamed from here.
+        assert d.says("panel/info/info-actions/info-rename") == ""
+    }
+}

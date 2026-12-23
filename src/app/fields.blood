@@ -1,0 +1,45 @@
+/// The keys the window's own fields leave to Satchel: a rename's and a search's.
+namespace satchel.app
+
+/// Whether a card or a menu is open over the panes, and has the keys.
+pub fn State.carded(s: State) -> bool {
+    s.asking is .Some(_) || s.menu is .Some(_) || s.batch is .Some(_) || s.open_with is .Some(_) || s.card_open()
+}
+
+/// A key pressed in the field called `field`. False when it's the field's own.
+pub fn State.field_key(mut s: State, mut app: App, field: str, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    if field == satchel.view.RENAME {
+        match key {
+            .Escape => s.on(mut app, .Rename(.Cancel))
+            .Enter => s.on(mut app, .Rename(.Done))
+            _ => return false
+        }
+        return true
+    }
+    let took = s.search_key(mut app, key, mods)
+    if took { let _ = s.look(mut app) }
+    took
+}
+
+/// The search's field, which has the keys: Esc stops the walk or leaves, up and down go along the
+/// results, Return and Tab go to them, and commands work. What edits text is the field's.
+priv fn State.search_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    let ix = s.active
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if plain && key is .Escape { s.search_escape(mut app, ix); return true }
+    if plain && !mods.shift {
+        let by: i64 = match key { .Up => -1, .Down => 1, .PageUp => -(PAGE.to_i64()), .PageDown => PAGE.to_i64(), _ => 0 }
+        if by != 0 { s.panes[ix].f.step(by, false, mut s.fx); return true }
+        if key is .Enter | .Tab { s.focus_results(ix); return true }
+    }
+    if key is .Char { .. } | .Space && !mods.cmd && !mods.ctrl { return false }
+    if key is .Backspace | .Delete | .Left | .Right | .Home | .End { return false }
+    let .Some(cmd) = s.keymap.pressed(key, mods) else { return false }
+    // The field has its own copy, cut, paste, select-all and undo.
+    if cmd is .Copy | .Cut | .Paste | .PasteMove | .SelectAll | .Undo | .Redo { return false }
+    if s.unavailable(app, cmd) is .None { s.run(mut app, cmd) }
+    true
+}
+
+/// The keys go to the search's field in pane `ix`.
+fn State.focus_search(mut s: State, ix: u64) { let _ = field_focus(mut s.panes[ix].f, true) }

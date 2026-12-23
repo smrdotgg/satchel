@@ -1,0 +1,186 @@
+/// The list of a folder's files, or of what a search found: the column headers, and the rows on screen.
+///
+/// What's pressed and dragged in it is told to the state by row number, with the version of the folder
+/// the rows were drawn from, so nothing acts on a row that has moved since.
+namespace satchel.view
+
+pub enum ListMsg {
+    Sort { pane: u64, key: satchel.fs.SortKey }
+    /// A right press on the headers, at a point of the window.
+    HeaderMenu { pane: u64, x: f32, y: f32 }
+    /// A column's left edge is dragged; `slack` is what the name could give when it was drawn.
+    Edge { pane: u64, field: satchel.listcols.Field, slack: f32, slide: Slide }
+    /// The pointer in the list, whose rows were `version`'s. `grab`: on what an item is dragged by.
+    Ev { pane: u64, version: u64, grab: bool, ev: ListEv }
+}
+
+/// A search's Folder column gets this much of the room for each point of the name's.
+pub const FOLDER_GROW: f32 = 0.6
+
+/// The headers over `f`'s list, `w` points wide.
+fn list_head(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, fit: satchel.listcols.Fit, w: f32, l: Look) {
+    let id = f.id
+    let bar = v.open_row("header", ui.Box { w: .Fill, h: .Fixed(HEADER_H), align: .Center, pad: pad(satchel.listcols.PAD, 0.0) })
+    // Search results are in the order found until a header is clicked.
+    let sorted = !(f.search is .Some(q) && !q.sorted)
+    head(mut v, f, "Name", .Some(satchel.fs.SortKey.Name), .Fill, false, sorted, l)
+    if f.searching() {
+        v.spacer("gap", .Fixed(satchel.listcols.GAP), .Fixed(1.0))
+        column_head(mut v, "folder", "Folder", .None, .Fixed(folder_w(fit, w)), false, l, .None, { x, y => .List(.HeaderMenu { pane: id, x, y }) })
+    }
+    let slack = fit.slack(w)
+    for (field, cw) in fit.columns() {
+        splitter(mut v, "edge-${field.id()}", "${field.title()} column width", cw, satchel.listcols.GAP, 12.0, l, { slide => .List(.Edge { pane: id, field, slack, slide }) })
+        head(mut v, f, field.header(), field.sort_key(), .Fixed(cw), field.end_aligned(), sorted, l)
+    }
+    v.end(move bar)
+    v.on_input({ move e => match touched(e, false) {
+        .Some(.Down { x, y, button: .Right, .. }) => .Send(.List(.HeaderMenu { pane: id, x, y }))
+        _ => .Pass
+    } })
+}
+
+priv fn head(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, name: str, key: Option<satchel.fs.SortKey>, w: ui.Sizing, end: bool, sorted: bool, l: Look) {
+    let desc: Option<bool> = if sorted && key == .Some(f.sort.key) { .Some(f.sort.desc) } else { .None }
+    let msg: Option<satchel.app.Msg> = if key is .Some(k) { .Some(satchel.app.Msg.List(.Sort { pane: f.id, key: k })) } else { .None }
+    let pane = f.id
+    column_head(mut v, "sort-$name", name, desc, w, end, l, msg, { x, y => .List(.HeaderMenu { pane, x, y }) })
+}
+
+/// How wide a search's Folder column is in a pane `w` points wide.
+priv fn folder_w(fit: satchel.listcols.Fit, w: f32) -> f32 { fit.folder_w(w, FOLDER_GROW / (1.0 + FOLDER_GROW)) }
+
+/// What an empty list says.
+pub fn empty_says(f: satchel.folder.Folder) -> str {
+    // A tab whose fresh read hasn't landed yet: its path, and an empty list until it does.
+    if f.is_loading() { return "" }
+    if f.search is .Some(q) {
+        if q.query.is_empty() || q.bad is .Some(_) || q.error is .Some(_) { return "" }
+        return if q.walking() { "Searching…" } else { "No matches" }
+    }
+    if f.entries.is_empty() { "Empty folder" } else { "No matches" }
+}
+
+/// What a row of the active pane is just now.
+fn mark_of(s: satchel.app.State, f: satchel.folder.Folder, i: u64, e: satchel.fs.Entry, focused: bool) -> Mark {
+    let on = f.is_selected(i)
+    Mark {
+        selected: on, focused
+        // With several rows selected, the cursor's row that isn't gets a soft highlight.
+        cursor: !on && i == f.selection.sel && !f.selection.marked.is_empty()
+        odd: i % 2 == 1
+        drop: f.drop_target is .Some(p) && p == e.os
+        hover: s.hover == .Some((f.id, i))
+    }
+}
+
+/// Whether `e`'s name is being changed in the pane `f`.
+priv fn renaming(s: satchel.app.State, e: satchel.fs.Entry, focused: bool) -> bool { focused && s.rename is .Some(r) && r.os == e.os }
+
+/// `f`'s rows in `body`. `narrow`: the active one of the column view's columns, which show names alone.
+fn list_rows_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel.folder.Folder, fit: satchel.listcols.Fit, body: ui.Rect, focused: bool, narrow: bool, l: Look) {
+    let (id, version, w) = (f.id, f.version, body.w)
+    let rows = list_rows(f, body.h)
+    let names = advances(mut v, l, BODY)
+    let shown = if narrow { [] } else { fit.columns() }
+    let banding = s.band is .Some(b) && b.pane == id
+    let place = if !narrow && f.searching() { folder_w(fit, w) } else { 0.0 }
+    let field: Option<u64> = if focused { rename_row(s, f, rows) } else { .None }
+    list_view(mut v, f.list_key(), "Files in ${satchel.folder.tab_label(f.cwd)}", rows, { mut v, i =>
+        let e = f.entries[f.visible.at(i)]
+        let row = row_of(s, f, i, e, focused, narrow)
+        let cols: Vec<Col> = []
+        let says = e.name.clone()
+        let kind = false
+        if place > 0.0 {
+            let dir = where_is(e)
+            if dir != "—" { says.push(", in $dir") }
+            cols.push(Col { text: names.fit_path(dir, place).0, w: place, t: BODY })
+        }
+        for (field, cw) in shown {
+            if field is .Kind { kind = true }
+            let text = field.cell_at(e, date_of(s, id, i, field), f.now)
+            // A "—" (a folder's size, no birth time) says nothing to a reader.
+            if text != "—" { says.push(", "); says.push(text) }
+            cols.push(Col { text: move text, w: cw, end: field.end_aligned() })
+        }
+        // The ▸ of a folder is only seen.
+        if e.is_dir && !kind { says.push(", Folder") }
+        file_row(mut v, i, row, cols, says, w, names, l)
+    }, { mut v =>
+        if field is .Some(i) { rename_over(mut v, s, i, rows, fit, w, narrow, l) }
+    }, { ev => .Some(satchel.app.Msg.List(.Ev { pane: id, version, grab: grabs(f, ev, banding, w, fit, narrow, names), ev })) })
+    if f.visible.is_empty() { empty_note(mut v, empty_says(f), if narrow { SMALL } else { BODY }, l) }
+}
+
+/// The moment column `field` tells of item `i` of pane `id`.
+fn date_of(s: satchel.app.State, id: u64, i: u64, field: satchel.listcols.Field) -> Option<satchel.fs.LocalTime> {
+    if !(field is .Modified | .Created) { return .None }
+    for d in s.dates { if d.pane == id { return if field is .Modified { d.changed(i) } else { d.made(i) } } }
+    .None
+}
+
+/// What a list with nothing in it says, in its middle.
+fn empty_note(mut v: ui.View<satchel.app.Msg>, says: str, t: TextStyle, l: Look) {
+    if says.len == 0 { return }
+    let s = v.style(ui.Style { blocks_input: false, text_align: .Some(.Center), ..inked(l, t, l.t.text_secondary) })
+    let g = v.open_col("empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, pad: pad(COL_PX, 0.0) })
+    v.text_box("says", says, .Fill, .Hug, s)
+    v.end(move g)
+}
+
+priv fn row_of(s: satchel.app.State, f: satchel.folder.Folder, i: u64, e: satchel.fs.Entry, focused: bool, narrow: bool) -> FileRow {
+    FileRow {
+        name: f.label(e), folder: e.is_dir, link: e.is_link, hidden: e.hidden, px: if narrow { COL_PX } else { 12.0 }
+        renaming: renaming(s, e, focused), mark: mark_of(s, f, i, e, focused)
+    }
+}
+
+/// Where a result is: its folder below the search's root (the root itself shows as "—").
+pub fn where_is(e: satchel.fs.Entry) -> str {
+    match e.os.parent() { .Some(p) => if p.len > 0 { satchel.fs.lossy_of(p) } else { "—" }, .None => "—" }
+}
+
+/// Whether the pointer is on what an item is dragged by: its name, or any of it once it's selected. The
+/// rest of an item that isn't starts a selection rectangle.
+priv fn grabs(f: satchel.folder.Folder, ev: ListEv, banding: bool, w: f32, fit: satchel.listcols.Fit, narrow: bool, names: Advances) -> bool {
+    let .Down { at, .. } = ev else { return false }
+    let .Some(i) = at.item else { return false }
+    if f.is_selected(i) && !banding { return true }
+    let e = f.entries[f.visible.at(i)]
+    let row = FileRow { name: f.label(e), link: e.is_link, px: if narrow { COL_PX } else { 12.0 }, mark: Mark {} }
+    let cols: Vec<Col> = []
+    if !narrow {
+        if f.searching() { cols.push(Col { text: "", w: folder_w(fit, w) }) }
+        for (_, cw) in fit.columns() { cols.push(Col { text: "", w: cw }) }
+    }
+    at.x < row.name_end(row.room(w, cols), names)
+}
+
+/// The row whose name is being changed, while it's on screen.
+priv fn rename_row(s: satchel.app.State, f: satchel.folder.Folder, rows: Rows) -> Option<u64> {
+    let .Some(r) = s.rename else { return .None }
+    let (from, to) = rows.shown()
+    for i in from..to { if f.entries[f.visible.at(i)].os == r.os { return .Some(i) } }
+    .None
+}
+
+/// The field an item's name turns into, over row `i`.
+priv fn rename_over(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, i: u64, rows: Rows, fit: satchel.listcols.Fit, w: f32, narrow: bool, l: Look) {
+    let .Some(r) = s.rename else { return }
+    let px: f32 = if narrow { COL_PX } else { 12.0 }
+    let used = if narrow { 2.0 * px } else { fit.fixed() + if fit.folder { folder_w(fit, w) } else { 0.0 } }
+    let (x, y) = (px + MARK_W, rows.top(i) + (ROW_H - RENAME_FIELD.h) / 2.0)
+    rename_field(mut v, r, x, y, std.f32.max(w - used - MARK_W, 40.0), RENAME_FIELD, l)
+}
+
+/// The key of the field an item's name turns into.
+pub const RENAME: str = "rename"
+
+/// The rename's field, `w` points wide at (`x`, `y`) of the list.
+fn rename_field(mut v: ui.View<satchel.app.Msg>, r: satchel.app.Rename, x: f32, y: f32, w: f32, how: Field, l: Look) {
+    let through = v.style(still(ui.Style { blocks_input: false, clip_children: true, ..ui.Style {} }))
+    let g = v.open_stack("renaming", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: through })
+    field(mut v, RENAME, "Name", "Name", r.edit, Field { w: .Fixed(w), ..how }, l, { move t => .Rename(.Edit(move t)) })
+    v.end(move g)
+}

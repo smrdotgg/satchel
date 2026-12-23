@@ -1,0 +1,143 @@
+/// What the window's size and what's scrolled come to: called before each frame, so the state knows how
+/// its lists lie before anything is drawn or asked of them.
+namespace satchel.app
+
+/// The dates of the items on screen in a pane, each as the clock on the wall had it. Only the system knows
+/// that, and drawing never asks it.
+@derive(Eq, Show, Default)
+pub struct Dates {
+    pub pane: u64 = 0
+    priv version: u64 = 0
+    /// The first item on screen, and one more than the last.
+    priv from: u64 = 0
+    priv to: u64 = 0
+    /// Two for each: when it was changed, and when it was made.
+    priv at: Vec<Option<satchel.fs.LocalTime>> = []
+}
+
+/// When item `i` was changed, or made.
+pub fn Dates.changed(d: Dates, i: u64) -> Option<satchel.fs.LocalTime> { d.get(i, 0) }
+pub fn Dates.made(d: Dates, i: u64) -> Option<satchel.fs.LocalTime> { d.get(i, 1) }
+
+priv fn Dates.get(d: Dates, i: u64, k: u64) -> Option<satchel.fs.LocalTime> {
+    if i < d.from || i >= d.to { return .None }
+    d.at[2 * (i - d.from) + k]
+}
+
+/// The window is `size` points now, each `scale` pixels: every list's width, how many icons go in a row,
+/// and which show.
+pub fn State.fit(mut s: State, size: [f32; 2], scale: f32) needs { satchel.Os } {
+    s.size = size
+    s.ui_scale = std.f32.max(scale, 1.0)
+    s.fit_panel()
+    let had = std.mem.take(mut s.dates)
+    for at in satchel.view.placed(s).panes {
+        let .Some(ix) = s.pane_ix(at.id) else { continue }
+        s.panes[ix].f.list_w = at.body.w
+        s.panes[ix].f.list_at = [at.body.x, at.body.y]
+        s.panes[ix].f.cols_w = at.body.w
+        if s.panes[ix].f.is_drives() { s.panes[ix].f.grid_cols = satchel.view.drive_cols(at.body.w).0 } else { s.panes[ix].f.regrid(s.icon_size) }
+        // A list that's being read again keeps its place until its rows are back.
+        if !s.panes[ix].f.visible.is_empty() { s.panes[ix].f.scroll = s.kept(ix, at.body, s.panes[ix].f.scroll) }
+        s.panes[ix].f.grid_rows = if satchel.view.grid_cells(s.panes[ix].f, s.icon_size, at.body) is .Some(c) {
+            let (start, end) = c.rows().shown()
+            .Some(satchel.band.Range { start, end })
+        } else { .None }
+        s.lay_columns(ix, at.body)
+        let (from, to) = match satchel.view.grid_cells(s.panes[ix].f, s.icon_size, at.body) { .Some(c) => c.shown(), .None => satchel.view.list_rows(s.panes[ix].f, at.body.h).shown() }
+        let same = had.find_index({ d => d.pane == at.id && d.version == s.panes[ix].f.version && d.from == from && d.to == to })
+        s.dates.push(if same is .Some(k) { std.mem.take(mut had[k]) } else { dates_of(s.panes[ix].f, from, to) })
+    }
+}
+
+priv fn dates_of(f: satchel.folder.Folder, from: u64, to: u64) -> Dates needs { satchel.Os } {
+    let d = Dates { pane: f.id, version: f.version, from, to }
+    for i in from..to {
+        let e = f.entries[f.visible.at(i)]
+        for field in [satchel.listcols.Field.Modified, .Created] {
+            d.at.push(match field.moment(e) { .Some(ms) => .Some(satchel.fs.LocalTime.at(ms)), .None => .None })
+        }
+    }
+    d
+}
+
+/// `to`, or as near it as pane `ix`'s list can be scrolled in `body`.
+priv fn State.kept(s: State, ix: u64, body: ui.Rect, to: f32) -> f32 { s.rows_in(ix, body).to(to.to_f64()).at.to_f32() }
+
+/// The rows pane `ix` scrolls by: its items', or its rows of icons.
+priv fn State.rows_in(s: State, ix: u64, body: ui.Rect) -> satchel.view.Rows {
+    match satchel.view.grid_cells(s.panes[ix].f, s.icon_size, body) { .Some(c) => c.rows(), .None => satchel.view.list_rows(s.panes[ix].f, body.h) }
+}
+
+/// Scrolls pane `ix`'s list to `to` points from its top. A selection rectangle held in it takes in what
+/// comes by, and the item under the pointer is another one.
+fn State.scroll_list(mut s: State, ix: u64, to: f32) {
+    let .Some(at) = satchel.view.placed(s).pane(s.panes[ix].f.id) else { return }
+    let to = s.kept(ix, at.body, to)
+    if to == s.panes[ix].f.scroll { return }
+    s.panes[ix].f.scroll = to
+    if std.mem.take(mut s.band) is .Some(took) {
+        let b = move took
+        if b.pane == at.id {
+            let _ = b.scrolled(at.body.y - to, s.panes[ix].f.version, mut s.panes[ix].f.selection, s.panes[ix].f.visible)
+        }
+        s.band = .Some(move b)
+    }
+    s.look_under_pointer()
+}
+
+/// The item of the pane at `at` that's at window point (`x`, `y`): in its own list, not in other columns.
+fn State.item_at(s: State, at: satchel.view.PaneAt, x: f32, y: f32) -> Option<u64> {
+    let f = s.panes[s.pane_ix(at.id)?].f
+    let body = satchel.view.list_at(f, s.col_w, at.body)
+    if f.is_drives() || !satchel.view.holds(body, x, y) { return .None }
+    match satchel.view.grid_cells(f, s.icon_size, body) { .Some(c) => c.item(x - body.x, y - body.y), .None => satchel.view.list_rows(f, body.h).item(y - body.y) }
+}
+
+/// The item under the pointer, now that something moved under it.
+fn State.look_under_pointer(mut s: State) {
+    s.hover = .None
+    let .Some(p) = s.pointer else { return }
+    if s.held is .Some(_) { return }
+    let .Some(at) = satchel.view.placed(s).pane_over(p[0], p[1]) else { return }
+    let .Some(ix) = s.pane_ix(at.id) else { return }
+    if s.panes[ix].f.is_drives() || !satchel.view.holds(at.body, p[0], p[1]) { return }
+    if s.item_at(at, p[0], p[1]) is .Some(i) { s.hover = .Some((at.id, i)) } else { s.look_under_in_columns(ix, p, at.body) }
+}
+
+/// The same, in the columns of pane `ix` that aren't the active one.
+priv fn State.look_under_in_columns(mut s: State, ix: u64, p: [f32; 2], body: ui.Rect) {
+    let f = s.panes[ix].f
+    let .Some(cols) = f.cols else { return }
+    for at in satchel.view.columns_at(f, s.col_w, body) {
+        if !satchel.view.holds(at.r, p[0], p[1]) || at.k == cols.active() { continue }
+        let on: Option<(u64, Option<u64>)> = if at.k < cols.active() { .Some((cols.left[at.k].uid, satchel.view.column_rows(cols.left[at.k], at.r.h).item(p[1] - at.r.y))) }
+            else if cols.right is .Some(c) { .Some((c.uid, satchel.view.column_rows(c, at.r.h).item(p[1] - at.r.y))) }
+            else { .None }
+        if on is .Some((uid, .Some(i))) { s.hover = .Some((satchel.view.hovered_col(uid), i)) }
+        return
+    }
+}
+
+/// Does what's asked of a list: [`Fx.ScrollTo`], [`Fx.Reveal`] and [`Fx.ScrollPage`].
+pub fn State.scroll_as_asked(mut s: State, fx: Fx) {
+    match fx {
+        .ScrollTo { list, y, .. } => if s.pane_of(list) is .Some(ix) { s.scroll_list(ix, y) }
+            else if s.column_keyed(list) is .Some((ix, uid)) { s.scroll_column(ix, uid, y) }
+            else { s.scroll_card(list, y.to_f64()) }
+        .Reveal { list, row } => {
+            if s.reveal_card(list, row) { return }
+            if s.column_keyed(list) is .Some((ix, uid)) { s.reveal_in_column(ix, uid, row); return }
+            let .Some(ix) = s.pane_of(list) else { return }
+            if satchel.view.placed(s).pane(s.panes[ix].f.id) is .Some(at) { s.scroll_list(ix, s.rows_in(ix, at.body).reveal(row).at.to_f32()) }
+        }
+        .ScrollPage { list, by } => {
+            let .Some(ix) = s.pane_of(list) else { return }
+            if satchel.view.placed(s).pane(s.panes[ix].f.id) is .Some(at) { s.scroll_list(ix, s.panes[ix].f.scroll + by.to_f32() * at.body.h) }
+        }
+        _ => ()
+    }
+}
+
+/// The pane whose list has this key.
+priv fn State.pane_of(s: State, list: str) -> Option<u64> { s.panes.find_index { p => p.f.list_key() == list } }

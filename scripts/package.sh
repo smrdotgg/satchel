@@ -55,18 +55,64 @@ case "$arch" in arm64 | aarch64) arch=arm64 ;; x86_64 | amd64) arch=x86_64 ;; es
 
 # ---- Building ----------------------------------------------------------------------------------
 
+# $1 as one word for a shell to read.
+quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
 # One slice of the Mac binary. Both are for macOS 11, the Info.plist's LSMinimumSystemVersion;
 # Blood's own floor is macOS 15. `generic` is the first Intel Macs' processor: Blood's own choice
 # has instructions that Macs from before 2013, and Rosetta before macOS 15, don't.
 build_mac() {
+	local names
 	export MACOSX_DEPLOYMENT_TARGET=11.0
 	mkdir -p "build/mac-$1"
 	case "$1" in
 	arm64) blood build satchel.main --release -o build/mac-arm64/satchel ;;
-	x86_64) BLOOD_CPU=generic blood build satchel.main --release --target x86_64-apple-darwin -o build/mac-x86_64/satchel ;;
+	x86_64)
+		intel_cc build/mac-x86_64/cc
+		BLOOD_CC=$PWD/build/mac-x86_64/cc BLOOD_CPU=generic \
+			blood build satchel.main --release --target x86_64-apple-darwin -o build/mac-x86_64/satchel
+		rm build/mac-x86_64/cc
+		# With an empty name in a real one's place, an error would be reported as nobody's.
+		names=$(LC_ALL=C tr '\0' '\n' <build/mac-x86_64/satchel | LC_ALL=C grep -ac '^satchel:satchel\.') || true
+		echo "Functions with a name: $names"
+		if [ "$names" -lt 500 ]; then fail "the functions' names were lost in the Intel slice"; fi
+		;;
 	*) fail "a slice is arm64 or x86_64, not $1" ;;
 	esac
 	ls -l "build/mac-$1/satchel"
+}
+
+# Writes the compiler Blood calls for the Intel slice to $1: Clang, with one thing in what Blood
+# hands it changed. Every file Blood makes says where it could stop with an error by how far the
+# function's name is from that note, and the names are all in one file. Clang can't write such a
+# distance to another file for Intel Macs ("unsupported relocation with subtraction expression"). So
+# every file gets an empty name of its own to measure to, a weak one: the linker drops those for the
+# real ones, as it does for every weak symbol, and the distances are then to them.
+intel_cc() {
+	local cc
+	cc=$(command -v "${BLOOD_CC:-clang}") || fail "no clang"
+	{
+		echo '#!/bin/sh'
+		echo "cc=$(quoted "$cc")"
+		cat <<-'CC'
+			for ir in "$@"; do :; done
+			case $ir in *.ll) ;; *) exec "$cc" "$@" ;; esac
+			LC_ALL=C sed 's/^\(@\.fn_[0-9a-f]*\) = external hidden constant i8$/\1 = weak hidden constant i8 0, section "__TEXT,__blood_blame", align 1/' \
+				"$ir" >"$ir.intel.ll" || exit 1
+			left=$#
+			for a in "$@"; do
+				shift
+				left=$((left - 1))
+				if [ $left = 0 ]; then a=$ir.intel.ll; fi
+				set -- "$@" "$a"
+			done
+			"$cc" "$@"
+			code=$?
+			rm -f "$ir.intel.ll"
+			exit $code
+		CC
+	} >"$1"
+	chmod 755 "$1"
 }
 
 # The first of the folders libraries are in that has $1.
@@ -87,7 +133,6 @@ library() {
 # library asks for (/usr/local/lib, where a library from somewhere else could be). So the compiler it
 # calls is this script: Clang, with the static libraries put first and that run path taken out.
 # Blood clears the environment it runs in, so what Clang needs from it is written down.
-quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 build_linux() {
 	local work cc wgpu randr v
 	work=$PWD/build/linux-$arch

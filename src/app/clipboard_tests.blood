@@ -1,0 +1,133 @@
+/// Copy, cut and paste: a paste goes where it was asked for, moves only what was cut, and never into a folder
+/// that took another's place.
+namespace satchel.app
+
+/// The clipboard answers paste `id`: `files` are on it.
+priv fn Rig.answer_paste(mut r: Rig, id: u64, files: [str]) needs { satchel.Os } {
+    r.on(.Clip { id, clip: satchel.host.Clip { files: [r.path(f) for f in files] } })
+    r.settle()
+}
+
+/// Asked for in one pane, it lands in that pane's folder, whichever is active when the clipboard answers.
+test "a paste lands where it was asked for" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-clip-where", ["d/", "into/", "from/", "from/f0", "from/f1"])?
+        defer rig.close()
+        rig.beside("into")
+        for (cmd, name) in [(satchel.commands.Cmd.Paste, "f0"), (.PasteMove, "f1")] {
+            rig.can(cmd)
+            assert rig.asked[rig.asked.len() - 1] is .AskClip { win, id } && win == rig.s.win && id == rig.s.paste_reqs[0].id
+            rig.can(.OtherPane)
+            rig.answer_paste(rig.s.paste_reqs[0].id, ["from/$name"])
+            assert rig.has("d/$name") && !rig.has("into/$name") && rig.has("from/$name") == (cmd is .Paste)
+            assert rig.s.paste_reqs.is_empty() && rig.at() == rig.path("into")
+            rig.can(.OtherPane)
+        }
+        // An answer nobody waits for does nothing.
+        rig.answer_paste(9999, ["from/f0"])
+        assert rig.inside("d") == " f0 f1" && rig.inside("from") == " f0"
+    }
+}
+
+/// Two pastes asked for before the clipboard answers either: each keeps its own folder, and whether it moves.
+test "overlapping pastes each keep their own request" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-clip-two", ["d/", "into/", "from/", "from/f0", "from/f1"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.can(.PasteMove)
+        rig.can(.OtherPane)
+        rig.can(.Paste)
+        let ids = [r.id for r in rig.s.paste_reqs]
+        assert ids.len() == 2
+        rig.answer_paste(ids[0], ["from/f0"])
+        assert rig.inside("d") == " f0" && rig.inside("into") == "" && !rig.has("from/f0")
+        rig.answer_paste(ids[1], ["from/f1"])
+        assert rig.inside("d") == " f0" && rig.inside("into") == " f1" && rig.has("from/f1") && rig.s.paste_reqs.is_empty()
+    }
+}
+
+/// The folder a paste was asked for in is replaced by another, or gone, by the time the clipboard answers:
+/// nothing is pasted, and the status bar says why.
+test "a paste into a folder replaced since it was asked for is refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-clip-swap", ["d/", "from/", "from/f0"])?
+        defer rig.close()
+        rig.can(.PasteMove)
+        satchel.fs.rename(rig.path("d"), rig.path("aside"))?
+        satchel.fs.create_dir(rig.path("d"))?
+        rig.answer_paste(rig.s.paste_reqs[0].id, ["from/f0"])
+        assert rig.has("from/f0") && rig.inside("d") == "" && rig.inside("aside") == ""
+        assert rig.note().starts_with("Nothing was pasted") && rig.note().contains("another folder now")
+        rig.did(.Reload)
+        rig.can(.PasteMove)
+        satchel.fs.remove_dir(rig.path("d"))?
+        rig.answer_paste(rig.s.paste_reqs[0].id, ["from/f0"])
+        assert rig.has("from/f0") && !rig.has("d") && rig.note().contains("isn't there any more")
+    }
+}
+
+/// What was cut in one window moves when it's pasted in another, once; copied, it stays.
+test "a cut in one window moves when it's pasted in another" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-clip-windows", ["d/", "d/file.txt", "d/into/"])?
+        defer rig.close()
+        rig.run(.NewWindow)
+        rig.settle()
+        rig.pick("file.txt")
+        rig.can(.Cut)
+        assert rig.note() == "Cut file.txt — paste to move it" && rig.has("d/file.txt")
+        assert rig.asked[rig.asked.len() - 1] is .PutClip(c) && c.cut && c.files == [rig.path("d/file.txt")] && c.text == satchel.fs.lossy(rig.path("d/file.txt"))
+        rig.turn_to(rig.more[0].win)
+        rig.go(rig.path("d/into"))
+        rig.can(.Paste)
+        rig.answer_paste(rig.s.paste_reqs[0].id, ["d/file.txt"])
+        assert rig.inside("d/into") == " file.txt" && rig.inside("d") == " into" && rig.app.clip is .None
+        assert listed(rig.more[0]) == " into"
+        // The other window's undo takes it back.
+        rig.turn_to(rig.more[0].win)
+        rig.did(.Undo)
+        assert rig.has("d/file.txt") && rig.inside("d/into") == ""
+        // Pasted again now, it's a copy: the cut is over.
+        rig.can(.Paste)
+        rig.answer_paste(rig.s.paste_reqs[0].id, ["d/file.txt"])
+        assert rig.inside("d") == " file 2.txt file.txt into" || rig.inside("d") == " file copy.txt file.txt into"
+    }
+}
+
+/// A cut in progress, then something else copied by another app: what's pasted is what the clipboard has now,
+/// copied. Paths in its text count when they're whole and there; with nothing on it, it says so.
+test "a paste of what another app put on the clipboard copies" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-clip-other", ["d/", "d/mine", "from/", "from/f0", "from/f1"])?
+        defer rig.close()
+        rig.pick("mine")
+        rig.can(.Cut)
+        rig.can(.Paste)
+        rig.answer_paste(rig.s.paste_reqs[0].id, ["from/f0"])
+        assert rig.inside("d") == " f0 mine" && rig.has("from/f0")
+        rig.can(.Paste)
+        let text = "${satchel.fs.lossy(rig.path("from/f1"))}\nfrom/f0\n${satchel.fs.lossy(rig.path("from/none"))}\n"
+        rig.on(.Clip { id: rig.s.paste_reqs[0].id, clip: satchel.host.Clip { text } })
+        rig.settle()
+        assert rig.inside("d") == " f0 f1 mine" && rig.has("from/f1")
+        rig.can(.Paste)
+        rig.on(.Clip { id: rig.s.paste_reqs[0].id, clip: satchel.host.Clip { text: "just words" } })
+        assert !rig.app.busy() && rig.note() == "Nothing to paste: copy some files first"
+    }
+}
+
+/// Copy Path: the selected items' paths, a line each; with nothing selected, the folder's.
+test "Copy Path copies paths as text" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-clip-path", ["d/", "d/a", "d/b", "e/"])?
+        defer rig.close()
+        let (a, b) = (satchel.fs.lossy(rig.path("d/a")), satchel.fs.lossy(rig.path("d/b")))
+        rig.run(.SelectAll)
+        rig.can(.CopyPath)
+        assert rig.fx[rig.fx.len() - 1] == .Clipboard("$a\n$b") && rig.app.clip is .None
+        rig.go(rig.path("e"))
+        rig.can(.CopyPath)
+        assert rig.fx[rig.fx.len() - 1] == .Clipboard(satchel.fs.lossy(rig.path("e")))
+    }
+}

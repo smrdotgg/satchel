@@ -1,0 +1,218 @@
+/// Batch Rename's dialog in a window: opened on what's selected, planned as it's typed in, applied as one
+/// operation, and refused when what it was planned for isn't so any more.
+namespace satchel.app
+
+priv fn plan_of(r: Rig) -> Vec<str> { if r.s.batch is .Some(b) { b.plan.new.clone() } else { ["no dialog"] } }
+
+priv fn blocked(r: Rig) -> Option<str> { if r.s.batch is .Some(b) { b.blocked() } else { .Some("no dialog") } }
+
+/// Sets the fields to `find`, `replace` and `start`, and works the plan out.
+priv fn Rig.rule(mut r: Rig, find: str, replace: str, start: str) needs { satchel.Os } {
+    r.on(.Batch(.Edit { field: .Find, text: find.clone() }))
+    r.on(.Batch(.Edit { field: .Replace, text: replace.clone() }))
+    r.on(.Batch(.Edit { field: .Start, text: start.clone() }))
+    r.settle()
+}
+
+/// What the items in the plan are called now and what they would be, sorted.
+pub fn planned(r: Rig) -> Vec<str> {
+    let .Some(b) = r.s.batch else { return ["no dialog"] }
+    let all = ["${b.items[i].name} > ${b.plan.new[i]}" for i in 0..b.items.len()]
+    all.sort()
+    all
+}
+
+/// With several selected, Rename opens Batch Rename, as Finder does; with one, it renames in the list.
+/// "Batch Rename…" opens it for any selection, with the rule used last. No key reaches the window behind it.
+test "Rename with several selected opens Batch Rename" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-batch-open", ["d/", "d/a.txt", "d/b.txt"])?
+        defer rig.close()
+        rig.pick("a.txt")
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(_) && rig.s.batch is .None
+        rig.on(.Rename(.Cancel))
+        rig.pick_all(["a.txt", "b.txt"])
+        assert rig.s.title(rig.app, .Rename) == "Batch Rename…"
+        assert rig.key("f2") && rig.s.rename is .None
+        assert rig.s.batch is .Some(b) && [i.name.clone() for i in b.items] == ["a.txt", "b.txt"]
+        rig.settle()
+        assert rig.s.batch is .Some(b) && b.known()
+        rig.type("x")
+        assert rig.s.batch is .Some(b) && b.find == "x"
+        assert rig.s.cur().filter == ""
+        assert rig.key("escape") && rig.s.batch is .None && rig.s.batch_rule.find == "x"
+        rig.pick("a.txt")
+        rig.can(.BatchRename)
+        assert rig.s.batch is .Some(b) && b.find == "x" && b.items.len() == 1
+    }
+}
+
+/// A pattern and numbers, applied: one operation, the renamed items selected under their new names, and one
+/// undo that gives them all their old ones back.
+test "a batch applies, selects and is undone as one" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-batch-apply", ["d/", "d/IMG_1.jpg", "d/IMG_2.jpg", "d/notes.txt"])?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.on(.Batch(.Flip(.Regex)))
+        rig.rule("^IMG_(\\d)$", "Trip {n:2} ($$1)", "5")
+        // Only what the pattern matches is counted.
+        assert plan_of(rig) == ["Trip 05 (1).jpg", "Trip 06 (2).jpg", "notes.txt"]
+        assert rig.s.batch is .Some(b) && b.plan.summary() == "2 will change"
+        assert blocked(rig) is .None
+        assert rig.key("enter") && rig.s.batch is .None && rig.app.owns_op(rig.s.win)
+        rig.settle()
+        assert rig.inside("d") == " Trip 05 (1).jpg Trip 06 (2).jpg notes.txt" && rig.picked() == " Trip 05 (1).jpg Trip 06 (2).jpg"
+        assert rig.note() == "Renamed 2 items" && rig.app.undo.len() == 1
+        rig.did(.Undo)
+        assert rig.inside("d") == " IMG_1.jpg IMG_2.jpg notes.txt" && rig.picked() == " IMG_1.jpg IMG_2.jpg"
+        assert rig.text("d/IMG_2.jpg") == "d/IMG_2.jpg"
+    }
+}
+
+/// Two items can trade names, but one can't take the name of another that keeps it.
+test "a swap of names through the dialog" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-batch-swap", ["d/", "d/x1", "d/x2"])?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.on(.Batch(.Flip(.Regex)))
+        rig.rule("^x1$", "x2", "")
+        assert plan_of(rig) == ["x2", "x2"] && blocked(rig) is .Some(_)
+        rig.on(.Batch(.Apply))
+        assert rig.s.batch is .Some(_) && !rig.app.busy()
+        rig.on(.Batch(.Edit { field: .Step, text: "-1" }))
+        rig.rule("^x(1|2)$", "x{n}", "2")
+        assert plan_of(rig) == ["x2", "x1"] && blocked(rig) is .None
+        rig.on(.Batch(.Apply))
+        rig.settle()
+        assert rig.text("d/x1") == "d/x2" && rig.text("d/x2") == "d/x1"
+        rig.did(.Undo)
+        assert rig.text("d/x1") == "d/x1" && rig.text("d/x2") == "d/x2"
+    }
+}
+
+/// A problem holds Rename back and says why; so does a pattern that isn't one.
+test "problems hold Batch Rename back" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-batch-blocked", ["d/", "d/a.txt", "d/b.txt", "d/taken.txt"])?
+        defer rig.close()
+        rig.pick_all(["a.txt", "b.txt"])
+        rig.run(.Rename)
+        rig.rule("a", "taken", "")
+        assert rig.s.batch is .Some(b) && b.plan.status[0] == .Problem("“taken.txt” already exists here")
+        assert blocked(rig) == .Some("Fix the problems to rename")
+        assert rig.key("enter") && rig.s.batch is .Some(_) && !rig.app.busy() && rig.note() == "Fix the problems to rename"
+        rig.on(.Batch(.Flip(.Regex)))
+        rig.rule("(", "taken", "")
+        assert blocked(rig) is .Some(why) && why.starts_with("Regex: ")
+        assert rig.key("enter") && !rig.app.busy() && rig.inside("d") == " a.txt b.txt taken.txt"
+    }
+}
+
+/// An item edited, or replaced, after the dialog read it: the whole batch is refused, saying which.
+test "an item changed since the preview is refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-batch-changed", ["d/", "d/a.txt", "d/b.txt"])?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.rule("", "new {n}", "")
+        rig.write("d/b.txt", "x")?
+        satchel.fs.set_times(rig.path("d/b.txt"), .Some(satchel.fs.Time.from_ms(4_000_000_000_000)), .None)?
+        rig.on(.Batch(.Apply))
+        rig.settle()
+        assert rig.note() == "Nothing was renamed: “b.txt” was edited since the preview." && rig.inside("d") == " a.txt b.txt"
+        // Replaced before the dialog opened, since the folder was read: it says so, and Rename waits.
+        rig.did(.Reload)
+        rig.replace("d/b.txt")?
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.settle()
+        assert rig.s.batch is .Some(b) && b.plan.status[1] is .Problem(why) && why.starts_with("It was replaced since the folder was read")
+        rig.on(.Batch(.Apply))
+        rig.settle()
+        assert rig.inside("d") == " a.txt b.txt" && rig.text("d/b.txt") == "someone else's"
+    }
+}
+
+/// A pattern that doesn't compile (half typed) stops the plan a worker may still be on for the rule before.
+test "a rule that doesn't compile stops the older plan" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-batch-stops", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.settle()
+        rig.app.desk.hold(true)
+        rig.on(.Batch(.Flip(.Regex)))
+        rig.on(.Batch(.Edit { field: .Find, text: "a" }))
+        let before = rig.s.batch_plans
+        assert rig.s.batch is .Some(b) && b.stale()
+        rig.on(.Batch(.Edit { field: .Find, text: "[ab" }))
+        assert rig.s.batch is .Some(b) && b.error is .Some(_) && !b.stale()
+        rig.app.desk.hold(false)
+        rig.settle()
+        // Nothing of the older rule lands, and the next one is worked out.
+        assert rig.s.batch_plans == before && blocked(rig) is .Some(why) && why.starts_with("Regex: ")
+        rig.rule("[ab]", "{name}{n}", "1")
+        assert blocked(rig) is .None && plan_of(rig) == ["a1", "b2"]
+    }
+}
+
+/// Many items are planned on a worker; Enter before the plan is in applies it once it is.
+test "a big batch is planned on a worker, and Enter waits for it" {
+    provide { satchel.Live, std.Unsafe } {
+        let names: Vec<str> = ["d/"]
+        let n = satchel.batch.SYNC_ITEMS + 20
+        for i in 0..n { names.push("d/f${1000 + i}") }
+        let rig = on_d("satchel-batch-big", names)?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        assert rig.s.batch is .Some(b) && !b.known()
+        rig.settle()
+        rig.on(.Batch(.Edit { field: .Find, text: "f" }))
+        rig.app.desk.hold(true)
+        rig.on(.Batch(.Edit { field: .Replace, text: "g" }))
+        assert rig.s.batch is .Some(b) && b.stale() && b.blocked() == .Some("Updating…")
+        rig.on(.Batch(.Apply))
+        assert rig.s.batch is .Some(_) && !rig.app.busy()
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.batch is .None && rig.note() == "Renamed $n items"
+        assert !rig.has("d/f1000") && rig.has("d/g1000") && rig.has("d/g${999 + n}") && rig.s.cur().targets().len() == n
+    }
+}
+
+/// A pattern made to be slow never holds the window up: one too big is refused, and the worst that isn't is
+/// worked out on a worker, which a newer rule stops.
+test "a hostile pattern never freezes the window" {
+    provide { satchel.Live, std.Unsafe } {
+        let long = std.text.repeat("a", 200)
+        let names: Vec<str> = ["d/"]
+        for i in 0..40 { names.push("d/$long${10 + i}") }
+        let rig = on_d("satchel-batch-hostile", names)?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Rename)
+        rig.settle()
+        rig.on(.Batch(.Flip(.Regex)))
+        rig.settle()
+        rig.app.desk.hold(true)
+        let began = std.sys.Clock.now()
+        rig.on(.Batch(.Edit { field: .Find, text: "(?:a?){10000}a{10000}" }))
+        assert rig.s.batch is .Some(b) && b.error is .Some(why) && why.contains("too big")
+        rig.on(.Batch(.Edit { field: .Find, text: "(?:a?){300}a{300}" }))
+        assert rig.s.batch is .Some(b) && b.stale()
+        rig.on(.Batch(.Edit { field: .Find, text: "(?:a?){299}a{299}" }))
+        // Only compiled here, never matched.
+        assert std.sys.Clock.now() - began < 1_000_000_000
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.batch is .Some(b) && b.error is .None && !b.stale()
+    }
+}

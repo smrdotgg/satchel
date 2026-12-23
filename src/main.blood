@@ -6,6 +6,8 @@ namespace satchel
 
 pub fn main() -> u8 {
     provide { Live, std.Unsafe, ui.WindowHost } {
+        // SATCHEL_TIMING and SATCHEL_BENCH, read once: off, this is all there is of it.
+        let log = satchel.timing.init()
         let first = std.sys.Env.arg_bytes(0)
         // `satchel --version`: what's installed, without a window (CI runs the Mac package's Intel
         // slice this way, under Rosetta).
@@ -17,8 +19,8 @@ pub fn main() -> u8 {
         if first is .Some(a) && a.view_of() == b"--restore-folder-default" { return restore_default() }
         // Windows: `satchel.exe <folder>` with a Satchel already running hands it the folder (a new
         // tab there) and exits before any window.
-        if satchel.incoming.hand_off_args() { return 0 }
-        if satchel.window.run() { return 0 }
+        if !(log is .Some(t) && t.benching()) && satchel.incoming.hand_off_args() { return 0 }
+        if satchel.window.run(move log) { return 0 }
         let _ = try std.os.eprint("Satchel couldn't open a window\n")
         1
     }
