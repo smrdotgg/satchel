@@ -35,10 +35,20 @@ priv fn typing(scene: ui.Scene<satchel.app.Msg>) -> bool {
 
 /// Puts `ui`'s focus where the state says, once what it's on has been drawn. True when it moved, which
 /// takes another frame to show.
+///
+/// On a card without a field it goes to what the card's own keys act on, so that a reader says it. The card
+/// has every key either way, and draws its own ring.
 fn Win.follow_focus(mut w: Win, app: satchel.app.App) -> bool needs { ui.WindowHost } {
     let want = wanted(w.state)
     let had = std.mem.replace(mut w.typing_in, want.clone())
     let asked = std.mem.take(mut w.focus)
+    if asked is .None && w.state.carded() && !typing(w.scene) {
+        let .Some(to) = satchel.view.card_control(w.scene, w.state) else { return false }
+        if to == w.scene.focused() { return false }
+        focus(mut w.scene, w.state, app, to)
+        w.scene.eph.pointer_focus = true
+        return true
+    }
     let to = if asked is .Some(.Some(key)) { control(w.scene, key) ?? ui.Id.none() }
         else if asked is .Some(_) { ui.Id.none() }
         // A button pressed with the pointer gives the keys back; one walked to with Tab keeps them.
@@ -96,7 +106,10 @@ priv fn Shell.pressed(mut s: Shell, i: u64, key: ui.KeyIn, mods: ui.Mods) -> boo
             .None => false
         }
     }
+    let carded = s.wins[i].state.carded()
+    // The start of a text file, beside the list, is scrolled by the keys that scroll once it has them.
+    if !carded && satchel.view.text_key(key, mods) && control(s.wins[i].scene, "contents") == .Some(s.wins[i].scene.focused()) { return false }
     // A button walked to with Tab is pressed by the keys that press buttons.
-    if s.wins[i].walked() && plain && key is .Enter | .Space | .Tab { return false }
+    if !carded && s.wins[i].walked() && plain && key is .Enter | .Space | .Tab { return false }
     s.wins[i].state.key(mut s.app, key, mods)
 }
