@@ -1,0 +1,311 @@
+/// The sidebar in one window, beyond the favorites themselves (`places`, with their names) and the
+/// volumes: which favorites are gone, a favorite being dragged, and what adding, removing and moving
+/// one does.
+///
+/// Each change is made to the window's own list at once and given to the app's one [`Saver`]; what
+/// comes back in [`Did`] says what's left for the window to do.
+namespace satchel.sidebar
+
+/// The most workers looking at favorites at once, for each window: a dead network folder holds up one
+/// of them, never the window, and many favorites never mean many threads.
+pub const LOOKERS: u64 = 2
+
+pub struct Side {
+    /// The favorites come from `sidebar.toml` (not the defaults): a settings reload leaves them alone.
+    pub custom: bool = false
+    /// A favorite being dragged: from where, to where.
+    pub drag: Option<(u64, u64)> = .None
+    /// The navigation a sidebar click asked for (its request and folder), so a folder that turns out
+    /// gone is marked.
+    pub going: Option<(u64, std.path.OsPath)> = .None
+    /// The favorites changed (or just landed): look at the new ones once the first frame is on screen
+    /// ([`Side.look_if_due`]).
+    pub look_due: bool = false
+    /// The window's first frame is on screen.
+    pub shown: bool = false
+    /// Something is being dragged over the sidebar (folders to add).
+    pub drop_hover: bool = false
+    /// The folders looked at, or asked about, each once for as long as Satchel runs.
+    priv seen: Vec<Seen> = []
+    priv lookers: Lookers
+    /// The favorites' revision this window shows ([`Saver.rev`]).
+    priv rev: u64 = 0
+    /// A newer list that came while a favorite was being dragged here: shown when the drag ends, with
+    /// the drag's move made on it ([`Side.drag_favorite_by`]).
+    priv held: Option<Favorites> = .None
+}
+
+/// A favorite's one look; `gone` is `None` until it answers.
+priv struct Seen { path: std.path.OsPath, gone: Option<bool> }
+
+/// Which looks are out and which wait.
+priv struct Lookers {
+    waiting: Vec<std.path.OsPath> = []
+    /// By slot; there are [`LOOKERS`].
+    out: Vec<Option<std.path.OsPath>>
+}
+
+priv fn Lookers.new() -> Lookers { Lookers { out: [.None for _ in 0..LOOKERS] } }
+
+/// A look for a worker: [`is_gone`] of `path`. Each `slot` (below [`LOOKERS`]) needs a lane of its
+/// own in the window, in which nothing else is asked until its answer is in.
+@derive(Eq, Show)
+pub struct Look { pub slot: u64, pub path: std.path.OsPath }
+
+/// What a change to the sidebar leaves for the window to do. After every one, ask [`Saver.start`]
+/// whether there's something to write.
+@derive(Eq, Show)
+pub struct Did {
+    /// To say in the status bar.
+    pub note: Option<str> = .None
+    /// The other windows are to show this window's favorites, as of this revision
+    /// ([`Side.take_favorites`]).
+    pub tell: Option<u64> = .None
+    /// Something on screen changed.
+    pub changed: bool = false
+}
+
+pub fn Side.new() -> Side { Side { lookers: Lookers.new() } }
+
+/// Another window's sidebar: what was found looking at each favorite (so nothing is looked at again),
+/// at the revision it shows.
+pub fn Side.for_new_window(s: Side) -> Side {
+    Side {
+        custom: s.custom, rev: s.rev, lookers: Lookers.new()
+        seen: [Seen { path: x.path.clone(), gone: x.gone } for x in s.seen]
+    }
+}
+
+/// Whether the favorite at `p` is known to be gone.
+pub fn Side.is_missing(s: Side, p: std.path.OsPath) -> bool {
+    for x in s.seen { if satchel.volumes.same(x.path, p) { return x.gone == .Some(true) } }
+    false
+}
+
+/// Keeps what's known of `p`. True when that's news.
+priv fn Side.know(mut s: Side, p: std.path.OsPath, gone: Option<bool>) -> bool {
+    for x in mut s.seen {
+        if !satchel.volumes.same(x.path, p) { continue }
+        let news = x.gone != gone
+        x.gone = gone
+        return news
+    }
+    s.seen.push(Seen { path: p.clone(), gone })
+    gone is .Some(_)
+}
+
+/// What a click on a sidebar item (or ⌘1–9) does.
+@derive(Eq, Show)
+pub enum Go {
+    /// There's no such item, or its folder is on screen.
+    Stay
+    /// It's a favorite known to be gone.
+    Say { note: str }
+    /// Go there. A `favorite`'s navigation is kept in [`Side.going`].
+    To { path: std.path.OsPath, favorite: bool }
+}
+
+/// A click on sidebar item `i` while the folder `cwd` is on screen: goes there, unless it's a favorite
+/// known to be gone, which says so.
+pub fn Side.go_place(s: Side, places: Vec<(str, std.path.OsPath)>, volumes: Vec<satchel.volumes.Volume>, i: u64, cwd: std.path.OsPath, home: std.path.OsPath) -> Go {
+    let .Some((name, path)) = place_at(places, volumes, i) else { return .Stay }
+    let favorite = i < places.len()
+    if favorite && s.is_missing(path) { return .Say { note: gone(name, path, home) } }
+    if satchel.volumes.same(path, cwd) { return .Stay }
+    .To { path: move path, favorite }
+}
+
+/// What a click on a favorite that's gone says.
+priv fn gone(name: str, path: std.path.OsPath, home: std.path.OsPath) -> str {
+    "“$name” isn't there any more (${satchel.fs.pretty_in(path, home)}). Right-click it to remove it from the sidebar"
+}
+
+/// A sidebar click's folder turned out not to be there: dimmed from now on. What to say.
+pub fn Side.place_missed(mut s: Side, places: Vec<(str, std.path.OsPath)>, path: std.path.OsPath, home: std.path.OsPath) -> str {
+    let _ = s.know(path, .Some(true))
+    let name = if favorite_here(places, path) is .Some(i) { places[i].0.clone() } else { name_for(path, home) }
+    gone(name, path, home)
+}
+
+/// Queues one look at each favorite not looked at yet; [`Side.next_look`] hands them out.
+pub fn Side.look_at_favorites(mut s: Side, places: Vec<(str, std.path.OsPath)>) {
+    for (_, p) in places {
+        if s.seen.any({ x => satchel.volumes.same(x.path, p) }) { continue }
+        let _ = s.know(p, .None)
+        s.lookers.waiting.push(p.clone())
+    }
+}
+
+/// The looks that are due start, once the window's first frame is on screen and the startup read has
+/// landed (`ready`).
+pub fn Side.look_if_due(mut s: Side, places: Vec<(str, std.path.OsPath)>, ready: bool) {
+    if !s.look_due || !s.shown || !ready { return }
+    s.look_due = false
+    s.look_at_favorites(places)
+}
+
+/// The next look for a worker, if there's one and a free slot. Call it until it has none, after
+/// [`Side.look_if_due`] and [`Side.looked`].
+pub fn Side.next_look(mut s: Side) -> Option<Look> {
+    for slot in 0..LOOKERS {
+        if s.lookers.out[slot] is .Some(_) { continue }
+        let path = s.lookers.waiting.try_remove(0)?
+        s.lookers.out[slot] = .Some(path.clone())
+        return .Some(Look { slot, path: move path })
+    }
+    .None
+}
+
+/// The look in `slot` answered. True when something on screen changed.
+pub fn Side.looked(mut s: Side, slot: u64, gone: bool) -> bool {
+    let .Some(p) = std.mem.take(mut s.lookers.out[slot]) else { return false }
+    s.know(p, .Some(gone))
+}
+
+/// Looks still to answer, or to be asked.
+pub fn Side.looking(s: Side) -> u64 {
+    let n = s.lookers.waiting.len()
+    for x in s.lookers.out { if x is .Some(_) { n += 1 } }
+    n
+}
+
+/// Whether there's no folder at `p`. On a worker: a dead network folder can hold it up forever.
+pub fn is_gone(p: std.path.OsPath) -> bool needs { satchel.Os } { !((try std.sys.Fs.stat_follow_os(p)).ok() is .Some(s) && s.kind is .Dir) }
+
+/// Saves `edit`, already made to `places`.
+priv fn Side.save_favorites(mut s: Side, places: Vec<(str, std.path.OsPath)>, mut saver: Saver, edit: Edit, move note: Option<str>) -> Did {
+    let .Some(rev) = saver.save(edit, [p.1.clone() for p in places]) else {
+        return Did { note: .Some("Couldn't save the sidebar: a folder's name isn't valid Unicode"), changed: true }
+    }
+    s.custom = true
+    s.rev = rev
+    Did { note: move note, tell: .Some(rev), changed: true }
+}
+
+/// The favorites as of a revision (another window's edit, or what was written): this window shows
+/// them, unless it has a newer revision already. While a favorite is being dragged here they're held,
+/// and shown when the drag ends (the drag's rows stay as they were under the pointer until then). True
+/// when they changed here.
+pub fn Side.take_favorites(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, f: Favorites) -> bool {
+    let newest = if s.held is .Some(h) { std.num.max(s.rev, h.rev) } else { s.rev }
+    if f.rev < newest { return false }
+    if s.drag is .Some(_) {
+        s.held = .Some(Favorites { rev: f.rev, list: f.list.clone() })
+        return false
+    }
+    s.rev = f.rev
+    if same_places(places, f.list) { return false }
+    places = f.list.clone()
+    s.custom = true
+    // Each new favorite gets its one look.
+    s.look_due = true
+    true
+}
+
+priv fn same_places(a: Vec<(str, std.path.OsPath)>, b: Vec<(str, std.path.OsPath)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].0 != b[i].0 || !satchel.volumes.same(a[i].1, b[i].1) { return false } }
+    true
+}
+
+/// Adds `dirs` (folders, known to be there) to the favorites, at `at` or the end; those already there
+/// stay where they are.
+pub fn Side.add_favorites(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, mut saver: Saver, dirs: Vec<std.path.OsPath>, at: Option<u64>) -> Did {
+    let new: Vec<std.path.OsPath> = []
+    for d in dirs { if favorite_here(places, d) is .None && !has(new, d) { new.push(d.clone()) } }
+    if new.is_empty() { return Did { note: .Some("Already in the sidebar"), changed: true } }
+    for p in new { let _ = s.know(p, .Some(false)) }
+    let to = std.num.min(at ?? places.len(), places.len())
+    let before: Option<std.path.OsPath> = if to < places.len() { .Some(places[to].1.clone()) } else { .None }
+    let first = name_for(new[0], saver.home)
+    let note = if new.len() == 1 { "Added “$first” to the sidebar" } else { "Added ${new.len()} folders to the sidebar" }
+    for p in named(new, saver.home) { put(mut places, to, (p.0.clone(), p.1.clone())); to += 1 }
+    s.save_favorites(places, mut saver, .Add { dirs: move new, before: move before }, .Some(move note))
+}
+
+/// "Remove from Sidebar" for favorite `i`. Only the sidebar changes; the folder stays.
+pub fn Side.remove_favorite(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, mut saver: Saver, i: u64) -> Did {
+    let .Some((name, path)) = places.try_remove(i) else { return Did {} }
+    s.save_favorites(places, mut saver, .Remove { path: move path }, .Some("Removed “$name” from the sidebar (the folder itself is untouched)"))
+}
+
+/// Moves favorite `from` to `to`.
+pub fn Side.move_favorite(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, mut saver: Saver, from: u64, to: u64) -> Did {
+    let .Some(edit) = move_edit(places, from, to) else { return Did {} }
+    s.make_move(mut places, mut saver, edit)
+}
+
+/// Moving favorite `from` to place `to`, as an operation (the favorite, and the one it goes before), so
+/// it can be made on a list that changed since.
+priv fn move_edit(places: Vec<(str, std.path.OsPath)>, from: u64, to: u64) -> Option<Edit> {
+    if from >= places.len() || to >= places.len() || from == to { return .None }
+    // The one it goes before, counted while it's still in its old place.
+    let next = if to > from { to + 1 } else { to }
+    .Some(.Move { path: places[from].1.clone(), before: if next < places.len() { .Some(places[next].1.clone()) } else { .None } })
+}
+
+/// Makes `edit` (a move) on the favorites as they are now, and saves it.
+priv fn Side.make_move(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, mut saver: Saver, edit: Edit) -> Did {
+    let paths = [p.1.clone() for p in places]
+    edit.apply(mut paths)
+    let old = std.mem.take(mut places)
+    for p in paths { if favorite_here(old, p) is .Some(i) && old.try_remove(i) is .Some(x) { places.push(move x) } }
+    s.save_favorites(places, mut saver, edit, .None)
+}
+
+/// Where a drag has got to.
+@derive(Copy, Eq, Show)
+pub enum DragStage { Moving, Dropped, Cancelled }
+
+/// A drag of favorite `i` that has travelled `dy` down: the place it would land shows while it moves
+/// (one place per row's height travelled), and letting go there moves it. Nothing animates.
+pub fn Side.drag_favorite_by(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, mut saver: Saver, i: u64, stage: DragStage, dy: f32) -> Did {
+    if i >= places.len() { return Did {} }
+    let to = std.num.clamp(i.to_f32() + (dy / ROW_STEP).round(), 0.0, (places.len() - 1).to_f32()).to_u64()
+    if stage is .Moving {
+        if s.drag == .Some((i, to)) { return Did {} }
+        s.drag = .Some((i, to))
+        return Did { changed: true }
+    }
+    // The move, worked out on the rows the drag was over; then whatever newer list came meanwhile, and
+    // the move made on it (never the old list over the new one).
+    let edit: Option<Edit> = if stage is .Cancelled { .None } else { move_edit(places, i, to) }
+    let changed = std.mem.take(mut s.drag) is .Some(_)
+    if std.mem.take(mut s.held) is .Some(h) && s.take_favorites(mut places, h) { changed = true }
+    if edit is .Some(e) { s.make_move(mut places, mut saver, e) } else { Did { changed } }
+}
+
+/// What a worker found of the folders dropped on the sidebar.
+pub struct Dropped {
+    /// Those that are folders.
+    pub dirs: Vec<std.path.OsPath>
+    /// What to say of a row that changed since its listing read it.
+    pub changed: Option<str>
+}
+
+/// Looks at what was dropped on the sidebar, from another app or rows of a list (each still with the
+/// item its listing read there): which are folders and, for a list's rows, still that item. On a
+/// worker; a newer drop takes the older one's place.
+pub fn check_dropped(items: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)>) -> Dropped needs { satchel.Os } {
+    let out = Dropped { dirs: [], changed: .None }
+    for (p, id) in items {
+        if id is .Some(_) && satchel.fs.ident_at(p) != id {
+            let name = if satchel.volumes.leaf(p) is .Some(n) { satchel.fs.lossy(std.path.OsPath.from_bytes(n.view_of())) } else { "" }
+            out.changed = .Some("“$name” changed since it was dragged, so it wasn't added: drag it again")
+        } else if !is_gone(p) {
+            out.dirs.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Adds the dropped folders, now that they've been looked at.
+pub fn Side.land_dropped(mut s: Side, mut places: Vec<(str, std.path.OsPath)>, mut saver: Saver, d: Dropped) -> Did {
+    if d.dirs.is_empty() {
+        let why = d.changed ?? "Only folders can go in the sidebar"
+        return Did { note: .Some(why.clone()), changed: true }
+    }
+    let did = s.add_favorites(mut places, mut saver, d.dirs, .None)
+    if d.changed is .Some(why) { did.note = .Some(why.clone()) }
+    did
+}
