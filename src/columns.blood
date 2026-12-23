@@ -1,0 +1,93 @@
+/// The column view (As Columns): Finder's column browser. This file is what a column and a tab's
+/// columns are.
+namespace satchel.columns
+
+/// A column's width to start with, the narrowest and widest a divider drags it, in points.
+pub const COL_W: f32 = 220.0
+pub const COL_MIN: f32 = 140.0
+pub const COL_MAX: f32 = 520.0
+/// The divider after each column: a 1 pt line in the middle of a strip the pointer can grab.
+pub const DIVIDER: f32 = 5.0
+/// How many milliseconds a change waits for the columns it needs, at most (all of them, together),
+/// before drawing without them; a slower listing lands when it comes. Less than a frame: a key that
+/// moves the cursor onto a large folder still lands within one.
+pub const WAIT: u64 = 4
+
+/// Where a column's listing is.
+@derive(Eq, Show)
+pub enum Load {
+    /// Off screen (or not read yet): no entries.
+    Off
+    Loading
+    Ready
+    Failed(str)
+}
+
+/// The element of the column numbered `uid`.
+pub fn key_of(uid: u64) -> str { "col-$uid" }
+
+/// One column other than the active one.
+pub struct Column {
+    pub path: std.path.OsPath
+    /// Its number, for its element's key: a column keeps it (and its element its scroll) for as long as
+    /// it shows the same folder.
+    pub uid: u64
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
+    /// The whole folder, sorted (empty unless [`Load.Ready`]).
+    pub entries: Vec<satchel.fs.Entry> = []
+    /// Which of `entries` the hidden-file rule shows.
+    pub visible: satchel.marked.Rows
+    /// The item highlighted: in a column left of the active one, the next folder on the way.
+    pub pick: Option<std.path.OsPath> = .None
+    pub load: Load = .Off
+    /// Changes whenever `visible` does.
+    pub version: u64
+    pub sort: satchel.fs.Sort
+    pub hidden: bool = false
+    /// The read it waits for, and the lane that read has: 0 and none until it's sent.
+    pub req: u64 = 0
+    pub lane: Option<u64> = .None
+    /// Where its rows are scrolled to, written by the view (geometry, for an in-window drop).
+    pub scroll: f32 = 0.0
+}
+
+/// A tab's columns while it shows as columns ([`satchel.folder.Folder.cols`]).
+pub struct Columns {
+    pub root: std.path.OsPath
+    /// From the root down to the active folder's parent.
+    pub left: Vec<Column> = []
+    /// The selected folder's contents, while the cursor is on one folder.
+    pub right: Option<Column> = .None
+    /// The selected file's preview takes the place on the right (the active pane only).
+    pub preview: bool = false
+    /// The first column on screen (counting the left ones, the active one, then the right one).
+    pub first: u64 = 0
+    /// How many fit, as last worked out.
+    pub fit: u64 = 1
+    /// The active folder and what's on its right the scroll was last set for: either changing shows the
+    /// deepest columns again.
+    shown_for: Option<(std.path.OsPath, Option<std.path.OsPath>, bool)> = .None
+    /// The folder just left, as a column, for the next sync to reuse if it shows the same folder;
+    /// dropped by that sync otherwise. Never kept past it.
+    pub spare: Vec<Column> = []
+    /// Horizontal wheel travel not yet turned into a column.
+    pub wheel: f32 = 0.0
+    /// The folder a file drag hovers over in a column other than the active one.
+    pub drop_target: Option<std.path.OsPath> = .None
+    /// The folder an in-window drag in this pane would land in now (a row's or a column's).
+    pub drag_over: Option<std.path.OsPath> = .None
+    /// Where each column on screen is (window points), as last laid out: the view writes it, an
+    /// in-window drop reads it (geometry, not file data).
+    pub hits: Vec<Hit> = []
+}
+
+/// A column on screen as it was laid out: its rect, and which column it was then, by its element's
+/// number (which moves with its listing when a column becomes the active one or stops being it) and
+/// its folder's path and identity. A drop resolves against that column, wherever its listing is now,
+/// never against whichever folder is active by then.
+pub struct Hit {
+    pub rect: [f32; 4]
+    pub uid: u64
+    pub path: std.path.OsPath
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
+}
