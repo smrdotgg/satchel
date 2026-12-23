@@ -1,0 +1,123 @@
+/// The rules of the preview's one read at a time. What the window would do in the middle of a read
+/// is done from inside a pretend OS request, so every run is the same.
+namespace satchel.preview
+
+priv fn pdf_job(d: std.r#test.TempDir, name: str) -> Job fails { std.sys.IoError } {
+    Job { path: std.path.OsPath.from_str(d.join(name)?), is_dir: false, is_link: false, ext: satchel.fs.ext(name).clone(), size: 8, fit: DEFAULT_FIT }
+}
+
+/// Runs what's asked for: how many answers landed.
+priv fn work(w: Worker) -> u64 needs { satchel.Os } {
+    let landed = 0u64
+    w.run({ => landed += 1 })
+    landed
+}
+
+/// What the window does while `a.pdf` is read. Any other file has a thumbnail at once.
+priv enum Mid { Moves(Vec<Job>), Closes }
+
+priv layer Acts(slots: Shared<Mutex<Slots>>, want: Shared<Mutex<Vec<u64>>>, rings: Shared<satchel.thumb.Bell>, does: Mid, seen: Shared<Mutex<Vec<str>>>): satchel.thumb.Thumbs needs { satchel.host.Posix, std.sys.Clock, satchel.thumb.BellSys } {
+    fn instead(path: std.path.OsPath, stop: satchel.Stop, bell: satchel.thumb.Bell) -> Option<satchel.thumb.Thumb> {
+        let name = last_name(path)
+        Shared.with_mutex(seen) { mut s => s.push(name.clone()) }
+        if name != "a.pdf" { return .Some(.Image(satchel.thumb.Rgba { w: 1, h: 1, px: [1, 2, 3, 255] })) }
+        let w = Worker { slots: slots.share(), want: want.share(), bell: rings.share() }
+        match does {
+            .Moves(jobs) => for j in jobs { let _ = w.request(j.clone()) }
+            .Closes => w.cancel()
+        }
+        w.release()
+        // The request that was on: it never answers, but it's told.
+        let how = if satchel.thumb.wait(stop, bell, 5000, { move r => r.drop(); true }) is .Stopped(_) { "stopped" } else { "ran out" }
+        Shared.with_mutex(seen) { mut s => s.push(how) }
+        .Some(.Stopped)
+    }
+}
+
+test "an answer is given once, to the request it's for" {
+    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("a.txt")?, b"alpha\nbeta\n")?
+        std.sys.Fs.write(d.join("b.txt")?, b"next")?
+        let w = Worker.new()
+        defer w.release()
+        assert w.take() is .None
+        assert work(w) == 0
+        let first = w.request(pdf_job(d, "a.txt")?)
+        assert w.take() is .None
+        assert work(w) == 1
+        let got = w.take()
+        assert got is .Some(a) && a.req == first && a.loaded.body is .Text(t) && t.line(1) == "beta"
+        assert w.take() is .None
+        // Nothing is kept: the same file is read again.
+        let again = w.request(pdf_job(d, "a.txt")?)
+        assert again > first && work(w) == 1
+        // An answer not taken yet goes when something else is asked for, or the panel closes.
+        let _ = w.request(pdf_job(d, "b.txt")?)
+        assert w.take() is .None
+        assert work(w) == 1
+        w.cancel()
+        assert w.take() is .None
+        let _ = w.request(pdf_job(d, "b.txt")?)
+        w.cancel()
+        assert work(w) == 0
+    }
+}
+
+/// The selection moves twice while a read is on: that read stops at once and shows nothing, the
+/// request it passed over never runs, and the last one's answer lands.
+test "moving on stops the read, and only the newest request runs" {
+    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        for name in ["a.pdf", "b.pdf", "c.pdf"] { std.sys.Fs.write(d.join(name)?, b"%PDF-1.4")? }
+        let w = Worker.new()
+        defer w.release()
+        let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move seen)
+        let first = w.request(pdf_job(d, "a.pdf")?)
+        let moves: Mid = .Moves([pdf_job(d, "b.pdf")?, pdf_job(d, "c.pdf")?])
+        provide { Acts(w.slots, w.want, w.bell, moves, seen) } { assert work(w) == 1 }
+        assert Shared.with_mutex(seen, { mut s => s.clone() }) == ["a.pdf", "stopped", "c.pdf"]
+        assert w.take() is .Some(a) && a.req == first + 2 && a.loaded.body is .Image(_)
+    }
+}
+
+test "closing in the middle of a read drops it" {
+    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("a.pdf")?, b"%PDF-1.4")?
+        let w = Worker.new()
+        defer w.release()
+        let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move seen)
+        let _ = w.request(pdf_job(d, "a.pdf")?)
+        let closes: Mid = .Closes
+        provide { Acts(w.slots, w.want, w.bell, closes, seen) } { assert work(w) == 0 }
+        assert w.take() is .None
+        assert Shared.with_mutex(seen, { mut s => s.clone() }) == ["a.pdf", "stopped"]
+    }
+}
+
+/// However many threads come to work, one does.
+test "a second thread finds the first at it and leaves" {
+    provide { satchel.Live, std.Unsafe, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("a.txt")?, b"alpha")?
+        let job = pdf_job(d, "a.txt")?
+        let w = Worker.new()
+        let other = w.share()
+        let _ = w.request(move job)
+        Shared.with_mutex(w.slots) { mut s => s.busy = true }
+        assert work(other) == 0
+        assert other.take() is .None
+        Shared.with_mutex(w.slots) { mut s => s.busy = false }
+        assert work(other) == 1
+        assert w.take() is .Some(_)
+        w.release()
+        other.release()
+    }
+}
