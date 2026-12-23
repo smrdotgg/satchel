@@ -68,13 +68,13 @@ test "a search streams its results and reports counts" {
     provide { satchel.Live, std.Unsafe } {
         with_tree(["a.txt", "sub/b.txt", "sub/deeper/c.txt", "sub/other.md"]) { root, desk =>
             let f = begun(desk, root, "")
-            assert !f.s.walking() && f.s.status(root, 0).starts_with("Search names in ")
+            assert !f.s.walking() && f.s.status(satchel.fs.pretty(root), 0).starts_with("Search names in ")
             f.again(desk, ".txt")
-            assert f.s.walking() && f.s.status(root, 0) == "Searching… 0 found in 0 items"
+            assert f.s.walking() && f.s.status(satchel.fs.pretty(root), 0) == "Searching… 0 found in 0 items"
             f.settle(desk)
             assert !f.s.walking() && f.names() == ["a.txt", "sub/b.txt", "sub/deeper/c.txt"]
             assert f.s.upto == 3
-            let line = f.s.status(root, f.entries.len())
+            let line = f.s.status(satchel.fs.pretty(root), f.entries.len())
             assert line.starts_with("3 found in 6 items · ") && (line.ends_with(" ms") || line.ends_with(" s"))
             // Nothing is kept: the same search walks again.
             let g = f.s.generation
@@ -93,21 +93,21 @@ test "the status says what went wrong and what was left out" {
         s.query = "hit"
         s.unreadable = 2
         s.took = .Some(1800)
-        assert s.status(root, 0) == "0 found in 0 items · 1.8 s · 2 folders couldn't be read"
+        assert s.status(satchel.fs.pretty(root), 0) == "0 found in 0 items · 1.8 s · 2 folders couldn't be read"
         s.unreadable = 1
         s.took = .Some(12_400)
-        assert s.status(root, 0) == "0 found in 0 items · 12 s · 1 folder couldn't be read"
+        assert s.status(satchel.fs.pretty(root), 0) == "0 found in 0 items · 12 s · 1 folder couldn't be read"
         s.unreadable = 0
         s.capped = true
         s.took = .Some(300)
         s.visited = 1_234_567
-        assert s.status(root, 100_000) == "100,000 found in 1,234,567 items · 300 ms · stopped at 100,000 results"
+        assert s.status(satchel.fs.pretty(root), 100_000) == "100,000 found in 1,234,567 items · 300 ms · stopped at 100,000 results"
         s.stopped = true
-        assert s.status(root, 1).starts_with("Stopped · 1 found in ")
+        assert s.status(satchel.fs.pretty(root), 1).starts_with("Stopped · 1 found in ")
         s.bad = .Some("no such glob")
-        assert s.status(root, 1) == "no such glob"
+        assert s.status(satchel.fs.pretty(root), 1) == "no such glob"
         s.error = .Some("Permission denied")
-        assert s.status(root, 1) == "Couldn't search /a: Permission denied"
+        assert s.status(satchel.fs.pretty(root), 1) == "Couldn't search /a: Permission denied"
         assert count(0) == "0" && count(999) == "999" && count(1000) == "1,000" && count(1_234_567) == "1,234,567"
     }
 }
@@ -122,12 +122,12 @@ test "the list grows only so far while the walk goes on" {
             assert f.s.take_in(1400) == .Some((700, LIVE_ROWS))
             assert f.s.take_in(2100) is .None
             assert f.s.upto == LIVE_ROWS
-            let line = f.s.status(root, 2100)
+            let line = f.s.status(satchel.fs.pretty(root), 2100)
             assert line.contains("2,100 found") && line.ends_with("showing the first 1,000 until it's done")
             // Esc stops it: everything found joins the list.
             assert f.s.stop(desk) && !f.s.stop(desk)
             assert f.s.take_in(2100) == .Some((LIVE_ROWS, 2100))
-            let after = f.s.status(root, 2100)
+            let after = f.s.status(satchel.fs.pretty(root), 2100)
             assert after.starts_with("Stopped · ") && !after.contains("showing the first")
         }?
     }

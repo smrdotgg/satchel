@@ -77,7 +77,7 @@ priv fn right_side(s: satchel.app.State, f: satchel.folder.Folder, home: std.pat
     if f.is_loading() { out.push(("loading", "Loading…", SMALL, 1.0)) }
     if s.show_hidden && !(f.is_drives() && f.search is .None) { out.push(("hidden", "hidden shown", SMALL, 0.7)) }
     let picked = if f.picked_size() is .Some(p) { "${picked_text(p)} · " } else { "" }
-    if search_says(f, home) is .Some(line) { out.push(("counts", "$picked$line", NUM, 1.0)); return out }
+    if f.search is .Some(q) { out.push(("counts", "$picked${q.status(satchel.fs.pretty_in(f.cwd, home), f.entries.len())}", NUM, 1.0)); return out }
     if f.is_drives() {
         if f.drives is .Some(d) { out.push(("counts", drives_text(d.visible.len(), d.items.len()), NUM, 1.0)) }
         return out
@@ -108,28 +108,4 @@ pub fn picked_text(p: satchel.marked.Picked) -> str {
     let size = satchel.fs.fmt_size(p.bytes)
     if p.folders == 0 { return "${p.count} selected · $size" }
     "${p.count} selected · $size + ${p.folders} folder${if p.folders == 1 { "" } else { "s" }}"
-}
-
-/// A search's line: "Searching… 1,234 found in 18,000 items", then "1,234 found in 52,113 items · 1.8 s".
-pub fn search_says(f: satchel.folder.Folder, home: std.path.OsPath) -> Option<str> {
-    let .Some(q) = f.search else { return .None }
-    if q.error is .Some(e) { return .Some("Couldn't search ${satchel.fs.pretty_in(f.cwd, home)}: $e") }
-    if q.bad is .Some(why) { return .Some(why.clone()) }
-    if q.query.is_empty() { return .Some("Search names in ${satchel.fs.pretty_in(f.cwd, home)} and every folder in it") }
-    let (found, seen) = (satchel.search.count(f.entries.len()), satchel.search.count(q.visited))
-    let line = if q.took is .Some(ms) {
-        "${if q.stopped { "Stopped · " } else { "" }}$found found in $seen items · ${took_text(ms)}"
-    } else if f.entries.len() > q.upto {
-        "Searching… $found found in $seen items · showing the first ${satchel.search.count(q.upto)} until it's done"
-    } else { "Searching… $found found in $seen items" }
-    if q.capped { line.push(" · stopped at ${satchel.search.count(satchel.search.MAX_RESULTS)} results") }
-    if q.unreadable > 0 { line.push(" · ${satchel.search.count(q.unreadable)} folder${if q.unreadable == 1 { "" } else { "s" }} couldn't be read") }
-    .Some(line)
-}
-
-/// A time of `ms` milliseconds: "340 ms", "1.8 s", "12 s".
-priv fn took_text(ms: u64) -> str {
-    if ms < 1000 { return "$ms ms" }
-    if ms < 9950 { let tenths = (ms + 50) / 100; return "${tenths / 10}.${tenths % 10} s" }
-    "${(ms + 500) / 1000} s"
 }
