@@ -177,10 +177,21 @@ priv fn rename_over(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, i: u6
 /// The key of the field an item's name turns into.
 pub const RENAME: str = "rename"
 
+/// Measures what's in the rename's field, when that changed: without it `ui` takes every letter to be as wide
+/// as the next, and draws the cursor through them.
+pub fn measure_rename(mut s: satchel.app.State, sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(took) = std.mem.take(mut s.rename) else { return }
+    let r = move took
+    let t = (if s.panes[s.active].f.view.is_grid() { RENAME_CELL } else { RENAME_FIELD }).t
+    // As wide as it gets: `ui` scrolls it.
+    r.edit.layout(sh.host_handle(), ui.FieldFont { size: t.size, face: s.faces.slot(t.face) }, std.f32.MAX)
+    s.rename = .Some(move r)
+}
+
 /// The rename's field, `w` points wide at (`x`, `y`) of the list.
 fn rename_field(mut v: ui.View<satchel.app.Msg>, r: satchel.app.Rename, x: f32, y: f32, w: f32, how: Field, l: Look) {
     let through = v.style(still(ui.Style { blocks_input: false, clip_children: true, ..ui.Style {} }))
     let g = v.open_stack("renaming", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: through })
-    field(mut v, RENAME, "Name", "Name", r.edit, Field { w: .Fixed(w), ..how }, l, { move t => .Rename(.Edit(move t)) })
+    edit_field(mut v, RENAME, "Name", "Name", r.edit, Field { w: .Fixed(w), ..how }, l, { move c => .Rename(.Edit(move c)) })
     v.end(move g)
 }
