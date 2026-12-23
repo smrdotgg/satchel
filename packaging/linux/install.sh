@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installs Satchel for this user only, no root needed:
 #   ~/.local/bin/satchel
+#   ~/.local/lib/satchel/libwgpu_native.so   (when the package has it)
 #   ~/.local/share/applications/satchel.desktop   (so the desktop lists it, and it can be the folder default)
 #   ~/.local/share/icons/hicolor/*/apps/satchel.png and scalable/apps/satchel.svg
 # It doesn't make Satchel the default for folders: that's "Make Satchel the Default for Folders…"
@@ -12,13 +13,22 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${PREFIX:-}" ]; then
 	bin=$PREFIX/bin
+	lib=$PREFIX/lib/satchel
 	data=$PREFIX/share
 else
 	bin=$HOME/.local/bin
+	lib=$HOME/.local/lib/satchel
 	data=${XDG_DATA_HOME:-$HOME/.local/share}
 fi
 
 mkdir -p "$bin" "$data/applications"
+# The library first: a binary without it doesn't start. (A Satchel that's running keeps the old one.)
+if [ -f "$here/libwgpu_native.so" ]; then
+	mkdir -p "$lib"
+	cp "$here/libwgpu_native.so" "$lib/libwgpu_native.so.new"
+	chmod 644 "$lib/libwgpu_native.so.new"
+	mv -f "$lib/libwgpu_native.so.new" "$lib/libwgpu_native.so"
+fi
 cp "$here/satchel" "$bin/satchel.new"
 chmod 755 "$bin/satchel.new"
 mv -f "$bin/satchel.new" "$bin/satchel"
