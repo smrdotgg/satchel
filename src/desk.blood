@@ -6,12 +6,13 @@
 /// Waiting threads sleep in the kernel. (Blood's own channels wake on a timer while they wait.)
 namespace satchel
 
-/// A window takes a few of these and gives them back when it closes.
-pub const LANES: u64 = 512
+/// How many there are at first; more are made when they're all lent ([`Desk.widen`]).
+pub const LANES: u64 = 64
 priv const MOST_THREADS: u64 = 48
 
 pub struct Job { pub lane: u64, pub req: u64, pub work: Work }
-pub struct Done { pub lane: u64, pub req: u64, pub answer: Answer }
+/// `last` unless the work goes on and this is only how far it is.
+pub struct Done { pub lane: u64, pub req: u64, pub last: bool, pub answer: Answer }
 
 /// A handle on the one desk; each thread holds its own.
 pub linear struct Desk {
@@ -27,14 +28,18 @@ pub linear struct Desk {
     pub walks: satchel.search.Walks
 }
 
-priv struct Crew { free: u64 = 0, threads: u64 = 0 }
+/// With `by_hand` no thread starts and whoever holds the desk does the work; `held`, only when told
+/// ([`Desk.work`]).
+priv struct Crew { free: u64 = 0, threads: u64 = 0, by_hand: bool = false, held: bool = false }
 
 /// What the work running for one request holds: when to give up, and where to say how far it is.
 pub linear struct Task { pub stop: Stop, priv desk: Desk, priv lane: u64, priv req: u64 }
 
 /// Sends an answer before the last one: progress, or the part that's ready.
-pub fn Task.tell(t: Task, move answer: Answer) needs { Os } {
-    let got: Option<Done> = .Some(Done { lane: t.lane, req: t.req, answer: move answer })
+pub fn Task.tell(t: Task, move answer: Answer) needs { Os } { t.say(false, move answer) }
+
+priv fn Task.say(t: Task, last: bool, move answer: Answer) needs { Os } {
+    let got: Option<Done> = .Some(Done { lane: t.lane, req: t.req, last, answer: move answer })
     t.desk.done.with { c => give(c, mut got) }
     t.desk.bell.ring(0)
 }
@@ -45,12 +50,21 @@ priv fn Task.release(move t: Task) needs { Os } {
     desk.release()
 }
 
-pub fn Desk.new() -> Desk needs { Os } {
+pub fn Desk.new() -> Desk needs { Os } { Desk.made(false) }
+
+/// A desk with no threads, for tests: what's waited for is done here and now ([`Desk.take_within`]),
+/// and the rest when told ([`Desk.work`]), so nothing depends on how busy the machine is.
+pub fn Desk.by_hand() -> Desk needs { Os } { Desk.made(true) }
+
+/// Makes a desk by hand as slow as can be (`on`): waiting gets nothing done, only [`Desk.work`] does.
+pub fn Desk.hold(d: Desk, on: bool) { Shared.with_mutex(d.crew) { mut t => t.held = on } }
+
+priv fn Desk.made(by_hand: bool) -> Desk needs { Os } {
     Desk {
         jobs: Shared.new(std.sync.Channel.unbounded<Job>())
         done: Shared.new(std.sync.Channel.unbounded<Done>())
         want: Shared.new_mutex([0u64 for _ in 0..LANES])
-        crew: Shared.new_mutex(Crew {})
+        crew: Shared.new_mutex(Crew { by_hand })
         go: satchel.host.Gate.new()
         bell: satchel.host.Bell.new()
         walks: satchel.search.Walks.new()
@@ -77,7 +91,7 @@ pub fn Desk.ask(d: Desk, lane: u64, req: u64, move work: Work) needs { Os } {
     d.jobs.with { c => give(c, mut job) }
     let waiting = d.jobs.with { c => c.len() }
     let more = Shared.with_mutex(d.crew) { mut t =>
-        let more = waiting > t.free && t.threads < MOST_THREADS
+        let more = !t.by_hand && waiting > t.free && t.threads < MOST_THREADS
         if more { t.threads += 1; t.free += 1 }
         more
     }
@@ -94,6 +108,24 @@ priv fn give<T: std.Portable + std.Storable>(c: std.sync.Channel<T>, mut item: O
 /// Drops whatever `lane` was doing.
 pub fn Desk.cancel(d: Desk, lane: u64) { Shared.with_mutex(d.want) { mut w => w[lane] = 0 } }
 
+/// Whether `lane` still waits for request `req`.
+pub fn Desk.wants(d: Desk, lane: u64, req: u64) -> bool { req != 0 && Shared.with_mutex(d.want, { mut w => w[lane] }) == req }
+
+/// The last answer to `req` has been taken: `lane` waits for nothing.
+pub fn Desk.settle(d: Desk, lane: u64, req: u64) { Shared.with_mutex(d.want) { mut w => if w[lane] == req { w[lane] = 0 } } }
+
+/// How many lanes wait for something.
+pub fn Desk.waiting(d: Desk) -> u64 {
+    Shared.with_mutex(d.want) { mut w =>
+        let n: u64 = 0
+        for r in w { if r != 0 { n += 1 } }
+        n
+    }
+}
+
+/// Makes room for lanes below `lanes`.
+pub fn Desk.widen(d: Desk, lanes: u64) { Shared.with_mutex(d.want) { mut w => while w.len() < lanes { w.push(0) } } }
+
 /// The next answer still wanted, without waiting.
 pub fn Desk.take(d: Desk) -> Option<Done> {
     loop {
@@ -108,12 +140,36 @@ pub fn Desk.take(d: Desk) -> Option<Done> {
 /// for its answer rather than drawing without it.
 pub fn Desk.take_within(d: Desk, limit_ms: u64) -> Option<Done> needs { Os } {
     let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let (by_hand, held) = Shared.with_mutex(d.crew) { mut t => (t.by_hand, t.held) }
     loop {
         let got = d.take()
         if got is .Some(_) { return move got }
+        if by_hand {
+            if held || !d.work() { return .None }
+            continue
+        }
         let now = std.sys.Clock.now()
         if now >= until { return .None }
         satchel.host.wait(d.bell, [], ((until - now) / 1_000_000 + 1).to_i32())
+    }
+}
+
+/// Does one job, unless nobody wants it any more.
+priv fn Desk.do(d: Desk, move job: Job) needs { Os } {
+    let Job { lane, req, work } = move job
+    let task = Task { stop: Stop.of(d.want, lane, req), desk: d.share(), lane, req }
+    if !task.stop.now() {
+        let answer = run(move work, task)
+        task.say(true, move answer)
+    }
+    task.release()
+}
+
+/// Does the oldest job here and now; `false` when there's none. For a desk [`by_hand`](Desk.by_hand).
+pub fn Desk.work(d: Desk) -> bool needs { Os } {
+    match move d.jobs.with({ c => c.try_recv() }) {
+        .Ok(job) => { d.do(move job); true }
+        .Err(_) => false
     }
 }
 
@@ -123,13 +179,7 @@ pub fn Desk.serve(d: Desk) needs { Os } {
         match move d.jobs.with({ c => c.try_recv() }) {
             .Ok(job) => {
                 Shared.with_mutex(d.crew) { mut t => t.free -= 1 }
-                let Job { lane, req, work } = move job
-                let task = Task { stop: Stop.of(d.want, lane, req), desk: d.share(), lane, req }
-                if !task.stop.now() {
-                    let answer = run(move work, task)
-                    task.tell(move answer)
-                }
-                task.release()
+                d.do(move job)
                 Shared.with_mutex(d.crew) { mut t => t.free += 1 }
             }
             .Err(e) => {

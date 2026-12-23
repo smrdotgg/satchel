@@ -1,0 +1,300 @@
+/// Asking for a folder's listing, and reading it on a worker.
+namespace satchel.folder
+
+/// The identities of the items a read is to select, beside their names ([`Pending.select`],
+/// [`Pending.cursor`]); empty when unknown (what an operation made: found by name).
+@derive(Eq, Show)
+pub struct Ids {
+    pub select: Vec<Option<satchel.fs.Ident>> = []
+    pub cursor: Option<satchel.fs.Ident> = .None
+}
+
+pub fn Ids.is_empty(i: Ids) -> bool { i.cursor is .None && i.select.all({ x => x is .None }) }
+
+/// An item to select: its name, and its identity when known.
+@derive(Eq, Show)
+pub struct Named {
+    pub os: std.path.OsPath
+    pub id: Option<satchel.fs.Ident> = .None
+}
+
+/// The read a folder waits for.
+@derive(Eq, Show)
+pub struct Pending {
+    /// Which request this is: only its own answer lands, never one for a newer request of the same
+    /// path, another tab or another pane.
+    pub req: u64
+    pub path: std.path.OsPath
+    pub nav: Nav
+    /// Names to select once the listing lands (the selection, exactly: those still there); the cursor
+    /// goes on `cursor`, else the first. Only the cursor's name: just it selected, as after a click.
+    pub select: Vec<std.path.OsPath> = []
+    /// Where the cursor goes, when not on the first of `select` (it may be deselected).
+    pub cursor: Option<std.path.OsPath> = .None
+    /// Nothing was selected (a reload or a hidden tab of a folder with nothing selected): it lands
+    /// with nothing selected, even where an item appeared (a folder newly opened selects its first
+    /// row).
+    pub none: bool = false
+    /// Start renaming the first selected name once it lands (a new folder).
+    pub rename: bool = false
+    /// Where to scroll the list once it lands ([`Nav.Show`]).
+    pub scroll: f32 = 0.0
+    /// The selection's `picks` when it was asked for: a reload that lands after a newer pick keeps the
+    /// user's choice instead of `select`.
+    pub picks: u64 = 0
+    /// The identities of `select` and the cursor's item, when known (a hidden tab's): the read finds an
+    /// item renamed since under its new name.
+    pub ids: Ids = Ids {}
+}
+
+/// Where the cursor goes once it lands.
+pub fn Pending.cursor_name(p: Pending) -> Option<std.path.OsPath> {
+    if p.cursor is .Some(c) { return .Some(c.clone()) }
+    if p.select.is_empty() { .None } else { .Some(p.select[0].clone()) }
+}
+
+/// Whether it lands with items marked (two or more, or one the cursor isn't on), rather than the
+/// cursor alone selected.
+pub fn Pending.marks(p: Pending) -> bool { marks_for(p.select, p.cursor) }
+
+pub fn marks_for(select: Vec<std.path.OsPath>, cursor: Option<std.path.OsPath>) -> bool {
+    if select.len() != 1 { return select.len() > 1 }
+    if cursor is .Some(c) { c != select[0] } else { false }
+}
+
+/// What its read is to select, worked out on the worker: by name and identity when the identities are
+/// known, else by name.
+priv fn pick_of(p: Pending) -> Pick {
+    if !p.ids.is_empty() {
+        let select = [Named { os: p.select[i].clone(), id: if i < p.ids.select.len() { p.ids.select[i] } else { .None } } for i in 0..p.select.len()]
+        let cursor: Option<Named> = if p.cursor is .Some(c) { .Some(Named { os: c.clone(), id: p.ids.cursor }) } else { .None }
+        return .Chosen { select, cursor }
+    }
+    if p.marks() { .Names(p.select.clone()) } else { .Nothing }
+}
+
+/// What a read is to select once it lands, worked out on its worker.
+pub enum Pick {
+    Nothing
+    /// These names (to mark: two or more, or one the cursor isn't on).
+    Names(Vec<std.path.OsPath>)
+    /// The selection on screen when it was asked for, as it was.
+    Kept(Kept)
+    /// These items (and the cursor's), by name and identity (a hidden tab shown again).
+    Chosen { select: Vec<Named>, cursor: Option<Named> }
+}
+
+/// The selection on screen, for a worker: the names one after another in one buffer, so a selection
+/// of a hundred thousand is copied within a frame (a name each on its own takes far longer).
+pub struct Kept {
+    priv names: std.bytes.Bytes
+    /// Where each name ends in `names`.
+    priv ends: Vec<u64>
+    priv ids: Vec<Option<satchel.fs.Ident>>
+    priv cursor: Option<Named>
+}
+
+/// What a worker is asked.
+pub enum Ask {
+    /// The folder at `path` (`user`'s drives, for the Drives view), sorted by `sort`, with what `pick`
+    /// says found in it.
+    Read { req: u64, path: std.path.OsPath, sort: satchel.fs.Sort, pick: Pick, user: str }
+    /// A listing that's been read, for a selection made since it was asked for: found in it.
+    Find { answer: Answer, kept: Kept }
+}
+
+/// Which request it is.
+pub fn Ask.req(a: Ask) -> u64 { match a { .Read { req, .. } => req, .Find { answer, .. } => answer.req } }
+
+/// A finished read, tagged with the request that asked for it and the sort it was sorted by.
+pub struct Answer {
+    pub req: u64
+    pub sort: satchel.fs.Sort
+    pub listing: satchel.fs.Listing
+    /// Its entries that are to be selected ([`Pending.marks`]), found on the worker, so landing a
+    /// reload of a big folder with a big selection doesn't look through it on the window's thread.
+    pub marks: Option<satchel.marked.Bits> = .None
+    /// The selection it was asked to keep ([`Pick.Kept`], [`Pick.Chosen`]), found on the worker by name
+    /// and identity: the names, and the cursor's ([`Pending.select`], [`Pending.cursor`]).
+    pub chosen: Option<Chosen> = .None
+    /// The drives, when `listing.path` is the Drives view's (`drives.is_drives`).
+    pub drives: Option<Vec<satchel.drives.Drive>> = .None
+}
+
+/// The items a selection was found as.
+@derive(Eq, Show)
+pub struct Chosen {
+    pub select: Vec<std.path.OsPath>
+    pub cursor: Option<std.path.OsPath>
+}
+
+/// Does `ask`, on a worker. One that's stopped comes back empty: nobody waits for it.
+pub fn run(move ask: Ask, task: satchel.Task) -> Answer needs { satchel.Os } {
+    let (req, path, sort) = match ask { .Read { req, path, sort, .. } => (req, path.clone(), sort), .Find { answer, .. } => (answer.req, answer.listing.path.clone(), answer.sort) }
+    if read_until(move ask, task.stop) is .Some(a) { return a }
+    Answer.new(req, sort, satchel.fs.Listing { path: move path, result: .Ok([]), dir_id: .None, missing: false })
+}
+
+/// [`run`], or `None` once it's stopped.
+pub fn read_until(move ask: Ask, stop: satchel.Stop) -> Option<Answer> needs { satchel.Os } {
+    match move ask {
+        .Read { req, path, sort, pick, user } => {
+            if satchel.drives.is_drives(path) {
+                if stop.now() { return .None }
+                return .Some(Answer.of_drives(req, sort, satchel.drives.list(user)))
+            }
+            let .Some(listing) = satchel.fs.list_until(path, sort, stop) else { return .None }
+            let a = Answer.new(req, sort, move listing)
+            a.pick(move pick)
+            .Some(a)
+        }
+        .Find { answer, kept } => {
+            let a = move answer
+            a.marks = .None
+            a.chosen = .None
+            a.pick(.Kept(move kept))
+            .Some(a)
+        }
+    }
+}
+
+pub fn Answer.new(req: u64, sort: satchel.fs.Sort, move listing: satchel.fs.Listing) -> Answer { Answer { req, sort, listing: move listing } }
+
+pub fn Answer.of_drives(req: u64, sort: satchel.fs.Sort, move drives: Vec<satchel.drives.Drive>) -> Answer {
+    Answer { req, sort, listing: satchel.fs.Listing { path: satchel.drives.path(), result: .Ok([]), dir_id: .None, missing: false }, drives: .Some(move drives) }
+}
+
+/// Works out `pick` on this listing: its names, and the entries to mark. On a worker.
+pub fn Answer.pick(mut a: Answer, move pick: Pick) needs { satchel.Os } {
+    let .Ok(entries) = a.listing.result else { return }
+    match move pick {
+        .Nothing => {}
+        .Names(v) => { a.marks = .Some(mark_named(entries, v)) }
+        .Kept(k) => a.choose(k.named(), k.cursor)
+        .Chosen { select, cursor } => a.choose(select, cursor)
+    }
+}
+
+/// Finds `select` and the cursor's item in this listing ([`find_named`]), and the entries to mark. On
+/// a worker.
+priv fn Answer.choose(mut a: Answer, select: Vec<Named>, cursor: Option<Named>) needs { satchel.Os } {
+    let .Ok(entries) = a.listing.result else { return }
+    let found = find_named(entries, select, cursor)
+    if marks_for(found.select, found.cursor) { a.marks = .Some(mark_named(entries, found.select)) }
+    a.chosen = .Some(move found)
+}
+
+/// Its names, each with its identity.
+pub fn Kept.named(k: Kept) -> Vec<Named> {
+    let from: u64 = 0
+    let out: Vec<Named> = Vec.with_capacity(k.ends.len())
+    for i in 0..k.ends.len() {
+        let all: [u8] = k.names
+        out.push(Named { os: std.path.OsPath.from_bytes(all[from..k.ends[i]]), id: k.ids[i] })
+        from = k.ends[i]
+    }
+    out
+}
+
+// ---- asking -------------------------------------------------------------------------------------
+
+/// Asks for a fresh read of `path` as request `req`, `select` selected once it lands (a newer request
+/// wins).
+pub fn Folder.request(mut f: Folder, req: u64, move path: std.path.OsPath, nav: Nav, move select: Vec<std.path.OsPath>, rename: bool) {
+    f.request_chosen(req, move path, nav, move select, .None, Ids {}, rename)
+}
+
+/// [`Folder.request`] with the cursor's item apart from the selection ([`Pending.cursor`]), and the
+/// items' identities when known ([`Pending.ids`]).
+pub fn Folder.request_chosen(mut f: Folder, req: u64, move path: std.path.OsPath, nav: Nav, move select: Vec<std.path.OsPath>, move cursor: Option<std.path.OsPath>, move ids: Ids, rename: bool) {
+    let p = Pending { req, path: move path, nav, select: move select, cursor: move cursor, rename, picks: f.selection.picks, ids: move ids }
+    let pick = pick_of(p)
+    f.request_pick(move p, move pick)
+}
+
+/// A read of the folder again keeping the selection on screen as it is: handed to the worker as it is
+/// ([`Kept`]), which finds it in the new listing.
+pub fn Folder.request_kept(mut f: Folder, req: u64, nav: Nav, rename: bool) {
+    let p = Pending { req, path: f.cwd.clone(), nav, none: f.selected_row() is .None, rename, picks: f.selection.picks }
+    let kept = f.kept()
+    f.request_pick(move p, .Kept(move kept))
+}
+
+priv fn Folder.request_pick(mut f: Folder, move p: Pending, move pick: Pick) {
+    // Going anywhere ends a search (its walk stops), and the thumbnails being decoded. The go-to field
+    // stays as it is (a reload keeps it; a navigation that lands clears its text and closes it
+    // together).
+    f.end_search()
+    f.tiles_for = .None
+    // A column being made active is superseded.
+    f.adopted = .None
+    let was = if f.pending is .Some(o) { o.path == f.cwd } else { false }
+    f.reread = p.path != f.cwd && (f.reread || was)
+    f.ask = .Some(.Read { req: p.req, path: p.path.clone(), sort: f.sort, pick: move pick, user: "" })
+    f.pending = .Some(move p)
+}
+
+/// The read to send, once, in the folder's lane, for `user` (whose drives the Drives view shows). It
+/// takes the place of the one on its way there.
+pub fn Folder.read(mut f: Folder, mut q: satchel.volinfo.Queue, user: str) -> Option<Ask> {
+    let .Some(ask) = std.mem.take(mut f.ask) else { return .None }
+    match move ask {
+        .Read { req, path, sort, pick, .. } => {
+            // An answer about the folder's volume asked before isn't wanted: the new listing asks again
+            // when it lands, with the volume its identity names.
+            f.free_inbox.forget(mut q)
+            .Some(.Read { req, path, sort, pick, user: user.clone() })
+        }
+        .Find { answer, kept } => .Some(.Find { answer, kept })
+    }
+}
+
+/// Re-reads the folder as request `req`, keeping its selection (or selecting `names` instead). A tab
+/// still waiting for the read that shows it reads again, still restoring its selection and scroll.
+pub fn Folder.reload(mut f: Folder, req: u64, move names: Vec<std.path.OsPath>, rename: bool) {
+    if f.pending is .Some(p) && p.nav is .Show {
+        let scroll = p.scroll
+        let old = p.clone()
+        if names.is_empty() {
+            f.request_chosen(req, f.cwd.clone(), .Show, old.select.clone(), old.cursor.clone(), old.ids.clone(), false)
+        } else {
+            f.request_chosen(req, f.cwd.clone(), .Show, move names, .None, Ids {}, false)
+        }
+        if std.mem.take(mut f.pending) is .Some(took) {
+            let n = move took
+            n.scroll = scroll
+            f.pending = .Some(move n)
+        }
+        return
+    }
+    // The selection as it is on screen; or the items named (what an operation made).
+    if names.is_empty() { f.request_kept(req, .Reload, rename) } else { f.request(req, f.cwd.clone(), .Reload, move names, rename) }
+}
+
+/// The selection on screen, for a worker.
+pub fn Folder.kept(f: Folder) -> Kept {
+    let n = f.selection.count(f.visible)
+    let names = std.bytes.Bytes.new()
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    let ids: Vec<Option<satchel.fs.Ident>> = Vec.with_capacity(n)
+    f.selection.each(f.visible) { r =>
+        let i = f.visible.at(r)
+        names.push_bytes(f.entries[i].os.view_of())
+        ends.push(names.len())
+        ids.push(f.entries[i].id)
+    }
+    Kept { names, ends, ids, cursor: if f.cursor() is .Some(e) { .Some(Named { os: e.os.clone(), id: e.id }) } else { .None } }
+}
+
+/// The selection by name, exactly, in display order (with nothing marked, the cursor's item), and the
+/// cursor's item apart (it may be off the selection): what a hidden tab keeps, and what a reload puts
+/// back ([`Pending.select`], [`Pending.cursor`]).
+pub fn Folder.selection_names(f: Folder) -> (Vec<std.path.OsPath>, Option<std.path.OsPath>) {
+    ([f.entries[i].os.clone() for i in f.targets()], f.cursor_name())
+}
+
+/// Whether request `req` is its, or one of its columns'.
+pub fn Folder.waits(f: Folder, req: u64) -> bool {
+    if f.pending is .Some(p) && p.req == req { return true }
+    f.cols is .Some(c) && c.waits(req)
+}

@@ -3,12 +3,12 @@ namespace satchel
 test "a folder asked for is answered" {
     provide { Live, std.Unsafe } {
         let desk = Desk.new()
-        desk.ask(3, 1, .List { dir: "/" })
+        desk.ask(3, 1, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") }))
         let got = desk.take_within(5000)
         assert got is .Some(_)
         if move got is .Some(d) {
             assert d.lane == 3
-            assert d.answer is .Listed(_)
+            assert d.answer is .Looked { gone: false, .. }
         }
         desk.release()
     }
@@ -17,7 +17,7 @@ test "a folder asked for is answered" {
 test "only the newest request in a lane is answered" {
     provide { Live, std.Unsafe } {
         let desk = Desk.new()
-        for i in 1..=20 { desk.ask(0, i, .List { dir: "/" }) }
+        for i in 1..=20 { desk.ask(0, i, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") })) }
         let got = desk.take_within(5000)
         assert got is .Some(d) && d.req == 20
         assert desk.take_within(50) is .None
@@ -28,7 +28,7 @@ test "only the newest request in a lane is answered" {
 test "a cancelled lane answers nothing" {
     provide { Live, std.Unsafe } {
         let desk = Desk.new()
-        desk.ask(0, 1, .List { dir: "/" })
+        desk.ask(0, 1, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") }))
         desk.cancel(0)
         assert desk.take_within(50) is .None
         desk.release()

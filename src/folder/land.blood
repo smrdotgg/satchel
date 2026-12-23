@@ -1,0 +1,235 @@
+/// A listing landing in its folder.
+namespace satchel.folder
+
+/// What came of an answer.
+pub enum Landed {
+    /// Nobody waits for it any more.
+    Stale
+    /// The user has picked something else since a reload was asked for: that's to be found in what was
+    /// read first, on a worker ([`Folder.read`] has it).
+    Later
+    /// It was one of the columns'.
+    Column
+    /// It's on screen.
+    Shown(Shown)
+    /// It couldn't be read.
+    Failed(Failed)
+}
+
+/// A listing that's on screen now.
+@derive(Copy, Eq, Show)
+pub struct Shown {
+    pub req: u64
+    /// It was gone to, not read again: Jump's history hears of it (unless it's the drives), and the
+    /// status bar's note goes.
+    pub navigated: bool
+    /// The first item selected is to be renamed (a new folder).
+    pub rename: bool
+    /// It's the drives.
+    pub drives: bool
+}
+
+/// Why a listing couldn't be read.
+@derive(Eq, Show)
+pub struct Failed {
+    pub req: u64
+    pub path: std.path.OsPath
+    pub why: str
+    /// There's no folder there.
+    pub missing: bool
+}
+
+/// Shows a finished listing if it's the one being waited for (a newer request wins). After it, the
+/// caller sends whatever there is to read ([`Folder.read`]): `next` is that request's number, should
+/// the folder on screen have to be read again.
+pub fn Folder.land(mut f: Folder, move a: Answer, next: u64, mut q: satchel.volinfo.Queue, mut fx: Vec<satchel.app.Fx>) -> Landed needs { satchel.Os } {
+    let mine = if f.pending is .Some(p) { p.req == a.req && p.path == a.listing.path } else { false }
+    if !mine { return if f.land_column(move a, mut fx) { .Column } else { .Stale } }
+    let .Some(took) = std.mem.take(mut f.pending) else { return .Stale }
+    let p = move took
+    let ans = move a
+    if std.mem.take(mut ans.drives) is .Some(drives) { return f.land_drives(move p, move drives, mut q, mut fx) }
+    // A column made active brings its element and rows, for its own request only.
+    let adopted: Option<Adopted> = .None
+    if std.mem.take(mut f.adopted) is .Some(d) && d.req == p.req { adopted = .Some(move d) }
+    // A reload (after a rename, a copy, a new folder) asked to select what the operation made; if the user
+    // picked something else meanwhile, their choice stands, so a ⌘C right after a click copies what was
+    // clicked.
+    if p.nav is .Reload && f.selection.picks != p.picks {
+        p.rename = false
+        p.picks = f.selection.picks
+        p.select = []
+        p.cursor = .None
+        p.none = f.selected_row() is .None
+        // The selection on screen now, found in the new listing on a worker (looking through a big folder
+        // here would hold up the window). Then it lands, unless the user picks again meanwhile.
+        if ans.listing.result is .Ok(_) {
+            let kept = f.kept()
+            f.pending = .Some(move p)
+            f.ask = .Some(.Find { answer: move ans, kept: move kept })
+            return .Later
+        }
+    }
+    // What a worker worked out from the selection kept on screen: the names, the cursor's.
+    if std.mem.take(mut ans.chosen) is .Some(c) {
+        p.select = c.select.clone()
+        p.cursor = c.cursor.clone()
+    }
+    let elsewhere = p.path != f.cwd
+    let reread = f.reread
+    f.reread = false
+    match std.mem.replace(mut ans.listing.result, .Ok([])) {
+        .Err(why) => {
+            // The folder on screen couldn't be read again (a reload, a tab shown): what it listed before
+            // isn't shown or acted on any more, only why it can't be read. (A navigation elsewhere that
+            // fails leaves the folder it was in, as it was.)
+            if !elsewhere {
+                f.clear()
+                f.dir_id = .None
+            }
+            let failed = Failed { req: p.req, path: p.path.clone(), why: why.clone(), missing: ans.listing.missing }
+            // A navigation that replaced a read of the folder on screen, and failed: that read again.
+            if reread && elsewhere { f.request_kept(next, .Reload, false) }
+            .Failed(move failed)
+        }
+        .Ok(entries) => {
+            let shown = Shown { req: p.req, navigated: p.nav.goes(), rename: p.rename, drives: false }
+            f.show_listing(move p, move entries, ans.sort, ans.listing.dir_id, std.mem.take(mut ans.marks), move adopted, mut q, mut fx)
+            .Shown(shown)
+        }
+    }
+}
+
+/// `entries`, read as `p` asked and sorted by `sort`, go on screen.
+priv fn Folder.show_listing(
+    mut f: Folder, move p: Pending, move entries: Vec<satchel.fs.Entry>, sort: satchel.fs.Sort, dir_id: Option<satchel.noclobber.DirId>,
+    move marks: Option<satchel.marked.Bits>, move adopted: Option<Adopted>, mut q: satchel.volinfo.Queue, mut fx: Vec<satchel.app.Fx>,
+) needs { satchel.Os } {
+    f.leave_drives(mut q)
+    let list = move entries
+    let several = p.marks()
+    let bits: Option<satchel.marked.Bits> = move marks
+    // The sort changed while it was being read. What's to be selected moves with its entries.
+    if sort != f.sort {
+        if std.mem.take(mut bits) is .Some(took) {
+            let b = move took
+            sort_carrying(mut list, mut b, f.sort)
+            bits = .Some(move b)
+        } else {
+            satchel.fs.sort_entries(mut list, f.sort)
+        }
+    }
+    let old = std.mem.replace(mut f.cwd, p.path.clone())
+    let old_id = std.mem.replace(mut f.dir_id, dir_id)
+    let moved = old != f.cwd
+    if moved {
+        // Another folder: its visible rows are the list's to say, and no row of it is under a drag yet (a
+        // name is no row of another folder).
+        f.grid_rows = .None
+        f.drop_target = .None
+    }
+    went(mut f.back, mut f.fwd, p.nav, old)
+    // The column view: the folder just left can be a column in the same frame (on the right after going up,
+    // on the left after going in), from this listing.
+    let leaves = moved && f.cols is .Some(_)
+    // The rows the folder showed, for the column it becomes (when they're its whole listing, no filter):
+    // kept with their version rather than worked out again.
+    let rows: Option<(satchel.marked.Rows, u64)> = .None
+    if leaves && f.filter.is_empty() { rows = .Some((std.mem.take(mut f.visible), f.version)) }
+    let left = std.mem.replace(mut f.entries, move list)
+    let uid: Option<u64> = if adopted is .Some(d) { .Some(d.uid) } else { .None }
+    if leaves && !left.is_empty() {
+        // The column left takes the element the folder was drawn as; the folder, the one of the column it
+        // came from, or a new one.
+        let drawn = f.col_uid
+        f.col_uid = .Some(uid ?? f.numbers.next())
+        f.leave_column(move old, move left, old_id, drawn, move rows)
+    }
+    f.now = now()
+    if p.nav.goes() {
+        f.filter = ""
+        f.goto = false
+    }
+    // The rows before were the old listing's; labels of renames that landed go (this one has them); an
+    // inline rename still on its way keeps its label.
+    f.selection.marked.clear()
+    f.listing_replaced(moved)
+    // Only names still here are selected: what was trashed or deleted isn't. The listing's worker marked
+    // them on their entries when this is what it was asked to select (a column made active, the only other
+    // way with two or more, is marked here).
+    f.carry = satchel.marked.Bits.new()
+    if several { f.carry = if std.mem.take(mut bits) is .Some(b) { move b } else { mark_named(f.entries, p.select) } }
+    let at: Option<u64> = if p.cursor_name() is .Some(n) { f.entries.find_index({ e => e.os == n }) } else { .None }
+    let survived = false
+    let kept: Option<(satchel.marked.Rows, u64)> = .None
+    if std.mem.take(mut adopted) is .Some(took) {
+        let d = move took
+        kept = std.mem.take(mut d.rows)
+    }
+    if sort == f.sort && f.filter.is_empty() && !several && std.mem.take(mut kept) is .Some(took) {
+        // A column's rows, as it showed them (same sort, no filter, the hidden-file rule it was shown with):
+        // kept, under their version.
+        f.version = took.1
+        f.visible = took.0.clone()
+        f.selection.sel = if at is .Some(i) { row_at(f.visible, i) ?? 0 } else { 0 }
+    } else {
+        survived = f.refilter_carried(at)
+    }
+    // Without marks, what's selected is the item it was asked to select, if it's here; nothing when it's
+    // gone (no other row is chosen in its place) or nothing was selected; a folder newly opened, its first
+    // row.
+    if !several {
+        f.selection.none = p.none || (if !p.select.is_empty() { f.cursor_name() != .Some(p.select[0].clone()) } else if p.cursor is .Some(_) { true } else { f.visible.is_empty() })
+    } else if !survived {
+        // None of the items to select is here any more: nothing selected.
+        f.selection.none = true
+    }
+    f.selection.anchor = f.selection.sel
+    // The folder was read: its volume's free space, now that its identity says which volume it's on.
+    f.ask_free(mut q)
+    if p.nav is .Show {
+        // Where it was when it was hidden (clamped if the folder shrank since).
+        fx.push(.ScrollTo { list: f.list_key(), x: 0.0, y: p.scroll })
+        return
+    }
+    if moved { fx.push(.ScrollTo { list: f.list_key(), x: 0.0, y: 0.0 }) }
+    f.reveal(mut fx)
+}
+
+/// The drives go on screen.
+priv fn Folder.land_drives(mut f: Folder, move p: Pending, move drives: Vec<satchel.drives.Drive>, mut q: satchel.volinfo.Queue, mut fx: Vec<satchel.app.Fx>) -> Landed {
+    let keep: Option<std.path.OsPath> = if !p.select.is_empty() { .Some(p.select[0].clone()) } else if f.selected_drive() is .Some(d) { .Some(d.path.clone()) } else { .None }
+    // Nothing selected stays so through a refresh, or while the tab was hidden. (A refresh's own `none` is
+    // about files, which this view has none of.)
+    let none = keep is .None && (if f.drives is .Some(d) { d.none } else { p.nav is .Show && p.none })
+    let old = std.mem.replace(mut f.cwd, p.path.clone())
+    let moved = old != f.cwd
+    f.dir_id = .None
+    f.clear()
+    f.labels.clear()
+    f.reread = false
+    f.selection.none = false
+    f.drop_target = .None
+    f.grid_rows = .None
+    f.tiles_for = .None
+    f.drop_columns()
+    f.free_read = .None
+    went(mut f.back, mut f.fwd, p.nav, old)
+    if p.nav.goes() {
+        f.filter = ""
+        f.goto = false
+    }
+    f.leave_drives(mut q)
+    let d = satchel.drives.Drives.new(move drives)
+    d.refilter(if f.path_mode() { "" } else { f.filter.clone() }, keep)
+    d.none = none
+    d.ask_spaces(mut q)
+    f.drives = .Some(move d)
+    f.bump()
+    if p.nav is .Show {
+        fx.push(.ScrollTo { list: f.list_key(), x: 0.0, y: p.scroll })
+    } else if moved {
+        fx.push(.ScrollTo { list: f.list_key(), x: 0.0, y: 0.0 })
+    }
+    .Shown(Shown { req: p.req, navigated: p.nav.goes(), rename: false, drives: true })
+}

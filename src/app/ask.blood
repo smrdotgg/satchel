@@ -1,0 +1,118 @@
+/// Small questions a window has for a worker: what's at a path somebody typed or a link points at, and
+/// the settings read again.
+namespace satchel.app
+
+/// What's at a typed path.
+@derive(Copy, Eq, Show)
+pub enum PathKind {
+    Folder
+    File
+    Missing
+    /// Show Original: the item a symbolic link points at, there to select.
+    Original
+    /// Show Original: the same, a hidden item (a dot name, or Windows' hidden attribute).
+    HiddenOriginal
+    /// Show Original: the link points at nothing (or couldn't be read).
+    Broken
+}
+
+@derive(Eq, Show)
+pub enum PathAsk {
+    /// The first of these that's there: each is a reading of what was typed ([`typed_targets`]).
+    Targets(Vec<std.path.OsPath>)
+    /// Where this symbolic link points.
+    Original(std.path.OsPath)
+}
+
+@derive(Eq, Show)
+pub struct PathGot { pub path: std.path.OsPath, pub kind: PathKind }
+
+pub fn run_path(ask: PathAsk) -> PathGot needs { satchel.Os } {
+    match ask {
+        .Targets(targets) => {
+            for p in targets {
+                if satchel.fs.is_dir(p) { return PathGot { path: p.clone(), kind: .Folder } }
+                if satchel.fs.exists(p) { return PathGot { path: p.clone(), kind: .File } }
+            }
+            // "Isn't there" names the first.
+            PathGot { path: targets[0].clone(), kind: .Missing }
+        }
+        .Original(link) => original(link)
+    }
+}
+
+/// Where the symbolic link at `link` points: the original's path, and whether something is there.
+/// Spelled as written (Satchel's own links are absolute) unless it has `.` or `..` in it: then those
+/// are resolved, on Unix through the folders' real paths, as the system follows a link (kept in the
+/// link's own spelling when that lands in the link's folder), and on Windows by their spelling, as
+/// Windows resolves them. The original itself is kept as it is, a link too perhaps (Show Original on
+/// it goes on).
+pub fn original(link: std.path.OsPath) -> PathGot needs { satchel.Os } {
+    let .Ok(target) = (try satchel.fs.read_link(link)) else { return PathGot { path: link.clone(), kind: .Broken } }
+    let here = satchel.fs.parent(link) ?? std.path.OsPath.from_str("")
+    let whole = if target.is_absolute() { target } else { here.join(target.view_of()) }
+    let .Some(p) = resolved(whole, here) else { return PathGot { path: whole, kind: .Broken } }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(p)) else { return PathGot { path: whole, kind: .Broken } }
+    let name = if satchel.fs.file_name(p) is .Some(n) { satchel.fs.lossy(n) } else { "" }
+    PathGot { path: p, kind: if satchel.fs.is_hidden(name, .Some(m)) { .HiddenOriginal } else { .Original } }
+}
+
+priv fn resolved(whole: std.path.OsPath, here: std.path.OsPath) -> Option<std.path.OsPath> needs { satchel.Os } {
+    if !dotted(whole) { return .Some(whole.clone()) }
+    if std.os.target() is .Windows { return .Some(lexical(whole)) }
+    let (.Some(dir), .Some(name)) = (satchel.fs.parent(whole), satchel.fs.file_name(whole)) else { return (try satchel.fs.canonicalize(whole)).ok() }
+    let real = (try satchel.fs.canonicalize(dir)).ok()?
+    let ours = (try satchel.fs.canonicalize(here)).ok()
+    .Some(if ours is .Some(o) && o == real { here.join(name.view_of()) } else { real.join(name.view_of()) })
+}
+
+priv fn parts(p: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    let b = p.view_of()
+    let from: u64 = 0
+    for i in 0..=b.len() {
+        if i < b.len() && !std.path.is_sep_in(std.path.host_flavor(), b[i]) { continue }
+        if i > from { out.push(std.path.OsPath.from_bytes(b[from..i])) }
+        from = i + 1
+    }
+    out
+}
+
+/// Whether `p` has `.` or `..` in it.
+priv fn dotted(p: std.path.OsPath) -> bool { parts(p).any { c => c.eq_bytes(".") || c.eq_bytes("..") } }
+
+/// `p` with `.` and `..` taken out by their spelling.
+priv fn lexical(p: std.path.OsPath) -> std.path.OsPath {
+    let clean = parts(p)
+    let root = p.clone()
+    // What's left when nothing more can be taken off: `C:\`, `\\server\share\`.
+    while satchel.fs.parent(root) is .Some(up) { root = up }
+    let top = parts(root).len()
+    let kept: Vec<std.path.OsPath> = []
+    for i in top..clean.len() {
+        if clean[i].eq_bytes(".") { continue }
+        if clean[i].eq_bytes("..") { let _ = try kept.pop(); continue }
+        kept.push(clean[i].clone())
+    }
+    for c in kept { root = root.join(c.view_of()) }
+    root
+}
+
+/// The settings file, to be read again.
+@derive(Eq, Show)
+pub struct SettingsAsk { pub file: Option<std.path.OsPath>, pub home: std.path.OsPath }
+
+pub fn run_settings(ask: SettingsAsk) -> satchel.config.Config needs { satchel.Os } {
+    if ask.file is .Some(p) { satchel.config.Config.read(p, ask.home) } else { satchel.config.Config.defaults() }
+}
+
+/// What a typed path (go-to) can mean, in order: exactly as typed (leading spaces aside), then, if it
+/// ends in spaces, without them. A name can end in a space (Tab completion writes it whole), so the
+/// exact path comes first; one typed with a stray space still goes where meant.
+pub fn typed_targets(text: str, home: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let exact = text.trim_start()
+    let v: Vec<std.path.OsPath> = [satchel.fs.expand_in(exact, home)]
+    let trimmed = exact.trim_end()
+    if trimmed.len() < exact.len() && !trimmed.is_empty() { v.push(satchel.fs.expand_in(trimmed, home)) }
+    v
+}
