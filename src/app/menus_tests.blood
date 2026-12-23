@@ -129,8 +129,8 @@ test "a favorite's menu edits the sidebar" {
     }
 }
 
-/// A menu or a dialog left open on an item whose name is on its way to the disk by the time it's answered:
-/// refused, saying so, and nothing is done.
+/// A menu or a dialog left open on an item that's renamed by the time it's answered, with another file under
+/// its old name: refused, saying so, and the newcomer is left alone.
 test "a dialog or a menu open on an item renamed since is refused" {
     provide { satchel.Live, std.Unsafe } {
         let rig = on_d("satchel-menu-renamed", ["d/", "d/old", "d/other"])?
@@ -140,19 +140,30 @@ test "a dialog or a menu open on an item renamed since is refused" {
         let .Some(asked) = std.mem.take(mut rig.s.asking) else { assert false; return }
         rig.menu_on(.Some("old"))
         let .Some(menu) = std.mem.take(mut rig.s.menu) else { assert false; return }
+        // A folder too big to look through shows the new name as a label until it's read again.
+        rig.s.panes[0].f.scan_max = 0
         rig.retitle("renamed")
         let told = rig.unheard()
         satchel.fs.write(rig.path("d/old"), "someone else's")?
-        assert rig.says() == "renamed"
-        rig.s.asking = .Some(move asked)
-        rig.on(.Answer(.Action))
-        assert rig.note() == UPDATING && rig.app.job is .Some(j) && j.verb != "Deleting"
-        rig.s.note = .None
+        rig.heard(move told)
+        assert rig.says() == "renamed" && rig.s.cur().updating() && !rig.app.busy()
         rig.s.menu = .Some(move menu)
         rig.choose("Copy")
         assert rig.note() == UPDATING && rig.app.clip is .None
-        rig.heard(move told)
+        rig.s.asking = .Some(move asked)
+        rig.on(.Answer(.Action))
         rig.settle()
+        assert rig.note().contains("“old” isn't the item you chose")
         assert rig.text("d/old") == "someone else's" && rig.text("d/renamed") == "d/old"
+    }
+}
+
+/// Every command there is can be asked whether it can run, and only a place in the sidebar is told there's no
+/// such place.
+test "every command is known to the window" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-menu-all", ["d/", "d/a"])?
+        defer rig.close()
+        for c in satchel.commands.Cmd.ALL { if c.place() is .None { assert rig.s.unavailable(rig.app, c) != .Some("No sidebar place there") } }
     }
 }
