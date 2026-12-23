@@ -23,6 +23,8 @@ pub linear struct Desk {
     /// Wakes one waiting thread per ring.
     priv go: satchel.host.Gate
     pub bell: satchel.host.Bell
+    /// The searches going on: the threads of each share more than a request says.
+    pub walks: satchel.search.Walks
 }
 
 priv struct Crew { free: u64 = 0, threads: u64 = 0 }
@@ -37,7 +39,7 @@ pub fn Task.tell(t: Task, move answer: Answer) needs { Os } {
     t.desk.bell.ring(0)
 }
 
-priv fn Task.release(move t: Task) {
+priv fn Task.release(move t: Task) needs { Os } {
     let Task { stop, desk, lane: _, req: _ } = move t
     stop.release()
     desk.release()
@@ -51,19 +53,21 @@ pub fn Desk.new() -> Desk needs { Os } {
         crew: Shared.new_mutex(Crew {})
         go: satchel.host.Gate.new()
         bell: satchel.host.Bell.new()
+        walks: satchel.search.Walks.new()
     }
 }
 
 pub fn Desk.share(d: Desk) -> Desk {
-    Desk { jobs: d.jobs.share(), done: d.done.share(), want: d.want.share(), crew: d.crew.share(), go: d.go, bell: d.bell }
+    Desk { jobs: d.jobs.share(), done: d.done.share(), want: d.want.share(), crew: d.crew.share(), go: d.go, bell: d.bell, walks: d.walks.share() }
 }
 
-pub fn Desk.release(move d: Desk) {
-    let Desk { jobs, done, want, crew, go: _, bell: _ } = move d
+pub fn Desk.release(move d: Desk) needs { Os } {
+    let Desk { jobs, done, want, crew, go: _, bell: _, walks } = move d
     Shared.release_with(move jobs) { move c => std.sync.Channel.release(move c) }
     Shared.release_with(move done) { move c => std.sync.Channel.release(move c) }
     Shared.release_mutex(move want)
     Shared.release_mutex(move crew)
+    walks.release()
 }
 
 /// Asks for `work` in `lane` as request `req` (never 0), in place of whatever the lane was doing.
