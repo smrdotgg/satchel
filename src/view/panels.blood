@@ -1,0 +1,157 @@
+/// The panel beside the list: the quick preview or Get Info.
+namespace satchel.view
+
+/// The panel beside the list, `w` by `h` points: the quick preview or Get Info. It draws nothing when
+/// neither is open.
+pub fn side_panel(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, w: f32, h: f32, l: Look) needs { satchel.Os } {
+    if s.preview is .Some(p) { preview_view(mut v, s, p, w, h, l) }
+    else if s.info is .Some(i) { info_view(mut v, i, renames(s), w, l) }
+}
+
+/// How wide the panel is beside one pane, in `main` points for both; in a split it takes the other
+/// pane's place.
+pub fn panel_w(main: f32) -> f32 {
+    std.f32.round(std.f32.min(std.f32.clamp(main * 0.42, PANEL_MIN_W, PANEL_MAX_W), std.f32.max(main - PANEL_MIN_W, 0.0)))
+}
+
+pub const PANEL_MIN_W: f32 = 240.0
+pub const PANEL_MAX_W: f32 = 640.0
+
+/// What's over a panel's body.
+struct PanelHead {
+    /// Cut in the middle when it's too long.
+    pub title: str
+    pub meta: str
+    /// Beside the title, while there's something to wait for.
+    pub status: str = ""
+    /// A line of its own, where a link points.
+    pub link: Option<str> = .None
+}
+
+/// How tall the head is, with the line under it.
+fn PanelHead.h(h: PanelHead) -> f32 { 18.0 + PANEL.line() + (if h.link is .Some(_) { 2.0 } else { 1.0 }) * (3.0 + SMALL.line()) + 1.0 }
+
+/// Opens a panel `w` points wide. `name` is what a reader calls it. Close it with `View.end`.
+fn open_panel(mut v: ui.View<satchel.app.Msg>, key: str, name: str, head: PanelHead, w: f32, l: Look) -> ui.Group {
+    let s = v.style(filled(ui.Style { clip_children: true, ..ui.Style {} }, l, l.t.bg))
+    let g = v.open_col(key, ui.Box { w: .Fixed(w), h: .Fill, style: s })
+    v.describe(0, name)
+    let room = w - 28.0
+    let top = v.open_col("head", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: pad(14.0, 9.0) })
+    let row = v.open_row("name", ui.Box { w: .Fill, h: .Fixed(PANEL.line()), gap: 8.0, align: .Center })
+    let left = if head.status.len > 0 { room - 8.0 - std.f32.ceil(v.measure_text(head.status, l.font(SMALL, .Left))) } else { room }
+    line(mut v, "title", advances(mut v, l, PANEL).fit_middle(head.title, left) ?? head.title, PANEL, l.t.text, l)
+    if head.status.len > 0 { word(mut v, "status", head.status, SMALL, l.t.text_secondary, l) }
+    v.end(move row)
+    line(mut v, "meta", head.meta, SMALL, l.t.text_secondary, l)
+    if head.link is .Some(to) {
+        let to = "↗ $to"
+        line(mut v, "link", advances(mut v, l, SMALL).fit_middle(to, room) ?? to, SMALL, l.t.text_secondary, l)
+    }
+    v.end(move top)
+    hr(mut v, "head-line", l)
+    g
+}
+
+// ---- Get Info -----------------------------------------------------------------------------------
+
+/// Whether Get Info offers Rename: it's the list's own (undoable), for the one item selected.
+priv fn renames(s: satchel.app.State) -> bool {
+    let f = s.panes[s.active].f
+    s.info is .Some(i) && i.paths.len() == 1 && f.selected() is .Some(_) && f.selection.marked.len() <= 1
+}
+
+priv const LABEL_W: f32 = 84.0
+
+/// Get Info (`src/info.blood`): the item's name, then what the disk says about it, a row each, and for a
+/// folder or several items the total as it counts.
+pub fn info_view(mut v: ui.View<satchel.app.Msg>, i: satchel.info.Info, rename: bool, w: f32, l: Look) needs { satchel.Os } {
+    let single = i.paths.len() == 1
+    // Until its details land, what the listing knows (and "…" for the rest, in the same rows, so nothing
+    // moves when they come).
+    let loading = single && i.meta is .None
+    let meta: Option<satchel.info.Meta> = match i.meta {
+        .Some(.Ok(m)) => .Some(m.clone())
+        .Some(.Err(_)) => .None
+        .None => if loading { i.known.clone() } else { .None }
+    }
+    let kind = match meta {
+        .Some(m) => m.kind.clone()
+        .None => if single { "…" } else { counted(i.files, i.dirs) }
+    }
+    let g = open_panel(mut v, "info", "Get Info", PanelHead { title: i.name.clone(), meta: kind.clone() }, w, l)
+    let body = v.open_scroll("info-body", ui.Box { w: .Fill, h: .Fill })
+    let rows = v.open_col("rows", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: pad(10.0, 12.0) })
+    let at = InfoAt { w: w - 20.0 - LABEL_W - 10.0, l }
+    if i.meta is .Some(.Err(e)) { para(mut v, "error", "Couldn't read it: ${e.say}", BODY, l.t.text_secondary, w - 20.0, l) }
+    info_line(mut v, "Kind", kind, at)
+    if i.paths.len() > 0 {
+        if single { info_line(mut v, "Where", satchel.fs.lossy(i.paths[0]), at) }
+        else if i.paths[0].parent() is .Some(p) { info_line(mut v, "In", satchel.fs.lossy_of(p), at) }
+    }
+    if i.total is .Some(t) {
+        info_line(mut v, "Size", t.line(), at)
+        if t.caveats() is .Some(c) { info_line(mut v, "", c, at) }
+    } else if meta is .Some(m) {
+        if !m.is_dir { info_line(mut v, "Size", "${satchel.fs.fmt_size(m.size)} (${satchel.info.group(m.size)} bytes)", at) }
+    } else if !single { info_line(mut v, "Size", satchel.fs.fmt_size(i.size), at) }
+    if meta is .Some(m) {
+        info_line(mut v, "Created", date(m.created, loading), at)
+        info_line(mut v, "Modified", date(m.modified, loading), at)
+        info_line(mut v, "Accessed", date(m.accessed, loading), at)
+        if m.link is .Some(to) { info_line(mut v, "Link to", to, at) } else if loading && m.kind == "Link" { info_line(mut v, "Link to", "…", at) }
+        let windows = std.os.target() is .Windows
+        later(mut v, "Permissions", m.mode, loading && !windows, at)
+        later(mut v, "Owner", m.owner, loading && !windows, at)
+        later(mut v, "Attributes", m.attrs, loading && windows, at)
+    }
+    v.end(move rows)
+    v.end(move body)
+    hr(mut v, "foot-line", l)
+    let foot = v.open_row("info-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: pad(14.0, 10.0) })
+    small_button(mut v, "info-copy", "Copy Path", l, .Box(.CopyPath))
+    if rename { small_button(mut v, "info-rename", "Rename…", l, .Box(.RenameItem)) }
+    v.end(move foot)
+    v.end(move g)
+}
+
+/// How wide a value may be, and the look.
+@derive(Copy)
+priv struct InfoAt { w: f32, l: Look }
+
+/// One thing the disk says: what it is, then its value on as many lines as it takes.
+priv fn info_line(mut v: ui.View<satchel.app.Msg>, label: str, value: str, at: InfoAt) {
+    let l = at.l
+    let row = v.open_row(if label.len > 0 { label } else { "more" }, ui.Box { w: .Fill, h: .Hug, gap: 10.0 })
+    let s = v.style(ui.Style { font: l.font(SMALL, .Right), pad: ui.Insets { left: 0.0, top: 1.0, right: 0.0, bottom: 0.0 }, ..inked(l, SMALL, l.t.text_secondary) })
+    v.text_box("label", label, .Fixed(LABEL_W), .Fixed(SMALL.line() + 1.0), s)
+    if label.len == 0 { v.decorative() }
+    para(mut v, "value", value, BODY, l.t.text, at.w, l)
+    v.end(move row)
+}
+
+/// A line the listing can't fill in: "…" while it's being read, and none where there's no such thing.
+priv fn later(mut v: ui.View<satchel.app.Msg>, label: str, value: Option<str>, loading: bool, at: InfoAt) {
+    if value is .Some(x) { info_line(mut v, label, x, at) } else if loading { info_line(mut v, label, "…", at) }
+}
+
+priv fn date(ms: Option<i64>, loading: bool) -> str needs { satchel.Os } { if loading && ms is .None { "…" } else { satchel.info.fmt_date(ms) } }
+
+/// "3 files, 1 folder"
+priv fn counted(files: u64, dirs: u64) -> str {
+    let out: str = ""
+    if files > 0 { out.push("$files file${if files == 1 { "" } else { "s" }}") }
+    if dirs > 0 {
+        if files > 0 { out.push(", ") }
+        out.push("$dirs folder${if dirs == 1 { "" } else { "s" }}")
+    }
+    out
+}
+
+/// A button at the foot of a panel.
+priv fn small_button(mut v: ui.View<satchel.app.Msg>, key: str, label: str, l: Look, move msg: satchel.app.Msg) {
+    let s = v.style(hovers(ui.Style { font: l.font(BODY, .Center), color: .Some(l.t.text), pad: pad(10.0, 0.0), radius: 5.0, ..ui.Style {} }, l, l.t.control_off))
+    let again = msg.clone()
+    v.button_box(key, label, .Hug, .Fixed(22.0), s, move msg)
+    on_down(mut v, l, again)
+}

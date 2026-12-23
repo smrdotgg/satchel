@@ -4,18 +4,65 @@ namespace satchel.view
 /// Draws what's open over the panes, the last on top. Call it last, in the stack that fills the window
 /// (`size` points); it draws nothing when nothing is open.
 pub fn overlays(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, size: [f32; 2], l: Look) {
-    if s.prefs is .Some(at) { settings_view(mut v, s.settings, at, size[0], l) }
+    let w = size[0]
+    if s.completion() is .Some(c) { completion_view(mut v, c, l) }
+    if s.asking is .Some(a) { confirm_view(mut v, a, w, l) }
+    else if s.menu is .Some(m) { menu_view(mut v, m, size, l) }
+    else if s.palette is .Some(p) { palette_view(mut v, p, s.palette_hits(app), s.keymap, s.card_scroll("palette-list"), w, l) }
+    else if s.jump is .Some(j) { jump_view(mut v, j, if app.history.agg is .Some(a) { a.is_empty() } else { true }, s.keymap, s.card_scroll("jump-list"), w, l) }
+    else if s.pick is .Some(p) { pick_view(mut v, p, s.pick_case(), s.keymap, w, l) }
+    else if s.batch is .Some(b) { batch_view(mut v, b, busy_says(s, app), s.card_scroll("batch-list"), w, l) }
+    else if s.open_with is .Some(o) { open_with_view(mut v, o, s.card_scroll("open-with-list"), w, l) }
+    else if s.updates is .Some(u) { update_view(mut v, u, w, l) }
+    else if s.prefs is .Some(at) { settings_view(mut v, s.settings, at, w, l) }
 }
 
-/// The panel beside the list, `w` by `h` points: the quick preview or Get Info. It draws nothing when
-/// neither is open.
-pub fn side_panel(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, w: f32, h: f32, l: Look) {}
-
-/// How wide the panel is beside one pane, in `main` points for both; in a split it takes the other
-/// pane's place.
-pub fn panel_w(main: f32) -> f32 {
-    std.f32.round(std.f32.min(std.f32.clamp(main * 0.42, PANEL_MIN_W, PANEL_MAX_W), std.f32.max(main - PANEL_MIN_W, 0.0)))
+/// Why Batch Rename can't start now, if something else is still going.
+priv fn busy_says(s: satchel.app.State, app: satchel.app.App) -> Option<str> {
+    if !app.busy() { return .None }
+    .Some(if app.owns_op(s.win) { satchel.app.BUSY } else { satchel.app.BUSY_ELSEWHERE })
 }
 
-pub const PANEL_MIN_W: f32 = 240.0
-pub const PANEL_MAX_W: f32 = 640.0
+/// Whether a text field has the keyboard: then the keys are the field's before they're the window's.
+pub fn typing(scene: ui.Scene<satchel.app.Msg>) -> bool { scene.a11y.node(scene.focused()) is .Some(n) && n.role is .TextField }
+
+/// The button or the row of an open card that the keys act on, for a card with no field: a reader hears it
+/// when it's given `ui`'s focus. `None` when no such card is open, or it isn't drawn yet.
+pub fn card_control(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State) -> Option<ui.Id> {
+    let (card, keys) = acted_on(s)?
+    let decl = scene.slab.v.decl
+    for i in 0..scene.node_count() {
+        // The card's own stack is what its key is on.
+        if decl.parent[i] == ui.NO_NODE || decl.id[decl.parent[i].to_u64()].child(card) != decl.id[i] { continue }
+        let id = decl.id[i]
+        for k in keys { id = id.child(k) }
+        return if decl.find(id) is .Some(_) { .Some(id) } else { .None }
+    }
+    .None
+}
+
+/// The key of the card that's open, and the way from it to what the keys act on.
+priv fn acted_on(s: satchel.app.State) -> Option<(str, Vec<str>)> {
+    if s.asking is .Some(a) { return .Some(("confirm", ["room", "card", "inner", "buttons", ask_key(a.focus)])) }
+    if s.menu is .Some(m) {
+        let at = m.sel?
+        return .Some(("menu", ["card", "row-$at", "press"]))
+    }
+    if s.open_with is .Some(o) { return if o.apps is .Some(.Ok(_)) { .Some(("open-with", ["room", "card", "open-with-list", "rows", "app-${o.sel}", "press"])) } else { .None } }
+    if s.updates is .Some(u) {
+        let key = match u.enter() { .Install => "update-install", .OpenPage(_) => "update-releases", .Restart(_) => "update-restart", .Close => "update-close", .CheckAgain => "update-recheck", .Nothing => return .None }
+        return .Some(("updates", ["room", "card", "inner", "update-buttons", key]))
+    }
+    if s.prefs is .Some(at) {
+        if at >= satchel.settings.Pref.ALL.len() { return .None }
+        let p = satchel.settings.Pref.ALL[at]
+        let row = pref_key(p)
+        let way: Vec<str> = ["room", "card", "settings-rows", row.clone()]
+        match p.get(s.settings) {
+            .On(_) => way.push("press")
+            .Choice(k) => { way.push("choices"); way.push("$row-$k") }
+        }
+        return .Some(("settings", move way))
+    }
+    .None
+}
