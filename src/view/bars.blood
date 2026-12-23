@@ -1,5 +1,4 @@
-/// What shows how much: a volume's usage, a download's progress, where a list is scrolled. And what's
-/// dragged to share out room.
+/// What shows how much: a volume's usage, a download's progress. And what's dragged to share out room.
 namespace satchel.view
 
 /// A volume's bar: blue, or red once it's nearly full.
@@ -52,46 +51,3 @@ pub fn splitter<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: f32, w: f
     })) })
     v.end(move g)
 }
-
-/// A scroll bar's thumb in a track `h` points tall: its top and its height, for `total` points of
-/// content seen through `h` and scrolled down by `at`. `None` when everything shows.
-pub fn thumb(h: f32, total: f32, at: f32) -> Option<(f32, f32)> {
-    if !(total > h) || !(h > 0.0) { return .None }
-    let tall = std.f32.min(std.f32.max(h * h / total, THUMB_MIN), h)
-    let most = total - h
-    .Some(((h - tall) * std.f32.clamp(at, 0.0, most) / most, tall))
-}
-
-/// How far the content is scrolled with the thumb's top at `y`: the other way round from [`thumb`].
-pub fn thumb_at(h: f32, total: f32, y: f32) -> f32 {
-    let .Some((_, tall)) = thumb(h, total, 0.0) else { return 0.0 }
-    if !(h > tall) { return 0.0 }
-    std.f32.clamp(y / (h - tall), 0.0, 1.0) * (total - h)
-}
-
-priv const THUMB_MIN: f32 = 24.0
-pub const SCROLL_BAR_W: f32 = 12.0
-
-/// A scroll bar down the right edge of a view `h` points tall. `send` gets how far to scroll while the
-/// thumb is dragged, and when the track is pressed above or below it (a screenful that way).
-pub fn scroll_bar<Msg>(mut v: ui.View<Msg>, key: str, h: f32, total: f32, at: f32, grip: Option<f32>, l: Look, send: |Bar| -> Msg) {
-    let .Some((top, tall)) = thumb(h, total, at) else { return }
-    let g = v.open_stack(key, ui.Box { w: .Fixed(SCROLL_BAR_W), h: .Fixed(h) })
-    let ink = l.t.text_secondary.with_alpha(if grip is .Some(_) { 0.7 } else { 0.45 })
-    mark(mut v, l, ui.PaintRect { at: ui.Rect.new(3.0, top + 2.0, 6.0, tall - 4.0), fill: ink, radius: 3.0 })
-    v.end(move g)
-    v.on_input({ move e => match e.kind {
-        .Down { button: .Left, .. } => .Send(send(
-            if e.y < top { Bar.To { y: at - h } } else if e.y > top + tall { Bar.To { y: at + h } } else { Bar.Grip { within: e.y - top } }
-        ))
-        .Move => match grip { .Some(within) => .Send(send(Bar.To { y: thumb_at(h, total, e.y - within) })), .None => .Pass }
-        .Up { .. } => .Send(send(Bar.Let))
-        .Cancel => .Send(send(Bar.Let))
-        _ => .Pass
-    } })
-}
-
-/// What a scroll bar asks for: the thumb was gripped `within` points below its top (keep that, and give
-/// it back as `grip`), scroll to `y`, or it was let go.
-@derive(Copy, Eq, Show)
-pub enum Bar { Grip { within: f32 }, To { y: f32 }, Let }

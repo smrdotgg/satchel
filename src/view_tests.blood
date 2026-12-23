@@ -156,20 +156,6 @@ test "bars fill as far as they're full" {
     assert filled_w(.Some(0.5), 100.0) == 50.0 && filled_w(.Some(1.0), 100.0) == 100.0 && filled_w(.Some(7.0), 100.0) == 100.0
 }
 
-test "a scroll bar's thumb goes where the view is, and the other way round" {
-    assert thumb(100.0, 100.0, 0.0) is .None && thumb(100.0, 50.0, 0.0) is .None
-    let .Some((top, tall)) = thumb(100.0, 400.0, 0.0) else { assert false; return }
-    assert top == 0.0 && tall == 25.0
-    assert thumb(100.0, 400.0, 300.0) == .Some((75.0, 25.0)) && thumb(100.0, 400.0, 9000.0) == .Some((75.0, 25.0))
-    // Never too small to grip.
-    assert thumb(100.0, 1_000_000.0, 0.0) is .Some((_, t)) && t == 24.0
-    for i in 0..31 {
-        let at = i.to_f32() * 10.0
-        let .Some((y, _)) = thumb(100.0, 400.0, at) else { assert false; return }
-        assert (thumb_at(100.0, 400.0, y) - at).abs() < 0.01
-    }
-}
-
 priv fn of(name: str, dir: bool) -> Kind { kind(satchel.fs.Entry.test(name, dir)) }
 
 test "an item's kind is its extension's" {
@@ -182,7 +168,7 @@ test "an item's kind is its extension's" {
 test "rows are found from numbers alone, a million as well as ten" {
     let r = Rows.new(1_000_000, 24.0, 480.0, 0.0)
     assert r.shown() == (0, 20) && r.item(0.0) == .Some(0) && r.item(23.9) == .Some(0) && r.item(24.0) == .Some(1) && r.item(-1.0) is .None
-    let half = r.to(r.at + 12.0)
+    let half = r.to(12.0)
     assert half.shown() == (0, 21) && half.top(0) == -12.0 && half.item(12.0) == .Some(1)
     // Far down, a slow turn of the wheel still counts.
     let far = r.to(23_000_000.0 + 0.125)
@@ -234,7 +220,7 @@ test "what the pointer is on is what a selection rectangle touches there" {
     }
 }
 
-test "a grid shows whole rows of items, and shows an item with the least scrolling" {
+test "a grid shows whole rows of items, and shows one with the least scrolling" {
     let g = satchel.grid.Geom { cols: 4, cell: [116.0, 120.0] }
     let c = Cells { g, n: 10, view: 120.0, at: 0.0 }
     assert c.shown() == (0, 4) && c.rows().reveal(2).at == 240.0 && Cells { at: 240.0, ..c }.shown() == (8, 10) && c.rows().reveal(1).reveal(1).at == 120.0

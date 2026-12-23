@@ -1,7 +1,7 @@
 /// The parts in a window that isn't there: what presses them, and what a screen reader hears.
 namespace satchel.view
 
-priv enum PMsg { Ev(ListEv), Button(str), Close, Typed(ui.FieldChange), Picked(u64), Slid(Slide), Bar(Bar) }
+priv enum PMsg { Ev(ListEv), Button(str), Close, Typed(ui.FieldChange), Picked(u64), Slid(Slide) }
 
 priv struct PApp {
     page: str
@@ -23,7 +23,6 @@ priv fn p_on(mut a: PApp, move m: PMsg, move c: ui.Cmds<PMsg>) -> ui.Cmds<PMsg> 
         .Typed(c) => { let _ = a.text.apply_change(c); a.said.push("typed ${a.text.value}") }
         .Picked(i) => a.said.push("picked $i")
         .Slid(s) => a.said.push("$s")
-        .Bar(b) => a.said.push("$b")
     }
     c
 }
@@ -31,14 +30,6 @@ priv fn p_on(mut a: PApp, move m: PMsg, move c: ui.Cmds<PMsg>) -> ui.Cmds<PMsg> 
 priv fn p_rows(a: PApp) -> Rows { Rows.new(a.n, ROW_H, 240.0, a.at) }
 
 priv fn p_cells(a: PApp) -> Cells { Cells { g: satchel.grid.Geom.new(.Medium, 400.0), n: a.n, view: 240.0, at: a.at } }
-
-priv fn p_group() -> ui.VList {
-    // Two groups: a header 20 points tall and ten rows of 24 in each.
-    let h: Vec<i64> = []
-    let heads: Vec<bool> = []
-    for i in 0..22 { h.push(ui.engine.height_units(if i % 11 == 0 { 20.0 } else { 24.0 })); heads.push(i % 11 == 0) }
-    ui.VList.from(22, 0, h, heads, 240.0, 0.0)
-}
 
 priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
     let l = look(true, a.press, Faces.system())
@@ -55,15 +46,6 @@ priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
         "tiles" => grid_view(mut v, "grid", "Files in here", p_cells(a), { mut v, i =>
             tile_cell(mut v, i, FileCell { name: "file-$i.txt", mark: Mark {} }, satchel.fs.Entry.test("file-$i.txt", false), .Image { id: a.pic, w: 40.0, h: 30.0 }, 48.0, "2 KB", "file-$i.txt, Text", p_cells(a).rect(i).w, p_cells(a).rect(i).h, names, l)
         }, { _ => () }, { e => .Some(PMsg.Ev(e)) })
-        "groups" => {
-            let list = p_group()
-            let _ = list.scroll_by(a.at.to_f32())
-            grouped_view(mut v, "groups", "Results", list, { mut v, i =>
-                let g = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(if i % 11 == 0 { 20.0 } else { 24.0 }) })
-                word(mut v, "t", "row $i", BODY, l.t.text, l)
-                v.end(move g)
-            }, { _ => () }, { e => .Some(PMsg.Ev(e)) })
-        }
         "buttons" => {
             let g = v.open_col("col", ui.Box { w: .Fixed(300.0), h: .Hug })
             button(mut v, "plain", "Cancel", Button {}, l, .Button("plain"))
@@ -86,7 +68,6 @@ priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
         "slides" => {
             let g = v.open_row("row", ui.Box { w: .Fixed(300.0), h: .Fixed(100.0) })
             splitter(mut v, "split", "Size column width", 80.4, 12.0, 12.0, l, { s => .Slid(s) })
-            scroll_bar(mut v, "bar", 100.0, 400.0, 0.0, .None, l, { b => .Bar(b) })
             v.end(move g)
         }
         "menu" => {
@@ -100,9 +81,10 @@ priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
         }
         _ => {
             button(mut v, "under", "Under", Button {}, l, .Button("under"))
-            dialog(mut v, "ask", "Delete 3 items?", "This can't be undone.", 300.0, l, .Close, { mut v, move l =>
-                buttons(mut v, "buttons", { mut v => button(mut v, "yes", "Delete", Button { tone: .Danger }, l, .Button("yes")) })
-            })
+            let c = open_card(mut v, "ask", "Delete 3 items?", 300.0, l)
+            line(mut v, "title", "Delete 3 items?", TITLE, c.look.t.text, c.look)
+            button(mut v, "yes", "Delete", Button { tone: .Danger }, c.look, .Button("yes"))
+            close_card(mut v, move c, .Close)
         }
     }
     v.end(move root)
@@ -244,26 +226,6 @@ test "a cell with a picture keeps its words" {
     }
 }
 
-test "a group's header stays at the top while its rows go by, and is what a press there is on" {
-    provide { std.Unsafe, ui.WindowHost } {
-        let s = stage(PApp { page: "groups", at: 100.0 })
-        let rows = ui.key("root").child("groups").child("rows")
-        assert s.w.rect_of(rows.child("pinned")) == .Some(ui.Rect.new(0.0, 0.0, 400.0, 20.0))
-        s.down(10.0, 10.0, 1000)
-        s.up(10.0, 10.0, 1010)
-        // 100 + 30 points down: past the header (20), in the fifth row of 24.
-        s.down(10.0, 30.0, 9000)
-        let downs: Vec<ListEv> = []
-        for e in s.a.evs { if e is .Down { .. } { downs.push(e) } }
-        assert downs[0] is .Down { at, .. } && at.item == .Some(0)
-        assert downs[1] is .Down { at, .. } && at.item == .Some(5)
-        // The next group's header pushes it up as it arrives: 260 is that header's top.
-        let list = p_group()
-        assert list.scroll_by(1000.0)
-        assert list.offset() == ui.engine.units(280.0) && grouped_item(list, 5.0) == .Some(11)
-    }
-}
-
 /// Presses the control called `name`, at `at`: it acts once, going down when `press` and coming up when not.
 priv fn acts_once(mut s: Stage, name: str, at: (f32, f32), press: bool) needs { ui.WindowHost } {
     s.a.said.clear()
@@ -349,7 +311,7 @@ test "a field takes what's typed, and is called what it's for" {
     }
 }
 
-test "a splitter says how far it's dragged, and a scroll bar where to scroll" {
+test "a splitter says how far it's dragged" {
     provide { std.Unsafe, ui.WindowHost } {
         let s = stage(PApp { page: "slides" })
         assert s.says(["row", "split", "name"]) == "Size column width, button, 80"
@@ -361,10 +323,6 @@ test "a splitter says how far it's dragged, and a scroll bar where to scroll" {
         let moved = false
         for t in s.a.said { if t == "${Slide.By { dx: 30.0, dy: 0.0 }}" { moved = true } }
         assert moved
-        s.a.said.clear()
-        // Under the thumb: a screenful down.
-        s.down(18.0, 90.0, 9000)
-        assert s.a.said.len() == 1 && s.a.said[0] == "${Bar.To { y: 100.0 }}"
     }
 }
 
@@ -394,17 +352,17 @@ test "a menu takes every press: its own rows act, a row that can't doesn't, and 
     }
 }
 
-test "a dialog has the window to itself" {
+test "a card has the window to itself" {
     provide { std.Unsafe, ui.WindowHost } {
-        let s = stage(PApp { page: "dialog" })
+        let s = stage(PApp { page: "card" })
         assert s.says(["ask", "room", "card"]) == "dialog, Delete 3 items?"
         // What's behind it isn't there for a reader either.
         assert s.says(["under"]) == ""
-        let at = s.mid(["ask", "room", "card", "inner", "title"])
+        let at = s.mid(["ask", "room", "card", "title"])
         s.down(at.0, at.1, 1000)
         s.up(at.0, at.1, 1010)
         assert s.a.said.len() == 0
-        let at = s.mid(["ask", "room", "card", "inner", "buttons", "yes"])
+        let at = s.mid(["ask", "room", "card", "yes"])
         s.down(at.0, at.1, 5000)
         s.up(at.0, at.1, 5010)
         assert s.a.said.len() == 1 && s.a.said[0] == "yes"
@@ -423,7 +381,7 @@ priv fn is_still(move page: str) needs { ui.WindowHost } {
 }
 
 test "nothing moves by itself" {
-    provide { std.Unsafe, ui.WindowHost } { is_still("list"); is_still("grid"); is_still("buttons"); is_still("menu"); is_still("dialog") }
+    provide { std.Unsafe, ui.WindowHost } { is_still("list"); is_still("grid"); is_still("buttons"); is_still("menu"); is_still("card") }
 }
 
 test "a field's caret stays put: it doesn't blink" {

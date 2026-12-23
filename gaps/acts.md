@@ -16,10 +16,9 @@
   (`src/leftovers_tests.blood`). Nothing to notice.
 - **A field that `ui` keeps itself (`View.field`) loses its place.** After a key, `ui` builds the window once
   more before Satchel can act on what the field said. The field gets its old text back and then the new one, and
-  each time its cursor goes to the end and its undo history is dropped. So in the search's field, the cards'
-  and Batch Rename's, a second letter typed in the middle of the text lands at its end, and Ctrl+Z does
-  nothing. The rename's field is kept in the state instead (`edit_field`, `Rename.edit`), and has neither
-  problem; it also opens with the name before the extension selected, which `View.field` can't do. The others
-  need the same. Nor does `ui` measure a field's letters by itself: it draws the cursor as if all were as wide,
-  through the letters, and puts it there on a click. The rename's are measured (`measure_rename`); the others
-  need that too.
+  each time its cursor goes to the end and its undo history is dropped: a second letter typed in the middle of the
+  text would land at its end, and Ctrl+Z would do nothing. So the state keeps every field itself, as a
+  `ui.TextField` (`field` in `src/view/fields.blood`). A name being renamed can then also open with the part before
+  its extension selected, which `View.field` can't do. Nor does `ui` measure a field's letters by itself: it would
+  draw the cursor as if all were as wide, through the letters, and put it there on a click. `measure_fields` does
+  it before each frame, for the fields that are open and whose text changed. Nothing to notice.
