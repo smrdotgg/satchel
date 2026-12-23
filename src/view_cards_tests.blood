@@ -29,10 +29,10 @@ test "a card takes the keys, keeps them, and gives them back" {
             d.run(cmd)
             assert d.focused("$card/$field")
             assert d.says("under") == ""
-            // Tab never leaves the card.
+            // Tab never leaves the field.
             for _ in 0..3 {
                 d.key("tab")
-                assert !d.w.focused().is_none() && d.w.focused() != part("under")
+                assert d.focused("$card/$field")
             }
             d.key("escape")
             assert !d.rig.s.card_open() && d.w.focused().is_none() && d.says("under") == "Reload, button"
@@ -363,6 +363,18 @@ test "Batch Rename's fields, switches and choices are named, and Rename waits wh
         d.type("todo")
         d.settle()
         assert d.rig.s.batch is .Some(b) && b.find == "todo" && d.hears("batch-find") == "Find, text field, todo"
+        // Tab goes round the fields and nothing else, and Shift the other way.
+        for next in ["batch-replace", "batch-start", "batch-step", "batch-find", "batch-replace"] {
+            d.key("tab")
+            assert d.w.focused() == d.control(next)
+        }
+        d.key("shift+tab")
+        d.key("shift+tab")
+        assert d.w.focused() == d.control("batch-step")
+        // With no field in use it goes back to the last one.
+        d.input(.Focus { id: d.control("batch-case") })
+        d.key("tab")
+        assert d.w.focused() == d.control("batch-step")
         d.input(.Focus { id: d.control("batch-replace") })
         d.type("done")
         d.settle()
