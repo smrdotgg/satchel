@@ -1,0 +1,81 @@
+/// The sidebar's favorites changed in the window: added, removed, moved, and folders dropped on them. Each
+/// change shows here at once and goes to the other windows and `sidebar.toml` ([`satchel.sidebar.Side`]).
+/// It's the list alone that changes, never a folder.
+namespace satchel.app
+
+/// What happens to the sidebar's favorites.
+pub enum SideMsg {
+    /// A click on item `i`, favorites first, then the volumes.
+    Go(u64)
+    /// "Remove from Sidebar" for favorite `i`.
+    Remove(u64)
+    /// Favorite `i` is dragged: `dy` points down from where it was.
+    Drag { i: u64, stage: satchel.sidebar.DragStage, dy: f32 }
+}
+
+pub fn State.on_side(mut s: State, mut app: App, m: SideMsg) needs { satchel.Os } {
+    match m {
+        .Go(i) => s.go_place(mut app, i)
+        .Remove(i) => s.remove_favorite(mut app, i)
+        .Drag { i, stage, dy } => { let did = s.side.drag_favorite_by(mut s.places, mut app.favorites, i, stage, dy); let _ = s.after_side(mut app, did) }
+    }
+}
+
+/// What a change to the favorites leaves to do. True when something on screen changed.
+priv fn State.after_side(mut s: State, mut app: App, did: satchel.sidebar.Did) -> bool {
+    if did.note is .Some(why) { s.note = .Some(why.clone()) }
+    if did.tell is .Some(rev) { app.tell_others(s.win, .Favorites(satchel.sidebar.Favorites { rev, list: s.places.clone() })) }
+    did.changed
+}
+
+/// "Add to Sidebar": the selected folders, or the folder on screen when no folder is selected (from the
+/// listing: nothing is read).
+pub fn State.add_to_sidebar(mut s: State, mut app: App) {
+    let f = s.panes[s.active].f
+    let dirs: Vec<std.path.OsPath> = []
+    if f.is_drives() {
+        let .Some(d) = f.selected_drive() else { return }
+        dirs.push(d.path.clone())
+    } else {
+        for i in f.targets() { if f.entries[i].is_dir { dirs.push(f.cwd.join_path(f.entries[i].os)) } }
+        if dirs.is_empty() { dirs.push(f.cwd.clone()) }
+    }
+    let did = s.side.add_favorites(mut s.places, mut app.favorites, dirs, .None)
+    let _ = s.after_side(mut app, did)
+}
+
+/// "Remove from Sidebar" for favorite `i`: the folder itself stays.
+pub fn State.remove_favorite(mut s: State, mut app: App, i: u64) {
+    let did = s.side.remove_favorite(mut s.places, mut app.favorites, i)
+    let _ = s.after_side(mut app, did)
+}
+
+/// The favorite showing the folder on screen, for "Remove from Sidebar" from the palette.
+pub fn State.favorite_here(s: State) -> Option<u64> { satchel.sidebar.favorite_here(s.places, s.panes[s.active].f.cwd) }
+
+/// Files dropped on the sidebar from another app: the folders among them are added, once a worker has looked
+/// which they are.
+pub fn State.drop_on_sidebar(mut s: State, mut app: App, files: Vec<std.path.OsPath>) needs { satchel.Os } {
+    let items: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = [(p.clone(), .None) for p in files]
+    let _ = app.ask(s.lanes.dropped, .Dropped(move items))
+}
+
+/// Rows dragged from pane `pane`'s list onto the sidebar (row `i` and, when it's selected, the selection), as
+/// the list was at `version`: their folders are added, each only while it's still the item its listing read.
+/// Refused, saying so, while one shows a label (its rename on its way, or the folder being read again).
+pub fn State.drop_rows_on_sidebar(mut s: State, mut app: App, pane: u64, i: u64, version: u64) needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(pane) else { return }
+    let f = s.panes[ix].f
+    if f.version != version { return }
+    if f.drag_updating(i) { s.note = .Some(UPDATING); return }
+    let rows: Vec<u64> = if f.is_selected(i) { f.targets() } else if i < f.visible.len() { [f.visible.at(i)] } else { [] }
+    let dirs: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = [(f.cwd.join_path(f.entries[r].os), f.entries[r].id) for r in rows if f.entries[r].is_dir]
+    if dirs.is_empty() { s.note = .Some("Only folders can go in the sidebar"); return }
+    let _ = app.ask(s.lanes.dropped, .Dropped(move dirs))
+}
+
+/// What was dropped has been looked at.
+fn State.land_dropped(mut s: State, mut app: App, d: satchel.sidebar.Dropped) -> bool {
+    let did = s.side.land_dropped(mut s.places, mut app.favorites, d)
+    s.after_side(mut app, did)
+}
