@@ -1,0 +1,332 @@
+/// Tab completion in go-to mode (`/…`, `~/…`, `C:\…` typed in the status bar): the typed path's
+/// last segment against the entries of the folder before it.
+///
+/// The first Tab completes as far as every candidate agrees (all of a single one, with a
+/// separator after a folder) and, with several, lists them in a small card over the status
+/// bar; Tab again cycles through them (⇧Tab backwards). Typing anything else ends it.
+///
+/// The folder is read on the desk for each completion, as showing a tab is: the key waits at
+/// most a frame for it, and a slower answer applies when it lands if the field hasn't changed
+/// since. Nothing is kept: each Tab, cycling too, reads it again. Capitals count on Linux and don't
+/// on macOS and Windows, as their usual file systems do. Hidden items are candidates while hidden
+/// files are shown, or once what's typed starts with a dot (as shells do).
+///
+/// A [`Completer`] only decides: whoever holds the field asks the desk for what [`Completer.tab`]
+/// says, waits for it, and gives [`Completer.answer`] what came, or nothing when it didn't come in
+/// time. What comes later goes to [`Completer.late`].
+namespace satchel.complete
+
+/// A completion in progress, while its card shows.
+pub struct Completion {
+    /// The pane whose field it completes.
+    pub pane: u64
+    /// What's typed up to and including the last separator: the folder, as typed.
+    pub dir: str
+    /// The start of the name that was completed (each Tab reads the folder for it again).
+    pub prefix: str
+    /// The matching names, sorted, a folder's with a separator after it.
+    pub cands: Vec<str>
+    /// The candidate shown in the field while cycling (`None` right after the first Tab).
+    pub at: Option<u64>
+    /// The field's text as this completion left it: any other text means the user typed since,
+    /// and it's over.
+    pub shown: str
+}
+
+/// What the desk is asked for: the names in `folder` a Tab can complete to.
+pub struct Ask {
+    /// The field's text it's for; empty for a Tab that cycles.
+    pub typed: str
+    pub folder: std.path.OsPath
+    pub prefix: str
+    pub hidden: bool
+    pub sep: str
+}
+
+/// What the desk answers: the field's text it was asked for, and its candidates.
+@derive(Eq, Show)
+pub struct Got { pub typed: str, pub cands: Vec<str> }
+
+/// Runs on one of the desk's threads.
+pub fn run(ask: Ask) -> Got needs { satchel.Os } {
+    Got { typed: ask.typed.clone(), cands: candidates(ask.folder, ask.prefix, ask.hidden, CASE_SENSITIVE, ask.sep) }
+}
+
+/// Whether capitals count when matching names: as each platform's usual file system does.
+pub const CASE_SENSITIVE: bool = !(std.os.target() is .MacOs | .Windows)
+
+/// Whether `c` separates folders in a typed path on Windows (`windows`) or elsewhere.
+priv fn is_sep_on(c: u8, windows: bool) -> bool { c == '/' || (windows && c == '\\') }
+
+/// The typed path split after its last separator: the folder as typed, and the start of the
+/// name to complete.
+pub fn split(typed: str) -> (str, str) { split_on(typed, std.os.windows()) }
+
+/// [`split`] as on Windows (`windows`: `\` separates too, so `C:\Users\me` and
+/// `\\server\share\x` split) or elsewhere (a backslash is part of a name).
+pub fn split_on(typed: str, windows: bool) -> (str, str) {
+    let n = typed.len()
+    while n > 0 && !is_sep_on(typed.byte(n - 1), windows) { n -= 1 }
+    (typed[0..n].clone(), typed[n..typed.len()].clone())
+}
+
+/// `İ`, whose lower case is two characters.
+priv const DOTTED: u32 = 0x130
+
+/// Each character of `s` in lower case, wherever it is in its word.
+priv fn letters(s: str) -> str {
+    if std.bytes.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    std.text.lower(s.replace("\u{130}", "i\u{307}"))
+}
+
+/// Whether `name` starts with `prefix` under the case rule.
+pub fn starts_with(name: str, prefix: str, sensitive: bool) -> bool {
+    if sensitive { return name.starts_with(prefix) }
+    letters(name).starts_with(letters(prefix))
+}
+
+/// What every candidate starts with, in the first one's spelling (capitals aside when they
+/// don't count).
+pub fn common_prefix(cands: [str], sensitive: bool) -> str {
+    if cands.len == 0 { return "" }
+    let end = cands[0].len()
+    for i in 1..cands.len { end = std.num.min(end, agree(cands[0], cands[i], sensitive)) }
+    cands[0][0..end]
+}
+
+/// How much of `a`, in bytes, `b` starts with, whole characters only.
+priv fn agree(a: str, b: str, sensitive: bool) -> u64 {
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        let (x, y) = (std.text.decode_char(a, i), std.text.decode_char(b, j))
+        let folds = !sensitive && x.c != DOTTED && y.c != DOTTED
+        if x.c != y.c && !(folds && std.text.lower_char(x.c) == std.text.lower_char(y.c)) { break }
+        i += x.len
+        j += y.len
+    }
+    i
+}
+
+/// The names in `dir` that start with `prefix`, sorted (capitals aside), each folder's
+/// (including a link to one) with `sep` after it. Hidden items only with `hidden`, or when
+/// `prefix` starts with a dot. Runs on the desk. An unreadable folder has none.
+pub fn candidates(dir: std.path.OsPath, prefix: str, hidden: bool, sensitive: bool, sep: str) -> Vec<str> needs { satchel.Os } {
+    // A dot typed asks for hidden items, as in a shell.
+    let all = hidden || prefix.starts_with(".")
+    let found: Vec<Match> = []
+    let _ = try {
+        if std.os.target() is .Windows { from_listing(dir, prefix, all, sensitive, mut found)? } else { from_records(dir, prefix, all, sensitive, mut found)? }
+    } catch { _ => () }
+    found.sort_by({ a, b => if a.lower == b.lower { a.name.cmp(b.name) } else { a.lower.cmp(b.lower) } })
+    [if m.is_dir { "${m.name}$sep" } else { m.name.clone() } for m in found]
+}
+
+/// A name that matches, and it in lower case to sort by.
+priv struct Match { name: str, lower: str, is_dir: bool }
+
+/// A name that isn't text can't be typed: shown with U+FFFD in the field, Enter would go to a path
+/// where nothing is (or another item).
+priv fn typeable(name: [u8]) -> Option<str> { (try std.text.from_utf8(name.to_vec())).ok() }
+
+/// Linux and macOS: only a match is looked at further, for its hidden flag and whether it's a folder.
+priv fn from_records(dir: std.path.OsPath, prefix: str, hidden: bool, sensitive: bool, mut found: Vec<Match>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let d = satchel.dirfd.open_dir(satchel.dirfd.CWD, dir, true)?
+    defer satchel.fs.File.close(move d)
+    let names = satchel.dirfd.Names.new()
+    while names.step(d.fd())? {
+        let raw = names.raw()
+        let .Some(name) = typeable(raw[0..std.bytes.find_byte(raw, 0, raw.len, 0)]) else { continue }
+        if !starts_with(name, prefix, sensitive) { continue }
+        let kind = names.kind()
+        let own: Option<satchel.fs.Meta> = .None
+        if kind == DT_UNKNOWN || (std.os.target() is .MacOs && !hidden) { own = (try satchel.fs.unix_meta(d.fd(), raw, std.os.AT_SYMLINK_NOFOLLOW)).ok() }
+        if !hidden && satchel.fs.is_hidden(name, own) { continue }
+        let (is_dir, link) = if kind == DT_UNKNOWN && own is .Some(m) { (m.is_dir(), m.is_symlink()) } else { (kind == DT_DIR, kind == DT_LNK) }
+        if link && (try satchel.fs.unix_meta(d.fd(), raw, 0)) is .Ok(t) { is_dir = t.is_dir() }
+        found.push(Match { lower: satchel.fs.lower(name), name, is_dir })
+    }
+}
+
+/// Linux's and macOS's kinds of directory record.
+priv const DT_UNKNOWN: u8 = 0
+priv const DT_DIR: u8 = 4
+priv const DT_LNK: u8 = 10
+
+/// Windows, whose listing says all of it.
+priv fn from_listing(dir: std.path.OsPath, prefix: str, hidden: bool, sensitive: bool, mut found: Vec<Match>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.fs.each(dir, { move e =>
+        if (hidden || !e.hidden) && typeable(e.os.view_of()) is .Some(name) && starts_with(name, prefix, sensitive) {
+            found.push(Match { lower: satchel.fs.lower(name), name, is_dir: e.is_dir })
+        }
+        true
+    })?
+}
+
+/// Where Tab (or ⇧Tab, `back`) goes from `current` in `cands` (sorted as [`candidates`] sorts):
+/// the next one, wrapping; the first (or last) when nothing is shown yet; and when `current`
+/// is gone, the one that sorts after (or before) where it was.
+priv fn next(cands: [str], current: Option<str>, back: bool) -> u64 {
+    let n = cands.len
+    let last = if n == 0 { 0 } else { n - 1 }
+    let .Some(cur) = current else { return if back { last } else { 0 } }
+    for i in 0..n {
+        if cands[i] != cur { continue }
+        if back { return if i == 0 { last } else { i - 1 } }
+        return if i == last { 0 } else { i + 1 }
+    }
+    if back {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if before(cands[i], cur) { return i }
+        }
+        return last
+    }
+    for i in 0..n { if before(cur, cands[i]) { return i } }
+    0
+}
+
+/// Whether `a` sorts before `b`.
+priv fn before(a: str, b: str) -> bool {
+    let (x, y) = (satchel.fs.lower(a), satchel.fs.lower(b))
+    if x == y { a < b } else { x < y }
+}
+
+/// This platform's separator.
+priv const SEP: str = if std.os.target() is .Windows { "\\" } else { "/" }
+
+/// The separator to put after a completed folder: the one the typed path uses last, else the
+/// platform's.
+priv fn sep_for(dir: str) -> str {
+    let out: str = SEP
+    let n = dir.len()
+    while n > 0 {
+        n -= 1
+        if is_sep_on(dir.byte(n), std.os.windows()) { out = if dir.byte(n) == '/' { "/" } else { "\\" }; break }
+    }
+    out
+}
+
+/// What Tab does first.
+pub enum Tab {
+    /// The field becomes this: there's nothing to read.
+    Set(str)
+    /// Ask the desk for this, wait a frame, then [`Completer.answer`].
+    Read(Ask)
+}
+
+/// What a completion did: the field's new text and something to say, where there's one.
+@derive(Eq, Show, Default)
+pub struct Did { pub filter: Option<str> = .None, pub note: Option<str> = .None }
+
+/// A window's completion: the card, and what a slow folder still has to answer.
+pub struct Completer {
+    pub complete: Option<Completion> = .None
+    /// The field's text a first Tab asked for, while its answer is still to come.
+    priv completing: Option<str> = .None
+}
+
+pub fn Completer.new() -> Completer { Completer {} }
+
+/// The completion whose card shows now: the active pane's, while its field (`typed`) still says what
+/// the completion left there, and a path is what's typed in it (`path_mode`).
+pub fn Completer.completion(c: Completer, pane: u64, typed: str, path_mode: bool) -> Option<view Completion> {
+    if c.complete is .Some(k) && k.pane == pane && k.shown == typed && path_mode { .Some(k) } else { .None }
+}
+
+/// Whether Tab cycles, rather than completes what's typed.
+priv fn Completer.cycles(c: Completer, pane: u64, typed: str) -> bool {
+    c.complete is .Some(k) && k.pane == pane && k.shown == typed && k.cands.len() > 1
+}
+
+/// Tab (or ⇧Tab) with `typed` in the field of `pane`.
+pub fn Completer.tab(mut c: Completer, pane: u64, typed: str, show_hidden: bool) -> Tab needs { satchel.Os } {
+    // Tab again: the next candidate, from the folder read again: a name removed since is
+    // skipped, one added joins.
+    if c.cycles(pane, typed) && c.complete is .Some(k) {
+        return .Read(Ask { typed: "", folder: satchel.fs.expand(k.dir), prefix: k.prefix.clone(), hidden: show_hidden, sep: sep_for(k.dir) })
+    }
+    c.complete = .None
+    if typed == "~" { return .Set("~$SEP") }
+    let (dir, prefix) = split(typed)
+    .Read(Ask { typed: typed.clone(), folder: satchel.fs.expand(dir), prefix, hidden: show_hidden, sep: sep_for(dir) })
+}
+
+/// What came of the [`Tab.Read`] just asked for, `typed` still in the field; `got` is `None` when it
+/// didn't come within the frame. Then a Tab that cycles goes through what the last read found, and the
+/// answer applies when it lands ([`Completer.late`]).
+pub fn Completer.answer(mut c: Completer, pane: u64, typed: str, path_mode: bool, back: bool, move got: Option<Got>) -> Did {
+    if !c.cycles(pane, typed) {
+        let .Some(g) = got else {
+            c.completing = .Some(typed.clone())
+            return Did {}
+        }
+        return c.completed(pane, typed, path_mode, move g)
+    }
+    let .Some(k) = std.mem.take(mut c.complete) else { return Did {} }
+    let current: Option<str> = if k.at is .Some(i) && i < k.cands.len() { .Some(k.cands[i].clone()) } else { .None }
+    if move got is .Some(g) { k.cands = g.cands }
+    if k.cands.is_empty() { return Did { note: .Some("Nothing in ${k.dir} starts with “${split(typed).1}” any more") } }
+    if k.cands.len() == 1 { return Did { filter: .Some("${k.dir}${k.cands[0]}") } }
+    let at = next(k.cands, current, back)
+    k.at = .Some(at)
+    k.shown = "${k.dir}${k.cands[at]}"
+    let shown = k.shown.clone()
+    c.complete = .Some(k)
+    Did { filter: .Some(shown) }
+}
+
+/// A completion's candidates: applied if the field still says what it was asked for.
+priv fn Completer.completed(mut c: Completer, pane: u64, typed: str, path_mode: bool, move got: Got) -> Did {
+    c.completing = .None
+    if typed != got.typed || !path_mode { return Did {} }
+    let (dir, prefix) = split(typed)
+    if got.cands.is_empty() {
+        let folder = if dir.is_empty() { typed.clone() } else { dir }
+        return Did { note: .Some("Nothing in $folder starts with “$prefix”") }
+    }
+    if got.cands.len() == 1 { return Did { filter: .Some("$dir${got.cands[0]}") } }
+    // As far as they all agree, in their spelling; never shorter than what's typed.
+    let common = common_prefix(got.cands, CASE_SENSITIVE)
+    let shown = "$dir${if std.text.char_count(common) > std.text.char_count(prefix) { common } else { prefix.clone() }}"
+    c.complete = .Some(Completion { pane, dir, prefix, cands: got.cands, at: .None, shown: shown.clone() })
+    Did { filter: .Some(shown) }
+}
+
+/// An answer that came after the key had stopped waiting, with the active pane's field as it is now;
+/// `None` when it changes nothing.
+pub fn Completer.late(mut c: Completer, pane: u64, typed: str, path_mode: bool, move got: Got) -> Option<Did> {
+    if got.typed.is_empty() { return c.cycled_late(pane, typed, path_mode, move got.cands) }
+    if !(c.completing is .Some(asked) && asked == got.typed) { return .None }
+    .Some(c.completed(pane, typed, path_mode, move got))
+}
+
+/// A cycling Tab's fresh read that came after the key, while its card still shows: the
+/// candidates become what the folder holds now, and a name shown that's gone since gives
+/// way to the one after it.
+priv fn Completer.cycled_late(mut c: Completer, pane: u64, typed: str, path_mode: bool, move cands: Vec<str>) -> Option<Did> {
+    if c.completion(pane, typed, path_mode) is .None { return .None }
+    let .Some(k) = std.mem.take(mut c.complete) else { return .None }
+    if k.cands == cands {
+        c.complete = .Some(k)
+        return .None
+    }
+    let current: Option<str> = if k.at is .Some(i) && i < k.cands.len() { .Some(k.cands[i].clone()) } else { .None }
+    if cands.is_empty() { return .Some(Did { note: .Some("Nothing in ${k.dir} starts with “${current ?? ""}” any more") }) }
+    if cands.len() == 1 { return .Some(Did { filter: .Some("${k.dir}${cands[0]}") }) }
+    k.cands = move cands
+    k.at = .None
+    if current is .Some(cur) {
+        let at = place(k.cands, cur) ?? next(k.cands, current, false)
+        k.at = .Some(at)
+        k.shown = "${k.dir}${k.cands[at]}"
+    }
+    let shown = k.shown.clone()
+    c.complete = .Some(k)
+    .Some(Did { filter: .Some(shown) })
+}
+
+priv fn place(cands: [str], name: str) -> Option<u64> {
+    for i in 0..cands.len { if cands[i] == name { return .Some(i) } }
+    .None
+}

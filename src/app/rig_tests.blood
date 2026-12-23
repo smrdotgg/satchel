@@ -1,0 +1,244 @@
+/// A whole Satchel for tests, without a window: the real [`App`] and [`State`]s, on a temporary
+/// folder with nothing of the user's in it. Slow work is done in turn on the test's own thread
+/// ([`satchel.Desk.by_hand`]), so a test says what's in time and what's late, whatever else the
+/// machine is doing.
+///
+///     provide { satchel.Live, std.Unsafe } {
+///         let rig = Rig.new("satchel-app-back")?
+///         defer rig.close()
+///         rig.key("alt+left")
+///         rig.settle()
+///         assert rig.s.note is .None
+///     }
+namespace satchel.app
+
+pub linear struct Rig {
+    pub app: App
+    /// The window tests act on. [`Rig.turn_to`] changes which that is.
+    pub s: State
+    /// The other open windows.
+    pub more: Vec<State> = []
+    /// What the main loop would have been asked for, apart from opening windows.
+    pub asked: Vec<AppFx> = []
+    /// What the window tests act on would have been asked for.
+    pub fx: Vec<Fx> = []
+    /// The home folder: `~`, with the settings in `~/.config/satchel`.
+    pub home: std.path.OsPath
+    priv temp: std.r#test.TempDir
+}
+
+/// An app with one window, whose home is a new temporary folder.
+pub fn Rig.new(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix(name)?
+    // Its real path: on macOS the temporary folder is reached through a link.
+    let given = std.path.OsPath.from_str(temp.path())
+    let home = (try satchel.fs.canonicalize(given)).ok() ?? given
+    let dirs = satchel.config.Dirs { home: home.clone(), config: .Some(home.join_str(".config").join_str("satchel")) }
+    let app = App.open(satchel.Desk.by_hand(), dirs, "tester")
+    app.opened = .Some([])
+    let win = app.next_window()
+    let s = State.assemble(mut app, win, satchel.config.Config.defaults(), home, [], satchel.sidebar.Side.new())
+    Rig { app: move app, s: move s, home: move home, temp: move temp }
+}
+
+/// Lets go of it, and removes its folder.
+pub fn Rig.close(move r: Rig) needs { satchel.Os } {
+    let Rig { app, temp, .. } = move r
+    app.close()
+    temp.close_quiet()
+}
+
+/// Makes items in the home folder ([`satchel.folder.fill`]): a name ending in `/` is a folder, anything
+/// else a file.
+pub fn Rig.fill(r: Rig, names: [str]) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.folder.fill(r.home, names)? }
+
+/// Writes `text` in the file `name` of the home folder.
+pub fn Rig.write(r: Rig, name: str, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(r.path(name), text)? }
+
+/// Writes the settings file.
+pub fn Rig.set(r: Rig, json: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.fs.create_dir_all(r.path(".config/satchel"))?
+    r.write(".config/satchel/settings.json", json)?
+}
+
+/// Starts over as `main` does, opening `dir`: the first window waits at most `ms` for the startup read.
+pub fn Rig.start(mut r: Rig, dir: std.path.OsPath, ms: u64) needs { satchel.Os } {
+    let _ = r.s.leave(mut r.app)
+    let first = r.app.first_window(Boot { dirs: r.app.dirs.clone(), user: "tester", args: [dir.clone()] })
+    r.s = r.app.boot(first, ms)
+    r.carry()
+}
+
+/// Starts over with nothing read, for a test that hands over what the startup read says itself.
+pub fn Rig.start_by_hand(mut r: Rig) needs { satchel.Os } {
+    let dir = r.home.clone()
+    r.start(dir, 0)
+    r.app.cancel(r.s.lanes.boot)
+}
+
+/// What the startup read says of `dir` and `settings`.
+pub fn starting(dir: std.path.OsPath, settings: satchel.config.Settings) -> Booted {
+    let config = satchel.config.Config.defaults()
+    config.settings = settings.clone()
+    .Start(Start { config, start: dir.clone(), places: [], cols: satchel.listcols.ListCols.defaults() })
+}
+
+/// Goes to `path` and waits for it.
+pub fn Rig.go(mut r: Rig, path: std.path.OsPath) needs { satchel.Os } {
+    r.s.go_to(mut r.app, path.clone())
+    r.settle()
+}
+
+/// The names on screen, a space before each.
+pub fn Rig.names(r: Rig) -> str { listed(r.s) }
+
+/// The names on screen in `s`'s active pane, a space before each.
+pub fn listed(s: State) -> str {
+    let f = s.panes[s.active].f
+    let out = ""
+    for i in 0..f.visible.len() { out.push(" "); out.push(f.entries[f.visible.at(i)].name) }
+    out
+}
+
+/// The name under the cursor.
+pub fn Rig.cursor(r: Rig) -> str { if r.s.panes[r.s.active].f.selected() is .Some(e) { e.name.clone() } else { "" } }
+
+/// Clicks the item called `name`.
+pub fn Rig.pick(mut r: Rig, name: str) needs { satchel.Os } {
+    let ix = r.s.active
+    let row: Option<u64> = .None
+    for i in 0..r.s.panes[ix].f.visible.len() { if r.s.panes[ix].f.entries[r.s.panes[ix].f.visible.at(i)].name == name { row = .Some(i) } }
+    assert row is .Some(_)
+    if row is .Some(i) { r.s.panes[ix].f.select(i) }
+}
+
+/// Runs a command that can run now.
+pub fn Rig.can(mut r: Rig, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    assert r.s.unavailable(r.app, cmd) == .None
+    r.run(cmd)
+}
+
+/// The folder on screen.
+pub fn Rig.at(r: Rig) -> std.path.OsPath { r.s.panes[r.s.active].f.cwd.clone() }
+
+/// `name` in the home folder.
+pub fn Rig.path(r: Rig, name: str) -> std.path.OsPath { r.home.join_str(name) }
+
+/// Runs a command, as a menu would.
+pub fn Rig.run(mut r: Rig, cmd: satchel.commands.Cmd) needs { satchel.Os } { r.on(.Run(cmd)) }
+
+/// Presses keys, as the settings file spells them: `"down"`, `"shift+f5"`, `"mod+t"`.
+pub fn Rig.key(mut r: Rig, keys: str) -> bool needs { satchel.Os } {
+    let (key, mods) = keys_of(keys)
+    let took = r.s.key(mut r.app, key, mods)
+    r.carry()
+    took
+}
+
+/// Types `text`, a character at a time.
+pub fn Rig.type(mut r: Rig, text: str) needs { satchel.Os } {
+    for ch in text.chars() {
+        let _ = r.s.key(mut r.app, if ch == ' ' { .Space } else { .Char { ch: ch } }, ui.Mods {})
+        r.carry()
+    }
+}
+
+/// Something happens in the window.
+pub fn Rig.on(mut r: Rig, move msg: Msg) needs { satchel.Os } {
+    r.s.on(mut r.app, move msg)
+    r.carry()
+}
+
+/// Does what the main loop would do next: keeps what was asked of it, opens windows, reads mail.
+pub fn Rig.carry(mut r: Rig) needs { satchel.Os } {
+    let _ = r.s.read_mail(mut r.app)
+    for s in mut r.more { let _ = s.read_mail(mut r.app) }
+    let (window, app) = (std.mem.take(mut r.s.fx), std.mem.take(mut r.app.fx))
+    for fx in move window { r.fx.push(move fx) }
+    for fx in move app {
+        if fx is .OpenWindow { from, path } { r.open_window(from, path) } else { r.asked.push(move fx) }
+    }
+    r.app.errands()
+}
+
+/// Another window on `path`, as the main loop opens one for window `from`.
+priv fn Rig.open_window(mut r: Rig, from: u64, path: std.path.OsPath) needs { satchel.Os } {
+    if r.s.win == from { let n = r.s.new_window(mut r.app, path); r.more.push(move n); return }
+    let .Some(i) = r.more.find_index({ s => s.win == from }) else { return }
+    let n = r.more[i].new_window(mut r.app, path)
+    r.more.push(move n)
+}
+
+/// Closes window `win`, one of the others, as the main loop does.
+pub fn Rig.shut(mut r: Rig, win: u64) needs { satchel.Os } {
+    let .Some(i) = r.more.find_index({ s => s.win == win }) else { return }
+    let .Some(took) = r.more.try_remove(i) else { return }
+    let s = move took
+    let _ = s.leave(mut r.app)
+}
+
+/// Lands one answer that's in. False when there's none.
+pub fn Rig.land(mut r: Rig) -> bool needs { satchel.Os } {
+    let .Some(got) = r.app.take() else { return false }
+    let satchel.Done { lane, req, last: _, answer } = move got
+    let owner = r.app.owner(lane)
+    if owner == .Some(NO_WINDOW) { r.app.land(move answer) }
+    else if owner == .Some(r.s.win) { let _ = r.s.land(mut r.app, lane, req, move answer) }
+    else {
+        let given: Option<satchel.Answer> = .Some(move answer)
+        for s in mut r.more { if owner == .Some(s.win) && std.mem.take(mut given) is .Some(a) { let _ = s.land(mut r.app, lane, req, move a) } }
+    }
+    r.carry()
+    true
+}
+
+/// Does everything that has been asked for and lands it, until nothing is asked for any more.
+pub fn Rig.settle(mut r: Rig) needs { satchel.Os } {
+    r.carry()
+    loop {
+        while r.land() {}
+        if !r.app.desk.work() { break }
+    }
+    assert r.app.desk.waiting() == 0
+}
+
+/// Acts on window `win` from now on.
+pub fn Rig.turn_to(mut r: Rig, win: u64) {
+    for s in mut r.more { if s.win == win { std.mem.swap(mut r.s, mut s); return } }
+}
+
+/// The key and what's held with it for `keys`.
+pub fn keys_of(keys: str) -> (ui.KeyIn, ui.Mods) {
+    let .Ok(chord) = (try satchel.commands.Chord.parse(keys)) else { return no_key(keys) }
+    let mods = ui.Mods {}
+    let mac = std.os.target() is .MacOs
+    for m in chord.mods_on(satchel.commands.KeyPlatform.current()) {
+        match m { .Primary => mods.cmd = true, .Ctrl => if mac { mods.ctrl = true } else { mods.cmd = true }, .Alt => mods.opt = true, .Shift => mods.shift = true, .Super => if mac { mods.cmd = true } else { mods.ctrl = true } }
+    }
+    let key: ui.KeyIn = match chord.key() {
+        .Char(ch) => if ch == 32 { .Space } else { .Char { ch } }
+        .Enter => .Enter, .Tab => .Tab, .Escape => .Escape, .Backspace => .Backspace, .Delete => .Delete, .Home => .Home, .End => .End
+        .PageUp => .PageUp, .PageDown => .PageDown, .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .Function(n) => .F { n }
+        _ => return no_key(keys)
+    }
+    (key, mods)
+}
+
+priv fn no_key(keys: str) -> (ui.KeyIn, ui.Mods) {
+    assert keys == "a key there is"
+    (.Escape, ui.Mods {})
+}
+
+test "an app with a window opens, is told something, and closes" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-rig")?
+        rig.app.tell_others(NO_WINDOW, .Say { note: "hello", failed: false })
+        rig.settle()
+        assert rig.s.note == .Some("hello") && rig.s.alert is .None
+        rig.run(.Hidden)
+        rig.on(.Close)
+        assert rig.fx == [.Close]
+        rig.close()
+    }
+}

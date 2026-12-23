@@ -1,0 +1,92 @@
+/// What's typed in the search field, and whether a name matches it.
+namespace satchel.search
+
+priv enum Word {
+    /// A substring; `fold`: lowercased, matched against the lowercased name.
+    Sub { text: str, fold: bool }
+    Glob(satchel.pattern.Glob)
+}
+
+/// What's typed in the search field, parsed: every word must match a name.
+pub struct Query {
+    priv words: Vec<Word>
+    /// Some word ignores case, so names need lowercasing.
+    priv folds: bool
+}
+
+/// `None` for an empty query; refused for a glob that can't be used.
+pub fn Query.parse(q: str) -> Option<Query> fails { satchel.Refused } {
+    let words: Vec<Word> = []
+    let folds = false
+    let at = 0u64
+    while at < q.len() {
+        let end = at
+        while end < q.len() && !std.text.is_whitespace(std.text.decode_char(q, end).c) { end += std.text.decode_char(q, end).len }
+        if end > at {
+            let part: view str = q[at..end]
+            let w: str = part.to_owned()
+            let fold = !has_capital(w)
+            if fold { folds = true }
+            if w.contains("*") || w.contains("?") || w.contains("[") {
+                words.push(.Glob(satchel.pattern.Glob.name(w, if fold { .Insensitive } else { .Sensitive })?))
+            } else {
+                words.push(.Sub { text: if fold { satchel.fs.lower(w) } else { w.clone() }, fold })
+            }
+            at = end
+        } else {
+            at += std.text.decode_char(q, at).len
+        }
+    }
+    if words.len() == 0 { .None } else { .Some(Query { words, folds }) }
+}
+
+/// A capital anywhere in `w`: then its capitals count. The titlecase digraphs (`ǅ`, `ᾈ`), which
+/// have a lower case too, aren't capitals.
+priv fn has_capital(w: str) -> bool {
+    for c in std.text.chars(w) {
+        if std.text.lower_char(c) != c && !is_titlecase(c) { return true }
+    }
+    false
+}
+
+priv fn is_titlecase(c: u32) -> bool {
+    c == 0x1c5 || c == 0x1c8 || c == 0x1cb || c == 0x1f2 || (c >= 0x1f88 && c <= 0x1f8f) || (c >= 0x1f98 && c <= 0x1f9f)
+        || (c >= 0x1fa8 && c <= 0x1faf) || c == 0x1fbc || c == 0x1fcc || c == 0x1ffc
+}
+
+/// Whether `name` matches; `lower` is `name` in lower case (only read when some word ignores case).
+pub fn Query.matches(q: Query, name: str, lower: str) -> bool {
+    for w in q.words {
+        let hit = match w {
+            .Sub { text, fold } => if fold { lower.contains(text) } else { name.contains(text) }
+            .Glob(g) => g.matches_folded(if g.case() == .Insensitive { lower } else { name })
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// [`Query.matches`] for a bare name.
+pub fn Query.matches_name(q: Query, name: str) -> bool { q.matches(name, if q.folds { satchel.fs.lower(name) } else { "" }) }
+
+/// [`Query.matches_name`] for a name as the disk has it. Nearly every name a walk looks at is plain
+/// ASCII and no match: those cost no memory of their own, only `low`, kept from one to the next.
+fn Query.matches_raw(q: Query, name: [u8], mut low: Vec<u8>) -> bool {
+    if !std.bytes.is_ascii(name) { return q.matches_name(satchel.fs.lossy_of(name)) }
+    if q.folds {
+        if low.len() < name.len { low = Vec.filled(name.len, 0) }
+        lower_ascii(name, mut low)
+    }
+    for w in q.words {
+        let hit = match w {
+            .Sub { text, fold } => std.bytes.find(if fold { low.view_of() } else { name }, 0, name.len, text) < name.len
+            .Glob(g) => g.matches_folded(satchel.fs.lossy_of(if g.case() == .Insensitive { low.view_of()[0..name.len] } else { name }))
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn lower_ascii(name: [u8], mut low: [u8]) requires low.len >= name.len {
+    for i in 0..name.len { low[i] = std.text.ascii_lower(name[i]) }
+}
