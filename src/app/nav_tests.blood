@@ -1,0 +1,566 @@
+/// The startup read, going places, and what lands late.
+namespace satchel.app
+
+/// How long a test waits for what is nearly always in at once, in milliseconds.
+const LONG: u64 = 5_000
+
+priv fn wanted(r: Rig) -> u64 { if r.s.panes[r.s.active].f.pending is .Some(p) { p.req } else { 0 } }
+
+test "a slow first folder doesn't hold up the window" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-slow")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0", "d/f1", "d/f2"])?
+        rig.app.desk.hold(true)
+        let from = std.sys.Clock.now()
+        rig.start(rig.path("d"), FIRST_PAINT_WAIT)
+        // The bounded wait, plus slack for a busy machine.
+        assert std.sys.Clock.now() - from < 150_000_000
+        assert rig.s.is_loading() && rig.s.booting() && rig.names() == ""
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert !rig.s.booting() && rig.at() == rig.path("d") && rig.names() == " f0 f1 f2"
+    }
+}
+
+test "a fast first folder makes the first frame" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-fast")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0", "d/f1", "d/f2"])?
+        rig.start(rig.path("d"), LONG)
+        assert !rig.s.is_loading() && !rig.s.booting() && rig.names() == " f0 f1 f2"
+        assert rig.fx.contains(.Title("d"))
+        assert rig.s.panes[0].f.back.is_empty() && rig.s.note is .None
+    }
+}
+
+test "late settings apply when they land" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-late-settings")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0", "d/.hidden"])?
+        rig.set("{\"general\": {\"show_hidden\": true}}")?
+        rig.app.desk.hold(true)
+        rig.start(rig.path("d"), FIRST_PAINT_WAIT)
+        assert rig.s.is_loading() && !rig.s.show_hidden
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.show_hidden && rig.at() == rig.path("d") && rig.names() == " .hidden f0"
+        // The first folder isn't a navigation.
+        assert rig.s.panes[0].f.back.is_empty()
+    }
+}
+
+test "a start folder that isn't one is said, and so is a settings file with a mistake in it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-start-note")?
+        defer rig.close()
+        rig.fill(["d/"])?
+        rig.set("{\"general\": {\"start_folder\": \"~/nowhere\"}}")?
+        let boot = Boot { dirs: rig.app.dirs.clone(), user: "tester", cwd: .Some(rig.path("d")) }
+        let got = read_start(boot)
+        assert got.note == .Some("Settings: start_folder ~/nowhere isn't a folder")
+        if !(std.os.target() is .Windows) { assert got.start == rig.path("d") }
+        // The command line comes first, then the settings.
+        boot.args = [rig.path("gone"), rig.path("d")]
+        assert read_start(boot).start == rig.path("d") && read_start(boot).note is .None
+        rig.set("{\"general\": {\"start_folder\": \"~/d\"}}")?
+        boot.args = []
+        boot.cwd = .None
+        assert read_start(boot).start == rig.path("d")
+        rig.set("{\"general\": {\"show_hidden\": 3}}")?
+        rig.start(rig.path("d"), LONG)
+        assert rig.s.note is .Some(_)
+    }
+}
+
+/// Going somewhere before the first listing lands: the newer request wins.
+test "a navigation overtakes a slow first folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-overtaken")?
+        defer rig.close()
+        rig.fill(["slow/", "slow/f0", "other/", "other/o0", "other/o1"])?
+        rig.app.desk.hold(true)
+        rig.start(rig.path("slow"), FIRST_PAINT_WAIT)
+        rig.s.go(mut rig.app, rig.path("other"), .New, .None)
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.at() == rig.path("other") && rig.names() == " o0 o1" && !rig.s.booting()
+    }
+}
+
+test "late settings never retarget a folder the user navigated" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-retarget")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0", "b/", "b/g0"])?
+        rig.start_by_hand()
+        rig.go(rig.path("b"))
+        assert rig.s.target_paths() == [rig.path("b/g0")]
+        // On its way when the settings land.
+        rig.s.reload(mut rig.app)
+        assert rig.s.land_boot(mut rig.app, starting(rig.path("a"), satchel.config.Settings {}))
+        assert rig.at() == rig.path("b") && rig.s.target_paths() == [rig.path("b/g0")]
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.names() == " g0"
+    }
+}
+
+test "late settings retarget only the provisional first folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-provisional")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0", "a/f1"])?
+        rig.start_by_hand()
+        assert rig.s.is_loading() && rig.names() == ""
+        assert rig.s.land_boot(mut rig.app, starting(rig.path("a"), satchel.config.Settings {}))
+        // Nothing shown yet: it waits on the start folder instead.
+        assert rig.at() == rig.path("a") && rig.s.target_paths().is_empty() && rig.s.is_loading()
+        let sort = satchel.config.Settings {}.sort
+        assert rig.s.land_boot(mut rig.app, .Listing(sort, satchel.fs.list(rig.path("a"), sort)))
+        assert rig.names() == " f0 f1" && !rig.s.is_loading()
+    }
+}
+
+test "late settings keep a toggle the user changed, even back to the default" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-toggle")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0"])?
+        let file = satchel.config.Settings { sort: satchel.fs.Sort.new(.Kind, false), view_default: .Icons }
+        rig.start_by_hand()
+        rig.run(.Hidden)
+        rig.run(.SortSize)
+        let sort = rig.s.panes[0].f.sort
+        let _ = rig.s.land_boot(mut rig.app, starting(rig.path("a"), file))
+        assert rig.s.show_hidden && rig.s.panes[0].f.sort == sort
+        // What the user left alone follows the file.
+        assert rig.s.panes[0].f.view is .Icons
+
+        file.show_hidden = true
+        rig.start_by_hand()
+        let sort = rig.s.panes[0].f.sort
+        rig.run(.Hidden)
+        rig.run(.Hidden)
+        rig.run(.SortSize)
+        rig.run(.SortName)
+        rig.run(.AsIcons)
+        rig.run(.AsList)
+        assert !rig.s.show_hidden && rig.s.panes[0].f.sort == sort
+        let _ = rig.s.land_boot(mut rig.app, starting(rig.path("a"), file))
+        assert !rig.s.show_hidden && rig.s.panes[0].f.sort == sort && rig.s.panes[0].f.view is .List
+    }
+}
+
+test "a stale startup listing never takes a newer reload" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-stale-boot")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0"])?
+        let sort = satchel.config.Settings {}.sort
+        let stale = satchel.fs.list(rig.path("d"), sort)
+        rig.start_by_hand()
+        let _ = rig.s.land_boot(mut rig.app, starting(rig.path("d"), satchel.config.Settings {}))
+        rig.fill(["d/new-file"])?
+        rig.s.reload(mut rig.app)
+        let _ = rig.s.land_boot(mut rig.app, .Listing(sort, move stale))
+        assert rig.names() == "" && rig.s.is_loading()
+        rig.settle()
+        assert rig.names() == " f0 new-file"
+    }
+}
+
+/// A listing for a request that's been superseded (the tab navigated, switched or closed) is dropped,
+/// even for the same path.
+test "a listing lands only for its own request" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-own-request")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0", "b/", "b/g0", "b/g1"])?
+        let sort = satchel.config.Settings {}.sort
+        rig.start(rig.path("a"), LONG)
+        // Navigated since.
+        rig.s.go(mut rig.app, rig.path("b"), .New, .None)
+        let old = wanted(rig)
+        rig.s.go(mut rig.app, rig.path("a"), .New, .None)
+        assert !rig.s.land_folder(mut rig.app, 0, satchel.folder.Answer.new(old, sort, satchel.fs.list(rig.path("b"), sort)))
+        rig.settle()
+        assert rig.at() == rig.path("a") && rig.names() == " f0"
+        // Another tab since: the read for the tab that was hidden again is dropped.
+        rig.run(.NewTab)
+        rig.go(rig.path("b"))
+        rig.s.show_wait = 0
+        rig.run(.PrevTab)
+        let hidden = wanted(rig)
+        rig.run(.NextTab)
+        assert !rig.s.land_folder(mut rig.app, 0, satchel.folder.Answer.new(hidden, sort, satchel.fs.list(rig.path("a"), sort)))
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.names() == " g0 g1"
+        // Closed since: the neighbour's request is a new one.
+        rig.run(.PrevTab)
+        let closed = wanted(rig)
+        rig.run(.CloseTab)
+        assert !rig.s.land_folder(mut rig.app, 0, satchel.folder.Answer.new(closed, sort, satchel.fs.list(rig.path("a"), sort)))
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.names() == " g0 g1"
+    }
+}
+
+/// What a wait for an answer promises: it comes back from the wait or lands later, never both and never
+/// neither.
+test "a listing waited for lands exactly once" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-once")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0", "b/", "b/g0"])?
+        rig.start(rig.path("a"), LONG)
+        rig.run(.NewTab)
+        rig.go(rig.path("b"))
+        for wait in [0u64, 1, 5_000] {
+            rig.s.show_wait = wait
+            let before = rig.s.lands
+            rig.run(.PrevTab)
+            if wait == 0 { assert rig.s.is_loading() && rig.s.lands == before }
+            if wait == LONG { assert !rig.s.is_loading() && rig.s.lands == before + 1 }
+            rig.settle()
+            assert rig.names() == " f0" && rig.s.lands == before + 1
+            rig.run(.NextTab)
+            rig.settle()
+        }
+    }
+}
+
+test "a folder that isn't there is said, and the one on screen is read again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-not-there")?
+        defer rig.close()
+        rig.fill(["d/", "d/a"])?
+        rig.start(rig.path("d"), LONG)
+        rig.fill(["d/new"])?
+        rig.s.reload(mut rig.app)
+        rig.go(rig.path("d/nowhere"))
+        assert rig.at() == rig.path("d") && rig.names() == " a new"
+        assert rig.s.note is .Some(n) && n.starts_with("~/d/nowhere: ") && rig.s.alert == rig.s.note
+        // Going somewhere takes the note away.
+        rig.key("backspace")
+        rig.settle()
+        assert rig.at() == rig.home && rig.cursor() == "d" && rig.s.note is .None
+    }
+}
+
+test "back, forward and the folder above, with what was left selected" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-back")?
+        defer rig.close()
+        rig.fill(["d/", "d/a/", "d/b/", "d/b/inner", "d/c"])?
+        rig.start(rig.path("d"), LONG)
+        assert rig.s.unavailable(rig.app, .Back) == .Some("Nothing to go back to")
+        assert rig.s.unavailable(rig.app, .Forward) == .Some("Nothing to go forward to")
+        rig.pick("b")
+        rig.can(.Open)
+        rig.settle()
+        assert rig.at() == rig.path("d/b") && rig.names() == " inner"
+        rig.on(.Knob(.Back))
+        rig.settle()
+        assert rig.at() == rig.path("d") && rig.cursor() == "b"
+        rig.on(.Knob(.Forward))
+        rig.settle()
+        assert rig.at() == rig.path("d/b") && rig.s.panes[0].f.fwd.is_empty()
+        rig.can(.Parent)
+        rig.settle()
+        assert rig.at() == rig.path("d") && rig.cursor() == "b" && rig.s.panes[0].f.back == [rig.path("d"), rig.path("d/b")]
+        // The buttons do nothing where there's nowhere to go.
+        rig.on(.Knob(.Forward))
+        assert !rig.s.is_loading()
+        // Files open in their apps; a folder among them doesn't.
+        rig.can(.SelectAll)
+        rig.can(.Open)
+        assert rig.app.opened == .Some([rig.path("d/c")])
+    }
+}
+
+/// A go-to looks at what's at its path on a worker: a path on a disk that doesn't answer holds up
+/// nothing, and it goes there when the answer lands; a newer go-to wins over it.
+test "a typed path is looked at off the window's thread" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-goto")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0", "b/", "b/g0"])?
+        rig.start(rig.path("a"), LONG)
+        rig.app.desk.hold(true)
+        rig.s.go_path(mut rig.app, rig.path("b"))
+        // Nothing happens until it's known.
+        assert rig.s.going_to is .Some(_) && !rig.s.is_loading() && rig.at() == rig.path("a")
+        rig.settle()
+        assert rig.at() == rig.path("b")
+        // Two go-tos: only the newer acts.
+        rig.s.go_path(mut rig.app, rig.path("a"))
+        rig.s.go_path(mut rig.app, rig.path("a/missing"))
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.s.note is .Some(n) && n.starts_with("No such folder")
+        // A file opens.
+        rig.app.desk.hold(false)
+        rig.s.go_path(mut rig.app, rig.path("a/f0"))
+        assert rig.app.opened == .Some([rig.path("a/f0")]) && rig.at() == rig.path("b")
+    }
+}
+
+test "a path typed in the go-to field" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-goto-typed")?
+        defer rig.close()
+        rig.fill(["a/", "a/f0", "b/", "b/g0", "b/sp /"])?
+        rig.start(rig.path("a"), LONG)
+        rig.can(.GoTo)
+        for _ in 0..2 { rig.key("backspace") }
+        assert rig.s.panes[0].f.filter == "~/"
+        rig.type("b")
+        rig.key("enter")
+        rig.settle()
+        assert rig.at() == rig.path("b") && rig.names() == " sp  g0" && !rig.s.panes[0].f.goto
+        // A name can end in a space: what was typed comes first, then the same without it.
+        assert typed_targets(" ~/b/sp ", rig.home) == [rig.path("b/sp "), rig.path("b/sp")]
+        assert typed_targets("~/b", rig.home) == [rig.path("b")]
+    }
+}
+
+test "backspace in an empty go-to field stays in the field" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-goto-backspace")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0", "d/f1"])?
+        rig.start(rig.path("d"), LONG)
+        rig.can(.GoTo)
+        assert rig.s.panes[0].f.path_mode()
+        for _ in 0..10 { assert rig.key("backspace") }
+        assert rig.key("enter")
+        rig.settle()
+        assert rig.at() == rig.path("d") && rig.s.pending_path() is .None && rig.s.panes[0].f.back.is_empty()
+        assert rig.s.panes[0].f.filter == "" && rig.s.panes[0].f.goto
+        // Typing in it carries on; a letter is a filter, as ever.
+        rig.type("f")
+        assert rig.s.panes[0].f.filter == "f" && !rig.s.panes[0].f.goto && !rig.s.panes[0].f.path_mode()
+        // Esc closes an empty go-to field; after that Backspace goes to the folder above.
+        rig.can(.GoTo)
+        for _ in 0..5 { rig.key("backspace") }
+        assert rig.key("escape") && !rig.s.panes[0].f.goto
+        rig.key("backspace")
+        assert rig.s.pending_path() == .Some(rig.home.clone())
+    }
+}
+
+test "an open go-to field survives a reload and a tab switch, and a new tab has none" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-goto-keep")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0", "d/f1"])?
+        rig.start(rig.path("d"), LONG)
+        rig.can(.GoTo)
+        rig.can(.Reload)
+        rig.settle()
+        assert rig.s.panes[0].f.goto && rig.s.panes[0].f.filter.starts_with("~")
+        for _ in 0..10 { rig.key("backspace") }
+        assert rig.s.pending_path() is .None && rig.s.panes[0].f.goto
+        rig.can(.Clear)
+        rig.can(.GoTo)
+        rig.can(.NewTab)
+        assert rig.s.panes[0].f.filter == "" && !rig.s.panes[0].f.goto
+        rig.can(.PrevTab)
+        rig.settle()
+        assert rig.s.panes[0].f.goto && rig.s.panes[0].f.filter.starts_with("~")
+        for _ in 0..10 { rig.key("backspace") }
+        assert rig.s.pending_path() is .None && rig.s.panes[0].f.goto
+        // Backspace in the tab with no field goes to the folder above.
+        rig.can(.NextTab)
+        rig.settle()
+        rig.key("backspace")
+        assert rig.s.pending_path() == .Some(rig.home.clone())
+    }
+}
+
+/// Where a link points, as Show Original reads it: `..` resolved, a missing target broken.
+test "originals resolve relative targets" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-originals")?
+        defer rig.close()
+        rig.fill(["x/", "x/y/", "x/t"])?
+        for (to, at) in [("../t", "x/y/up"), ("y/../t", "x/mid"), ("nowhere", "x/none"), ("t", "x/plain")] {
+            satchel.fs.symlink(std.path.OsPath.from_str(to), rig.path(at), false)?
+        }
+        satchel.fs.symlink(rig.path("x/t"), rig.path("abs"), false)?
+        assert original(rig.path("x/y/up")) == PathGot { path: rig.path("x/t"), kind: .Original }
+        assert original(rig.path("x/mid")) == PathGot { path: rig.path("x/t"), kind: .Original }
+        assert original(rig.path("x/plain")) == PathGot { path: rig.path("x/t"), kind: .Original }
+        assert original(rig.path("abs")) == PathGot { path: rig.path("x/t"), kind: .Original }
+        assert original(rig.path("x/none")) == PathGot { path: rig.path("x/nowhere"), kind: .Broken }
+        // Not a link.
+        assert original(rig.path("x/t")).kind is .Broken
+        assert lexical(std.path.OsPath.from_str("/a/b/../c/./d")) == std.path.OsPath.from_str("/a/c/d")
+    }
+}
+
+test "Show Original goes to the item, clearing a filter and showing hidden files for it" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-show-original")?
+        defer rig.close()
+        rig.fill(["d/", "d/report.txt", "d/.secret", "d/sub/", "d/sub/.deep"])?
+        satchel.fs.symlink(rig.path("d/report.txt"), rig.path("d/rlink"), false)?
+        satchel.fs.symlink(rig.path("d/.secret"), rig.path("d/slink"), false)?
+        satchel.fs.symlink(rig.path("d/sub/.deep"), rig.path("d/tlink"), false)?
+        satchel.fs.symlink(rig.path("gone"), rig.path("d/ulink"), false)?
+        satchel.fs.symlink(std.path.OsPath.from_str("../report.txt"), rig.path("d/sub/rel"), false)?
+        rig.start(rig.path("d"), LONG)
+        rig.pick("report.txt")
+        assert rig.s.unavailable(rig.app, .ShowOriginal) == .Some("Select a symbolic link first")
+        rig.type("rl")
+        assert rig.cursor() == "rlink"
+        rig.can(.ShowOriginal)
+        rig.settle()
+        assert rig.s.panes[0].f.filter == "" && rig.cursor() == "report.txt" && !rig.s.show_hidden
+        // Hidden, here.
+        rig.pick("slink")
+        rig.can(.ShowOriginal)
+        rig.settle()
+        assert rig.s.show_hidden && rig.cursor() == ".secret"
+        assert rig.s.note == .Some("Showing hidden files: the original, “.secret”, is hidden")
+        // Hidden, in another folder.
+        rig.run(.Hidden)
+        rig.pick("tlink")
+        rig.can(.ShowOriginal)
+        rig.settle()
+        assert rig.at() == rig.path("d/sub") && rig.cursor() == ".deep"
+        // A relative link in another folder: its item, in its own folder, and the way back.
+        rig.pick("rel")
+        rig.can(.ShowOriginal)
+        rig.settle()
+        assert rig.at() == rig.path("d") && rig.cursor() == "report.txt"
+        assert rig.s.panes[0].f.back[rig.s.panes[0].f.back.len() - 1] == rig.path("d/sub")
+        // A link to nothing says so.
+        rig.pick("ulink")
+        rig.can(.ShowOriginal)
+        rig.settle()
+        assert rig.s.note == .Some("The original isn't there: ~/gone") && rig.at() == rig.path("d")
+    }
+}
+
+test "Reload Settings reads off the window's thread" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-reload-settings")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0", "d/.h"])?
+        rig.start(rig.path("d"), LONG)
+        rig.set("{\"general\": {\"show_hidden\": true}}")?
+        rig.can(.ReloadSettings)
+        // Applied only when it lands.
+        assert !rig.s.show_hidden && rig.s.note is .None
+        rig.settle()
+        assert rig.s.show_hidden && rig.s.note == .Some("Settings reloaded") && rig.names() == " .h f0"
+        // Read again, a file that says nothing new leaves alone what was changed since.
+        rig.run(.Hidden)
+        rig.can(.ReloadSettings)
+        rig.settle()
+        assert !rig.s.show_hidden
+    }
+}
+
+test "Folders First turns off and on" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-folders-first")?
+        defer rig.close()
+        rig.fill(["d/", "d/b/", "d/d/", "d/a.txt", "d/c.txt"])?
+        rig.start(rig.path("d"), LONG)
+        assert rig.names() == " b d a.txt c.txt"
+        rig.can(.FoldersFirst)
+        assert rig.names() == " a.txt b c.txt d" && rig.s.note == .Some("Folders sorted with files")
+        rig.can(.SortReverse)
+        assert rig.names() == " d c.txt b a.txt"
+        rig.can(.NewTab)
+        assert !rig.s.panes[0].f.sort.dirs_first
+        rig.can(.FoldersFirst)
+        assert rig.names() == " d b c.txt a.txt" && rig.s.note == .Some("Folders first")
+        // A window starts with folders mixed in when the settings say so.
+        rig.set("{\"general\": {\"folders_first\": false}}")?
+        rig.start(rig.path("d"), LONG)
+        assert rig.names() == " a.txt b c.txt d"
+        rig.can(.SortSize)
+        rig.set("{\"general\": {\"folders_first\": true}}")?
+        rig.can(.ReloadSettings)
+        rig.settle()
+        assert rig.s.folders_first && rig.s.panes[0].f.sort.dirs_first
+        // The header click stays.
+        assert rig.s.panes[0].f.sort.key is .Size && rig.names() == " d b c.txt a.txt"
+    }
+}
+
+test "a closed window hears nothing of the free space it asked about" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-free")?
+        defer rig.close()
+        rig.fill(["d/", "d/f0"])?
+        rig.start(rig.path("d"), LONG)
+        rig.settle()
+        assert rig.s.panes[0].f.free() is .Some(n) && n > 0
+        // With nothing asked for, nothing is read.
+        let asked = rig.app.next_request()
+        rig.settle()
+        assert rig.app.next_request() == asked + 1
+        rig.run(.NewWindow)
+        assert rig.more.len() == 1
+        rig.shut(rig.more[0].win)
+        rig.settle()
+        assert rig.app.windows() == 1
+    }
+}
+
+test "Satchel opens on the drives on Windows and on a folder elsewhere" {
+    let home = std.path.OsPath.from_str("/home/x")
+    let cwd: Option<std.path.OsPath> = .Some(std.path.OsPath.from_str("/work"))
+    let root: Option<std.path.OsPath> = .Some(std.path.OsPath.from_str("/"))
+    assert satchel.drives.is_drives(default_start_dir(true, cwd, home))
+    assert default_start_dir(false, cwd, home) == std.path.OsPath.from_str("/work")
+    // Launched from a desktop.
+    assert default_start_dir(false, root, home) == home && default_start_dir(false, .None, home) == home
+    let c = satchel.config.Config.parse("{\"general\": {\"start_folder\": \"drives\"}}", .Linux, home)
+    assert c.errors.is_empty() && c.settings.start_folder == .Some(satchel.drives.path())
+    let c = satchel.config.Config.parse("{\"general\": {\"start_folder\": \"this_pc\"}}", .Windows, home)
+    assert c.errors.is_empty() && c.settings.start_folder == .Some(satchel.drives.path())
+}
+
+/// The machine's own disks: their list lands, their space streams in, and a drive opens and comes back.
+test "starting on the drives" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-app-drives")?
+        defer rig.close()
+        rig.set("{\"general\": {\"start_folder\": \"drives\"}}")?
+        rig.start(rig.path("nowhere"), LONG)
+        rig.settle()
+        assert rig.s.panes[0].f.is_drives()
+        let first = rig.home.clone()
+        assert rig.s.panes[0].f.selected_drive() is .Some(d) && d.space is .Some(sp) && sp.total > 0
+        if rig.s.panes[0].f.selected_drive() is .Some(d) { first = d.path.clone() }
+        for cmd in [satchel.commands.Cmd.Trash, .Delete, .NewFolder, .NewFile, .Paste, .Rename, .Search, .GoDrives] { assert rig.s.unavailable(rig.app, cmd) is .Some(_) }
+        // Go-to opens an empty field.
+        rig.can(.GoTo)
+        assert rig.s.panes[0].f.goto && rig.s.panes[0].f.filter == ""
+        rig.can(.Clear)
+        rig.can(.Open)
+        rig.settle()
+        assert rig.at() == first && !rig.s.panes[0].f.is_drives()
+        rig.can(.Back)
+        rig.settle()
+        assert rig.s.panes[0].f.is_drives()
+        // A tab keeps it, and a split shows it.
+        rig.can(.NewTab)
+        rig.go(rig.home)
+        assert !rig.s.panes[0].f.is_drives()
+        rig.can(.PrevTab)
+        rig.settle()
+        assert rig.s.panes[0].f.is_drives()
+        rig.can(.Split)
+        rig.settle()
+        assert rig.s.panes.len() == 2 && rig.s.panes[1].f.is_drives()
+    }
+}
