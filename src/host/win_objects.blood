@@ -1,0 +1,211 @@
+/// The two COM objects Windows' drags are made of: one per window that takes what's dropped on it,
+/// and one per drag of Satchel's own that says when it ends. Windows calls them on the thread that
+/// owns the windows, so nothing here is locked.
+namespace satchel.host
+
+/// The addresses of what Windows calls: these objects' functions, the message hook and a thread's
+/// start.
+@target(os: "windows")
+pub shareable extern service Tables {
+    @c_symbol("satchel_thread") fn thread() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_message") fn message() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_com_ask") fn ask() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_com_hold") fn hold() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_com_drop") fn release() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drop_enter") fn enter() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drop_over") fn over() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drop_leave") fn leave() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drop_files") fn files() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_go_on") fn go_on() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_pointer") fn pointer() -> std.ffi.CFn<u64>;
+}
+
+/// An object is these words, with its table right behind.
+const OBJ_TABLE: u64 = 0
+const OBJ_HELD: u64 = 1
+const OBJ_KIND: u64 = 2
+const OBJ_WIN: u64 = 3
+const OBJ_POST: u64 = 4
+const OBJ_WORDS: u64 = 5
+
+/// `IDropSource` and `IDropTarget`, by the first word of their names; the second is every old
+/// interface's.
+const SOURCE_KIND: u64 = 0x121
+const TARGET_KIND: u64 = 0x122
+const OLD_KINDS: u64 = 0x4600_0000_0000_00c0
+
+const NO_INTERFACE: i32 = -2147467262
+const DRAG_DROP: i32 = 0x4_0100
+const DRAG_CANCEL: i32 = 0x4_0101
+const DRAG_OWN_POINTERS: i32 = 0x4_0102
+
+/// A new object, held once; 0 when there's no memory for it.
+priv fn com_new(kind: u64, win: u64, post: u64, own: Vec<u64>) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let fns: Vec<u64> = [Tables.ask().raw(), Tables.hold().raw(), Tables.release().raw()]
+    fns.append_copy(own)
+    let at = Win32.alloc(0u32, (OBJ_WORDS + fns.len()) * 8)
+    if at == 0 { return 0 }
+    let o = std.ffi.MutPtr.from_raw<u64>(at)
+    o.write_at(OBJ_TABLE, at + OBJ_WORDS * 8)
+    o.write_at(OBJ_HELD, 1)
+    o.write_at(OBJ_KIND, kind)
+    o.write_at(OBJ_WIN, win)
+    o.write_at(OBJ_POST, post)
+    for i in 0..fns.len() { o.write_at(OBJ_WORDS + i, fns[i]) }
+    at
+}
+
+fn drop_target(win: u64, post: u64) -> u64 needs { satchel.Os } {
+    if std.os.target() is .Windows { return com_new(TARGET_KIND, win, post, [Tables.enter().raw(), Tables.over().raw(), Tables.leave().raw(), Tables.files().raw()]) }
+    0
+}
+
+fn drag_source() -> u64 needs { satchel.Os } {
+    if std.os.target() is .Windows { return com_new(SOURCE_KIND, 0, 0, [Tables.go_on().raw(), Tables.pointer().raw()]) }
+    0
+}
+
+priv fn word_of(o: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(o).read_at(i) }
+
+/// `QueryInterface`.
+@target(os: "windows")
+@c_fn("satchel_com_ask")
+pub fn com_ask(this: u64, name: u64, out: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        let first = word_of(name, 0)
+        let known = word_of(name, 1) == OLD_KINDS && (first == 0 || first == word_of(this, OBJ_KIND))
+        std.ffi.MutPtr.from_raw<u64>(out).write(if known { this } else { 0u64 })
+        if known { let _ = held(this, true) }
+        if known { 0 } else { NO_INTERFACE }
+    }
+}
+
+priv fn held(this: u64, more: bool) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let n = word_of(this, OBJ_HELD)
+    let n = if more { n + 1 } else { n - 1 }
+    std.ffi.MutPtr.from_raw<u64>(this).write_at(OBJ_HELD, n)
+    if n == 0 { let _ = Win32.free(this) }
+    n
+}
+
+@target(os: "windows")
+@c_fn("satchel_com_hold")
+pub fn com_hold(this: u64) -> u32 { provide { satchel.Live, std.Unsafe } { held(this, true).to_u32() } }
+
+@target(os: "windows")
+@c_fn("satchel_com_drop")
+pub fn com_drop(this: u64) -> u32 { provide { satchel.Live, std.Unsafe } { held(this, false).to_u32() } }
+
+/// Where a drag is over `win`; `at` is the pointer on the screen, as OLE packs it.
+priv fn place_on(win: u64, post: u64, keys: u32, at: u64, allowed: u32) -> Hover needs { satchel.Os } {
+    let own = std.hot.with_box<Post, bool>(post) { p => p.from is .Some(_) }
+    let p = Pixel { x: at.to_u32().to_i32(), y: (at >> 32).to_u32().to_i32() }
+    if std.os.target() is .Windows { let _ = Win32.to_client(win, mut p) }
+    let z = points(win)
+    Hover { win, x: p.x.to_f32() / z, y: p.y.to_f32() / z, act: act_asked(keys, allowed), mods: win_mods(), own }
+}
+
+/// Answers a drag that's over a window, through `effect`: what it may do, then what it would.
+priv fn hovering(this: u64, keys: u32, at: u64, effect: u64, entered: bool) needs { satchel.Os } {
+    let to = std.ffi.MutPtr.from_raw<u32>(effect)
+    let allowed = to.read()
+    let post = word_of(this, OBJ_POST)
+    let (would, _) = post_hover(post, place_on(word_of(this, OBJ_WIN), post, keys, at, allowed), entered)
+    to.write(effect_for(would, allowed))
+}
+
+@target(os: "windows")
+@c_fn("satchel_drop_enter")
+pub fn drop_enter(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        // Only a list of files is welcome.
+        if data != 0 && Com.has(data, CF_FILES) == 0 { hovering(this, keys, at, effect, true) }
+        else { std.ffi.MutPtr.from_raw<u32>(effect).write(0u32) }
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("satchel_drop_over")
+pub fn drop_over(this: u64, keys: u32, at: u64, effect: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        let here = std.hot.with_box<Post, bool>(word_of(this, OBJ_POST)) { p => p.over is .Some(_) }
+        if here { hovering(this, keys, at, effect, false) } else { std.ffi.MutPtr.from_raw<u32>(effect).write(0u32) }
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("satchel_drop_leave")
+pub fn drop_leave(this: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        let _ = post_left(word_of(this, OBJ_POST))
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("satchel_drop_files")
+pub fn drop_files_on(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> i32 {
+    provide { satchel.Live, std.Unsafe } {
+        let to = std.ffi.MutPtr.from_raw<u32>(effect)
+        let allowed = to.read()
+        let post = word_of(this, OBJ_POST)
+        let h = place_on(word_of(this, OBJ_WIN), post, keys, at, allowed)
+        let files = if post_left(post) is .Some(_) && data != 0 { data_files(data) } else { [] }
+        to.write(if files.len() > 0 { effect_taken(allowed) } else { 0u32 })
+        if files.len() > 0 { post_put(post, .Drop(Drop { win: h.win, files: move files, x: h.x, y: h.y, act: h.act, mods: h.mods, own: h.own })) }
+        0
+    }
+}
+
+/// `QueryContinueDrag`: Escape calls it off, and the button's release drops.
+@target(os: "windows")
+@c_fn("satchel_drag_go_on")
+pub fn drag_go_on(this: u64, escape: i32, keys: u32) -> i32 { if escape != 0 { DRAG_CANCEL } else if keys & KEY_LEFT == 0 { DRAG_DROP } else { 0 } }
+
+/// `GiveFeedback`: the system's own pointers.
+@target(os: "windows")
+@c_fn("satchel_drag_pointer")
+pub fn drag_pointer(this: u64, effect: u32) -> i32 { DRAG_OWN_POINTERS }
+
+/// Has `data` fill in one form of it, a `HGLOBAL`, as an `STGMEDIUM` in memory. 0 when it has none.
+/// [`give_back`] ends it.
+fn taken_from(data: u64, kind: u32) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let medium = Win32.alloc(0x40u32, 24)
+    if medium == 0 || Com.get(data, kind, medium) == 0 { return medium }
+    let _ = Win32.free(medium)
+    0
+}
+
+/// The `HGLOBAL` it filled in.
+fn held_by(medium: u64) -> u64 needs { std.Unsafe } { if medium == 0 { 0u64 } else { std.ffi.Ptr.from_raw<u64>(medium).read_at(1) } }
+
+fn give_back(medium: u64) needs { satchel.Os } {
+    if std.os.target() is .Windows { if medium != 0 { Win32.end_medium(medium); let _ = Win32.free(medium) } }
+}
+
+/// The files a data object holds; none when it holds none, or one can't be read.
+priv fn data_files(data: u64) -> Vec<std.path.OsPath> needs { satchel.Os } {
+    let medium = taken_from(data, CF_FILES)
+    let files = listed(held_by(medium))
+    give_back(medium)
+    move files
+}
+
+/// The files in a `CF_HDROP`.
+fn listed(drop: u64) -> Vec<std.path.OsPath> needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || drop == 0 { return [] }
+    let out: Vec<std.path.OsPath> = []
+    for i in 0..Win32.dropped(drop, 0xffff_ffff, 0, 0u32) {
+        let n = Win32.dropped(drop, i, 0, 0u32).to_u64()
+        let room: Vec<u16> = [0u16 for _ in 0..n + 1]
+        let got = Win32.dropped_into(drop, i, mut room, (n + 1).to_u32())
+        if n == 0 || got.to_u64() != n { return [] }
+        out.push(std.path.OsPath.from_bytes(std.utf16.utf16_to_wtf8(room[0..n])))
+    }
+    move out
+}

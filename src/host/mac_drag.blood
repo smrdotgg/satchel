@@ -7,16 +7,11 @@ pub fn Mac.drag(m: Mac, win: u64, files: [std.path.OsPath]) -> bool needs { satc
     if !(std.os.target() is .MacOs) || m.post == 0 || files.len() == 0 { return false }
     let pool = pool()
     defer drain(pool)
-    let from = std.hot.with_box<Post, Option<MacWin>>(m.post) { p =>
-        let found: Option<MacWin> = .None
-        for w in p.wins { if w.win == win { found = .Some(w) } }
-        found
-    }
-    let .Some(w) = from else { return false }
+    let .Some(w) = post_seen(m.post, win) else { return false }
     let event = press_event(w)
     if event == 0 { return false }
     // One that AppKit never ended is over now.
-    let_go(m.post, .None)
+    post_ended(m.post, .None)
     let items = picture(w, files)
     let source = m.source()
     std.hot.with_box_mut<Post, ()>(m.post) { mut p => { p.from = .Some(w); p.fresh = true; p.given = 0 } }
@@ -45,7 +40,7 @@ priv fn Mac.source(m: Mac) -> u64 needs { satchel.Os } {
 
 /// The event a drag starts from: the press or the move being handled, or else one made up where
 /// the pointer is. 0 when the button is up already: AppKit would wait for its release forever.
-priv fn press_event(w: MacWin) -> u64 needs { satchel.Os } {
+priv fn press_event(w: Seen) -> u64 needs { satchel.Os } {
     if !(std.os.target() is .MacOs) { return 0 }
     let now = Cocoa.get(app(), sel(c"currentEvent"))
     if now != 0 {
@@ -74,7 +69,7 @@ priv fn left_event(win: u64, kind: u64, pressure: f32) -> u64 needs { satchel.Os
 
 /// `NSDraggingItem`s for `files`: each a file URL, the first few with the first one's icon, a
 /// little behind one another as Finder stacks them.
-priv fn picture(w: MacWin, files: [std.path.OsPath]) -> u64 needs { satchel.Os } {
+priv fn picture(w: Seen, files: [std.path.OsPath]) -> u64 needs { satchel.Os } {
     if !(std.os.target() is .MacOs) { return 0 }
     let at = Cocoa.convert(w.view, sel(c"convertPoint:fromView:"), Cocoa.spot(w.win, sel(c"mouseLocationOutsideOfEventStream")), 0)
     let icon = Cocoa.get1(Cocoa.get(class(c"NSWorkspace"), sel(c"sharedWorkspace")), sel(c"iconForFile:"), ns(files[0].view_of()))
@@ -120,17 +115,6 @@ fn give_release(post: u64) needs { satchel.Os } {
 
 /// The window heard a release while the drag was on.
 fn Mac.give_release(m: Mac) needs { satchel.Os } { satchel.host.give_release(m.post) }
-
-/// Satchel's own drag is over.
-fn let_go(post: u64, act: Option<Act>) needs { satchel.Os } {
-    if post == 0 { return }
-    let host = std.hot.with_box_mut<Post, u64>(post) { mut p =>
-        if std.mem.take(mut p.from) is .Some(w) { p.fresh = false; p.inbox.push_back(.Ended(act)); w.ui } else { 0u64 }
-    }
-    if host == 0 { return }
-    // The session had the button's release: `ui` hears of one outside the window, which clicks nothing.
-    let _ = satchel.WakeSys.post(host, ui.engine.EV_UP.to_u64(), 0, -16, -16)
-}
 
 /// The files a pasteboard names. None if any of them can't be read as one.
 fn board_files(board: u64) -> Vec<std.path.OsPath> needs { satchel.Os } {
@@ -189,6 +173,5 @@ pub fn Mac.ask(m: Mac, id: u64) needs { satchel.Os } {
         let said = Cocoa.get1(board, sel(c"stringForType:"), ns(TEXT))
         if said != 0 { clip.text = Cocoa.get_text(said, sel(c"UTF8String")) ?? "" }
     }
-    let answer: Option<Happening> = .Some(.Clip { id, clip: move clip })
-    std.hot.with_box_mut<Post, ()>(m.post) { mut p => if std.mem.take(mut answer) is .Some(a) { p.inbox.push_back(move a) } }
+    post_put(m.post, .Clip { id, clip: move clip })
 }

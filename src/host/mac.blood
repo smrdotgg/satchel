@@ -2,28 +2,8 @@
 ///
 /// `ui`'s window and view don't answer AppKit's messages about these, so Satchel teaches their
 /// classes to: a method added to a class is there for every window, and one `ui` grows itself
-/// one day wins over ours. AppKit calls with nothing but the object, so what the methods and the
-/// loop share is a box the object carries.
+/// one day wins over ours. Each object carries the box the methods and the loop share ([`Post`]).
 namespace satchel.host
-
-struct Post {
-    inbox: std.VecDeque<Happening> = std.VecDeque.new()
-    wins: Vec<MacWin> = []
-    /// What dropping here would do, as the window last said.
-    would: Option<Act> = .None
-    over: Option<Hover> = .None
-    /// The object AppKit asks about Satchel's own drags.
-    source: u64 = 0
-    /// The window a drag of Satchel's own began in.
-    from: Option<MacWin> = .None
-    /// It began since the loop last looked.
-    fresh: bool = false
-    /// The releases it was given again.
-    given: u32 = 0
-}
-
-@derive(Copy)
-struct MacWin { win: u64, view: u64, ui: u64 }
 
 pub linear struct Mac { priv post: u64 }
 
@@ -76,7 +56,7 @@ pub fn Mac.adopt(m: Mac, ui: u64) -> u64 needs { satchel.Os } {
 }
 
 /// `ui`'s window and view for its handle `ui`, which both of them carry.
-priv fn find(ui: u64) -> Option<MacWin> needs { satchel.Os } {
+priv fn find(ui: u64) -> Option<Seen> needs { satchel.Os } {
     if !(std.os.target() is .MacOs) { return .None }
     let handle = sel(c"shellHandle")
     let answers = sel(c"respondsToSelector:")
@@ -90,7 +70,7 @@ priv fn find(ui: u64) -> Option<MacWin> needs { satchel.Os } {
         let views = Cocoa.get(Cocoa.get(win, sel(c"contentView")), sel(c"subviews"))
         for j in 0..Cocoa.get(views, count) {
             let view = Cocoa.get1(views, at, j)
-            if Cocoa.yes1(view, answers, handle) != 0 && Cocoa.get(view, handle) == ui { return .Some(MacWin { win, view, ui }) }
+            if Cocoa.yes1(view, answers, handle) != 0 && Cocoa.get(view, handle) == ui { return .Some(Seen { win, view, ui }) }
         }
     }
     .None
@@ -104,10 +84,8 @@ pub fn Mac.next(m: Mac) -> Option<Happening> needs { satchel.Os } {
     if m.post == 0 { return .None }
     let fresh = std.hot.with_box_mut<Post, bool>(m.post) { mut p => { let was = p.fresh; p.fresh = false; was } }
     if fresh { give_release(m.post) }
-    std.hot.with_box_mut<Post, Option<Happening>>(m.post) { mut p => p.inbox.pop_front() }
+    post_next(m.post)
 }
-
-fn Mac.pending(m: Mac) -> bool { m.post != 0 && std.hot.with_box<Post, bool>(m.post, { p => p.inbox.len() > 0 || p.fresh }) }
 
 pub fn Mac.hover(m: Mac, would: Option<Act>) {
     if m.post != 0 { std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.would = would } }
@@ -116,7 +94,7 @@ pub fn Mac.hover(m: Mac, would: Option<Act>) {
 /// Waits for the next event without taking it: `ui` does that.
 fn Mac.wait(m: Mac, bell: Bell, limit_ms: i32) needs { satchel.Os } {
     if !(std.os.target() is .MacOs) { return }
-    if bell.hush() || m.pending() { return }
+    if bell.hush() || post_pending(m.post) { return }
     let pool = pool()
     defer drain(pool)
     let until = if limit_ms < 0 { Cocoa.get(class(c"NSDate"), sel(c"distantFuture")) } else { Cocoa.after(class(c"NSDate"), sel(c"dateWithTimeIntervalSinceNow:"), limit_ms.to_f64() / 1000.0) }

@@ -32,3 +32,22 @@ Everything here is worked around in `src/host/`; nothing in `pkg/` is touched.
 - **Cut.** The Mac's pasteboard has no word for it. Satchel adds one of its own, so a cut in Satchel
   pasted in Finder copies.
 - **Large pasteboards** are read where the paste happens, on the main thread.
+
+## Windows (compiled, never linked or run)
+
+- **Buttons.** `ui`'s window procedure handles the left button and the wheels only. Satchel takes the
+  others out of the thread's messages on their way to it (`WH_GETMESSAGE`).
+- **The window's handle.** `ui` doesn't give it out. Satchel looks for `ui`'s window class among its own
+  process's windows, so a change of that name in `ui` turns all of this off.
+- **Drops.** The window takes them from just after its first frame, since the first one loads half
+  the shell.
+- **A drag of Satchel's own.** Windows runs it inside one call, and `ui` draws only from the loop, which
+  waits for that call. Until the button comes up Satchel's windows don't redraw: the row under the
+  pointer isn't lit, a copy that's running shows no progress, and `Host.hover`'s answer isn't asked
+  for. The drop itself arrives.
+- **Clipboard.** Read and written on the main thread. If another program has it open, Satchel tries for
+  up to 50 ms.
+- **Calls through an address.** Blood lets only a root (`main`, a test, a C function) provide a
+  service with an `@indirect` call, and leaves a C function out of the program unless its address is
+  taken. COM is nothing but such calls, so each is a C function of Satchel's own
+  (`src/host/win_com.blood`). Nothing to notice.

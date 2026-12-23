@@ -1,0 +1,149 @@
+/// Windows: the buttons `ui` drops, files dragged over the windows and out of them, the clipboard,
+/// and the wait.
+///
+/// `ui` has the window's own procedure, so the buttons are taken from the thread's messages on the
+/// way to it. What Windows calls finds the loop's box ([`Post`]) by a property on the window.
+namespace satchel.host
+
+pub linear struct Win {
+    priv post: u64
+    priv hook: u64 = 0
+    /// Windows that take no drops yet. The first one loads half the shell, so it waits until
+    /// there's something on the screen.
+    priv fresh: Vec<u64> = []
+    /// Whether this thread has been told it uses OLE.
+    priv ole: bool = false
+}
+
+const UI_CLASS: str = "BloodUiWindowClass"
+const POST_NAME: str = "SatchelPost"
+
+pub fn Win.open() -> Win needs { satchel.Os } { Win { post: if com_there() { std.hot.box_new<Post>(Post {}) } else { 0u64 } } }
+
+/// Takes on the window `ui` opened last. 0 when there's none it hasn't met.
+pub fn Win.adopt(mut w: Win, ui: u64) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || w.post == 0 { return 0 }
+    if w.hook == 0 { w.hook = Win32.hook(3, Tables.message(), 0, Win32.thread_id()) }
+    let class = wide(UI_CLASS)
+    let name = wide(POST_NAME)
+    let win: u64 = 0
+    loop {
+        win = Win32.find(0, win, class, 0)
+        if win == 0 { return 0 }
+        let process: u32 = 0
+        let _ = Win32.owner(win, mut process)
+        if process == Win32.process_id() && Win32.prop(win, name) == 0 { break }
+    }
+    let _ = Win32.set_prop(win, name, w.post)
+    std.hot.with_box_mut<Post, ()>(w.post) { mut p => p.wins.push(Seen { win, ui }) }
+    w.fresh.push(win)
+    win
+}
+
+/// Lets go of a window that's about to close.
+pub fn Win.forget(mut w: Win, ui: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || w.post == 0 { return }
+    let gone = std.hot.with_box_mut<Post, Vec<u64>>(w.post) { mut p =>
+        let gone: Vec<u64> = [s.win for s in p.wins if s.ui == ui]
+        p.wins.retain { s => s.ui != ui }
+        gone
+    }
+    for win in gone {
+        w.fresh.retain { f => f != win }
+        let _ = Win32.no_drops(win)
+        let _ = Win32.no_prop(win, wide(POST_NAME))
+    }
+}
+
+pub fn Win.next(w: Win) -> Option<Happening> { post_next(w.post) }
+
+pub fn Win.hover(w: Win, would: Option<Act>) { if w.post != 0 { std.hot.with_box_mut<Post, ()>(w.post) { mut p => p.would = would } } }
+
+/// This thread uses OLE from now on.
+fn Win.use_ole(mut w: Win) needs { satchel.Os } {
+    if std.os.target() is .Windows { if !w.ole { w.ole = true; let _ = Win32.ole(0) } }
+}
+
+pub fn Win.wait(mut w: Win, bell: Bell, limit_ms: i32) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    for win in std.mem.replace(mut w.fresh, []) {
+        w.use_ole()
+        let target = drop_target(win, w.post)
+        if target != 0 { let _ = Win32.take_drops(win, target); com_release(target) }
+    }
+    if bell.hush() || post_pending(w.post) { return }
+    // Every kind of input, counting what's there already.
+    let _ = Win32.wait_input(1u32, [bell.at], if limit_ms < 0 { FOREVER } else { limit_ms.to_u32() }, 0x4ffu32, 4u32)
+}
+
+/// How many of `win`'s pixels make a point.
+fn points(win: u64) -> f32 needs { satchel.Os } {
+    let dpi = if std.os.target() is .Windows { Win32.dpi(win) } else { 0u32 }
+    if dpi >= 48u32 { dpi.to_f32() / 96.0 } else { 1.0 }
+}
+
+pub fn Win.mods(w: Win) -> u32 needs { satchel.Os } { win_mods() }
+
+/// The modifier keys held, in `ui`'s bits.
+fn win_mods() -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    (if Win32.key(0x11) < 0 { MOD_MAIN } else { 0u32 }) | (if Win32.key(0x10) < 0 { MOD_SHIFT } else { 0u32 })
+        | (if Win32.key(0x12) < 0 { MOD_ALT } else { 0u32 }) | (if Win32.key(0x5b) < 0 || Win32.key(0x5c) < 0 { MOD_OTHER } else { 0u32 })
+}
+
+/// The button a mouse message is about, and whether it went down. `w` tells the two side ones apart.
+fn knob_of(message: u32, w: u64) -> Option<(Knob, bool)> {
+    let side: Knob = if (w >> 16) & 0xffff == 1 { .Back } else { .Forward }
+    match message {
+        0x204 | 0x206 => .Some((.Right, true))
+        0x205 => .Some((.Right, false))
+        0x207 | 0x209 => .Some((.Middle, true))
+        0x208 => .Some((.Middle, false))
+        0x20b | 0x20d => .Some((side, true))
+        0x20c => .Some((side, false))
+        _ => .None
+    }
+}
+
+/// Every message the thread takes from its queue comes by here first (`WH_GETMESSAGE`).
+@target(os: "windows")
+@c_fn("satchel_message")
+pub fn message(code: i32, taken: u64, msg: u64) -> u64 {
+    provide { satchel.Live, std.Unsafe } {
+        // `HC_ACTION`, and taken rather than only looked at.
+        if code == 0 && taken == 1 { heard(msg) }
+        Win32.hook_next(0, code, taken, msg)
+    }
+}
+
+priv fn heard(msg: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    let words = std.ffi.Ptr.from_raw<u64>(msg)
+    let w = words.read_at(2)
+    let .Some((knob, down)) = knob_of(words.read_at(1).to_u32(), w) else { return }
+    let win = words.read_at(0)
+    let post = Win32.prop(win, wide(POST_NAME))
+    if post == 0 { return }
+    // The release is this window's too, wherever it comes, unless another button is still down.
+    if down { let _ = Win32.capture(win) } else if w & 0x73 == 0 && Win32.captured() == win { let _ = Win32.no_capture() }
+    let at = words.read_at(3)
+    let z = points(win)
+    let x = at.to_u16().to_i16().to_f32() / z
+    let y = (at >> 16).to_u16().to_i16().to_f32() / z
+    post_put(post, .Press(Press { win, knob, down, x, y, mods: win_mods() }))
+    // `ui` has nothing to say to it, and Windows would turn it into something else.
+    std.ffi.MutPtr.from_raw<u32>(msg).write_at(2, 0u32)
+}
+
+pub fn Win.close(move w: Win) needs { satchel.Os } {
+    let Win { post, hook, fresh: _, ole: _ } = move w
+    if post == 0 { return }
+    if std.os.target() is .Windows {
+        if hook != 0 { let _ = Win32.unhook(hook) }
+        for s in std.hot.with_box<Post, Vec<Seen>>(post, { p => p.wins.clone() }) {
+            let _ = Win32.no_drops(s.win)
+            let _ = Win32.no_prop(s.win, wide(POST_NAME))
+        }
+    }
+    let _ = std.hot.box_into_inner<Post>(post)
+}
