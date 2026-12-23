@@ -99,6 +99,9 @@ and the settings are focused in turn as the arrows move; every command is in the
 What would mend the most, all of it in `ui`: names for groups, lists and list items on Windows; SelectionItem; the
 Linux adapter; active descendant; presses on list items; roles for option, menu item, radio, checkbox and tab.
 
+`gaps/look.md` says nothing can be announced. On macOS and Windows it can (`Window.a11y_announce`), and
+`src/view/heard.blood` does. The README's Accessibility section describes the Rust version and isn't true of this one.
+
 ## `ui`'s input
 
 - **A left press reaches only the topmost control under the pointer**, whether that control listens or not. So a row
