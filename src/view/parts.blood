@@ -191,7 +191,14 @@ pub fn view_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, mode: satchel.
 }
 
 /// Tells a reader that the button just drawn is one of several, and whether it's the one chosen.
-priv fn chosen<Msg>(mut v: ui.View<Msg>, on: bool) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+fn chosen<Msg>(mut v: ui.View<Msg>, on: bool) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(on, "")) }
+
+/// What's said of a thing that's the chosen one when `on`, besides `says`: on Windows a reader isn't told
+/// that, so it's in the words.
+pub fn on_says(on: bool, says: str) -> str {
+    if !on || !(std.os.target() is .Windows) { return says.clone() }
+    if says.is_empty() { "selected" } else { "$says, selected" }
+}
 
 /// The track the choices of [`choice`] lie on, which `body` draws in the look it's given. `name` is what a
 /// reader calls them.
@@ -357,7 +364,7 @@ pub fn told_row<Msg: std.Clone>(
     let s = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
     let again = msg.clone()
     v.button_box("press", name, .Fill, .Fill, s, move msg)
-    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, says)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(on, says))
     on_down_or(mut v, l, again, wheel)
     if hint_w > 0.0 {
         let marks = open_marks(mut v)
