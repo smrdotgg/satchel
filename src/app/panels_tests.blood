@@ -1,0 +1,122 @@
+/// Get Info's panel and the Updates card, in the window.
+namespace satchel.app
+
+test "opening Get Info never waits for the details" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-info-key")?
+        defer rig.close()
+        rig.fill(["d/"])?
+        rig.write("d/f.txt", "x")?
+        rig.write("d/g.txt", "yy")?
+        rig.go(rig.path("d"))
+        rig.can(.Info)
+        // What the listing knows shows at once.
+        assert rig.s.info is .Some(i) && i.meta is .None && i.known is .Some(k) && k.kind == "TXT file" && k.size == 1
+        rig.settle()
+        assert rig.s.info is .Some(i) && i.meta is .Some(.Ok(_))
+        let _ = rig.key("down")
+        assert rig.s.info is .Some(i) && i.meta is .None && i.known is .Some(k) && k.size == 2
+        rig.settle()
+    }
+}
+
+test "Get Info follows the selection, and closing it stops the walk" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-info-follow")?
+        defer rig.close()
+        rig.fill(["d/", "d/sub/"])?
+        satchel.fs.write(rig.path("d/a.txt"), Vec.filled(300, 120u8))?
+        satchel.fs.write(rig.path("d/sub/b"), Vec.filled(200, 120u8))?
+        rig.go(rig.path("d"))
+        rig.pick("a.txt")
+        rig.run(.Info)
+        rig.settle()
+        // A single file isn't walked.
+        assert rig.s.info is .Some(i) && i.total is .None && i.meta is .Some(.Ok(m)) && m.kind == "TXT file" && m.size == 300
+        let _ = rig.key("up")
+        rig.settle()
+        assert rig.s.info is .Some(i) && i.name == "sub" && i.total is .Some(t) && t.done && t.bytes == 200
+        let _ = rig.key("mod+a")
+        rig.settle()
+        assert rig.s.info is .Some(i) && i.name == "2 items" && i.dirs == 1 && i.files == 1 && i.total is .Some(t) && t.bytes == 500 && t.selected == 2 && t.selected_dirs == 1
+        // The path, on the clipboard: both, each on its line.
+        rig.fx.clear()
+        rig.on(.Box(.CopyPath))
+        assert rig.fx.any({ f => f is .Clipboard(text) && text.contains("a.txt") && text.contains("\n") })
+        // Closed before the walk starts, it's never made.
+        let _ = rig.key("up")
+        assert rig.key("escape") && rig.s.info is .None
+        assert rig.app.desk.waiting() == 0
+        rig.settle()
+        assert rig.s.info is .None
+    }
+}
+
+test "Get Info and the preview take each other's place" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-info-preview")?
+        defer rig.close()
+        rig.fill(["d/", "d/a.txt"])?
+        rig.go(rig.path("d"))
+        rig.run(.TogglePreview)
+        rig.run(.Info)
+        assert rig.s.info is .Some(_) && rig.s.preview is .None
+        rig.run(.TogglePreview)
+        assert rig.s.info is .None && rig.s.preview is .Some(_)
+        rig.run(.Info)
+        rig.run(.Info)
+        assert rig.s.info is .None && rig.s.preview is .None
+        rig.settle()
+    }
+}
+
+priv fn release(asset: bool) -> satchel.update.AvailableRelease {
+    satchel.update.AvailableRelease {
+        version: "9.0.0", tag: "v9.0.0", title: "Nine", html_url: "https://github.com/x/y/releases/tag/v9.0.0", notes: "", prerelease: false, published: ""
+        asset: if asset { .Some(satchel.update.Asset { name: "s", url: "https://github.com/x/y", size: 10 }) } else { .None }
+    }
+}
+
+/// Answers what the card asked last, without asking anyone.
+priv fn answer(mut r: Rig, got: satchel.update.Got) needs { satchel.Os } {
+    let lane = r.s.lanes.updates
+    let _ = r.s.land(mut r.app, lane, r.app.desk.wanted(lane), .Update(got.clone()))
+    r.carry()
+}
+
+/// Nothing here asks GitHub: every request is dropped before it's made.
+test "the Updates card" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-updates")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.can(.CheckUpdates)
+        assert rig.s.updates is .Some(u) && u.phase is .Checking
+        // Enter does nothing while it looks.
+        let _ = rig.key("enter")
+        assert rig.s.updates is .Some(u) && u.phase is .Checking
+        // With no package for this platform Enter opens the release's page.
+        answer(mut rig, .Checked(.Ok(.Available(release(false)))))
+        let _ = rig.key("enter")
+        assert rig.app.opened is .Some(o) && o.len() == 1 && o[0].to_str_lossy() == release(false).html_url
+        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        rig.on(.Box(.Install))
+        assert rig.s.updates is .Some(u) && u.phase is .Downloading { done, total, .. } && done == 0 && total == 10
+        answer(mut rig, .Downloaded(4))
+        assert rig.s.updates is .Some(u) && u.phase is .Downloading { done, .. } && done == 4
+        answer(mut rig, .Installed(.Ok(("9.0.0", rig.path("new")))))
+        // Restart starts the new one and quits this one.
+        let _ = rig.key("enter")
+        assert rig.app.opened is .Some(o) && o.len() == 2 && o[1] == rig.path("new") && rig.asked.contains(.Quit)
+        // A failure says so, and Enter looks again.
+        answer(mut rig, .Checked(.Err(satchel.Refused { say: "No network" })))
+        assert rig.s.updates is .Some(u) && u.phase is .Error { message, .. } && message == "No network"
+        let _ = rig.key("enter")
+        assert rig.s.updates is .Some(u) && u.phase is .Checking
+        let _ = rig.key("escape")
+        assert rig.s.updates is .None && rig.app.desk.waiting() == 0
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.updates is .None
+    }
+}

@@ -35,14 +35,24 @@ pub fn Rig.new(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } 
     Rig.made((try satchel.fs.canonicalize(given)).ok() ?? given, move temp)
 }
 
+/// One whose slow work is done by real threads, for what must hold however the work and the window fall
+/// together. [`Rig.until`] waits for them.
+pub fn Rig.threaded(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix(name)?
+    let given = std.path.OsPath.from_str(temp.path())
+    Rig.on_desk(satchel.Desk.new(), (try satchel.fs.canonicalize(given)).ok() ?? given, move temp)
+}
+
 /// Another Satchel with `home`, the home folder of one that goes on (and whose test sees to it).
 pub fn Rig.again(home: std.path.OsPath, name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError } {
     Rig.made(home.clone(), std.r#test.TempDir.with_prefix(name)?)
 }
 
-priv fn Rig.made(move home: std.path.OsPath, move temp: std.r#test.TempDir) -> Rig needs { satchel.Os } {
+priv fn Rig.made(move home: std.path.OsPath, move temp: std.r#test.TempDir) -> Rig needs { satchel.Os } { Rig.on_desk(satchel.Desk.by_hand(), move home, move temp) }
+
+priv fn Rig.on_desk(move desk: satchel.Desk, move home: std.path.OsPath, move temp: std.r#test.TempDir) -> Rig needs { satchel.Os } {
     let dirs = satchel.config.Dirs { home: home.clone(), config: .Some(home.join_str(".config").join_str("satchel")) }
-    let app = App.open(satchel.Desk.by_hand(), dirs, "tester")
+    let app = App.open(move desk, dirs, "tester")
     app.opened = .Some([])
     let win = app.next_window()
     let s = State.assemble(mut app, win, satchel.config.Config.defaults(), home, [], satchel.sidebar.Side.new())
@@ -210,6 +220,24 @@ pub fn Rig.settle(mut r: Rig) needs { satchel.Os } {
         if !r.app.desk.work() { break }
     }
     assert r.app.desk.waiting() == 0
+}
+
+/// Renames the selected item to `name`, and stops where the file is renamed and its folder hasn't been read
+/// again: the row shows a label.
+pub fn Rig.relabel(mut r: Rig, name: str) needs { satchel.Os } {
+    r.run(.Rename)
+    r.on(.Rename(.Edit(name.clone())))
+    r.on(.Rename(.Done))
+    while r.app.busy() && r.app.desk.work() { while r.land() {} }
+    assert !r.app.busy() && r.s.panes[r.s.active].f.updating()
+}
+
+/// Lands what the threads answer until `done` says it's enough, for ten seconds at most.
+pub fn Rig.until(mut r: Rig, done: (Rig) -> bool) needs { satchel.Os } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    r.carry()
+    while !done(r) && std.sys.Clock.now() < end { if !r.land() { satchel.host.wait(r.app.desk.bell, [], 20) } }
+    assert done(r)
 }
 
 /// Acts on window `win` from now on.
