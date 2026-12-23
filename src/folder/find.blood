@@ -1,0 +1,120 @@
+/// Finding a selection in a listing, by name and by identity, and moving it with a sort.
+namespace satchel.folder
+
+/// A set of names, each with its place, that a folder made to be slow to look up can't slow down
+/// (a random key).
+priv struct Names { at: std.SecureMap<Vec<u8>, u64> }
+
+priv fn names_for(most: u64) -> Names needs { satchel.Os } {
+    if (try std.crypto.SipKey.random()).ok() is .Some(key) { return Names { at: std.SecureMap.with_key_and_capacity<Vec<u8>, u64>(key, most) } }
+    // No random numbers to be had: the clock's do.
+    let key: [u8; 16] = [0u8; 16]
+    let ns = std.sys.Clock.now()
+    for i in 0..8u64 { key[i] = ((ns >> (i * 8)) & 255).to_u8() }
+    Names { at: std.SecureMap.with_key<Vec<u8>, u64>(std.crypto.SipKey.from_bytes(key)) }
+}
+
+/// What a name looked for turned out to be.
+@derive(Copy, Eq)
+priv enum Found {
+    Nowhere
+    /// Under its name.
+    Here
+    /// Under its name, another item of the same kind.
+    Alike
+    /// The entry it's called now.
+    Moved(u64)
+}
+
+priv struct Wanted { id: Option<satchel.fs.Ident>, found: Found }
+
+/// Where `select` (and the cursor's item) are in `entries`, by identity: under its name while that's
+/// the item (or an identity isn't known); else wherever the item is now (renamed since); else, under
+/// its name, another item of the same kind (an editor saves a new file in the old one's place); else
+/// it's gone (another kind of item has its name: not selected). The cursor's item, gone, leaves the
+/// cursor on its name. Looks through the listing a second time only for items not under their names:
+/// on a worker.
+pub fn find_named(entries: [satchel.fs.Entry], select: Vec<Named>, cursor: Option<Named>) -> Chosen needs { satchel.Os } {
+    let names = names_for(select.len() + 1)
+    let want: Vec<Wanted> = Vec.with_capacity(select.len() + 1)
+    for n in select { want_named(mut names, mut want, n) }
+    if cursor is .Some(c) { want_named(mut names, mut want, c) }
+    for e in entries {
+        let .Some(i) = names.at.index_of_slice_opt(e.os.view_of()) else { continue }
+        let .Some(a) = want[i].id else { want[i].found = .Here; continue }
+        let .Some(b) = e.id else { want[i].found = .Here; continue }
+        if a == b { want[i].found = .Here } else if a.same_kind(b) && want[i].found != .Here { want[i].found = .Alike }
+    }
+    // By volume and file id where an identity has them (Windows), else as an identity.
+    let by_object: Map<(u8, u64, u64), u64> = Map.new()
+    let lost: Map<satchel.fs.Ident, u64> = Map.new()
+    for i in 0..want.len() {
+        if want[i].found is .Here { continue }
+        let .Some(id) = want[i].id else { continue }
+        if id.object_key() is .Some(k) { by_object.insert(k, i) } else { lost.insert(id, i) }
+    }
+    if !lost.is_empty() || !by_object.is_empty() {
+        for k in 0..entries.len {
+            let .Some(id) = entries[k].id else { continue }
+            let at: Option<u64> = if id.object_key() is .Some(o) && by_object.get_cloned(o) is .Some(i) { .Some(i) } else { lost.get_cloned(id) }
+            if at is .Some(i) { want[i].found = .Moved(k) }
+        }
+    }
+    let out: Vec<std.path.OsPath> = Vec.with_capacity(select.len())
+    for n in select {
+        let .Some(i) = names.at.index_of_slice_opt(n.os.view_of()) else { continue }
+        // Another kind of item has its name, or it's nowhere: not selected.
+        if want[i].id is .Some(_) && want[i].found is .Nowhere { continue }
+        out.push(called(entries, n.os, want[i].found))
+    }
+    let cursor: Option<std.path.OsPath> = if cursor is .Some(c) && names.at.index_of_slice_opt(c.os.view_of()) is .Some(i) { .Some(called(entries, c.os, want[i].found)) } else { .None }
+    Chosen { select: out, cursor }
+}
+
+/// `n` is looked for: under a name twice, as the later one.
+priv fn want_named(mut names: Names, mut want: Vec<Wanted>, n: Named) {
+    if names.at.index_of_slice_opt(n.os.view_of()) is .Some(i) {
+        want[i].id = n.id
+    } else {
+        names.at.insert(std.slice.to_vec(n.os.view_of()), want.len())
+        want.push(Wanted { id: n.id, found: .Nowhere })
+    }
+}
+
+/// What the item that was `os` is called now.
+priv fn called(entries: [satchel.fs.Entry], os: std.path.OsPath, found: Found) -> std.path.OsPath {
+    if found is .Moved(k) { entries[k].os.clone() } else { os.clone() }
+}
+
+/// Sorts `entries` by `sort`, `bits` (indices into them: a selection) moving with them.
+pub fn sort_carrying(mut entries: Vec<satchel.fs.Entry>, mut bits: satchel.marked.Bits, sort: satchel.fs.Sort) {
+    let perm = satchel.fs.sort_perm(entries, sort)
+    bits = bits.permuted(perm)
+    arrange(mut entries, move perm)
+}
+
+/// Puts `entries` in the order `perm` says: at each place, the one it names. Each cycle of places is
+/// moved round in turn; a place that's done says it's its own.
+priv fn arrange(mut entries: Vec<satchel.fs.Entry>, move perm: Vec<u32>) {
+    let to = move perm
+    for i in 0..to.len() {
+        let at = i
+        while to[at].to_u64() != at {
+            let from = to[at].to_u64()
+            to[at] = at.to_u32()
+            if from == i { break }
+            std.slice.swap(mut entries, at, from)
+            at = from
+        }
+    }
+}
+
+/// The entries of `entries` named in `select` (what's gone isn't). Looks through the whole listing:
+/// done on the listing's worker.
+pub fn mark_named(entries: [satchel.fs.Entry], select: Vec<std.path.OsPath>) -> satchel.marked.Bits needs { satchel.Os } {
+    let names = names_for(select.len())
+    for os in select { names.at.insert(std.slice.to_vec(os.view_of()), 0) }
+    let b = satchel.marked.Bits.new()
+    for i in 0..entries.len { if names.at.index_of_slice_opt(entries[i].os.view_of()) is .Some(_) { b.set(i) } }
+    b
+}

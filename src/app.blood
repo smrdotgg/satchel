@@ -1,0 +1,292 @@
+/// What there is one of in Satchel, however many windows are open. The main loop owns the one
+/// [`App`] and lends it to whichever window ([`State`]) is handling something:
+///
+/// - **the desk**, where everything slow happens, and its **lanes** (below);
+/// - **what ⌘C or ⌘X put aside** (the system clipboard is shared anyway);
+/// - **the Jump history**, the list's columns, and whatever writes user data;
+/// - **the windows**: which are open, which was focused last, and what they have to tell each other.
+///
+/// Settings, key bindings, the sidebar's favorites and the volumes are each window's copy, kept the
+/// same by [`Mail`]: a window that changes one tells the others.
+///
+/// # Lanes
+///
+/// Whoever wants something slow done borrows a lane ([`App.lane`]) and keeps it as long as it likes: a
+/// folder on screen for its reads, Jump's history for its writes. A request takes the place of the
+/// one before it in its lane, and work that's been replaced gives up. So what must never be dropped
+/// (a write, a file operation) asks again only after its answer is in, in a lane nothing else uses.
+///
+/// Each request has a number, never used again. An answer lands only while its lane still waits for
+/// that number, so it can't land for a newer request, another tab, or a lane that has been given back
+/// and lent again.
+///
+/// # One frame's grace
+///
+/// An answer is nicest in the same frame as the key that asked for it, but must never hold the window
+/// up. [`App.wait_for`] waits a few milliseconds and no longer: the answer comes back from the call
+/// if it's in time, and otherwise lands like any other. Exactly once either way.
+namespace satchel.app
+
+/// How long a window waits for an answer it would like to draw with, in milliseconds: one frame at
+/// 120 Hz. A local folder is read long before; a slow one costs this much at most, then lands like any
+/// other.
+pub const FIRST_PAINT_WAIT: u64 = 8
+
+/// Whose lanes the app's own are.
+pub const NO_WINDOW: u64 = std.u64.MAX
+/// No lane at all.
+pub const NO_LANE: u64 = std.u64.MAX
+
+pub linear struct App {
+    pub desk: satchel.Desk
+    /// Where the settings are, and `~`.
+    pub dirs: satchel.config.Dirs
+    /// The user's name, as the paths of what they mount have it.
+    pub user: str
+    /// What the main loop is to do once whoever is running is done.
+    pub fx: Vec<AppFx> = []
+    /// The open windows, oldest first.
+    pub members: Vec<Member> = []
+    /// What ⌘C or ⌘X put aside.
+    pub clip: Option<Clip> = .None
+    /// The folders visited, for Jump: nothing is read until it first opens.
+    pub history: satchel.jump.History
+    /// Free space being read.
+    pub spaces: satchel.volinfo.Queue
+    /// The sidebar's favorites on their way to `sidebar.toml`.
+    pub favorites: satchel.sidebar.Saver
+    /// The list's columns, for every window, and whether the user changed them since Satchel started
+    /// (columns read late at startup then don't replace them).
+    pub cols: satchel.listcols.ListCols
+    pub cols_set: bool = false
+    /// The columns and the settings on their way to their files.
+    pub cols_saver: ColsSaver
+    pub settings_saver: SettingsSaver
+    /// The last outcome's number: what a note says was done, and what undoing it takes back.
+    pub outcomes: u64 = 0
+    /// The bell was listened to outside the main loop, which looks at everything it can ring for
+    /// before it sleeps again.
+    pub heard: bool = false
+    /// With no screen (tests): nothing outside Satchel is started, and what would have been opened is
+    /// kept here instead.
+    pub opened: Option<Vec<std.path.OsPath>> = .None
+    /// Who has each lane.
+    priv lent: Vec<Option<u64>> = []
+    /// Answers that came while somebody waited for another.
+    priv kept: Vec<satchel.Done> = []
+    priv last_request: u64 = 0
+    priv last_window: Option<u64> = .None
+    priv last_focus: u64 = 0
+    priv own: OwnLanes
+}
+
+/// An open window, as the others know it.
+pub struct Member {
+    pub win: u64
+    pub inbox: Vec<Mail> = []
+    /// When it last took focus, counting focus changes; 0 is never.
+    pub focus: u64 = 0
+}
+
+/// The lanes of what the app itself has done.
+priv struct OwnLanes { history: u64 = 0, favorites: u64 = 0, cols: u64 = 0, settings: u64 = 0, spaces: Vec<u64> = [] }
+
+/// `files` says where user data is kept; `None` keeps everything in memory, as tests do.
+pub fn App.open(move desk: satchel.Desk, dirs: satchel.config.Dirs, user: str) -> App needs { satchel.Os } {
+    let settings = satchel.config.path(dirs)
+    let log: Option<std.path.OsPath> = if settings is .Some(p) { satchel.jump.log_path(p) } else { .None }
+    let side: Option<std.path.OsPath> = if settings is .Some(p) { .Some(satchel.sidebar.file_path(p)) } else { .None }
+    let app = App {
+        desk: move desk
+        dirs: dirs.clone()
+        user: user.clone()
+        history: satchel.jump.History.new(log, dirs.home)
+        spaces: satchel.volinfo.Queue.new()
+        favorites: satchel.sidebar.Saver.new(side, dirs.home)
+        cols: satchel.listcols.ListCols.defaults()
+        cols_saver: ColsSaver.new(satchel.listcols.file_path(dirs), dirs.home)
+        settings_saver: SettingsSaver.new(settings, dirs.home)
+        own: OwnLanes {}
+    }
+    app.own.history = app.lane(NO_WINDOW)
+    app.own.favorites = app.lane(NO_WINDOW)
+    app.own.cols = app.lane(NO_WINDOW)
+    app.own.settings = app.lane(NO_WINDOW)
+    for _ in 0..satchel.volinfo.THREADS { app.own.spaces.push(app.lane(NO_WINDOW)) }
+    move app
+}
+
+/// Lets go of everything. Work still being done on a thread goes on, and nobody hears of it.
+pub fn App.close(move app: App) needs { satchel.Os } {
+    let App { desk, .. } = move app
+    desk.release()
+}
+
+// ---- lanes and requests -------------------------------------------------------------------------
+
+/// Lends a lane to window `win` ([`NO_WINDOW`]: to the app), until [`App.give_back`] or the window
+/// closes.
+pub fn App.lane(mut app: App, win: u64) -> u64 {
+    for i in 0..app.lent.len() {
+        if app.lent[i] is .None { app.lent[i] = .Some(win); return i }
+    }
+    app.lent.push(.Some(win))
+    app.desk.widen(app.lent.len())
+    app.lent.len() - 1
+}
+
+/// Takes a lane back: whatever it was doing gives up, and its answer is dropped.
+pub fn App.give_back(mut app: App, lane: u64) {
+    app.desk.cancel(lane)
+    app.lent[lane] = .None
+}
+
+/// Drops whatever `lane` was doing. The lane stays lent.
+pub fn App.cancel(app: App, lane: u64) { app.desk.cancel(lane) }
+
+/// Whose `lane` is.
+pub fn App.owner(app: App, lane: u64) -> Option<u64> { if lane < app.lent.len() { app.lent[lane] } else { .None } }
+
+/// How many lanes are lent.
+pub fn App.lanes(app: App) -> u64 {
+    let n: u64 = 0
+    for l in app.lent { if l is .Some(_) { n += 1 } }
+    n
+}
+
+/// A number no request has had.
+pub fn App.next_request(mut app: App) -> u64 {
+    app.last_request += 1
+    app.last_request
+}
+
+/// Asks for `work` in `lane`, in place of whatever the lane was doing. The request's number.
+pub fn App.ask(mut app: App, lane: u64, move work: satchel.Work) -> u64 needs { satchel.Os } {
+    let req = app.next_request()
+    app.ask_as(lane, req, move work)
+    req
+}
+
+/// [`App.ask`] as request `req`, a number from [`App.next_request`].
+pub fn App.ask_as(app: App, lane: u64, req: u64, move work: satchel.Work) needs { satchel.Os } { app.desk.ask(lane, req, move work) }
+
+/// Whether `lane` still waits for request `req`.
+pub fn App.waits(app: App, lane: u64, req: u64) -> bool { app.desk.wants(lane, req) }
+
+/// The next answer that somebody still waits for, without waiting.
+pub fn App.take(mut app: App) -> Option<satchel.Done> {
+    while !app.kept.is_empty() {
+        let .Some(got) = app.kept.try_remove(0) else { break }
+        if app.desk.wants(got.lane, got.req) { return .Some(app.taken(move got)) }
+    }
+    let .Some(got) = app.desk.take() else { return .None }
+    .Some(app.taken(move got))
+}
+
+/// `got` goes to whoever asked: after the last answer its lane waits for nothing.
+priv fn App.taken(app: App, move got: satchel.Done) -> satchel.Done {
+    if got.last { app.desk.settle(got.lane, got.req) }
+    move got
+}
+
+/// Waits at most `ms` for the answer to `req` in `lane`: it comes back from here, or lands later as
+/// any other does. What else is answered meanwhile is kept for [`App.take`].
+pub fn App.wait_for(mut app: App, lane: u64, req: u64, ms: u64) -> Option<satchel.Answer> needs { satchel.Os } {
+    app.wait_until(lane, req, std.sys.Clock.now() + ms * 1_000_000)
+}
+
+/// [`App.wait_for`] until `deadline` (nanoseconds, [`std.sys.Clock.now`]), for several answers wanted
+/// within one bound. With no time left it takes nothing, even what's in already.
+pub fn App.wait_until(mut app: App, lane: u64, req: u64, deadline: u64) -> Option<satchel.Answer> needs { satchel.Os } {
+    if std.sys.Clock.now() >= deadline { return .None }
+    app.heard = true
+    if app.kept.find_index({ d => d.lane == lane && d.req == req }) is .Some(i) && (move app.kept.try_remove(i)) is .Some(got) {
+        return app.answer(move got)
+    }
+    loop {
+        if !app.desk.wants(lane, req) { return .None }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let .Some(got) = app.desk.take_within((deadline - now + 999_999) / 1_000_000) else { return .None }
+        if got.lane == lane && got.req == req { return app.answer(move got) }
+        app.kept.push(move got)
+    }
+}
+
+priv fn App.answer(app: App, move got: satchel.Done) -> Option<satchel.Answer> {
+    let satchel.Done { lane: _, req: _, last: _, answer } = app.taken(move got)
+    .Some(move answer)
+}
+
+// ---- windows ------------------------------------------------------------------------------------
+
+/// The next window's number, from 0.
+pub fn App.next_window(mut app: App) -> u64 {
+    let win = if app.last_window is .Some(w) { w + 1 } else { 0 }
+    app.last_window = .Some(win)
+    win
+}
+
+/// Window `win` opened.
+pub fn App.join(mut app: App, win: u64) { app.members.push(Member { win }) }
+
+/// Window `win` closed: what was waiting for it is dropped, and its lanes come back.
+pub fn App.part(mut app: App, win: u64) {
+    app.members.retain { m => m.win != win }
+    for i in 0..app.lent.len() { if app.lent[i] == .Some(win) { app.give_back(i) } }
+}
+
+/// Window `win` took focus: what comes from outside goes to it from now on.
+pub fn App.focused(mut app: App, win: u64) {
+    app.last_focus += 1
+    for m in mut app.members { if m.win == win { m.focus = app.last_focus } }
+}
+
+/// How many windows are open.
+pub fn App.windows(app: App) -> u64 { app.members.len() }
+
+/// Whether window `win` is open.
+pub fn App.has(app: App, win: u64) -> bool { app.members.any({ m => m.win == win }) }
+
+/// Every open window but `win`, oldest first.
+pub fn App.others(app: App, win: u64) -> Vec<u64> { [m.win for m in app.members if m.win != win] }
+
+/// The window requests from outside go to: the one focused last, or before any was, the first opened.
+/// `None` with no window open.
+pub fn App.recent(app: App) -> Option<u64> { app.recent_but(NO_WINDOW) }
+
+/// [`App.recent`] among the windows other than `win`.
+pub fn App.recent_but(app: App, win: u64) -> Option<u64> { pick([(m.win, m.focus) for m in app.members if m.win != win]) }
+
+/// The window with the latest focus, or failing that the first.
+priv fn pick(windows: Vec<(u64, u64)>) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for (win, focus) in windows {
+        if best is .Some((_, f)) && focus <= f { continue }
+        best = .Some((win, focus))
+    }
+    if best is .Some((win, _)) { .Some(win) } else { .None }
+}
+
+/// Leaves `mail` for window `win`, which reads it before it next draws. Nothing happens for a window
+/// that has closed.
+pub fn App.tell(mut app: App, win: u64, move mail: Mail) {
+    for m in mut app.members { if m.win == win { m.inbox.push(mail.clone()) } }
+}
+
+/// Leaves `mail` for every window but `win` ([`NO_WINDOW`]: for every one).
+pub fn App.tell_others(mut app: App, win: u64, move mail: Mail) {
+    for m in mut app.members { if m.win != win { m.inbox.push(mail.clone()) } }
+}
+
+/// Leaves `mail` for the window requests go to ([`App.recent`]).
+pub fn App.tell_recent(mut app: App, move mail: Mail) { if app.recent() is .Some(win) { app.tell(win, move mail) } }
+
+/// What's waiting for window `win`, oldest first.
+pub fn App.mail(mut app: App, win: u64) -> Vec<Mail> {
+    for m in mut app.members { if m.win == win { return std.mem.take(mut m.inbox) } }
+    []
+}
+
+/// Whether any window has mail.
+pub fn App.has_mail(app: App) -> bool { app.members.any({ m => !m.inbox.is_empty() }) }
