@@ -28,6 +28,9 @@ struct Carry {
 const GLYPH_COPY: u16 = 90
 const GLYPH_MOVE: u16 = 52
 const GLYPH_NO: u16 = 24
+const GLYPH_HAND: u16 = 60
+const GLYPH_TEXT: u16 = 152
+const GLYPH_WIDER: u16 = 108
 
 /// Begins dragging `files` out of `win`, where the left button is down. Copying and moving are on
 /// offer; whoever takes the files does it.
@@ -164,14 +167,22 @@ priv fn X11.show(x: X11, mut c: Carry) needs { satchel.Os } {
     let glyph = match c.would { .Some(.Move) => GLYPH_MOVE, .Some(_) => GLYPH_COPY, .None => GLYPH_NO }
     if glyph == c.glyph { return }
     c.glyph = glyph
-    let font = Xcb.new_id(x.c)
-    let _ = Xcb.open_font(x.c, font, 6u16, "cursor")
-    let id = Xcb.new_id(x.c)
-    let _ = Xcb.glyph_cursor(x.c, id, font, font, glyph, glyph + 1u16, 0u16, 0u16, 0u16, 0xffffu16, 0xffffu16, 0xffffu16)
-    let _ = Xcb.change_window(x.c, c.win, 0x4000, [id])
-    // The window keeps it.
-    let _ = Xcb.free_cursor(x.c, id)
-    let _ = Xcb.close_font(x.c, font)
+    x.shape(c.win, .Some(glyph))
+}
+
+/// Gives the pointer over `win` the shape `glyph` of the server's own; the desktop's arrow for none.
+fn X11.shape(x: X11, win: u32, glyph: Option<u16>) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || x.c == 0 { return }
+    if glyph is .Some(glyph) {
+        let font = Xcb.new_id(x.c)
+        let _ = Xcb.open_font(x.c, font, 6u16, "cursor")
+        let id = Xcb.new_id(x.c)
+        let _ = Xcb.glyph_cursor(x.c, id, font, font, glyph, glyph + 1u16, 0u16, 0u16, 0u16, 0xffffu16, 0xffffu16, 0xffffu16)
+        let _ = Xcb.change_window(x.c, win, 0x4000, [id])
+        // The window keeps it.
+        let _ = Xcb.free_cursor(x.c, id)
+        let _ = Xcb.close_font(x.c, font)
+    } else { let _ = Xcb.change_window(x.c, win, 0x4000, [0u32]) }
     let _ = Xcb.flush(x.c)
 }
 
