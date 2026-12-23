@@ -67,8 +67,11 @@ fn State.on_box(mut s: State, mut app: App, move m: satchel.view.BoxMsg) needs {
         .OpenPage(url) => s.open_page(mut app, url)
         .CopyPath => s.copy_info_path()
         .RenameItem => if s.unavailable(app, .Rename) is .Some(why) { s.note = .Some(why) } else { s.run(mut app, .Rename) }
-        .ListTo { list, at } => s.scroll_card(list, at)
-        .Scroll { x, y } => s.scroll_preview(x, y)
+        .ListBy { list, by, most } => s.scroll_card(list, std.f64.clamp(s.card_scroll(list) + by, 0.0, most))
+        .TextBy { by, most } => {
+            let (x, y) = s.preview_scroll()
+            s.scroll_preview(std.f32.clamp(x + by[0], 0.0, most[0]), std.f32.clamp(y + by[1], 0.0, most[1]))
+        }
     }
 }
 
@@ -83,7 +86,7 @@ fn State.card_pasted(mut s: State, app: App, id: u64, text: Option<str>) -> bool
 }
 
 /// Asks what's on the clipboard, for the open card's field, which gets the keyboard back.
-priv fn State.paste_in_card(mut s: State, mut app: App) {
+fn State.paste_in_card(mut s: State, mut app: App) {
     let id = app.next_request()
     s.card_paste = .Some(id)
     app.fx.push(.AskClip { win: s.win, id })
@@ -98,7 +101,7 @@ priv fn State.focus_card(mut s: State) {
 
 /// Text typed while the open card's field didn't have the keyboard: it goes at its end, and the field gets the
 /// keyboard back.
-priv fn State.type_in_card(mut s: State, app: App, text: str) needs { satchel.Os } {
+fn State.type_in_card(mut s: State, app: App, text: str) needs { satchel.Os } {
     if s.palette is .Some(p) { s.palette_text(app, "${p.text}$text") }
     else if s.jump is .Some(j) { s.jump_text(app, "${j.text}$text") }
     else if s.pick is .Some(p) { s.pick_text("${p.edit}$text") }

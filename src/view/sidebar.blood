@@ -15,7 +15,7 @@ pub enum SideMsg {
 /// The room over the first heading.
 priv const STRIP_H: f32 = 10.0
 priv const FOOT_H: f32 = 28.0
-priv const EJECT_W: f32 = 18.0
+const EJECT_W: f32 = 18.0
 
 /// Favorites first (the user's, in their order), then what's mounted. It scrolls when they don't all
 /// fit; what's at its foot stays.
@@ -82,7 +82,7 @@ priv fn place_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: s
     let look = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
     v.button_box("press", name, .Fill, .Fill, look, .Side(.Go(i)))
     let says = if missing { "${satchel.fs.pretty_in(path, home)} isn't there any more" } else { hint.clone() }
-    v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, says)
+    v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, says))
     let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Place { i })
     on_touch(mut v, held, { t => .Side(.Place { i, t }) })
     if hint_w > 0.0 {
@@ -93,7 +93,7 @@ priv fn place_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: s
     }
     if eject {
         let at = v.open_row("out", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: pad(how.x, 0.0) })
-        glyph_button(mut v, "eject", "⏏", "Eject “$name”", Glyph { w: EJECT_W, h: BODY.line(), t: BODY, color: l.t.text_secondary, radius: 4.0 }, l.over(c.fill), .Eject(path.clone()))
+        glyph_over(mut v, "eject", "⏏", "Eject “$name”", Glyph { w: EJECT_W, h: BODY.line(), t: BODY, color: l.t.text_secondary, radius: 4.0 }, l.over(c.fill), .Eject(path.clone()), { x, y => .Side(.Place { i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } }) })
         v.end(move at)
     }
     v.end(move row)
@@ -120,16 +120,13 @@ priv fn trash(mut v: ui.View<satchel.app.Msg>, here: bool, l: Look) {
 /// the name.
 priv fn foot(mut v: ui.View<satchel.app.Msg>, key: str, name: str, says: str, t: TextStyle, ink: ui.Color, more: str, dim: ui.Color, l: Look, move msg: satchel.app.Msg) {
     let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(FOOT_H) })
-    let base = ui.Style { font: l.font(t, .Left), color: .Some(ink), pad: pad(12.0, 0.0), ..ui.Style {} }
-    let s = v.style(hovers(base, l, CLEAR))
-    let again = msg.clone()
-    v.button_box("press", name, .Fill, .Fill, s, move msg)
+    press_area(mut v, name, 0.0, true, CLEAR, l, move msg)
     v.describe(0, if says.len > 0 { says } else { more })
-    on_down(mut v, l, again)
+    let marks = open_marks(mut v)
+    print(mut v, l, name, ui.PaintText { at: ui.Rect.new(12.0, 0.0, SIDEBAR_W - 24.0, t.line()), color: ink, font: l.font(t, .Left), pin_y: .Center })
     if more.len > 0 {
-        let marks = open_marks(mut v)
         print(mut v, l, more, ui.PaintText { at: ui.Rect.new(-12.0, 0.0, SIDEBAR_W - 24.0, SMALL.line()), color: dim, font: l.font(SMALL, .Right), pin_x: .End, pin_y: .Center })
-        v.end(move marks)
     }
+    v.end(move marks)
     v.end(move box)
 }

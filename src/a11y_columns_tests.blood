@@ -1,0 +1,376 @@
+/// The column view in a whole window: what a reader is told of the columns, the keys and the pointer in
+/// them, the wheel turned sideways, and files dragged from one to another.
+namespace satchel.view
+
+/// A window on the columns of `~/d`, each `col_w` points wide: `d/{Docs/{Work/{notes.md, plan.txt},
+/// readme.txt}, Photos/, top.txt}`. The columns start at `d`, which is a place in the sidebar.
+priv fn columns(name: str, col_w: f32) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let d = nested(name)?
+    d.rig.s.col_w = col_w
+    d.run(.AsColumns)
+    d
+}
+
+/// The same folder as a list.
+fn nested(name: str) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let _ = rig.fill(["d/", "d/Docs/", "d/Docs/Work/", "d/Photos/", "d/top.txt", "d/Docs/readme.txt", "d/Docs/Work/plan.txt"]) ?? ()
+    let _ = rig.write("d/Docs/Work/notes.md", "# Notes\n") ?? ()
+    rig.start(rig.path("d"), 10_000)
+    rig.settle()
+    rig.s.places = [("Test", rig.path("d"))]
+    window(move rig)
+}
+
+/// Presses `keys` and waits for what that reads.
+fn Deck.go(mut d: Deck, keys: str) needs { ui.WindowHost, satchel.Os } { d.key(keys); d.settle() }
+
+/// The columns on screen, by their numbers.
+priv fn on_screen(d: Deck) -> (u64, u64) { if d.rig.s.panes[0].f.cols is .Some(c) { (c.shown().start, c.shown().end) } else { (0, 0) } }
+
+/// How many folders pane `ix`'s columns hold a listing of, besides the active one, and whether one is the
+/// home folder's `name`.
+priv fn holds_only(d: Deck, ix: u64, name: str) -> bool {
+    let .Some(c) = d.rig.s.panes[ix].f.cols else { return false }
+    let held = c.holding()
+    held.len() == 1 && held[0] == d.rig.path(name)
+}
+
+/// Where the column on the right is.
+priv fn right_column(d: Deck) -> ui.Rect { d.place(if d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(r) { r.key() } else { "a column" }) }
+
+/// The active column.
+priv fn active_column(d: Deck) -> ui.Rect { d.place(d.rig.s.panes[d.rig.s.active].f.list_key()) }
+
+test "the columns are a group of lists, each named for its folder, and the preview is the last" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        // All three and the preview fit.
+        let d = columns("satchel-a11y-cols", 160.0)?
+        defer d.close()
+        d.go("right")
+        d.go("right")
+        assert d.rig.at() == d.rig.path("d/Docs/Work") && d.rig.cursor() == "notes.md"
+        assert d.saying("group, Columns, 3 folders") is .Some(_)
+        assert d.count("group, Files in ") == 3
+        for name in ["d", "Docs", "Work"] { assert d.saying("group, Files in $name") is .Some(_) }
+        // In a column on the left, the folder on the way is the selected one.
+        assert d.tells("Docs") == "list item, Docs, Folder, selected, 1 of 3" && d.tells("Work") == "list item, Work, Folder, selected, 1 of 2"
+        assert d.tells("Photos") == "list item, Photos, Folder, 2 of 3" && d.tells("notes.md") == "list item, notes.md, selected, 1 of 2"
+        assert d.control("columns-back").is_none()
+        assert d.rig.s.panes[0].f.list_key().starts_with("col-")
+        assert d.hears("title") == "notes.md, text" && d.last() == "notes.md, 1 of 2"
+        assert d.saying("As Columns, button, selected") is .Some(_)
+        // Left goes back a column.
+        d.go("left")
+        assert d.rig.at() == d.rig.path("d/Docs") && d.rig.cursor() == "Work"
+        d.go("left")
+        assert d.rig.at() == d.rig.path("d")
+        // A click in another column makes it the active one, with what was clicked.
+        d.click(d.on_row("readme.txt").0)
+        d.settle()
+        assert d.rig.at() == d.rig.path("d/Docs") && d.rig.cursor() == "readme.txt" && d.hears("title") == "readme.txt, text"
+        d.key("f2")
+        assert d.rig.s.rename is .Some(_) && !d.control(RENAME).is_none()
+        d.key("escape")
+        assert d.idle()
+    }
+}
+
+test "a wheel turned sideways over a column scrolls the columns, and one turned down only that column" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        // Room for two: the active column and the preview.
+        let d = columns("satchel-a11y-cols-wheel", 400.0)?
+        defer d.close()
+        d.go("right")
+        d.go("right")
+        assert on_screen(d) == (2, 4)
+        // The ones off screen hold nothing.
+        assert d.rig.s.panes[0].f.cols is .Some(c) && c.holding().is_empty()
+        assert d.saying("‹ 2, button") is .None && d.hears("columns-back").contains("Show 2 more columns to the left")
+        let r = active_column(d)
+        d.glide((r.x + 40.0, r.y + 30.0))
+        d.wheel(0.0, 30.0, false, false)
+        d.settle()
+        assert on_screen(d) == (2, 4)
+        d.wheel(-120.0, 0.0, false, false)
+        d.settle()
+        // Back one, as far as the active one stays on screen, and the one that came is read again.
+        assert on_screen(d) == (1, 3) && holds_only(d, 0, "d/Docs")
+        assert !d.control("columns-back").is_none()
+        d.wheel(0.0, 120.0, true, false)
+        d.settle()
+        assert on_screen(d) == (2, 4) && d.idle()
+    }
+}
+
+test "a press in a column that isn't read yet leaves nothing else to act on" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = nested("satchel-a11y-cols-unread")?
+        defer d.close()
+        // A slow disk.
+        d.rig.app.desk.hold(true)
+        d.rig.run(.AsColumns)
+        d.show()
+        assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(r) && r.load is .Loading
+        let r = right_column(d)
+        d.click((r.x + 50.0, r.y + 100.0))
+        assert d.rig.at() == d.rig.path("d/Docs") && d.rig.s.is_loading()
+        assert d.rig.s.panes[0].f.visible.is_empty() && d.rig.s.target_paths().is_empty()
+        for cmd in [satchel.commands.Cmd.Trash, .Delete, .Rename, .Duplicate, .Cut] { assert d.rig.s.unavailable(d.rig.app, cmd) is .Some(_) }
+        assert d.rig.s.unavailable(d.rig.app, .Back) is .None
+        d.rig.app.desk.hold(false)
+        d.settle()
+        assert d.rig.at() == d.rig.path("d/Docs") && d.rig.s.panes[0].f.visible.len() == 2
+    }
+}
+
+test "of two presses in another column before a frame, the second selects" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-quick", 220.0)?
+        defer d.close()
+        for at in [d.on_row("Work").0, d.on_row("readme.txt").0] {
+            for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { d.unseen(kind, at.0, at.1, 0) }
+        }
+        d.settle()
+        assert d.rig.s.target_paths() == [d.rig.path("d/Docs/readme.txt")]
+    }
+}
+
+test "the columns of a covered pane hold nothing, and are read again as it shows" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-covered", 140.0)?
+        defer d.close()
+        d.run(.Split)
+        d.run(.AsColumns)
+        d.rig.s.activate(0)
+        d.settle()
+        assert holds_only(d, 1, "d/Docs") && d.count("group, Columns, ") == 2
+        d.run(.Info)
+        assert d.rig.s.panel_docked() && d.count("group, Columns, ") == 1
+        assert d.rig.s.panes[1].f.cols is .Some(c) && c.holding().is_empty() && !c.loading()
+        d.run(.Info)
+        assert holds_only(d, 1, "d/Docs") && d.count("group, Columns, ") == 2
+    }
+}
+
+test "a rectangle starts in another column's empty space" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-band", 220.0)?
+        defer d.close()
+        let r = right_column(d)
+        let from = (r.right() - 20.0, r.y + 150.0)
+        d.down(from)
+        assert d.rig.at() == d.rig.path("d/Docs")
+        d.glide((from.0 - 10.0, from.1 - 40.0))
+        d.glide((from.0 - 30.0, r.y + 10.0))
+        assert d.rig.s.band is .Some(_) && d.picked() == " Work readme.txt"
+        d.up((from.0 - 30.0, r.y + 10.0))
+        assert d.rig.s.band is .None && d.picked() == " Work readme.txt"
+    }
+}
+
+test "a drag from another column goes on once its press made that one the active one" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = nested("satchel-a11y-cols-drag-out")?
+        defer d.close()
+        let _ = d.rig.fill(["d/Dest/"]) ?? ()
+        d.run(.Reload)
+        d.rig.s.col_w = 140.0
+        d.run(.Split)
+        d.rig.s.activate(1)
+        d.rig.go(d.rig.path("d/Dest"))
+        d.rig.s.activate(0)
+        d.run(.AsColumns)
+        d.rig.pick("Docs")
+        d.settle()
+        let from = d.on_row("readme.txt").0
+        let other = placed(d.rig.s).panes[1]
+        let to = (other.r.x + 60.0, other.r.y + 150.0)
+        d.down(from)
+        assert d.rig.at() == d.rig.path("d/Docs")
+        d.glide((from.0 + 10.0, from.1 + 5.0))
+        d.glide(to)
+        assert d.rig.s.pane_drop == .Some(other.id)
+        d.up(to)
+        d.settle()
+        assert d.has("d/Dest/readme.txt") && !d.has("d/Docs/readme.txt")
+    }
+}
+
+test "a drag between columns moves the file into the folder it's let go on" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-drag", 200.0)?
+        defer d.close()
+        let (from, onto) = (d.on_row("readme.txt").0, d.on_row("Photos").0)
+        d.down(from)
+        d.settle()
+        d.glide((from.0 - 10.0, from.1 + 5.0))
+        d.glide(onto)
+        // It's shown where it would land.
+        assert d.rig.s.panes[0].f.cols is .Some(c) && c.drop_target == .Some(d.rig.path("d/Photos"))
+        d.up(onto)
+        d.settle()
+        assert d.has("d/Photos/readme.txt") && !d.has("d/Docs/readme.txt") && d.rig.s.note != .Some(satchel.app.DRAG_NOT_TAKEN)
+        // The press made Docs the active column. Its Work, onto the first column's empty space.
+        assert d.rig.at() == d.rig.path("d/Docs")
+        let from = d.on_row("Work").0
+        let root = d.place(if d.rig.s.panes[0].f.cols is .Some(c) { c.left[0].key() } else { "" })
+        let to = (root.x + 50.0, root.bottom() - 40.0)
+        d.down(from)
+        d.glide((from.0 + 10.0, from.1 + 5.0))
+        d.glide(to)
+        assert d.rig.s.panes[0].f.cols is .Some(c) && c.drop_target == .Some(d.rig.path("d"))
+        d.up(to)
+        d.settle()
+        assert d.has("d/Work/plan.txt") && !d.has("d/Docs/Work")
+    }
+}
+
+test "a drop lands in the column as it was drawn, though its press moved the columns since" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-unframed", 200.0)?
+        defer d.close()
+        let (from, onto) = (d.on_row("readme.txt").0, d.on_row("Docs").0)
+        for (kind, at) in [(ui.engine.EV_MOVE, from), (ui.engine.EV_DOWN, from), (ui.engine.EV_MOVE, (from.0 - 10.0, from.1 + 5.0)), (ui.engine.EV_MOVE, onto), (ui.engine.EV_UP, onto)] {
+            d.unseen(kind, at.0, at.1, 0)
+        }
+        d.settle()
+        // On Docs, its own folder: never in the row at that height in the column made active.
+        assert d.has("d/Docs/readme.txt") && !d.has("d/Docs/Work/readme.txt")
+    }
+}
+
+test "a drop goes into the folder that was seen, or nowhere" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-replaced", 220.0)?
+        defer d.close()
+        // On a column's empty space, on a folder's row in one, and on the active one.
+        let r = right_column(d)
+        replace(d, "d/Docs")
+        d.let_go("d/top.txt", (r.x + 50.0, r.y + 150.0))
+        refused(d, "d/Docs")
+        put_back(d, "d/Docs")
+        let row = d.on_row("Work").0
+        replace(d, "d/Docs/Work")
+        d.let_go("d/top.txt", row)
+        refused(d, "d/Docs/Work")
+        put_back(d, "d/Docs/Work")
+        d.go("right")
+        assert d.rig.at() == d.rig.path("d/Docs")
+        let r = active_column(d)
+        replace(d, "d/Docs")
+        d.let_go("d/top.txt", (r.x + 40.0, r.y + 150.0))
+        refused(d, "d/Docs")
+        // The folder itself takes it.
+        put_back(d, "d/Docs")
+        d.let_go("d/top.txt", (r.x + 40.0, r.y + 150.0))
+        assert d.has("d/Docs/top.txt") && !d.has("d/top.txt")
+    }
+}
+
+test "a drop on a replaced folder's row or on a replaced folder's list is refused, in a list and among icons" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = nested("satchel-a11y-replaced")?
+        defer d.close()
+        for cmd in [satchel.commands.Cmd.AsIcons, .AsList] {
+            d.run(cmd)
+            let r = d.row("Docs")
+            replace(d, "d/Docs")
+            d.let_go("d/top.txt", (r.x + 20.0, r.y + r.h / 2.0))
+            refused(d, "d/Docs")
+            put_back(d, "d/Docs")
+            d.run(.Reload)
+        }
+        d.rig.go(d.rig.path("d/Docs"))
+        d.show()
+        let list = d.place("list-0")
+        replace(d, "d/Docs")
+        d.let_go("d/top.txt", (list.x + 100.0, list.bottom() - 40.0))
+        refused(d, "d/Docs")
+    }
+}
+
+/// Another folder in `name`'s place, which is moved aside.
+priv fn replace(d: Deck, name: str) needs { satchel.Os } {
+    let _ = satchel.fs.rename(d.rig.path(name), d.rig.path("$name-away")) ?? ()
+    let _ = satchel.fs.create_dir(d.rig.path(name)) ?? ()
+}
+
+priv fn put_back(d: Deck, name: str) needs { satchel.Os } {
+    let _ = satchel.fs.remove_dir(d.rig.path(name)) ?? ()
+    let _ = satchel.fs.rename(d.rig.path("$name-away"), d.rig.path(name)) ?? ()
+}
+
+/// Nothing moved, and it says so.
+priv fn refused(d: Deck, name: str) needs { satchel.Os } {
+    assert d.has("d/top.txt") && !d.has("$name/top.txt") && !d.has("$name-away/top.txt")
+    assert d.rig.s.note is .Some(n) && n.starts_with("Nothing was dropped") && n.contains("another folder now")
+}
+
+test "a read that fails shows no listing from before, in a column and in a list" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = columns("satchel-a11y-cols-failed", 220.0)?
+        defer d.close()
+        let docs = d.rig.path("d/Docs")
+        assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(r) && r.visible.len() == 2
+        satchel.fs.set_mode(docs, 0)?
+        d.run(.Reload)
+        let failed = d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(r) && r.load is .Failed(_) && r.entries.is_empty() && r.visible.is_empty()
+        let rows = d.count("list item, ")
+        satchel.fs.set_mode(docs, 0o755)?
+        assert failed && rows == 3
+        d.run(.AsList)
+        d.rig.go(docs)
+        assert d.rig.s.panes[0].f.visible.len() == 2
+        satchel.fs.set_mode(docs, 0)?
+        d.run(.Reload)
+        let (entries, targets) = (d.rig.s.panes[0].f.entries.len(), d.rig.s.target_paths().len())
+        satchel.fs.set_mode(docs, 0o755)?
+        assert entries == 0 && targets == 0 && d.count("list item, ") == 0 && d.rig.s.note is .Some(_)
+    }
+}
+
+test "the columns are idle after everything that's done in them" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        // Wide, so that some scroll off: the wheel has somewhere to go, and ends to stop at.
+        let d = columns("satchel-a11y-cols-idle", 330.0)?
+        defer d.close()
+        assert d.idle()
+        for keys in ["right", "right", "left", "down", "right"] {
+            d.go(keys)
+            assert d.idle()
+        }
+        let r = active_column(d)
+        d.glide((r.x + 40.0, r.y + 60.0))
+        for (dx, dy, shift) in [(-1.0f32, 0.0f32, false), (120.0, 0.0, false), (-120.0, 0.0, false), (-120.0, 0.0, false), (-500.0, 0.0, false), (500.0, 0.0, false), (0.0, -40.0, true), (0.0, 40.0, false)] {
+            d.wheel(dx, dy, shift, false)
+            d.settle()
+            assert d.idle()
+        }
+        let at = d.on_row("readme.txt").0
+        d.click(at)
+        d.settle()
+        assert d.idle()
+        d.drag(at, [(at.0 + 20.0, at.1 + 10.0), (at.0 + 40.0, at.1 + 30.0)])
+        d.settle()
+        assert d.idle()
+        let r = active_column(d)
+        let blank = (r.right() - 20.0, r.bottom() - 30.0)
+        d.drag(blank, [(blank.0 - 10.0, blank.1 - 20.0), (blank.0 - 30.0, r.y + 10.0)])
+        d.settle()
+        assert d.idle()
+        let w = d.rig.s.col_w
+        let line = (r.right() + satchel.columns.DIVIDER / 2.0, r.y + 100.0)
+        d.drag(line, [(line.0 + 20.0, line.1), (line.0 + 40.0, line.1)])
+        d.settle()
+        assert d.rig.s.col_w > w && d.idle()
+        for cmd in [satchel.commands.Cmd.AsTiles, .AsColumns, .AsIcons, .AsList, .AsColumns, .AsTiles] {
+            d.run(cmd)
+            assert d.idle()
+        }
+        d.wheel(0.0, 200.0, false, false)
+        d.settle()
+        assert d.idle()
+    }
+}
