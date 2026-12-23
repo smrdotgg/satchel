@@ -50,7 +50,7 @@ pub fn Feed.view_of(f: Feed) -> [u8] { f.buf.view_of()[f.at..f.end] }
 pub fn Feed.place(f: Feed) -> u64 { f.next - f.have() }
 
 /// Reads up to `piece` bytes more.
-pub fn Feed.more(mut f: Feed, fd: std.os.Fd, piece: u64) needs { std.sys.Fs } fails { Error } {
+pub fn Feed.more(mut f: Feed, fd: satchel.fs.File, piece: u64) needs { satchel.Os } fails { Error } {
     if f.eof() { return }
     f.buf.truncate(f.end)
     f.buf.consume(f.at)
@@ -66,7 +66,7 @@ pub fn Feed.more(mut f: Feed, fd: std.os.Fd, piece: u64) needs { std.sys.Fs } fa
 }
 
 /// Reads until `n` bytes are there to use, `piece` at a time; false when the part ends first.
-pub fn Feed.fill(mut f: Feed, fd: std.os.Fd, n: u64, piece: u64) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Feed.fill(mut f: Feed, fd: satchel.fs.File, n: u64, piece: u64) -> bool needs { satchel.Os } fails { Error } {
     while f.have() < n && !f.eof() { f.more(fd, std.num.max<u64>(piece, n - f.have()))? }
     f.have() >= n
 }
@@ -92,7 +92,7 @@ pub fn Feed.limit(mut f: Feed, to: u64) {
 
 /// Appends up to `most` bytes to `out`: what's in the buffer, or straight from the file. How many;
 /// 0 at the end.
-pub fn Feed.take(mut f: Feed, fd: std.os.Fd, most: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+pub fn Feed.take(mut f: Feed, fd: satchel.fs.File, most: u64, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { Error } {
     if f.have() > 0 {
         let n = std.num.min<u64>(most, f.have())
         out.push_bytes(f.buf.view_of()[f.at..f.at + n])
@@ -109,16 +109,47 @@ pub fn Feed.take(mut f: Feed, fd: std.os.Fd, most: u64, mut out: std.bytes.Bytes
 }
 
 /// Appends `n` bytes of the file from `at` to `into`; fewer only where the file ends.
-pub fn read_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.read_at(fd, at, n, mut into)? } catch { e => fail Error.Io(e) }
+pub fn read_at(fd: satchel.fs.File, at: u64, n: u64, mut into: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { Error } {
+    let from = into.len()
+    into.resize(from + n, 0)
+    let done: u64 = 0
+    try {
+        go_to(fd, at)?
+        while done < n {
+            let got = fd.read(mut into.slice_mut(from + done, from + n))?
+            if got == 0 { break }
+            done += got
+        }
+    } catch { e => {
+        into.truncate(from)
+        fail Error.Io(e)
+    } }
+    into.truncate(from + done)
+    done
 }
 
 /// Writes all of `bytes` at `at`.
-pub fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    let done: u64 = 0
-    while done < bytes.len() {
-        let n = try { std.sys.Fs.write_at(fd, at + done, bytes[done..])? } catch { e => fail Error.Io(e) }
-        if n == 0 { fail Error.Io(std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "" }) }
-        done += n
-    }
+pub fn write_at(fd: satchel.fs.File, at: u64, bytes: [u8]) needs { satchel.Os } fails { Error } {
+    try { go_to(fd, at)?; fd.write_all(bytes)? } catch { e => fail Error.Io(e) }
+}
+
+/// No file reaches past what the system can count to, so a place that far in is the archive lying.
+priv fn go_to(fd: satchel.fs.File, at: u64) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if at > std.i64.MAX.to_u64() { fail satchel.fs.IoError.of(.InvalidInput, "no file is that long") }
+    let _ = fd.seek(at.to_i64(), .Start)?
+}
+
+/// Ends the file at `len`: what was after it is gone.
+pub fn cut(fd: satchel.fs.File, len: u64) needs { satchel.Os } fails { Error } {
+    try {
+        if std.os.target() is .Windows {
+            let b = std.bytes.Bytes.with_capacity(8)
+            b.push_u64_le(len)
+            // FileEndOfFileInfo
+            if satchel.ffi.Win.set_by_handle(fd.handle(), 6, b.view_of(), 8) == 0 { fail satchel.fs.IoError.last_win() }
+        }
+        if std.os.target() is .Linux | .MacOs {
+            while (try satchel.ffi.Unix.ftruncate(fd.fd(), len.to_i64())) is .Err(e) { satchel.fs.retry(e)? }
+        }
+    } catch { e => fail Error.Io(e) }
 }

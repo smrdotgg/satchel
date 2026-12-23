@@ -48,7 +48,7 @@ pub fn Writer.new(level: u32) -> Writer {
     Writer { pos: 0, wait: std.bytes.Bytes.new(), cd: [], pack: satchel.archive.Deflate.new(level), data: std.bytes.Bytes.new(), packed: [] }
 }
 
-priv fn Writer.put(mut w: Writer, fd: std.os.Fd, b: [u8]) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Writer.put(mut w: Writer, fd: satchel.fs.File, b: [u8]) needs { satchel.Os } fails { satchel.archive.Error } {
     if b.len() >= GATHER {
         w.flush(fd)?
         satchel.archive.write_at(fd, w.pos, b)?
@@ -60,7 +60,7 @@ priv fn Writer.put(mut w: Writer, fd: std.os.Fd, b: [u8]) needs { std.sys.Fs } f
 }
 
 /// Writes what's waiting.
-priv fn Writer.flush(mut w: Writer, fd: std.os.Fd) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Writer.flush(mut w: Writer, fd: satchel.fs.File) needs { satchel.Os } fails { satchel.archive.Error } {
     satchel.archive.write_at(fd, w.pos - w.wait.len(), w.wait)?
     w.wait.clear()
 }
@@ -88,7 +88,7 @@ priv fn stamp(mut h: std.bytes.Bytes, t: Option<i64>) {
     }
 }
 
-priv fn Writer.local(mut w: Writer, fd: std.os.Fd, c: Central) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Writer.local(mut w: Writer, fd: satchel.fs.File, c: Central) needs { satchel.Os } fails { satchel.archive.Error } {
     let h = std.bytes.Bytes.with_capacity(c.name.len() + 64)
     h.push_u32_le(LOCAL)
     shared(mut h, c, c.zip64, (if c.mtime is .Some(_) { 9 } else { 0 }) + (if c.zip64 { 20 } else { 0 }))
@@ -112,14 +112,14 @@ priv fn Writer.entry(w: Writer, name: [u8], utf8: bool, mtime: Option<i64>, mode
 }
 
 /// A folder (`name` ends with `/`).
-pub fn Writer.dir(mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, mtime: Option<i64>, perm: u32) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+pub fn Writer.dir(mut w: Writer, fd: satchel.fs.File, name: [u8], utf8: bool, mtime: Option<i64>, perm: u32) needs { satchel.Os } fails { satchel.archive.Error } {
     let c = w.entry(name, utf8, mtime, S_IFDIR | (perm & 0x1FF))?
     w.local(fd, c)?
     w.cd.push(c)
 }
 
 /// A symbolic link to `target` (Compress stores links on Unix; Windows leaves them out).
-pub fn Writer.link(mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, target: [u8], mtime: Option<i64>) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+pub fn Writer.link(mut w: Writer, fd: satchel.fs.File, name: [u8], utf8: bool, target: [u8], mtime: Option<i64>) needs { satchel.Os } fails { satchel.archive.Error } {
     let c = w.entry(name, utf8, mtime, S_IFLNK | 0x1FF)?
     c.crc = std.hash.crc32(target)
     c.csize = target.len()
@@ -133,9 +133,9 @@ pub fn Writer.link(mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, target:
 /// `deflate`: compress it (else store it as it is, for formats that are already compressed). `go`
 /// hears each run of bytes read; `false` stops (a cancel).
 pub fn Writer.file(
-    mut w: Writer, fd: std.os.Fd, name: [u8], utf8: bool, src: std.os.Fd, size: u64, mtime: Option<i64>, perm: u32, deflate: bool,
+    mut w: Writer, fd: satchel.fs.File, name: [u8], utf8: bool, src: satchel.fs.File, size: u64, mtime: Option<i64>, perm: u32, deflate: bool,
     go: (u64) -> bool,
-) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+) needs { satchel.Os } fails { satchel.archive.Error } {
     let c = w.entry(name, utf8, mtime, S_IFREG | (perm & 0x1FF))?
     if size <= SMALL {
         w.data.clear()
@@ -164,7 +164,7 @@ pub fn Writer.file(
         // Deflate made it bigger: store it instead.
         w.wait.clear()
         w.pos = start
-        try { std.sys.Fs.truncate(fd, start)? } catch { e => fail satchel.archive.Error.Io(e) }
+        satchel.archive.cut(fd, start)?
         got = w.stream(fd, src, false, go)?
         c.method = 0
     }
@@ -177,7 +177,7 @@ pub fn Writer.file(
 }
 
 /// A file that was read whole into `data`.
-priv fn Writer.small(mut w: Writer, fd: std.os.Fd, move c: Central, deflate: bool, go: (u64) -> bool) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Writer.small(mut w: Writer, fd: satchel.fs.File, move c: Central, deflate: bool, go: (u64) -> bool) needs { satchel.Os } fails { satchel.archive.Error } {
     let data = std.mem.take(mut w.data)
     let packed = std.mem.take(mut w.packed)
     c.crc = std.hash.crc32(data)
@@ -195,7 +195,7 @@ priv fn Writer.small(mut w: Writer, fd: std.os.Fd, move c: Central, deflate: boo
 }
 
 /// Back to `c`'s header for the method, sizes and CRC.
-priv fn Writer.amend(mut w: Writer, fd: std.os.Fd, c: Central) needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Writer.amend(mut w: Writer, fd: satchel.fs.File, c: Central) needs { satchel.Os } fails { satchel.archive.Error } {
     w.flush(fd)?
     let b = std.bytes.Bytes.with_capacity(16)
     b.push_u16_le(c.method)
@@ -219,7 +219,7 @@ priv fn Writer.amend(mut w: Writer, fd: std.os.Fd, c: Central) needs { std.sys.F
 priv struct Streamed { crc: u32, size: u64, packed: u64 }
 
 /// Copies `src` to the archive, deflated or not: its CRC, its size and what it took.
-priv fn Writer.stream(mut w: Writer, fd: std.os.Fd, src: std.os.Fd, deflate: bool, go: (u64) -> bool) -> Streamed needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn Writer.stream(mut w: Writer, fd: satchel.fs.File, src: satchel.fs.File, deflate: bool, go: (u64) -> bool) -> Streamed needs { satchel.Os } fails { satchel.archive.Error } {
     let s = Streamed { crc: 0, size: 0, packed: 0 }
     let start = w.pos
     let data = std.mem.take(mut w.data)
@@ -249,7 +249,7 @@ priv fn Writer.stream(mut w: Writer, fd: std.os.Fd, src: std.os.Fd, deflate: boo
 }
 
 /// Writes the central directory and the end records: the archive is whole then.
-pub fn Writer.finish(mut w: Writer, fd: std.os.Fd) needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Writer.finish(mut w: Writer, fd: satchel.fs.File) needs { satchel.Os } fails { satchel.archive.Error } {
     let start = w.pos
     let cd = std.mem.take(mut w.cd)
     let h = std.bytes.Bytes.new()

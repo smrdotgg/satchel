@@ -77,7 +77,7 @@ priv fn method_name(m: u64) -> str {
 }
 
 /// `n` bytes of the file at `at`, all of them.
-priv fn piece(fd: std.os.Fd, at: u64, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn piece(fd: satchel.fs.File, at: u64, n: u64) -> std.bytes.Bytes needs { satchel.Os } fails { satchel.archive.Error } {
     let b = std.bytes.Bytes.with_capacity(n)
     if satchel.archive.read_at(fd, at, n, mut b)? < n { fail short() }
     b
@@ -88,7 +88,7 @@ priv fn piece(fd: std.os.Fd, at: u64, n: u64) -> std.bytes.Bytes needs { std.sys
 @derive(Copy)
 priv struct Directory { count: u64, start: u64, size: u64, shift: u64 }
 
-priv fn directory(fd: std.os.Fd, len: u64) -> Directory needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn directory(fd: satchel.fs.File, len: u64) -> Directory needs { satchel.Os } fails { satchel.archive.Error } {
     // The end record: in the last 22 bytes, or before a comment of up to 64 KB.
     let tail = std.num.min<u64>(len, 22 + 65_535)
     if tail < 22 { fail corrupt("it's too short to be a ZIP archive") }
@@ -167,7 +167,7 @@ priv fn extras(x: [u8], name: [u8], mut e: Extra) {
 
 /// Reads the list of the ZIP archive in `fd` (`len` bytes long), checking it as it goes. The
 /// targets of links are read too (they're small, and [`satchel.archive.plan`] needs them).
-pub fn list(fd: std.os.Fd, len: u64, stop: satchel.Stop) -> Listing needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+pub fn list(fd: satchel.fs.File, len: u64, stop: satchel.Stop) -> Listing needs { satchel.Os } fails { satchel.archive.Error } {
     let dir = directory(fd, len)?
     let l = Listing { entries: Vec.with_capacity(dir.count), items: Vec.with_capacity(dir.count), end: dir.start }
     let links: Vec<u64> = []
@@ -245,14 +245,14 @@ priv fn Listing.apart(l: Listing) fails { satchel.archive.Error } {
 }
 
 /// A reader of entry `i`'s data, decompressed, which [`Data.finish`] checks.
-pub fn Listing.open(l: Listing, fd: std.os.Fd, i: u64) -> Data needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Listing.open(l: Listing, fd: satchel.fs.File, i: u64) -> Data needs { satchel.Os } fails { satchel.archive.Error } {
     let d = Data.new()
     l.reopen(fd, i, mut d)?
     d
 }
 
 /// [`Listing.open`] with a reader used before, keeping its memory.
-pub fn Listing.reopen(l: Listing, fd: std.os.Fd, i: u64, mut d: Data) needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Listing.reopen(l: Listing, fd: satchel.fs.File, i: u64, mut d: Data) needs { satchel.Os } fails { satchel.archive.Error } {
     let it = l.items[i]
     d.feed.restart(it.offset, l.end)
     let ahead = std.num.max<u64>(8192, std.num.min<u64>(CHUNK, it.csize.saturating_add(4096)))
@@ -286,7 +286,7 @@ priv fn Data.new() -> Data {
 }
 
 /// Appends the next piece to `out` (256 KB at most); how much, 0 once all of it is read.
-pub fn Data.read(mut d: Data, fd: std.os.Fd, stop: satchel.Stop, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Data.read(mut d: Data, fd: satchel.fs.File, stop: satchel.Stop, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
     if d.left == 0 { return 0 }
     if stop.now() { fail satchel.archive.Error.Cancelled }
     let most = std.num.min<u64>(d.left, CHUNK)
@@ -306,7 +306,7 @@ pub fn Data.read(mut d: Data, fd: std.os.Fd, stop: satchel.Stop, mut out: std.by
 }
 
 /// Checks that the entry ended where it said and its CRC matches.
-pub fn Data.finish(mut d: Data, fd: std.os.Fd, stop: satchel.Stop) needs { std.sys.Fs } fails { satchel.archive.Error } {
+pub fn Data.finish(mut d: Data, fd: satchel.fs.File, stop: satchel.Stop) needs { satchel.Os } fails { satchel.archive.Error } {
     if d.left > 0 { fail corrupt("an entry ends before its size") }
     if d.packed && d.z.more(mut d.feed, fd, stop)? { fail refused("an entry is bigger than it says, as in a decompression bomb") }
     if d.crc != d.want { fail corrupt("an entry's CRC doesn't match its contents") }

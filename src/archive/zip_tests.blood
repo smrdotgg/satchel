@@ -1,17 +1,17 @@
 namespace satchel.archive.zip
 
 /// The list of the archive in `fd`.
-priv fn read_list(fd: std.os.Fd) -> Listing needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error } {
+priv fn read_list(fd: satchel.fs.File) -> Listing needs { satchel.Os } fails { satchel.archive.Error } {
     let stop = satchel.Stop.new()
     defer stop.release()
     list(fd, size(fd)?, stop)?
 }
 
-priv fn size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { satchel.archive.Error } {
-    std.sys.Fs.size(fd) catch { e => fail satchel.archive.Error.Io(e) }
+priv fn size(fd: satchel.fs.File) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    (fd.metadata() catch { e => fail satchel.archive.Error.Io(e) }).len
 }
 
-priv fn read_entry(fd: std.os.Fd, l: Listing, i: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { satchel.archive.Error } {
+priv fn read_entry(fd: satchel.fs.File, l: Listing, i: u64) -> std.bytes.Bytes needs { satchel.Os } fails { satchel.archive.Error } {
     let stop = satchel.Stop.new()
     defer stop.release()
     let d = l.open(fd, i)?
@@ -22,9 +22,9 @@ priv fn read_entry(fd: std.os.Fd, l: Listing, i: u64) -> std.bytes.Bytes needs {
 }
 
 /// Why the archive of `bytes` can't be read, its list or an entry's data; empty when it can.
-priv fn wrong(t: std.r#test.TempDir, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn wrong(t: std.r#test.TempDir, bytes: [u8]) -> str needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
     let fd = satchel.archive.made.put(t, "wrong.zip", bytes)?
-    defer std.sys.close_quiet(move fd)
+    defer satchel.fs.File.close(move fd)
     try {
         let l = read_list(fd)?
         for i in 0..l.items.len() { let _ = read_entry(fd, l, i)? }
@@ -33,9 +33,9 @@ priv fn wrong(t: std.r#test.TempDir, bytes: [u8]) -> str needs { std.sys.Fs, std
 }
 
 /// What the archive of `bytes` holds.
-priv fn unpack(t: std.r#test.TempDir, bytes: [u8]) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error, std.sys.IoError } {
+priv fn unpack(t: std.r#test.TempDir, bytes: [u8]) -> Vec<(satchel.archive.Entry, std.bytes.Bytes)> needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
     let fd = satchel.archive.made.put(t, "right.zip", bytes)?
-    defer std.sys.close_quiet(move fd)
+    defer satchel.fs.File.close(move fd)
     let l = read_list(fd)?
     let v: Vec<(satchel.archive.Entry, std.bytes.Bytes)> = []
     for i in 0..l.items.len() { v.push((l.entries[i].clone(), read_entry(fd, l, i)?)) }
@@ -43,9 +43,9 @@ priv fn unpack(t: std.r#test.TempDir, bytes: [u8]) -> Vec<(satchel.archive.Entry
 }
 
 /// Adds a file of `data` to an archive being written.
-priv fn add(t: std.r#test.TempDir, mut w: Writer, fd: std.os.Fd, name: str, data: [u8], mtime: Option<i64>, perm: u32) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error, std.sys.IoError } {
+priv fn add(t: std.r#test.TempDir, mut w: Writer, fd: satchel.fs.File, name: str, data: [u8], mtime: Option<i64>, perm: u32) needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
     let src = satchel.archive.made.put(t, "src", data)?
-    defer std.sys.close_quiet(move src)
+    defer satchel.fs.File.close(move src)
     let heard: u64 = 0
     w.file(fd, name, true, src, data.len(), mtime, perm, true) { n => heard += n; true }?
     // Progress adds up to the whole file.
@@ -53,7 +53,7 @@ priv fn add(t: std.r#test.TempDir, mut w: Writer, fd: std.os.Fd, name: str, data
 }
 
 /// An archive with everything in it: folders, small and big files, noise, a link.
-priv fn sample(t: std.r#test.TempDir, path: str) -> (Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { satchel.archive.Error, std.sys.IoError } {
+priv fn sample(t: std.r#test.TempDir, path: str) -> (Vec<u8>, Vec<u8>, Vec<u8>) needs { satchel.Os } fails { satchel.archive.Error, satchel.fs.IoError, std.sys.IoError } {
     let text: Vec<u8> = []
     for _ in 0..10_000 { text.push_str("hello ") }
     // Past the in-memory size, and incompressible: stored after all.
@@ -61,8 +61,8 @@ priv fn sample(t: std.r#test.TempDir, path: str) -> (Vec<u8>, Vec<u8>, Vec<u8>) 
     // Streamed and deflated.
     let packs: Vec<u8> = []
     for i in 0..400_000u64 { packs.push_str("${i % 1000} abc ") }
-    let fd = std.sys.Fs.open(path, .CreateNew)?
-    defer std.sys.close_quiet(move fd)
+    let fd = satchel.archive.made.create(path)?
+    defer satchel.fs.File.close(move fd)
     let w = Writer.new(6)
     w.dir(fd, "dir/", true, .Some(1_600_000_000), 0o755)?
     w.dir(fd, "dir/empty/", true, .None, 0o700)?
@@ -77,13 +77,13 @@ priv fn sample(t: std.r#test.TempDir, path: str) -> (Vec<u8>, Vec<u8>, Vec<u8>) 
 }
 
 test "a ZIP reads back as it was written" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let path = t.join("a.zip")?
         let (text, big, packs) = sample(t, path)?
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.close_quiet(move fd)
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
         let l = read_list(fd)?
         assert l.entries.map { e => e.name.clone() } == ["dir/", "dir/empty/", "dir/ünïcödé ✓.txt", "dir/empty.txt", "dir/big.bin", "dir/c.txt", "dir/l", "dir/after.txt"]
         assert l.entries[0].kind == .Dir && l.entries[0].mtime == .Some(1_600_000_000)
@@ -96,12 +96,12 @@ test "a ZIP reads back as it was written" {
         assert std.bytes.eq(read_entry(fd, l, 5)?, packs)
         assert std.bytes.eq(read_entry(fd, l, 7)?, "after")
         // The noise was stored, the rest deflated.
-        assert std.sys.Fs.size(fd)? < big.len() + 800_000
+        assert fd.metadata()?.len < big.len() + 800_000
     }
 }
 
 test "other tools read Satchel's ZIPs" {
-    provide { satchel.archive.made.Tools } {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let path = t.join("a.zip")?
@@ -116,15 +116,15 @@ test "other tools read Satchel's ZIPs" {
 }
 
 test "Satchel reads other tools' ZIPs" {
-    provide { satchel.archive.made.Tools } {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
         if !satchel.archive.made.has("python3") { return }
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let path = t.join("py.zip")?
         let script = "import sys, zipfile, stat\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n    z.writestr('py/', '')\n    z.writestr('py/text.txt', 'hello ' * 1000)\n    z.writestr(zipfile.ZipInfo('py/stored.bin', date_time=(2020, 5, 17, 12, 30, 4)), bytes(range(256)) * 10, compress_type=zipfile.ZIP_STORED)\n    z.writestr('py/ünïcödé ✓/inner.txt', 'inner')\n    with z.open('py/streamed.txt', 'w') as f: f.write(b'data descriptor ' * 100)\n    with z.open('py/wide.txt', 'w', force_zip64=True) as f: f.write(b'wide ' * 100)\n    i = zipfile.ZipInfo('py/l'); i.create_system = 3; i.external_attr = (stat.S_IFLNK | 0o777) << 16\n    z.writestr(i, 'text.txt')\n    i = zipfile.ZipInfo('py/fifo'); i.create_system = 3; i.external_attr = (stat.S_IFIFO | 0o644) << 16\n    z.writestr(i, '')\n    z.comment = b'a comment'"
         let _ = satchel.archive.made.run(["python3", "-I", "-c", script, path.clone()])?
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.close_quiet(move fd)
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
         let l = read_list(fd)?
         assert l.entries.map { e => e.name.clone() } == ["py/", "py/text.txt", "py/stored.bin", "py/ünïcödé ✓/inner.txt", "py/streamed.txt", "py/wide.txt", "py/l", "py/fifo"]
         assert std.bytes.eq(read_entry(fd, l, 1)?, "hello ".repeat(1000))
@@ -141,19 +141,19 @@ test "Satchel reads other tools' ZIPs" {
 }
 
 test "more entries than 16 bits count" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let path = t.join("many.zip")?
-        let out = std.sys.Fs.open(path, .CreateNew)?
+        let out = satchel.archive.made.create(path)?
         let w = Writer.new(6)
         try {
             for i in 0..70_000u64 { w.dir(out, "d$i/", true, .None, 0o755)? }
             w.finish(out)?
-        } catch { e => { std.sys.close_quiet(move out); fail e } }
-        std.sys.close_quiet(move out)
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.close_quiet(move fd)
+        } catch { e => { satchel.fs.File.close(move out); fail e } }
+        satchel.fs.File.close(move out)
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
         let l = read_list(fd)?
         assert l.entries.len() == 70_000
         assert l.entries[69_999].name == "d69999/"
@@ -161,7 +161,7 @@ test "more entries than 16 bits count" {
 }
 
 test "damage is an error" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let r = satchel.archive.made.Raw.new()
@@ -194,7 +194,7 @@ test "damage is an error" {
 }
 
 test "features Satchel can't read are named" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let r = satchel.archive.made.Raw.new()
@@ -215,7 +215,7 @@ test "features Satchel can't read are named" {
 }
 
 test "bombs are refused" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         // Overlapping entries: two names for one stream.
@@ -249,7 +249,7 @@ test "bombs are refused" {
         let r = satchel.archive.made.Raw.new()
         for i in 0..300u64 { r.entry("z$i", satchel.archive.made.Says { method: 8, csize: 2, size: 0xFFFF_FFFE }, b"\x03\0") }
         let fd = satchel.archive.made.put(t, "ratio.zip", r.bytes())?
-        defer std.sys.close_quiet(move fd)
+        defer satchel.fs.File.close(move fd)
         let l = read_list(fd)?
         assert (try { let _ = satchel.archive.plan("ratio.zip", l.entries, .Linux)?; "" } catch { e => e.say() }).contains("too large")
     }
@@ -265,7 +265,7 @@ priv fn wide(values: [u64]) -> Vec<u8> {
 }
 
 test "sizes that lie never overflow" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let ff: u32 = 0xFFFF_FFFF
@@ -320,7 +320,7 @@ test "sizes that lie never overflow" {
 
 /// Changed at random, an archive reads or is refused; it never stops Satchel.
 test "changed ZIPs never trap" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let text: Vec<u8> = []
@@ -354,7 +354,7 @@ test "changed ZIPs never trap" {
 }
 
 test "data in front of the archive, comments and names said twice" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let r = satchel.archive.made.Raw.new()
@@ -382,13 +382,13 @@ test "data in front of the archive, comments and names said twice" {
 }
 
 test "reading a list and an entry can be cancelled" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let r = satchel.archive.made.Raw.new()
         r.stored("a.txt", satchel.archive.made.noise(700_000))
         let fd = satchel.archive.made.put(t, "a.zip", r.bytes())?
-        defer std.sys.close_quiet(move fd)
+        defer satchel.fs.File.close(move fd)
         let l = read_list(fd)?
         let stop = satchel.Stop.new()
         defer stop.release()
@@ -402,15 +402,15 @@ test "reading a list and an entry can be cancelled" {
 }
 
 test "writing a big file asks whether to go on" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let data: Vec<u8> = []
         while data.len() < 3 << 20 { data.push_str("some text, ") }
         let src = satchel.archive.made.put(t, "src", data)?
-        defer std.sys.close_quiet(move src)
-        let out = std.sys.Fs.open(t.join("a.zip")?, .CreateNew)?
-        defer std.sys.close_quiet(move out)
+        defer satchel.fs.File.close(move src)
+        let out = satchel.archive.made.create(t.join("a.zip")?)?
+        defer satchel.fs.File.close(move out)
         let w = Writer.new(3)
         let times: u64 = 0
         let said = try { w.file(out, "a", true, src, data.len(), .None, 0o644, true) { _ => times += 1; times < 3 }?; "" } catch { e => e.say() }
@@ -420,25 +420,25 @@ test "writing a big file asks whether to go on" {
 }
 
 test "a file that grew since it was listed goes in whole" {
-    provide { satchel.archive.made.Disk } {
+    provide { satchel.Live, std.Unsafe } {
         let t = std.r#test.TempDir.with_prefix("zip")?
         defer std.r#test.TempDir.close_quiet(move t)
         let path = t.join("a.zip")?
-        let out = std.sys.Fs.open(path, .CreateNew)?
-        defer std.sys.close_quiet(move out)
+        let out = satchel.archive.made.create(path)?
+        defer satchel.fs.File.close(move out)
         let w = Writer.new(3)
         // Listed as 3 bytes: once a little more, once past what's packed in memory.
         let some = satchel.archive.made.noise(5000)
         let lots = satchel.archive.made.noise(2 << 20)
         let a = satchel.archive.made.put(t, "a", some)?
-        defer std.sys.close_quiet(move a)
+        defer satchel.fs.File.close(move a)
         let b = satchel.archive.made.put(t, "b", lots)?
-        defer std.sys.close_quiet(move b)
+        defer satchel.fs.File.close(move b)
         w.file(out, "a", true, a, 3, .None, 0o644, true) { _ => true }?
         w.file(out, "b", true, b, 3, .None, 0o644, true) { _ => true }?
         w.finish(out)?
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.close_quiet(move fd)
+        let fd = satchel.archive.made.open(path)?
+        defer satchel.fs.File.close(move fd)
         let l = read_list(fd)?
         assert std.bytes.eq(read_entry(fd, l, 0)?, some)
         assert std.bytes.eq(read_entry(fd, l, 1)?, lots)
