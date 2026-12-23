@@ -1,0 +1,387 @@
+namespace satchel.timing
+
+/// Timing that writes to `file` (nowhere, in a test that says nothing), with nothing to bench.
+priv fn timer(file: Option<str>) -> Timing needs { satchel.Os } {
+    Timing {
+        file: .Some(std.path.OsPath.from_str(file ?? "/dev/null/none")), slow_first_read_ms: 0
+        start: Launched { main: std.sys.Clock.now(), wall_us: 5_000_000, before_main_ms: .None }
+        exit_after: .None, bench: Bench { round: .Nav, left: 0 }
+    }
+}
+
+priv fn text_of(at: str) -> str needs { satchel.Os } { (try std.sys.Fs.read_text(at)).ok() ?? "" }
+
+/// The lines in `at`, with every time in them (a number with a point) as `_`.
+priv fn lines(at: str) -> Vec<str> needs { satchel.Os } {
+    let out: Vec<str> = []
+    for line in text_of(at).split("\n") {
+        if line == "" { continue }
+        let words: str = ""
+        for w in line.split(" ") {
+            if words != "" { words.push(" ") }
+            let at = (try w.find("=")).ok()
+            if at is .Some(i) && w[i..w.len].contains(".") { words.push("${w[0..i]}=_") } else { words.push(w) }
+        }
+        out.push(words)
+    }
+    out
+}
+
+priv fn drawn(t: Timing) -> Frame needs { satchel.Os } { let at = std.sys.Clock.now(); Frame { drawn: true, started: at, at, update_ms: 1.25, encode_ms: 0.5, refresh_hz: .Some(120.0) } }
+priv fn skipped() -> Frame needs { satchel.Os } { let at = std.sys.Clock.now(); Frame { drawn: false, started: at, at, update_ms: 0.0, encode_ms: 0.0 } }
+
+/// A step in short: `Down`, `Search`, `to /a`.
+priv fn brief(s: Step) -> str {
+    match s {
+        .Key(k) => if k is .Char { ch } { "'${std.text.from_scalar(ch)}'" } else { "$k".replace("KeyIn.", "") }
+        .Run(c) => "$c".replace("Cmd.", "")
+        .Go(p) => "to $p"
+        .GoInTab(p) => "tab $p"
+        _ => "$s".replace("Step.", "")
+    }
+}
+
+/// Only a drawn frame lets the bench's next step start; an undrawn one asks for nothing.
+test "the next step waits for a drawn frame" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = timer(.None)
+        t.bench.left = 3
+        t.bench.shown = false
+        assert !shown(mut t, false)
+        assert !t.bench.shown
+        assert shown(mut t, true)
+        assert t.bench.shown
+    }
+}
+
+/// Paced steps wait out the gap after the last one, and the main loop is told when it ends.
+test "paced steps wait out the gap" {
+    let ms = 1_000_000u64
+    let b = Bench { round: .Nav, left: 3, last: .Some(100 * ms) }
+    // Unpaced.
+    assert paced(mut b, 100 * ms)
+    b.pace = 60_000 * ms
+    // Too soon.
+    assert !paced(mut b, 101 * ms)
+    assert b.wakes_at == .Some(60_100 * ms)
+    assert paced(mut b, 61_100 * ms)
+    assert b.wakes_at is .None
+}
+
+/// A preview (or anything else) that lands in a frame that isn't drawn is reported with the next
+/// frame that is, timed to it, never dropped.
+test "what lands in a skipped frame waits for the next drawn one" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = timer(.None)
+        t.marked.preview = .Some(Previewed { at: 7, opened: true, kind: "text" })
+        t.marked.key = .Some(KeyMade { at: 7, preview: true, search: false, thumbs: 0, reads: false })
+        // A skipped frame shows nothing.
+        assert take_marked(mut t, false) is .None
+        let m = take_marked(mut t, true) ?? { assert false; return }
+        assert m.preview is .Some(p) && p.kind == "text"
+        assert m.key is .Some(k) && k.at == 7
+        // Reported once.
+        assert take_marked(mut t, true) is .Some(again) && again.preview is .None && again.key is .None
+    }
+}
+
+/// What a launcher and the bench read, field by field.
+test "the lines of a launch and its keys" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-timing") { dir =>
+            let log = "${dir}/log"
+            let t = timer(.Some(log.clone()))
+            t.init_starts()
+            t.setup(Seen { entries: 10_000 }, std.path.OsPath.from_str(dir))
+            t.window_created()
+            t.mark("gpu.starting")
+            t.mark("gpu.starting")
+            assert !t.frame(skipped())
+            assert !t.frame(drawn(t))
+            let was = Seen { entries: 3 }
+            // A key that only moved.
+            t.handled(std.sys.Clock.now(), was, was)
+            t.frame(drawn(t))
+            // One that asked for a folder, which landed later; and one that landed inside the key.
+            let asked = Seen { entries: 3, loading: true, pending: .Some(std.path.OsPath.from_str("/a")) }
+            t.handled(std.sys.Clock.now(), was, asked)
+            assert t.polled(.None, asked, Seen { entries: 9, lands: 1 }) is .None
+            t.frame(drawn(t))
+            t.handled(std.sys.Clock.now(), was, Seen { entries: 4, lands: 1, tab: 1 })
+            t.frame(drawn(t))
+            // A preview read, then what it read.
+            let open = Seen { entries: 3, preview: .Some(Preview { loading: true, kind: "none" }), preview_reads: 1 }
+            t.handled(std.sys.Clock.now(), was, open)
+            t.frame(drawn(t))
+            assert t.polled(.None, open, Seen { entries: 3, preview: .Some(Preview { loading: false, kind: "text" }), preview_reads: 1, preview_lands: 1 }) is .None
+            t.frame(drawn(t))
+            t.launch_marks()
+            let split = "update_ms=_ encode_ms=_ refresh_hz=120"
+            let key = "satchel-timing key ms=_ $split preview=0 search=0 thumbs=0 reads=0"
+            let want = [
+                "satchel-timing first-frame main_ms=_ before_main_ms=NaN init_at_ms=_ init_ms=_ setup_at_ms=_ window_at_ms=_ frame_start_ms=_ uncloaked_at_ms=NaN gpu_starting_at_ms=_ gpu_drew_at_ms=NaN drawn_by=gpu epoch_us=N entries=10000 $split"
+                "satchel _ from=main epoch_us=N"
+                key.clone()
+                key.clone(), "satchel-timing nav ms=_ entries=9 $split"
+                key.clone(), "satchel-timing tab ms=_ entries=4 $split same_frame=1"
+                "satchel-timing key ms=_ $split preview=1 search=0 thumbs=0 reads=0"
+                "satchel-timing preview ms=_ from=open kind=text $split"
+                "satchel-timing launch-marks gpu.starting=_"
+            ]
+            let got = lines(log)
+            assert got.len() == want.len
+            for i in 0..want.len { assert plain(got[i]) == want[i] }
+        }?
+    }
+}
+
+/// `line` with its moment as `N`, and the second line's time, which has no name.
+priv fn plain(line: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    for w in line.split(" ") {
+        if i > 0 { out.push(" ") }
+        if w.starts_with("epoch_us=") && w.len > 14 { out.push("epoch_us=N") } else if i == 1 && w.contains(".") { out.push("_") } else { out.push(w) }
+        i += 1
+    }
+    out
+}
+
+/// A first folder that was too slow for the first frame is timed from `main`, not as a navigation.
+test "a late first listing is told from main" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-timing") { dir =>
+            let log = "${dir}/log"
+            let t = timer(.Some(log.clone()))
+            let at = std.path.OsPath.from_str(dir)
+            let slow = Seen { loading: true, pending: .Some(at.clone()) }
+            t.setup(slow, at)
+            t.frame(drawn(t))
+            assert t.polled(.None, slow, Seen { entries: 5, lands: 1 }) is .None
+            t.frame(drawn(t))
+            let got = lines(log)
+            assert got.len() == 3
+            assert got[2] == "satchel-timing first-listing main_ms=_ entries=5 update_ms=_ encode_ms=_ refresh_hz=120"
+        }?
+    }
+}
+
+/// The streams a key starts: a search's first results and its end, Jump's folders, Batch Rename's
+/// plan, thumbnails.
+test "the lines of what a key starts" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-timing") { dir =>
+            let log = "${dir}/log"
+            let t = timer(.Some(log.clone()))
+            t.first = false
+            let was = Seen {}
+            let now = std.sys.Clock.now()
+            t.handled(now, was, Seen { search: .Some(Search { generation: 1, walking: true }) })
+            let one = Seen { entries: 2, search: .Some(Search { generation: 1, walking: true, visited: 9 }) }
+            t.polled(.None, was, one)
+            t.polled(.None, one, Seen { entries: 6, search: .Some(Search { generation: 1, walking: false, visited: 20 }) })
+            t.frame(drawn(t))
+            t.handled(now, was, Seen { jump: .Some(true) })
+            t.polled(.None, Seen { jump: .Some(true) }, Seen { jump: .Some(false), history_loads: 1, folders: 40 })
+            t.frame(drawn(t))
+            let open = Seen { batch: .Some(Batch { known: true, stale: false, items: 7 }), batch_plans: 1 }
+            t.handled(now, open, Seen { batch: .Some(Batch { known: true, stale: false, items: 7, regex: true }), batch_plans: 2 })
+            t.frame(drawn(t))
+            t.waiting.tiles = .Some((now, false))
+            t.polled(.None, was, Seen { tiles: .Some(Tiles { shown: 1, waiting: 2 }) })
+            t.frame(drawn(t))
+            t.polled(.None, was, Seen { tiles: .Some(Tiles { shown: 3, waiting: 0 }) })
+            t.frame(drawn(t))
+            let split = "update_ms=_ encode_ms=_ refresh_hz=120"
+            let key = "satchel-timing key ms=_ $split preview=0"
+            let want = [
+                "$key search=1 thumbs=0 reads=0", "satchel-timing search-first ms=_ found=2 $split"
+                "satchel-timing search-done ms=_ found=6 visited=20 stopped=0 $split"
+                "$key search=0 thumbs=0 reads=0", "satchel-timing jump ms=_ cold=1 folders=40 same_frame=0 $split"
+                "$key search=0 thumbs=0 reads=0", "satchel-timing rename ms=_ items=7 same_frame=1 regex=1 $split"
+                "satchel-timing thumb-first ms=_ $split", "satchel-timing thumb-screen ms=_ thumbs=3 $split"
+            ]
+            let got = lines(log)
+            assert got.len() == want.len
+            for i in 0..want.len { assert got[i] == want[i] }
+        }?
+    }
+}
+
+/// The bench's rounds, each step handed out once the last one's frame was drawn, then it quits.
+test "the bench goes round and quits" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = timer(.None)
+        t.first = false
+        t.bench.left = 6
+        t.bench.target = std.path.OsPath.from_str("/a/b")
+        let said: str = ""
+        let still = Seen {}
+        for _ in 0..8 {
+            let .Some(step) = t.polled(.None, still, still) else { said.push("- "); continue }
+            said.push("${brief(step)} ")
+            // Nothing more until the frame that shows it.
+            t.stepped(step, true, still, still)
+            assert t.polled(.None, still, still) is .None
+            t.waiting.nav = .None
+            assert !t.frame(skipped())
+            assert t.frame(drawn(t))
+        }
+        assert said == "to /a to /a/b Down to /a to /a/b Down Quit Quit "
+    }
+}
+
+/// What each kind of round does, in order.
+test "the steps of each round" {
+    provide { satchel.Live, std.Unsafe } {
+        let still = Seen {}
+        let play = [
+            (Round.Preview, 8u64, "Space Space Down Space Up Down Up Space ")
+            (Round.Columns, 5, "AsColumns Left Down Up Right ")
+            (Round.Tabs, 3, "tab /a PrevTab NextTab ")
+            (Round.Grid, 3, "AsIcons PageDown Down ")
+            (Round.Tiles, 3, "AsTiles PageDown Down ")
+            (Round.Idle(.List), 2, "AsIcons AsList ")
+            (Round.Idle(.Columns), 2, "AsColumns Down ")
+        ]
+        for (round, left, want) in play {
+            let t = timer(.None)
+            t.first = false
+            t.bench.round = round
+            t.bench.left = left
+            t.bench.target = std.path.OsPath.from_str("/a/b")
+            let said: str = ""
+            for _ in 0..left {
+                let .Some(step) = t.polled(.None, still, still) else { break }
+                said.push("${brief(step)} ")
+                t.stepped(step, true, still, still)
+                t.waiting = Waiting {}
+                t.frame(drawn(t))
+            }
+            assert said == want
+        }
+    }
+}
+
+/// The preview round waits for what it opened, the search round moves until the walk is over, and
+/// the idle one is left alone once it said so.
+test "the bench waits for what it asked for" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-timing") { dir =>
+            let log = "$dir/log"
+            let t = timer(.None)
+            t.first = false
+            t.bench.round = .Search
+            t.bench.left = 1
+            let still = Seen {}
+            let walking = Seen { search: .Some(Search { generation: 1, walking: true }) }
+            assert step(mut t, still) == "Search"
+            assert step(mut t, still) == "'1'"
+            assert step(mut t, walking) == "Down"
+            assert step(mut t, walking) == "Down"
+            assert step(mut t, still) == "Escape"
+            assert step(mut t, still) == "Quit"
+            t.bench = Bench { round: .Preview, left: 8 }
+            assert step(mut t, still) == "Space"
+            assert step(mut t, Seen { preview: .Some(Preview { loading: true, kind: "none" }) }) == "-"
+            assert step(mut t, Seen { preview: .Some(Preview { loading: false, kind: "text" }) }) == "Space"
+            t.file = .Some(std.path.OsPath.from_str(log))
+            t.bench = Bench { round: .Idle(.Icons), left: 0 }
+            assert step(mut t, still) == "-"
+            assert t.bench.idle
+            assert !t.frame(drawn(t))
+            assert text_of(log) == "satchel-timing idle-ready view=List\n"
+        }?
+    }
+}
+
+/// The step the bench hands out next, done and drawn; `-` for none.
+priv fn step(mut t: Timing, now: Seen) -> str needs { satchel.Os } {
+    let .Some(s) = t.polled(.None, now, now) else { return "-" }
+    let said = brief(s)
+    t.stepped(s, true, now, now)
+    t.waiting = Waiting {}
+    t.frame(drawn(t))
+    said
+}
+
+/// A window the bench opened: up, then showing its folder, and only then the next step.
+test "another window is timed to its folder" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-timing") { dir =>
+            let log = "${dir}/log"
+            let t = timer(.Some(log.clone()))
+            t.first = false
+            t.bench = Bench { round: .Window, left: 2 }
+            let still = Seen {}
+            let .Some(first) = t.polled(.None, still, still) else { assert false; return }
+            assert brief(first) == "OpenWindow"
+            t.stepped(first, true, still, still)
+            t.window_opening(Seen { loading: true })
+            t.window_setup()
+            t.frame(drawn(t))
+            assert !t.window_frame(skipped())
+            assert !t.window_frame(drawn(t))
+            assert t.polled(.None, still, still) is .None
+            t.window_polled(Seen { entries: 12 })
+            assert t.window_frame(drawn(t))
+            assert t.polled(.None, still, still) is .Some(next) && brief(next) == "CloseOthers"
+            let got = lines(log)
+            assert got.len() == 2
+            assert got[0] == "satchel-timing window-up ms=_ made_ms=_ setup_ms=_ update_ms=_ encode_ms=_"
+            assert got[1] == "satchel-timing window ms=_ entries=12 same_frame=0 update_ms=_ encode_ms=_"
+        }?
+    }
+}
+
+/// `SATCHEL_EXIT_AFTER_MS`: the main loop sleeps until then, no longer, and then it's over.
+test "it quits after the first frame when asked" {
+    provide { satchel.Live, std.Unsafe } {
+        let t = timer(.None)
+        assert t.sleep_ms() is .None
+        t.exit_after = .Some(60_000_000_000)
+        assert !t.over()
+        t.frame(drawn(t))
+        assert !t.over()
+        assert t.sleep_ms() is .Some(ms) && ms > 50_000 && ms <= 60_000
+        t.exit_after = .Some(0)
+        t.first = true
+        t.frame(drawn(t))
+        assert t.over()
+        assert t.sleep_ms() == .Some(0)
+    }
+}
+
+/// Unless a variable asks for it (none does in the tests), there's no timing at all.
+test "off, there is nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        assert init() is .None
+        let l = satchel.draglog.Log.open()
+        assert !l.on()
+        // Off, a line isn't even built.
+        let built = false
+        l.log({ => built = true; "never" })
+        assert !built
+        l.poll()
+        l.install()
+    }
+}
+
+/// The cold-start line, appended after what's there.
+test "a cold start's line" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-timing") { dir =>
+            let log = "${dir}/log"
+            let main = std.sys.Clock.now()
+            let at = std.path.OsPath.from_str(log)
+            satchel.coldstart.append(at, "first")
+            satchel.coldstart.append(at, satchel.coldstart.line("probe", main))
+            let text = text_of(log)
+            assert text.starts_with("first\nprobe ") && text.ends_with("\n")
+            assert text.contains(if std.os.target() is .Windows { " from=process epoch_us=1" } else { " from=main epoch_us=1" })
+            assert satchel.coldstart.since_process_created() is .Some(_) == (std.os.target() is .Windows)
+            // A file that can't be written is dropped.
+            satchel.coldstart.append(std.path.OsPath.from_str(dir), "nowhere")
+        }?
+    }
+}
