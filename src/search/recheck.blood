@@ -1,0 +1,282 @@
+/// After a file operation: the results it may have touched are looked at again on the desk, by
+/// identity, and what the operation put inside the root joins them if it matches. The tree isn't
+/// walked again.
+namespace satchel.search
+
+/// One result a recheck looks at.
+priv enum Look {
+    /// The result itself: still there and still the item the walk found, or under `alt` (where
+    /// a change moved it), or gone.
+    Own { key: str, path: std.path.OsPath, id: Option<satchel.fs.Ident>, alt: Option<std.path.OsPath> }
+    /// A result inside a changed folder's child: gone if that child is.
+    Under { key: str, path: std.path.OsPath }
+}
+
+/// What a recheck is asked to look at.
+pub struct Checking {
+    priv root: std.path.OsPath
+    priv show_hidden: bool
+    /// The walk its results are from.
+    priv generation: u64
+    /// Which recheck this is.
+    priv asked: u64
+    priv look: Vec<Look>
+    priv new: Vec<std.path.OsPath>
+}
+
+/// What a result looks like now.
+priv struct Now { is_dir: bool, size: u64, mtime_ms: i64, id: Option<satchel.fs.Ident> }
+
+/// What a recheck found: results gone, results changed, and new results (items an operation
+/// put inside the root that match).
+pub struct Recheck {
+    priv generation: u64
+    /// Which recheck this answers.
+    priv asked: u64
+    priv gone: Set<str>
+    /// By key, each with its identity now (what actions on it check from here on).
+    priv changed: std.Map<str, Now>
+    priv added: Vec<satchel.fs.Entry>
+    /// Results found under the path a change moved them to, by key: their new path below the root.
+    priv moved: std.Map<str, std.path.OsPath>
+}
+
+/// Looks at what `c` asks; `None` when it was stopped. `at`: called with each path of a result,
+/// right before the stop flag is read.
+priv fn recheck(c: Checking, stop: satchel.Stop, at: (std.path.OsPath) -> ()) -> Option<Recheck> needs { satchel.Os } {
+    let out = Recheck { generation: c.generation, asked: c.asked, gone: Set.new(), changed: std.Map.new(), added: [], moved: std.Map.new() }
+    let seen: std.Map<std.path.OsPath, bool> = std.Map.new()
+    for l in c.look {
+        match l {
+            .Own { key, path, id, alt } => {
+                at(path)
+                if stop.now() { return .None }
+                if found(path, id) is .Some(m) {
+                    out.changed.insert(key.clone(), now_of(path, m))
+                } else if alt is .Some(to) && found(to, id) is .Some(m) && satchel.fs.strip_prefix(to, c.root) is .Some(rel) {
+                    out.moved.insert(key.clone(), rel)
+                    out.changed.insert(key.clone(), now_of(to, m))
+                } else {
+                    let _ = out.gone.insert(key.clone())
+                }
+            }
+            .Under { key, path } => {
+                at(path)
+                if stop.now() { return .None }
+                if !seen.contains(path) { seen.insert(path.clone(), (try satchel.fs.symlink_metadata(path)) is .Ok(_)) }
+                if !(seen.get(path) ?? false) { let _ = out.gone.insert(key.clone()) }
+            }
+        }
+    }
+    for p in c.new {
+        if stop.now() { return .None }
+        if entry_at(c.root, p, c.show_hidden) is .Some(e) { out.added.push(e) }
+    }
+    .Some(out)
+}
+
+/// What's at `path`, if it's the item `id` (any item, when not known): the same object on the disk,
+/// edited or not (an edit shows as a change to its row).
+priv fn found(path: std.path.OsPath, id: Option<satchel.fs.Ident>) -> Option<satchel.fs.Meta> needs { satchel.Os } {
+    let m = (try satchel.fs.symlink_metadata(path)).ok()?
+    if id is .None || satchel.fs.ident_here(path, m) == id { .Some(m) } else { .None }
+}
+
+priv fn now_of(path: std.path.OsPath, m: satchel.fs.Meta) -> Now needs { satchel.Os } {
+    let id = satchel.fs.ident_here(path, m)
+    if m.is_symlink() && (try satchel.fs.metadata(path)) is .Ok(t) { return Now { is_dir: t.is_dir(), size: size_of(t), mtime_ms: satchel.fs.mtime(t), id } }
+    Now { is_dir: m.is_dir(), size: size_of(m), mtime_ms: satchel.fs.mtime(m), id }
+}
+
+priv fn size_of(m: satchel.fs.Meta) -> u64 { if m.is_dir() { 0 } else { m.len } }
+
+/// A result for the item at `path` under `root`, as the walk would make it; `None` when it's
+/// gone or hidden (while hidden files are).
+pub fn entry_at(root: std.path.OsPath, path: std.path.OsPath, show_hidden: bool) -> Option<satchel.fs.Entry> needs { satchel.Os } {
+    let rel = satchel.fs.strip_prefix(path, root)?
+    if !show_hidden && has_dot(rel.view_of()) { return .None }
+    let m = (try satchel.fs.symlink_metadata(path)).ok()?
+    let name = satchel.fs.file_name(path)?
+    let id = satchel.fs.ident_of(path, m)
+    let link = m.is_symlink()
+    let target: Option<satchel.fs.Meta> = if link { (try satchel.fs.metadata(path)).ok() } else { .None }
+    let e = satchel.fs.entry_of(move name, m.is_dir(), link, .Some(move m), move target)
+    if e.hidden && !show_hidden { return .None }
+    e.os = move rel
+    e.key = next_key()
+    e.id = id
+    .Some(e)
+}
+
+/// Whether any name in the path `p` starts with a dot.
+priv fn has_dot(p: [u8]) -> bool {
+    for i in 0..p.len { if p[i] == '.' && (i == 0 || p[i - 1] == '/' || (std.os.target() is .Windows && p[i - 1] == '\\')) { return true } }
+    false
+}
+
+/// After `folders` changed on disk and items landed at `landed` (each spelled from this
+/// search's root, see [`Search.root_based`]): re-checks, on the desk, the results the
+/// change may have touched. A result directly in a changed folder is looked at itself, and must
+/// still be the item the walk found; deeper ones by their ancestor just below it (gone means they're
+/// gone too). Landed items inside the root that match the query join the results.
+pub fn Search.recheck_results(mut s: Search, desk: satchel.Desk, req: u64, root: std.path.OsPath, entries: Vec<satchel.fs.Entry>, show_hidden: bool, folders: [std.path.OsPath], landed: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    for f in folders { s.pending.folders.push(f.clone()) }
+    for l in landed { s.pending.landed.push(l.clone()) }
+    s.request_recheck(desk, req, root, entries, show_hidden)
+}
+
+/// Asks for a recheck of everything waiting, as request `req`, replacing (and stopping) the one in
+/// flight; false when there's nothing to look at. The window only picks the candidates.
+pub fn Search.request_recheck(mut s: Search, desk: satchel.Desk, req: u64, root: std.path.OsPath, entries: Vec<satchel.fs.Entry>, show_hidden: bool) -> bool needs { satchel.Os } {
+    let .Some(c) = s.checking(root, entries, show_hidden) else { return false }
+    desk.ask(s.lanes[THREADS], req, .Search(.Recheck(move c)))
+    true
+}
+
+/// What there is to look at now; `None` for nothing.
+priv fn Search.checking(mut s: Search, root: std.path.OsPath, entries: Vec<satchel.fs.Entry>, show_hidden: bool) -> Option<Checking> {
+    let .Some(query) = s.parsed else { return .None }
+    let look: Vec<Look> = []
+    for e in entries {
+        let abs = root.join_path(e.os)
+        if s.pending.verify.contains(e.key) {
+            look.push(.Own { key: e.key.clone(), alt: s.moved_to(abs), path: abs, id: e.id })
+            continue
+        }
+        for f in s.pending.folders {
+            let .Some(rest) = satchel.fs.strip_prefix(abs, f) else { continue }
+            if rest.is_empty() { break }
+            let b = rest.view_of()
+            let n = 0u64
+            while n < b.len && !is_sep(b[n]) { n += 1 }
+            if n == b.len { look.push(.Own { key: e.key.clone(), path: abs, id: e.id, alt: .None }) } else { look.push(.Under { key: e.key.clone(), path: f.join(b[0..n]) }) }
+            break
+        }
+    }
+    let new: Vec<std.path.OsPath> = []
+    for p in s.pending.landed {
+        if !(satchel.fs.strip_prefix(p, root) is .Some(r) && !r.is_empty()) { continue }
+        if satchel.fs.file_name(p) is .Some(n) && query.matches_name(satchel.fs.lossy(n)) { new.push(p.clone()) }
+    }
+    if look.is_empty() && new.is_empty() { return .None }
+    s.asked += 1
+    .Some(Checking { root: root.clone(), show_hidden, generation: s.generation, asked: s.asked, look, new })
+}
+
+priv fn is_sep(c: u8) -> bool { c == '/' || (std.os.target() is .Windows && c == '\\') }
+
+/// Where a change during the walk moved `abs` to, if it did: the latest one.
+priv fn Search.moved_to(s: Search, abs: std.path.OsPath) -> Option<std.path.OsPath> {
+    let i = s.changes.len()
+    while i > 0 {
+        i -= 1
+        if s.changes[i].1 is .Some(to) && satchel.fs.strip_prefix(abs, s.changes[i].0) is .Some(rest) {
+            return .Some(if rest.is_empty() { to.clone() } else { to.join_path(rest) })
+        }
+    }
+    .None
+}
+
+/// Applies a recheck's findings to the results, if it's for the walk on screen. `carry`: which
+/// entries are selected, which moves with them as they're renamed, removed and added. True when
+/// rows have to be made again (with the selection from `carry`); otherwise they're as they were, and
+/// so is the selection.
+pub fn Search.apply_recheck(mut s: Search, move r: Recheck, mut entries: Vec<satchel.fs.Entry>, mut carry: satchel.marked.Bits) -> bool {
+    if s.generation != r.generation { return false }
+    // The latest answer covers everything that was waiting; once the walk is over too, no
+    // batch is still to come from before a change.
+    if r.asked == s.asked {
+        s.pending = nothing_pending()
+        if !s.walking() { s.changes.clear() }
+    }
+    rename_moved(mut r, mut entries)
+    let touched = !r.added.is_empty()
+    let selected = satchel.marked.Bits.new()
+    let shown = 0u64
+    let kept: Vec<satchel.fs.Entry> = Vec.with_capacity(entries.len() + r.added.len())
+    let at = 0u64
+    for e in move std.mem.take(mut entries) {
+        let i = at
+        at += 1
+        if r.gone.contains(e.key) { touched = true; continue }
+        if carry.get(i) { selected.set(kept.len()) }
+        if i < s.upto { shown += 1 }
+        if r.changed.get_view(e.key) is .Some(n) {
+            if e.is_dir != n.is_dir || e.size != n.size || e.mtime_ms != n.mtime_ms {
+                e.is_dir = n.is_dir
+                e.size = n.size
+                e.mtime_ms = n.mtime_ms
+                touched = true
+            }
+            e.id = n.id
+        }
+        kept.push(move e)
+    }
+    if touched && !r.added.is_empty() {
+        let have: Set<std.path.OsPath> = Set.new()
+        for e in kept { let _ = have.insert(e.os.clone()) }
+        for e in move std.mem.take(mut r.added) { if !have.contains(e.os) { kept.push(move e) } }
+    }
+    entries = move kept
+    if !touched { return false }
+    carry = move selected
+    // Added results join the list when it has taken in everything (else at the end).
+    s.upto = if s.walking() { shown } else { entries.len() }
+    true
+}
+
+/// Results found where a change moved them: under their new path, unless a row for that path is
+/// already there (read after the change), when this one goes.
+priv fn rename_moved(mut r: Recheck, mut entries: Vec<satchel.fs.Entry>) {
+    if r.moved.is_empty() { return }
+    let have: Set<std.path.OsPath> = Set.new()
+    for e in entries { let _ = have.insert(e.os.clone()) }
+    for e in mut entries {
+        let .Some(to) = r.moved.get_view(e.key) else { continue }
+        if !have.insert(to.to_owned()) {
+            let _ = r.gone.insert(e.key.clone())
+            continue
+        }
+        e.os = to.to_owned()
+        e.name = match satchel.fs.file_name(to) { .Some(n) => satchel.fs.lossy(n), .None => "" }
+        e.lower = satchel.fs.lower(e.name)
+    }
+}
+
+/// `p` (absolute, from a file operation or another pane) as this search of `root` spells it: under
+/// its root as typed, or, through the canonical paths of the folders it's in (`canon`: as given and
+/// canonical, from the operation) and of the root, under the same folders reached another way (a
+/// symlink to them). `None` when it's outside the root, or that can't be told.
+pub fn Search.root_based(s: Search, root: std.path.OsPath, p: std.path.OsPath, canon: [(std.path.OsPath, std.path.OsPath)]) -> Option<std.path.OsPath> {
+    if satchel.fs.is_under(p, root) { return .Some(p.clone()) }
+    let .Some(real) = s.root_canon else { return .None }
+    let best: Option<u64> = .None
+    for i in 0..canon.len {
+        if !satchel.fs.is_under(p, canon[i].0) { continue }
+        if best is .Some(b) && canon[b].0.len() > canon[i].0.len() { continue }
+        best = .Some(i)
+    }
+    let i = best?
+    let rest = satchel.fs.strip_prefix(p, canon[i].0)?
+    let full = if rest.is_empty() { canon[i].1.clone() } else { canon[i].1.join_path(rest) }
+    let rel = satchel.fs.strip_prefix(full, real)?
+    .Some(if rel.is_empty() { root.clone() } else { root.join_path(rel) })
+}
+
+/// Items a file operation moved (from, to) or removed, with the canonical paths of the folders it
+/// worked in: a walk still going remembers them for the batches still to come. What moved inside the
+/// root, as this search spells it: the folder shows the results among them where they are now at once
+/// (a recheck follows).
+pub fn Search.note_moves(mut s: Search, root: std.path.OsPath, moved: [(std.path.OsPath, std.path.OsPath)], removed: [std.path.OsPath], canon: [(std.path.OsPath, std.path.OsPath)]) -> Vec<(std.path.OsPath, std.path.OsPath)> {
+    let pairs: Vec<(std.path.OsPath, std.path.OsPath)> = []
+    let changes: Vec<(std.path.OsPath, Option<std.path.OsPath>)> = []
+    for m in moved {
+        let .Some(from) = s.root_based(root, m.0, canon) else { continue }
+        let to = s.root_based(root, m.1, canon)
+        if to is .Some(t) { pairs.push((from.clone(), t.clone())) }
+        changes.push((from, to))
+    }
+    for r in removed { if s.root_based(root, r, canon) is .Some(p) { changes.push((p, .None)) } }
+    if s.walking() { s.changes.append_move(move changes) }
+    pairs
+}

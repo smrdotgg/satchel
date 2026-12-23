@@ -1,0 +1,45 @@
+namespace satchel.search
+
+/// Makes these `files` in the folder `d`, each saying `contents of <its path>`; one ending in `/` is
+/// a folder.
+priv fn make(d: str, files: Vec<str>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let root = std.path.OsPath.from_str(d)
+    for f in files {
+        if f.ends_with("/") { satchel.fs.create_dir_all(root.join_str(f[0..f.len() - 1]))?; continue }
+        if satchel.fs.parent(root.join_str(f)) is .Some(p) { satchel.fs.create_dir_all(p)? }
+        satchel.fs.write(root.join_str(f), "contents of $f")?
+    }
+}
+
+priv fn q(s: str) -> Query fails { satchel.Refused, std.NotFound } {
+    match Query.parse(s)? { .Some(q) => q, .None => fail std.NotFound {} }
+}
+
+/// Everything a walk finds (paths relative to the root, sorted) and its last counts.
+priv fn walk_all(root: std.path.OsPath, query: str, show_hidden: bool, cross_devices: bool, max: u64) -> (Vec<str>, Drained) needs { satchel.Os } fails { satchel.Refused, std.NotFound } {
+    let query = q(query)?
+    let desk = satchel.Desk.new()
+    let r = start(desk, [0, 1, 2, 3], 1, Spec { root: root.clone(), query: move query, show_hidden, cross_devices, max })
+    let names: Vec<str> = []
+    let last = Drained {}
+    while !last.done {
+        let _ = desk.take_within(5000)
+        last = r.take(desk)
+        for e in last.batch { names.push(satchel.fs.lossy(e.os)) }
+    }
+    satchel.Desk.release(move desk)
+    names.sort()
+    (names, last)
+}
+
+test "a walk finds names at every depth with their relative paths" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["notes.txt", "a/notes.md", "a/b/c/notes", "a/b/other", "notes-dir/", "x/y/"])?
+            let (found, out) = walk_all(std.path.OsPath.from_str(d), "notes", false, false, MAX_RESULTS)?
+            assert found == ["a/b/c/notes", "a/notes.md", "notes-dir", "notes.txt"]
+            assert out.visited == 10
+            assert out.unreadable == 0 && !out.capped && out.error is .None
+        }?
+    }
+}
