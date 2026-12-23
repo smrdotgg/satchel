@@ -1,0 +1,289 @@
+/// A folder's rows on screen ([`Rows`]) and its multiple selection ([`Marked`]), built so that
+/// every change to the selection costs what it changes, at most a word per 64 rows, however
+/// big the folder: a click, ⌘-click, ⇧-arrow growing or shrinking a range, ⌘A, Invert, Esc,
+/// a selection rectangle's move.
+///
+/// - **The selection is a set of rows on screen** (bits over [`Rows`]), so what's selected is
+///   exactly what an action acts on and what the status bar adds up: an item hidden (hidden
+///   files turned off, a filter) isn't selected any more.
+/// - **Totals** (count, the files' bytes, folders) are kept with every change; a run of rows is
+///   added up from the rows' running sums ([`Rows`] keeps them, built with the rows, which look
+///   at every entry anyway).
+/// - **When the rows are made again** (a listing lands, a filter, hidden files, a sort), the
+///   selection is carried across on its entries (set for the selected rows just before and read as
+///   the new rows are built); a reload's selection by name is marked on its entries on the
+///   listing's worker.
+///
+/// Sizes add up around the end of a `u64`: a disk can claim files so large that a few of them pass
+/// it, and a wrong total beats a crash. Taking them off again comes out right.
+namespace satchel.marked
+
+/// What two or more selected items hold: how many, the files' sizes added up, and how many are
+/// folders (whose size isn't known: nothing walks them).
+@derive(Copy, Eq, Show, Default)
+pub struct Picked { pub count: u64, pub bytes: u64, pub folders: u64 }
+
+/// What a row adds to the totals: its entry's size, and whether it's a folder (whose size doesn't
+/// count).
+@derive(Copy, Eq, Show)
+pub struct Weight { pub size: u64, pub is_dir: bool }
+
+/// The rows on screen: each one's entry (an index into the folder's entries), and running sums
+/// of the files' sizes and of folders, so any run of rows adds up at once.
+@derive(Eq)
+pub struct Rows {
+    priv idx: Vec<u32>
+    /// `bytes[r]`: the files' sizes in rows before `r` (one more than there are rows).
+    priv bytes: Vec<u64>
+    /// `dirs[r]`: the folders in rows before `r`.
+    priv dirs: Vec<u32>
+}
+
+pub fn Rows.new() -> Rows { Rows { idx: [], bytes: [0], dirs: [0] } }
+
+impl std.Default for Rows { fn default() -> Rows { Rows.new() } }
+
+/// The rows for entries `from..to`, in order: `keep` says what each adds to the totals, or `None`
+/// for one that isn't shown.
+pub fn Rows.of(from: u64, to: u64, keep: (u64) -> Option<Weight>) -> Rows {
+    let r = Rows.new()
+    r.extend(from, to, keep)
+    r
+}
+
+/// Adds rows for entries `from..to` that `keep` keeps, after the others.
+@overflow(wrap)
+pub fn Rows.extend(mut r: Rows, from: u64, to: u64, keep: (u64) -> Option<Weight>) {
+    let bytes = r.bytes[r.idx.len()]
+    let dirs = r.dirs[r.idx.len()]
+    for i in from..to {
+        if keep(i) is .Some(w) {
+            r.idx.push(i.to_u32())
+            if w.is_dir { dirs += 1 } else { bytes += w.size }
+            r.bytes.push(bytes)
+            r.dirs.push(dirs)
+        }
+    }
+}
+
+pub fn Rows.len(r: Rows) -> u64 { r.idx.len() }
+
+pub fn Rows.is_empty(r: Rows) -> bool { r.idx.len() == 0 }
+
+/// Row `row`'s entry.
+pub fn Rows.at(r: Rows, row: u64) -> u64 { r.idx[row].to_u64() }
+
+/// Every row's entry, in order.
+pub fn Rows.entries(r: Rows) -> [u32] { r.idx }
+
+/// Row `row`'s size (0 for a folder) and whether it's a folder.
+@overflow(wrap)
+priv fn row_of(r: Rows, row: u64) -> Weight {
+    Weight { size: r.bytes[row + 1] - r.bytes[row], is_dir: r.dirs[row + 1] > r.dirs[row] }
+}
+
+/// The rows `a..b`, their files' bytes and their folders.
+@overflow(wrap)
+priv fn span(r: Rows, a: u64, b: u64) -> Picked {
+    Picked { count: b - a, bytes: r.bytes[b] - r.bytes[a], folders: (r.dirs[b] - r.dirs[a]).to_u64() }
+}
+
+/// First and last of a run of rows.
+@derive(Copy, Eq, Show)
+priv struct Run { a: u64, b: u64 }
+
+/// The selected rows (of a [`Rows`]), with their totals.
+pub struct Marked {
+    priv bits: Vec<u64>
+    priv sum: Picked
+    /// The selection is exactly these rows (a ⇧ range): growing or shrinking it changes only
+    /// the rows between the old end and the new.
+    priv range: Option<Run>
+}
+
+pub fn Marked.new() -> Marked { Marked { bits: [], sum: Picked { count: 0, bytes: 0, folders: 0 }, range: .None } }
+
+impl std.Default for Marked { fn default() -> Marked { Marked.new() } }
+
+pub fn Marked.len(m: Marked) -> u64 { m.sum.count }
+
+pub fn Marked.is_empty(m: Marked) -> bool { m.sum.count == 0 }
+
+pub fn Marked.contains(m: Marked, row: u64) -> bool { has(m.bits, row) }
+
+priv fn has(bits: [u64], i: u64) -> bool { i / 64 < bits.len() && (bits[i / 64] >> (i % 64)) & 1 != 0 }
+
+/// The first selected row at or after `from`: at most a word per 64 rows looked at.
+pub fn Marked.next(m: Marked, from: u64) -> Option<u64> {
+    let w = from / 64
+    if w >= m.bits.len() { return .None }
+    let left = (m.bits[w] >> (from % 64)) << (from % 64)
+    while left == 0 {
+        w += 1
+        if w >= m.bits.len() { return .None }
+        left = m.bits[w]
+    }
+    .Some(w * 64 + std.u64.trailing_zeros(left))
+}
+
+/// The selected rows, in order: a word per 64 rows, then one step per selected row.
+pub fn Marked.each(m: Marked, f: (u64) -> ()) {
+    for w in 0..m.bits.len() {
+        let left = m.bits[w]
+        while left != 0 {
+            f(w * 64 + std.u64.trailing_zeros(left))
+            left = std.u64.clear_lowest(left)
+        }
+    }
+}
+
+/// The totals, in no time.
+pub fn Marked.picked(m: Marked) -> Picked { m.sum }
+
+/// Selects (`on`) or deselects row `row` of `rows`. True when that changed it.
+@overflow(wrap)
+pub fn Marked.set(mut m: Marked, row: u64, on: bool, rows: Rows) -> bool {
+    if row >= rows.len() || m.contains(row) == on { return false }
+    let w = row / 64
+    grow(mut m.bits, w + 1)
+    m.bits[w] ^= 1 << (row % 64)
+    let it = row_of(rows, row)
+    if on {
+        m.sum.count += 1
+        m.sum.bytes += it.size
+        if it.is_dir { m.sum.folders += 1 }
+    } else {
+        m.sum.count -= 1
+        m.sum.bytes -= it.size
+        if it.is_dir { m.sum.folders -= 1 }
+    }
+    m.range = .None
+    true
+}
+
+/// Selects row `row` if it isn't, else deselects it.
+pub fn Marked.toggle(mut m: Marked, row: u64, rows: Rows) {
+    let on = !m.contains(row)
+    let _ = m.set(row, on, rows)
+}
+
+/// Nothing selected: a word per 64 rows.
+pub fn Marked.clear(mut m: Marked) {
+    std.slice.fill(mut m.bits, 0)
+    m.sum = Picked { count: 0, bytes: 0, folders: 0 }
+    m.range = .None
+}
+
+/// The selection becomes exactly rows `a..=b` of `rows` (within them, either end first). Grown or
+/// shrunk from the range it was, only the rows between change.
+pub fn Marked.select_range(mut m: Marked, a: u64, b: u64, rows: Rows) {
+    let n = rows.len()
+    if n == 0 {
+        m.clear()
+        return
+    }
+    let first = std.num.min(std.num.min(a, b), n - 1)
+    let last = std.num.min(std.num.max(a, b), n - 1)
+    grow(mut m.bits, words(n))
+    if m.range is .Some(was) {
+        // Off what's no longer in it, on what's new: the rows between the two ranges.
+        fill(mut m.bits, was.a, std.num.min(first, was.b + 1), false)
+        fill(mut m.bits, std.num.max(was.a, last + 1), was.b + 1, false)
+        fill(mut m.bits, first, std.num.min(was.a, last + 1), true)
+        fill(mut m.bits, std.num.max(first, was.b + 1), last + 1, true)
+    } else {
+        std.slice.fill(mut m.bits, 0)
+        fill(mut m.bits, first, last + 1, true)
+    }
+    m.sum = span(rows, first, last + 1)
+    m.range = .Some(Run { a: first, b: last })
+}
+
+/// Every row of `rows` that isn't selected, and none of those that are.
+@overflow(wrap)
+pub fn Marked.invert(mut m: Marked, rows: Rows) {
+    let n = rows.len()
+    grow(mut m.bits, words(n))
+    let whole = n / 64
+    for i in 0..m.bits.len() {
+        let mask: u64 = if i < whole { std.u64.MAX } else if i == whole { ones(n % 64) } else { 0 }
+        m.bits[i] = (m.bits[i] ^ mask) & mask
+    }
+    let all = span(rows, 0, n)
+    m.sum = Picked { count: n - m.sum.count, bytes: all.bytes - m.sum.bytes, folders: all.folders - m.sum.folders }
+    m.range = .None
+}
+
+/// The same rows selected (however they were selected).
+impl std.Eq for Marked {
+    fn eq(a: Marked, b: Marked) -> bool {
+        if a.sum.count != b.sum.count { return false }
+        let n = std.num.min(a.bits.len(), b.bits.len())
+        // As many are selected in both: with the same ones up to here, neither has more past it.
+        std.slice.eq(a.bits[..n], b.bits[..n])
+    }
+}
+
+/// A plain set of indices into a listing's entries: the selection carried by identity while
+/// the rows are made again (a filter, a sort, which moves it with the entries, a reload, whose
+/// worker marks it on the new listing).
+@derive(Eq, Default)
+pub struct Bits { priv words: Vec<u64> }
+
+pub fn Bits.new() -> Bits { Bits { words: [] } }
+
+pub fn Bits.get(b: Bits, i: u64) -> bool { has(b.words, i) }
+
+pub fn Bits.set(mut b: Bits, i: u64) {
+    grow(mut b.words, i / 64 + 1)
+    b.words[i / 64] |= 1 << (i % 64)
+}
+
+/// Puts `i` in it (`on`) or takes it out.
+pub fn Bits.put(mut b: Bits, i: u64, on: bool) { if on { b.set(i) } else if b.get(i) { b.words[i / 64] ^= 1 << (i % 64) } }
+
+pub fn Bits.count(b: Bits) -> u64 {
+    let n: u64 = 0
+    for w in b.words { n += std.u64.popcount(w) }
+    n
+}
+
+pub fn Bits.clear(mut b: Bits) { b.words.clear() }
+
+/// The highest index in it.
+pub fn Bits.last(b: Bits) -> Option<u64> {
+    let i = b.words.len()
+    while i > 0 {
+        i -= 1
+        if b.words[i] != 0 { return .Some(i * 64 + 63 - std.u64.leading_zeros(b.words[i])) }
+    }
+    .None
+}
+
+/// The same items after their entries moved: `perm[j]` is where entry `j` came from.
+pub fn Bits.permuted(b: Bits, perm: [u32]) -> Bits {
+    let out = Bits.new()
+    for j in 0..perm.len() { if b.get(perm[j].to_u64()) { out.set(j) } }
+    out
+}
+
+/// How many words hold `n` bits.
+priv fn words(n: u64) -> u64 { n / 64 + (if n % 64 == 0 { 0 } else { 1 }) }
+
+/// At least `n` words, new ones clear.
+priv fn grow(mut bits: Vec<u64>, n: u64) { while bits.len() < n { bits.push(0) } }
+
+/// The lowest `n` bits (`n` < 64).
+priv fn ones(n: u64) -> u64 { (1 << n) - 1 }
+
+/// Sets (`on`) or clears the bits `from..to` in `bits`, a word at a time.
+priv fn fill(mut bits: Vec<u64>, from: u64, to: u64, on: bool) {
+    let i = from
+    while i < to {
+        let b = i % 64
+        let len = std.num.min(64 - b, to - i)
+        let mask = if len == 64 { std.u64.MAX } else { ones(len) << b }
+        if on { bits[i / 64] |= mask } else { bits[i / 64] &= ~mask }
+        i += len
+    }
+}

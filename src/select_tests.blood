@@ -1,0 +1,213 @@
+namespace satchel.select
+
+/// A folder's entries as these tests need them: a name (a trailing `/` for a folder).
+priv const FILES: [str; 8] = ["photos/", "a.jpg", "b.JPG", "c.png", "d.txt", "IMG_1.heic", "IMG_2.heic", ".hidden.jpg"]
+
+/// The rows for `files`, dot files only when `hidden`, and only names holding `filter`.
+priv fn shown(files: [str], hidden: bool, filter: str) -> satchel.marked.Rows {
+    satchel.marked.Rows.of(0, files.len()) { i =>
+        if (hidden || !files[i].starts_with(".")) && files[i].contains(filter) {
+            .Some(satchel.marked.Weight { size: 1, is_dir: files[i].ends_with("/") })
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn hit(files: [str], g: satchel.pattern.Glob, i: u64) -> bool {
+    let name = files[i].replace("/", "")
+    g.matches_folded(if g.case() is .Insensitive { satchel.casing.lower(name) } else { name })
+}
+
+/// The selected names, in display order, each after a space.
+priv fn names(s: Selection, files: [str], rows: satchel.marked.Rows) -> str {
+    let out = ""
+    s.each(rows) { r => out.push(" ${files[rows.at(r)]}") }
+    out
+}
+
+priv fn typed(text: str) -> PickBox { PickBox { edit: text.clone(), count: .Ok((0, 0)), counted_for: .None } }
+
+/// The box with `text` in it, counted over `rows`.
+priv fn count(text: str, case: satchel.pattern.Case, files: [str], rows: satchel.marked.Rows) -> Result<(u64, u64), str> {
+    let p = typed(text)
+    let _ = p.refresh(1, rows.len(), case) { g => count_matching(rows) { i => hit(files, g, i) } }
+    p.count
+}
+
+/// `text` typed and Enter pressed: what the status bar says, `None` when the box stays open.
+priv fn enter(text: str, how: How, mut s: Selection, files: [str], rows: satchel.marked.Rows) -> Option<str> {
+    typed(text).apply(how, .Insensitive, mut s, rows) { g, i => hit(files, g, i) }
+}
+
+/// Add (and Remove) work on the selection as it is: with nothing selected (the cursor ⌘-clicked
+/// off), adding a match selects the match alone, not the cursor's item too.
+test "adding to nothing selects only the matches" {
+    let files = ["a", "b", "c"]
+    let rows = shown(files, false, "")
+    let s = Selection.new()
+    s.select(0, rows)
+    s.toggle_mark(0, rows)
+    assert s.count(rows) == 0 && names(s, files, rows) == "" && s.selected_row(rows) is .None
+    assert s.apply_matches(matching(rows) { i => i == 1 }, .Add, rows) == 1
+    assert names(s, files, rows) == " b"
+}
+
+test "the live count follows the rows shown and never touches the selection" {
+    let rows = shown(FILES, false, "")
+    assert count("*.{png,txt}", .Insensitive, FILES, rows) == .Ok((2, 7))
+    // Hidden files count only while shown.
+    assert count("*.jpg", .Insensitive, FILES, rows) == .Ok((2, 7))
+    assert count("*.jpg", .Insensitive, FILES, shown(FILES, true, "")) == .Ok((3, 8))
+    // The filter limits what matches.
+    let some = shown(FILES, false, "a")
+    assert some.len() == 1 && count("*", .Insensitive, FILES, some) == .Ok((1, 1))
+    // Case as asked.
+    assert count("*.JPG", .Sensitive, FILES, rows) == .Ok((1, 7))
+    assert count("*.JPG", .Insensitive, FILES, rows) == .Ok((2, 7))
+    // No pattern: nothing matches yet.
+    assert count("  ", .Sensitive, FILES, rows) == .Ok((0, 7))
+    assert count("x".repeat(satchel.pattern.MAX_LEN + 1), .Sensitive, FILES, rows) == .Err("The pattern is longer than 4096 characters")
+}
+
+/// It counts on each key and when the rows under it change, not on every frame.
+test "it counts again only when something it counted for changed" {
+    let p = PickBox.new()
+    p.edit = "*.jpg"
+    let runs: u64 = 0
+    let went: Vec<bool> = []
+    let asked = [
+        (1u64, 7u64, satchel.pattern.Case.Sensitive)
+        (1, 7, satchel.pattern.Case.Sensitive)
+        (2, 7, satchel.pattern.Case.Sensitive)
+        (2, 9, satchel.pattern.Case.Sensitive)
+        (2, 9, satchel.pattern.Case.Insensitive)
+        (2, 9, satchel.pattern.Case.Insensitive)
+    ]
+    for (version, rows, case) in asked { went.push(p.refresh(version, rows, case) { _ => { runs += 1; runs } }) }
+    assert went == [true, false, true, true, true, false]
+    assert runs == 4 && p.count == .Ok((4, 9))
+    p.edit = "*.png"
+    assert p.refresh(2, 9, .Insensitive) { _ => 0 }
+}
+
+test "Enter replaces, ⇧ adds and ⌥ removes" {
+    assert How.of(false, false) == .Replace && How.of(false, true) == .Add && How.of(true, false) == .Remove
+    assert How.of(true, true) == .Remove
+    let rows = shown(FILES, false, "")
+    let s = Selection.new()
+    assert enter("IMG_*", .Replace, mut s, FILES, rows) == .Some("Selected 2 items matching IMG_*")
+    assert names(s, FILES, rows) == " IMG_1.heic IMG_2.heic"
+    // The cursor moves onto the selection.
+    assert s.sel == 5 && s.anchor == 5
+    assert enter("*.jpg", .Add, mut s, FILES, rows) == .Some("Added 2 items matching *.jpg · 4 selected")
+    assert names(s, FILES, rows) == " a.jpg b.JPG IMG_1.heic IMG_2.heic"
+    assert enter(" img_2* ", .Remove, mut s, FILES, rows) == .Some("Unselected what matches img_2* · 3 selected")
+    assert names(s, FILES, rows) == " a.jpg b.JPG IMG_1.heic"
+    // Nothing matches, no pattern, or one that can't be used: Enter does nothing and the box stays.
+    let picks = s.picks
+    assert enter("*.zip", .Replace, mut s, FILES, rows) is .None
+    assert enter("*.zip", .Add, mut s, FILES, rows) is .None
+    assert enter("  ", .Replace, mut s, FILES, rows) is .None
+    assert enter("a".repeat(satchel.pattern.MAX_LEN + 1), .Remove, mut s, FILES, rows) is .None
+    assert s.picks == picks && names(s, FILES, rows) == " a.jpg b.JPG IMG_1.heic"
+    assert enter("a.*", .Replace, mut s, FILES, rows) == .Some("Selected 1 item matching a.*")
+}
+
+/// Taking out everything selected leaves nothing selected, the cursor on a row that wasn't.
+test "removing everything moves the cursor off the matches" {
+    let rows = shown(FILES, false, "")
+    let s = Selection.new()
+    let _ = enter("*.jpg", .Replace, mut s, FILES, rows)
+    assert s.sel == 1
+    assert enter("*.jpg", .Remove, mut s, FILES, rows) == .Some("Unselected everything matching *.jpg")
+    assert s.none && s.count(rows) == 0 && names(s, FILES, rows) == ""
+    // Down from the cursor first: past b.JPG to c.png.
+    assert s.sel == 3 && s.anchor == 3
+    // Nothing below: back up to the nearest that isn't one.
+    s.select(6, rows)
+    assert enter("{IMG_*,d*}", .Remove, mut s, FILES, rows) == .Some("Unselected everything matching {IMG_*,d*}")
+    assert s.sel == 3
+    // Every row matches: there's nowhere to go, and the cursor stays.
+    s.select(2, rows)
+    assert enter("*", .Remove, mut s, FILES, rows) == .Some("Unselected everything matching *")
+    assert s.sel == 2 && s.none
+}
+
+test "invert, and select every item of a kind" {
+    let rows = shown(FILES, false, "")
+    let s = Selection.new()
+    // The folder, sorted first.
+    s.select(0, rows)
+    assert s.invert_selection(rows) == 6
+    assert !s.is_selected(0) && s.sel == 1
+    assert s.invert_selection(rows) == 1
+    assert names(s, FILES, rows) == " photos/"
+    s.select_all(rows)
+    let at = s.sel
+    assert invert_note(s.invert_selection(rows)) == "Everything was selected, so the cursor's row stays"
+    assert s.none && s.sel == at
+    assert invert_note(s.invert_selection(rows)) == "7 selected"
+    // Same extension, any case.
+    s.select(1, rows)
+    let jpg = s.select_kind(false, "jpg", rows) { i => satchel.casing.lower(FILES[i]).ends_with(".jpg") }
+    assert jpg == "Selected 2 .jpg files" && names(s, FILES, rows) == " a.jpg b.JPG"
+    let one = s.select_kind(false, "png", rows) { i => i == 3 }
+    assert one == "Selected 1 .png file" && s.sel == 3
+    assert s.select_kind(true, "", rows) { i => i == 0 } == "Selected 1 folder"
+    assert names(s, FILES, rows) == " photos/"
+    assert s.select_kind(false, "", rows) { i => i == 4 } == "Selected 1 file without an extension"
+}
+
+/// The listing refreshes while the box is open (a file operation, a reload): the count follows the
+/// rows Enter will act on, before Enter.
+test "the count follows a listing that refreshes while open" {
+    let (before, after) = (["a.jpg", "notes.txt"], ["a.jpg", "b.jpg", "notes.txt"])
+    let (old, new) = (shown(before, false, ""), shown(after, false, ""))
+    let p = typed("*.jpg")
+    assert p.refresh(1, old.len(), .Sensitive) { g => count_matching(old) { i => hit(before, g, i) } }
+    assert p.count == .Ok((1, 2))
+    assert p.refresh(2, new.len(), .Sensitive) { g => count_matching(new) { i => hit(after, g, i) } }
+    assert p.count == .Ok((2, 3))
+    let s = Selection.new()
+    assert p.apply(.Replace, .Sensitive, mut s, new) { g, i => hit(after, g, i) } == .Some("Selected 2 items matching *.jpg")
+    assert s.marked.len() == 2
+}
+
+/// Clicks and arrows, as the list and its keys use them.
+test "clicks, ⌘-clicks, ⇧ ranges and arrows" {
+    let rows = shown(FILES, false, "")
+    let s = Selection.new()
+    assert s.is_selected(0) && s.count(rows) == 1 && s.picked_size() is .None
+    s.toggle_mark(2, rows)
+    assert names(s, FILES, rows) == " photos/ b.JPG" && s.sel == 2
+    assert s.picked_size() == .Some(satchel.marked.Picked { count: 2, bytes: 1, folders: 1 })
+    s.toggle_mark(2, rows)
+    // The cursor is off the selection: a command acts on what's selected.
+    assert s.sel == 2 && s.selected_row(rows) == .Some(0)
+    s.toggle_mark(0, rows)
+    assert s.none && s.selected_row(rows) is .None && !s.is_selected(0)
+    s.select(4, rows)
+    s.extend_to(2, rows)
+    assert names(s, FILES, rows) == " b.JPG c.png d.txt" && s.anchor == 4 && s.sel == 2
+    s.step(-1, true, rows)
+    assert s.marked.len() == 4 && s.sel == 1
+    s.step(1, false, rows)
+    assert s.sel == 2 && s.marked.is_empty()
+    s.step(100, false, rows)
+    assert s.sel == 6
+    s.step(std.i64.MIN, true, rows)
+    assert s.sel == 0 && s.marked.len() == 7
+    s.clear()
+    assert s.count(rows) == 1 && s.is_selected(0)
+    s.select(99, rows)
+    assert s.sel == 6
+    // An empty folder: nothing to select, nothing selected.
+    let none = satchel.marked.Rows.new()
+    s.select(3, none)
+    s.step(1, true, none)
+    s.extend_to(2, none)
+    s.toggle_mark(0, none)
+    s.select_all(none)
+    assert s.count(none) == 0 && s.invert_selection(none) == 0
+}

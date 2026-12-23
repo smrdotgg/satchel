@@ -1,0 +1,207 @@
+/// Every item's new name under a rule, and what's wrong with each: what the dialog shows on each key.
+namespace satchel.rename
+
+/// One item to rename: its name, and which of the batch's folders it's in.
+@derive(Eq, Show)
+pub struct Item {
+    pub name: str
+    pub is_dir: bool = false
+    pub dir: u32 = 0
+    /// It keeps its name whatever the rule says, and why (a name that isn't valid Unicode can't be
+    /// edited as text without changing it).
+    pub keep: Option<str> = .None
+    /// Why it can't be renamed, found when its folder was read for the preview: it isn't there any
+    /// more, or isn't the item the search found.
+    pub gone: Option<str> = .None
+    /// The other items of the batch it's inside (search results can be a folder and things in it). It
+    /// can't change along with any of them: renaming the folder moves it from under its own plan, and
+    /// undo couldn't find it.
+    pub inside: Vec<u32> = []
+}
+
+/// One of the batch's folders: its name (for `{parent}`), what else is in it, and whether its disk
+/// ignores case. Nothing is known of what's in it until it has been read ([`Dir.of`]).
+@derive(Default)
+pub struct Dir {
+    pub name: str = ""
+    /// The names in it that aren't being renamed, in order (lowercased when it ignores case). Not a
+    /// hash set: the names come from outside, and ones made to collide would make that crawl.
+    priv others: Vec<str> = []
+    pub ignores_case: bool = false
+    /// What's in it is known (read from the disk).
+    pub known: bool = false
+}
+
+/// The folder called `name`, read from the disk: `others` are the names in it that aren't being
+/// renamed, as they are there.
+pub fn Dir.of(name: str, move others: Vec<str>, ignores_case: bool) -> Dir {
+    if ignores_case { for i in 0..others.len() { others[i] = satchel.casing.lower(others[i]) } }
+    others.sort_by { a, b => std.text.cmp(a, b) }
+    Dir { name: name.clone(), others: others, ignores_case: ignores_case, known: true }
+}
+
+/// Whether something that isn't being renamed has this name (lowercased, when it ignores case).
+priv fn Dir.holds(d: Dir, name: str) -> bool {
+    let (lo, hi): (u64, u64) = (0, d.others.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.text.cmp(d.others[mid], name) {
+            .Equal => return true
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    false
+}
+
+/// What happens to one item.
+@derive(Eq, Show)
+pub enum Status {
+    /// The new name is the old one.
+    Same
+    /// It keeps its name, and why.
+    Kept(str)
+    Change
+    /// It can't be renamed as asked, and why.
+    Problem(str)
+}
+
+/// The whole batch's new names, each one's status, and the counts the summary shows.
+@derive(Eq, Show, Default)
+pub struct Plan { pub new: Vec<str>, pub status: Vec<Status>, pub changes: u64, pub problems: u64 }
+
+/// "12 will change · 2 problems".
+pub fn Plan.summary(p: Plan) -> str {
+    let change = if p.changes == 0 { "Nothing will change" } else { "${grouped(p.changes)} will change" }
+    if p.problems == 0 { return change }
+    "$change · ${grouped(p.problems)} problem${if p.problems == 1 { "" } else { "s" }}"
+}
+
+/// "1,234".
+priv fn grouped(n: u64) -> str {
+    let all = "$n"
+    let out = ""
+    for i in 0..all.len {
+        if i > 0 && (all.len - i) % 3 == 0 { out.push(",") }
+        out.push(all[i..i + 1])
+    }
+    out
+}
+
+/// Every item's new name and status under rule `r`, checking each new name against `p`'s rules, the
+/// other new names in its folder, and what else is in its folder.
+pub fn plan(r: Compiled, items: [Item], dirs: [Dir], p: Platform) -> Plan {
+    work_out(r, items, dirs, p) { false } ?? Plan.default()
+}
+
+/// [`plan`], stopping (`None`) between items once `stop` says so: a plan a newer keystroke replaced
+/// isn't worked out to the end.
+pub fn plan_until(r: Compiled, items: [Item], dirs: [Dir], p: Platform, stop: satchel.Stop) -> Option<Plan> {
+    work_out(r, items, dirs, p) { stop.now() }
+}
+
+priv fn work_out(r: Compiled, items: [Item], dirs: [Dir], p: Platform, stop: () -> bool) -> Option<Plan> {
+    let new: Vec<str> = []
+    let status: Vec<Status> = []
+    let room = room_for(r)
+    // The counter: how many items Find has matched so far.
+    let counted: u64 = 0
+    for it in items {
+        if stop() { return .None }
+        if it.keep is .Some(why) {
+            new.push(it.name.clone())
+            status.push(.Kept(why.clone()))
+            continue
+        }
+        let (name, matched) = apply_in(r, mut room, it.name, it.is_dir, dirs[it.dir.to_u64()].name, counted)
+        if matched { counted += 1 }
+        status.push(if it.gone is .Some(why) {
+            .Problem(why.clone())
+        } else if name == it.name {
+            .Same
+        } else if invalid(name, p) is .Some(why) {
+            .Problem(why)
+        } else {
+            .Change
+        })
+        new.push(name)
+    }
+    // On a disk that ignores case, names that differ only in case are one name.
+    let keys: Vec<str> = []
+    for i in 0..items.len() { keys.push(if dirs[items[i].dir.to_u64()].ignores_case { satchel.casing.lower(new[i]) } else { new[i].clone() }) }
+    twins(items, new, keys, mut status)
+    // A new name already taken in its folder by something that isn't being renamed.
+    for i in 0..items.len() {
+        let here = items[i].dir.to_u64()
+        if status[i] != .Change || !dirs[here].known || !dirs[here].holds(keys[i]) { continue }
+        status[i] = .Problem(if dirs[here].ignores_case && !dirs[here].holds(new[i]) {
+            "A name differing only in case is already here (this disk ignores case): “${new[i]}”"
+        } else {
+            "“${new[i]}” already exists here"
+        })
+    }
+    // An item inside another one that changes too: rename them separately.
+    for i in 0..items.len() {
+        if status[i] != .Change { continue }
+        for j in items[i].inside {
+            if status[j.to_u64()] != .Change { continue }
+            status[i] = .Problem("Inside “${items[j.to_u64()].name}”, which is being renamed too: rename them separately")
+            break
+        }
+    }
+    let (changes, problems): (u64, u64) = (0, 0)
+    for s in status {
+        if s is .Change { changes += 1 }
+        if s is .Problem(_) { problems += 1 }
+    }
+    .Some(Plan { new: new, status: status, changes: changes, problems: problems })
+}
+
+/// Two items given one name in a folder (`keys`: the new names, as their disk compares them): the
+/// ones that change are problems (one keeping its name holds it).
+priv fn twins(items: [Item], new: [str], keys: [str], mut status: Vec<Status>) {
+    // Sorted, those with one name are side by side. By a number made from the name first, which is
+    // quick to compare; names made up to share one only cost a comparison more.
+    let order: Vec<(u64, u32)> = []
+    for i in 0..items.len() { order.push((mixed(items[i].dir, keys[i]), i.to_u32())) }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { by_name(items, keys, a.1.to_u64(), b.1.to_u64()) } }
+    let from: u64 = 0
+    while from < order.len() {
+        let first = order[from].1.to_u64()
+        let to = from + 1
+        while to < order.len() && order[to].0 == order[from].0 {
+            let next = order[to].1.to_u64()
+            if items[next].dir != items[first].dir || keys[next] != keys[first] { break }
+            to += 1
+        }
+        let n = to - from
+        for k in from..to {
+            let i = order[k].1.to_u64()
+            if n < 2 || status[i] != .Change { continue }
+            let other = if k == from { order[from + 1].1.to_u64() } else { first }
+            status[i] = .Problem(if n > 2 {
+                "${n - 1} other items get this name too"
+            } else if new[i] == new[other] {
+                "Same new name as “${items[other].name}”"
+            } else {
+                "Same name as “${new[other]}” once case is ignored (this disk ignores case)"
+            })
+        }
+        from = to
+    }
+}
+
+/// Items `i` and `j` in order of their folders, then of their keys, then as they're listed.
+priv fn by_name(items: [Item], keys: [str], i: u64, j: u64) -> std.Ordering {
+    if items[i].dir != items[j].dir { return items[i].dir.cmp(items[j].dir) }
+    if keys[i] != keys[j] { std.text.cmp(keys[i], keys[j]) } else { i.cmp(j) }
+}
+
+/// A number for `key` in folder `dir`: the same for the same name, seldom for two different ones.
+@overflow(wrap)
+priv fn mixed(dir: u32, key: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ dir.to_u64()
+    let d: [u8] = key
+    for b in d { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}
