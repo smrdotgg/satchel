@@ -1,0 +1,332 @@
+/// What goes along with a copy besides its bytes, how a big one goes, and the names copies take.
+namespace satchel.ops
+
+priv const LONG_AGO: satchel.fs.Time = satchel.fs.Time { secs: 1_000_000_000, nanos: 123_000_000 }
+
+/// Puts the extended attribute `user.satchel` on the item at `p`. False where the disk (or the
+/// system) keeps none.
+priv fn tag(p: std.path.OsPath, value: str) -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let .Ok(f) = move (try satchel.fs.File.open(p)) else { return false }
+        defer satchel.fs.File.close(move f)
+        return (try satchel.ffi.Unix.fsetxattr(f.fd(), "user.satchel\0", value, 0)) is .Ok(_)
+    }
+    false
+}
+
+priv fn tag_of(p: std.path.OsPath) -> str needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let .Ok(f) = move (try satchel.fs.File.open(p)) else { return "" }
+        defer satchel.fs.File.close(move f)
+        let b: Vec<u8> = Vec.filled(64, 0)
+        if (try satchel.ffi.Unix.fgetxattr(f.fd(), "user.satchel\0", mut b)) is .Ok(n) { return satchel.fs.lossy_of(b.view_of()[0..n.to_u64()]) }
+    }
+    ""
+}
+
+/// `src` with `sub/f` in it, each folder dated long ago with permissions of its own. Whether the disk
+/// took the attributes put on them.
+fn dated(d: str) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "src/sub")?
+    put(d, "src/sub/f", "x")?
+    let tagged = tag(at(d, "src"), "top") && tag(at(d, "src/sub"), "sub")
+    if !(std.os.target() is .Windows) {
+        satchel.fs.set_mode(at(d, "src/sub"), 0o710)?
+        satchel.fs.set_mode(at(d, "src"), 0o750)?
+    }
+    for n in ["src/sub/f", "src/sub", "src"] { satchel.fs.set_times(at(d, n), .Some(LONG_AGO), .None)? }
+    tagged
+}
+
+/// The folder at `p` is as [`dated`] made it.
+fn as_dated(p: std.path.OsPath, tagged: bool) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let (top, sub) = (satchel.fs.metadata(p)?, satchel.fs.metadata(p.join_str("sub"))?)
+    assert top.modified == .Some(LONG_AGO)
+    assert sub.modified == .Some(LONG_AGO)
+    if !(std.os.target() is .Windows) {
+        assert top.mode & 0o7777 == 0o750
+        assert sub.mode & 0o7777 == 0o710
+    }
+    if tagged {
+        assert tag_of(p) == "top"
+        assert tag_of(p.join_str("sub")) == "sub"
+    }
+}
+
+/// The time goes on last: filling a folder changes it.
+test "a copied folder keeps its times, permissions and attributes" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-carry") { d =>
+            let tagged = dated(d)?
+            mkdir(d, "into")?
+            let u = take(go(.Copy { sources: paths(d, ["src"]), dest: at(d, "into") }))
+            as_dated(at(d, "into/src"), tagged)?
+            as_dated(at(d, "src"), tagged)?
+            // What was put on it is part of what undo checks against.
+            undo_ok(u)
+            assert !there(d, "into/src")
+        }?
+    }
+}
+
+test "a folder moved across disks keeps its times, permissions and attributes" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-carry-mv") { d =>
+            let tagged = dated(d)?
+            mkdir(d, "into")?
+            let o = go_with(.Move { sources: paths(d, ["src"]), dest: at(d, "into") }, Rig { cross_device: true }, { _, _ => .Go })
+            assert o.errors == []
+            as_dated(at(d, "into/src"), tagged)?
+            assert !there(d, "src")
+            let back = go_with(.Undo(the(o.undo)), Rig { cross_device: true }, { _, _ => .Go })
+            assert back.errors == []
+            as_dated(at(d, "src"), tagged)?
+        }?
+    }
+}
+
+/// Its owner may write in the copy until it's filled, and then no more.
+test "a read-only folder is copied with what's in it" {
+    provide { satchel.Live, std.Unsafe } {
+        if !permissions_hold() { return }
+        std.r#test.with_temp_dir("satchel-ops-ro-copy") { d =>
+            mkdir(d, "src")?
+            mkdir(d, "into")?
+            put(d, "src/f", "x")?
+            satchel.fs.set_mode(at(d, "src"), 0o555)?
+            let o = go(.Copy { sources: paths(d, ["src"]), dest: at(d, "into") })
+            let mode = satchel.fs.metadata(at(d, "into/src"))?.mode & 0o7777
+            for n in ["src", "into/src"] { satchel.fs.set_mode(at(d, n), 0o755)? }
+            assert o.errors == []
+            assert text(d, "into/src/f") == "x"
+            assert mode == 0o555
+        }?
+    }
+}
+
+/// What's in it couldn't be removed after, so the copy fails first and nothing has changed.
+test "a read-only folder isn't moved across disks" {
+    provide { satchel.Live, std.Unsafe } {
+        if !permissions_hold() { return }
+        std.r#test.with_temp_dir("satchel-ops-ro-move") { d =>
+            mkdir(d, "src")?
+            mkdir(d, "into")?
+            put(d, "src/f", "x")?
+            satchel.fs.set_mode(at(d, "src"), 0o555)?
+            let o = go_with(.Move { sources: paths(d, ["src"]), dest: at(d, "into") }, Rig { cross_device: true }, { _, _ => .Go })
+            satchel.fs.set_mode(at(d, "src"), 0o755)?
+            assert o.errors.len() == 1
+            assert o.results.is_empty() && o.undo is .None
+            assert text(d, "src/f") == "x"
+            assert names(d, "into") == []
+        }?
+    }
+}
+
+/// Never followed: one that leads nowhere, and one that leads round to the folder it's in, too.
+test "links are copied as links" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-ops-links-copied") { d =>
+            mkdir(d, "src")?
+            mkdir(d, "into")?
+            put(d, "precious", "keep")?
+            satchel.fs.symlink(at(d, "precious"), at(d, "src/to-file"), false)?
+            satchel.fs.symlink(at(d, ""), at(d, "src/round"), true)?
+            satchel.fs.symlink(std.path.OsPath.from_str("nowhere"), at(d, "src/broken"), false)?
+            let u = take(go(.Copy { sources: paths(d, ["src"]), dest: at(d, "into") }))
+            assert (try satchel.fs.read_link(at(d, "into/src/to-file"))).ok() == .Some(at(d, "precious"))
+            assert (try satchel.fs.read_link(at(d, "into/src/round"))).ok() == .Some(at(d, ""))
+            assert (try satchel.fs.read_link(at(d, "into/src/broken"))).ok() == .Some(std.path.OsPath.from_str("nowhere"))
+            undo_ok(u)
+            assert text(d, "precious") == "keep"
+        }?
+    }
+}
+
+/// A file of five pieces, mostly a hole.
+fn big(d: str, name: str) -> u64 needs { satchel.Os } fails { satchel.fs.IoError } {
+    let len = 5 * satchel.noclobber.PIECE
+    let f = satchel.fs.File.create(at(d, name))?
+    defer satchel.fs.File.close(move f)
+    let _ = f.seek((len - 1).to_i64(), .Start)?
+    f.write_all("!")?
+    len
+}
+
+test "a big file tells how far it is as it goes" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-big") { d =>
+            let len = big(d, "big")?
+            mkdir(d, "into")?
+            let told: Vec<u64> = []
+            let o = go_with(.Copy { sources: paths(d, ["big"]), dest: at(d, "into") }, Rig {}) { t, _ =>
+                // Slow enough for every piece to be told of (about 20 times a second at most).
+                match t {
+                    .Created(_, _) => wait_ms(60),
+                    .Far(p) => {
+                        told.push(p.bytes_done)
+                        assert p.bytes_total == len
+                        wait_ms(60)
+                    },
+                    _ => {},
+                }
+                .Go
+            }
+            assert o.errors == []
+            assert satchel.fs.metadata(at(d, "into/big"))?.len == len
+            assert !told.is_empty()
+            // A disk that clones it has it all at once.
+            if told[0] == len { return }
+            assert told.len() >= 5
+            for i in 1..told.len() { assert told[i] >= told[i - 1] }
+            assert told[1] > told[0] && told[1] < len
+        }?
+    }
+}
+
+/// What was made is removed, and the original is whole.
+test "Esc stops within one big file" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-big-esc") { d =>
+            for moves in [false, true] {
+                let len = big(d, "big")?
+                mkdir(d, "into")?
+                let op: Op = if moves { .Move { sources: paths(d, ["big"]), dest: at(d, "into") } } else { .Copy { sources: paths(d, ["big"]), dest: at(d, "into") } }
+                let after = 0u64
+                let at_once = false
+                let o = go_with(op, Rig { cross_device: moves }) { t, stop =>
+                    match t {
+                        .Created(_, _) => wait_ms(60),
+                        .Far(p) => {
+                            if stop.now() { after += 1 } else if p.bytes_done == len { at_once = true } else { stop.set() }
+                            wait_ms(60)
+                        },
+                        _ => {},
+                    }
+                    .Go
+                }
+                if at_once { return }
+                assert o.cancelled
+                assert o.results.is_empty() && o.undo is .None
+                // It stopped there: no further piece went over.
+                assert after <= 1
+                assert names(d, "into") == []
+                assert satchel.fs.metadata(at(d, "big"))?.len == len
+            }
+        }?
+    }
+}
+
+/// A folder of the test's own on the disk in memory, when that's another disk than `d`'s.
+priv fn other_disk(d: str) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return .None }
+    try {
+        let shm = std.path.OsPath.from_str("/dev/shm")
+        if satchel.fs.metadata(shm)?.dev == satchel.fs.metadata(at(d, ""))?.dev { return .None }
+        let name = "/dev/shm/satchel-ops-${satchel.fs.random_hex()?}"
+        satchel.fs.create_dir(std.path.OsPath.from_str(name))?
+        .Some(name)
+    } catch { _ => .None }
+}
+
+/// The disk in memory, where it's another one: moved there, back, and there again.
+test "a move to another disk, really" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-shm") { d =>
+            let .Some(far) = other_disk(d) else { return }
+            defer { let _ = go(.Delete([Doomed.now(at(far, ""))])) }
+            let _ = dated(d)?
+            satchel.fs.symlink(at(d, "precious"), at(d, "src/link"), false)?
+            satchel.fs.set_times(at(d, "src"), .Some(LONG_AGO), .None)?
+            // The system says it's another disk, nothing here does.
+            assert (try satchel.fs.rename(at(d, "src"), at(far, "src"))) is .Err(e) && satchel.noclobber.is_cross_device(e)
+            let u = take(go(.Move { sources: paths(d, ["src"]), dest: at(far, "") }))
+            assert !there(d, "src")
+            assert text(far, "src/sub/f") == "x"
+            as_dated(at(far, "src"), false)?
+            let redo = reverse(u)
+            assert !there(far, "src")
+            as_dated(at(d, "src"), false)?
+            assert (try satchel.fs.read_link(at(d, "src/link"))).ok() == .Some(at(d, "precious"))
+            let undo = reverse(redo)
+            assert !there(d, "src") && text(far, "src/sub/f") == "x"
+            // A folder carries what's in it back, edits too.
+            edit(far, "src/sub/f")?
+            undo_ok(undo)
+            assert text(d, "src/sub/f") == "z" && !there(far, "src")
+            // A file edited there stays there.
+            put(d, "one", "1")?
+            let one = take(go(.Move { sources: paths(d, ["one"]), dest: at(far, "") }))
+            edit(far, "one")?
+            assert undo_refused(one).contains("was edited")
+            assert text(far, "one") == "z" && !there(d, "one")
+        }?
+    }
+}
+
+/// 300 deep: copied, trashed, moved across disks and deleted.
+test "folders in folders in folders" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-ops-deep") { d =>
+            let deep = "src"
+            for _ in 0..300 { deep = "$deep/in" }
+            mkdir(d, deep)?
+            put(d, "$deep/f", "x")?
+            mkdir(d, "into")?
+            let u = take(go(.Copy { sources: paths(d, ["src"]), dest: at(d, "into") }))
+            assert text(d, "into/$deep/f") == "x"
+            undo_ok(u)
+            assert there(d, ".trash/src") || there(d, "into/.trash/src")
+            let o = go_with(.Move { sources: paths(d, ["src"]), dest: at(d, "into") }, Rig { cross_device: true }, { _, _ => .Go })
+            assert o.errors == []
+            assert text(d, "into/$deep/f") == "x" && !there(d, "src")
+            assert go(.Delete([Doomed.now(at(d, "into/src"))])).errors == []
+            assert !there(d, "into/src")
+        }?
+    }
+}
+
+fn free(d: str, name: str, same_dir: bool) -> str needs { satchel.Os } { name_of(free_name(at(d, ""), std.path.OsPath.from_str(name), same_dir)) }
+
+test "a free name keeps the type and counts up" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-names") { d =>
+            assert free(d, "a.txt", false) == "a.txt"
+            assert free(d, "a.txt", true) == "a copy.txt"
+            for n in ["a.txt", "a copy.txt", "a 2.txt", "x.tar.gz", ".hidden", "plain"] { put(d, n, "x")? }
+            mkdir(d, "v1.2")?
+            assert free(d, "a.txt", false) == "a 3.txt"
+            assert free(d, "a.txt", true) == "a copy 2.txt"
+            assert free(d, "x.tar.gz", false) == "x.tar 2.gz"
+            assert free(d, ".hidden", true) == ".hidden copy"
+            assert free(d, "plain", false) == "plain 2"
+            // A folder's dot isn't an extension.
+            assert free(d, "v1.2", true) == "v1.2 copy"
+        }?
+    }
+}
+
+/// Linux holds any bytes in a name.
+test "names that aren't text go through whole" {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Linux) { return }
+        std.r#test.with_temp_dir("satchel-ops-bytes") { d =>
+            mkdir(d, "into")?
+            let name = std.path.OsPath.from_bytes([0x61u8, 255, 0x2E, 0x62])
+            let from = at(d, "").join_path(name)
+            satchel.fs.write(from, "x")?
+            let u = take(go(.Copy { sources: [from.clone()], dest: at(d, "into") }))
+            let again = take(go(.Copy { sources: [from.clone()], dest: at(d, "into") }))
+            assert satchel.fs.read_to_string(at(d, "into").join_path(name))? == "x"
+            assert is_there(at(d, "into").join_path(std.path.OsPath.from_bytes([0x61u8, 255, 0x20, 0x32, 0x2E, 0x62])))
+            undo_ok(again)
+            undo_ok(u)
+            let o = go(.MakeLinks([from.clone()]))
+            assert o.errors == []
+            assert (try satchel.fs.read_link(o.results[0])).ok() == .Some(from)
+        }?
+    }
+}
+

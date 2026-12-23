@@ -5,13 +5,25 @@ namespace satchel
 pub enum Work {
     /// The startup read.
     Boot(satchel.app.Boot)
-    /// A folder's listing, or a column's.
+    /// A folder on screen, or one of its columns.
     Folder(satchel.folder.Ask)
     Search(satchel.search.Ask)
+    /// Get Info's details, and the total that streams in after them.
+    Info(satchel.info.Ask)
+    /// A file operation.
+    Op(satchel.app.OpAsk)
+    /// The record of what an operation cut short left.
+    Leftovers(satchel.leftovers.Ask)
+    /// Looks for a newer Satchel, or puts one in this one's place.
+    Update(satchel.update.Ask)
+    /// The names a Tab in the go-to field can complete to.
+    Complete(satchel.complete.Ask)
     /// What's at a path somebody typed.
     Path(satchel.app.PathAsk)
     /// The settings file, read again.
     Settings(satchel.app.SettingsAsk)
+    /// Satchel becomes the default for folders, or stops being it.
+    Default(satchel.app.DefaultAsk)
     /// The columns or the settings, written.
     Save(satchel.app.Save)
     History(satchel.jump.Job)
@@ -28,8 +40,15 @@ pub enum Answer {
     Boot(satchel.app.Booted)
     Folder(satchel.folder.Answer)
     Search(satchel.search.Got)
+    Info(satchel.info.Got)
+    Op(satchel.app.OpTold)
+    Leftovers(satchel.leftovers.Answer)
+    Update(satchel.update.Got)
+    Complete(satchel.complete.Got)
     Path(satchel.app.PathGot)
     Settings(satchel.config.Config)
+    /// What to say about it.
+    Default(str)
     Saved(satchel.app.Saved)
     History(satchel.jump.Did)
     Favorites(satchel.sidebar.Written)
@@ -38,11 +57,21 @@ pub enum Answer {
     Volumes(Vec<satchel.volumes.Volume>)
 }
 
+/// Whether `work` runs below the window's priority, for processor and disk alike: on a busy machine it slows,
+/// not the keys. Only for work the window never waits a frame for.
+fn behind(work: Work) -> bool { work is .Search(.Walk(_)) | .Space(_) }
+
 fn run(move work: Work, task: Task) -> Answer needs { Os } {
     match move work {
         .Boot(ask) => .Boot(satchel.app.run_boot(move ask, task))
         .Folder(ask) => .Folder(satchel.folder.run(move ask, task))
+        .Default(ask) => .Default(satchel.app.run_default(ask))
         .Search(ask) => .Search(satchel.search.run(move ask, task))
+        .Info(ask) => .Info(satchel.info.run(move ask, task))
+        .Op(ask) => .Op(satchel.app.run_op(move ask, task))
+        .Leftovers(ask) => .Leftovers(satchel.leftovers.run(ask))
+        .Update(ask) => .Update(satchel.update.run(move ask, task))
+        .Complete(ask) => .Complete(satchel.complete.run(ask))
         .Path(ask) => .Path(satchel.app.run_path(ask))
         .Settings(ask) => .Settings(satchel.app.run_settings(ask))
         .Save(save) => .Saved(save.run())

@@ -1,0 +1,404 @@
+/// Emptying the Trash and Put Back, in trashes made in a temp folder; none is the real one.
+namespace satchel.ops
+
+/// The folder of the freedesktop.org trash of the "disk" `d`.
+fn trash_in(d: str) -> str needs { satchel.Os } { "$d/.Trash-${satchel.trash.me()}" }
+
+/// A trash on the disk `d` with an item at each name whose record says it came from the place beside
+/// it (relative to `d`, or absolute). A name that ends in `/` is a folder with something in it.
+fn fixture(d: str, items: [(str, str)]) -> str needs { satchel.Os } fails { satchel.fs.IoError } {
+    let root = trash_in(d)
+    mkdir(root, "files")?
+    mkdir(root, "info")?
+    for (name, from) in items {
+        let n = if name.ends_with("/") { name[..name.len() - 1].clone() } else { name.clone() }
+        if n == name { put(root, "files/$n", n)? } else {
+            mkdir(root, "files/$n/inner")?
+            put(root, "files/$n/inner/f", "x")?
+        }
+        put(root, "info/$n.trashinfo", "[Trash Info]\nPath=$from\nDeletionDate=2026-11-09T10:00:00\n")?
+    }
+    root
+}
+
+/// What's in the trash at `root`, as the dialog counts it: the items by name, and what couldn't be
+/// read.
+fn counted(root: str) -> (Vec<satchel.trash.Item>, str) needs { satchel.Os } {
+    let stop = satchel.Stop.new()
+    let got = satchel.trash.list([satchel.trash.Bin.freedesktop(at(root, ""), satchel.trash.me())], stop)
+    stop.release()
+    assert got is .Some(_)
+    let .Some((items, problem)) = move got else { return ([], "stopped") }
+    let v = move items
+    v.sort_by { a, b => a.path.cmp(b.path) }
+    (v, match problem { .Some(p) => p.say(), .None => "" })
+}
+
+fn empty(move items: Vec<satchel.trash.Item>) -> Outcome needs { satchel.Os } { go(.EmptyTrash(.Some(move items))) }
+
+/// Empty Trash deletes exactly what was counted, each with its record: a link inside goes and
+/// what it points to stays; an item replaced since the count is left alone and named; one put
+/// in the Trash after the count stays; a record with no item of its own stays.
+test "Empty Trash deletes what was counted and their records" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty") { d =>
+            let root = fixture(d, [("a.txt", "a.txt"), ("dir/", "dir"), ("swapped", "swapped"), ("z", "z")])?
+            mkdir(d, "keep")?
+            put(d, "keep/precious", "keep")?
+            satchel.fs.symlink(at(d, "keep"), at(root, "files/dir/to-keep"), true)?
+            put(root, "info/orphan.trashinfo", "[Trash Info]\nPath=orphan\n")?
+            let (items, problem) = counted(root)
+            assert items.len() == 4 && problem == ""
+            // After the count: one replaced (by one made before it goes, so it can't have its inode),
+            // one gone, one new.
+            mkdir(d, "folder")?
+            put(d, "folder/another", "another")?
+            gone(at(root, "files/swapped"))
+            satchel.fs.rename(at(d, "folder"), at(root, "files/swapped"))?
+            gone(at(root, "files/z"))
+            put(root, "files/late", "late")?
+            let o = empty(move items)
+            assert rel(root, o.removed) == ["files/a.txt", "files/dir"]
+            assert names(root, "files") == ["late", "swapped"]
+            // Its record stays with what was left alone.
+            assert names(root, "info") == ["orphan.trashinfo", "swapped.trashinfo", "z.trashinfo"]
+            // A link is removed, never followed.
+            assert text(d, "keep/precious") == "keep" && text(root, "files/swapped/another") == "another"
+            assert o.errors.len() == 2
+            assert o.errors[0].contains("“swapped” isn't the item you chose") && o.errors[1] == "“z” was already gone"
+            // It can't be undone, and panes on the trash read it again.
+            assert o.undo is .None && o.refused is .None && !o.cancelled
+            assert o.folders.any { f => f.0 == at(root, "files") }
+        }?
+    }
+}
+
+/// An item whose identity couldn't be read when it was counted (its folder unreadable then) has
+/// nothing to check it against: it's never deleted, and that's said.
+test "an item in the Trash without an identity is never deleted" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty-no-ident") { d =>
+            let root = fixture(d, [("a", "a")])?
+            let (items, _) = counted(root)
+            items[0].id = .None
+            let o = empty(move items)
+            assert o.removed == []
+            assert there(root, "files/a") && there(root, "info/a.trashinfo")
+            assert o.errors == ["“a” couldn't be identified when it was chosen, so it was left alone"]
+        }?
+    }
+}
+
+/// An item replaced by one that got its inode back is told from it by its birth time or handle, by
+/// Empty Trash and by Put Back. Shown only where the file system reuses inodes at once.
+test "an item in the Trash with a reused inode is never acted on" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-trash-inode") { d =>
+            if !satchel.fs.inode_reuse_shows(d) { return }
+            let root = fixture(d, [("a", "a")])?
+            let item = at(root, "files/a")
+            let (items, _) = counted(root)
+            assert satchel.fs.reuse_inode(item, "another item") is .Some(_)
+            let o = empty(move items)
+            assert o.removed == [] && o.errors.len() == 1
+            assert text(root, "files/a") == "another item" && there(root, "info/a.trashinfo")
+            // By the handle alone too, were the birth time the same.
+            let (items, _) = counted(root)
+            if items[0].handle is .Some(_) {
+                items[0].handle = .Some([1u8, 2, 3])
+                let o = empty(move items)
+                assert o.removed == [] && there(root, "files/a") && o.errors[0].contains("isn't the item you chose")
+            }
+            let id = satchel.fs.reuse_inode(item, "yet another")
+            let o = go(.Checked { expect: Checks.new(.Search, [(item.clone(), id)]), op: Box.new(.PutBack([item.clone()])) })
+            assert o.refused is .Some(_) && there(root, "files/a") && !there(d, "a")
+        }?
+    }
+}
+
+/// An item edited where it is, since it was counted or found, is still that item.
+test "an item edited in the Trash is still the one counted" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-trash-edited") { d =>
+            let root = fixture(d, [("a", "a"), ("b", "b")])?
+            let item = at(root, "files/b")
+            let id = satchel.fs.ident_at(item)
+            put(root, "files/b", "edited in the Trash")?
+            bump(root, "files/b")?
+            // Where only the change time tells items apart, an edit can't be told from another item.
+            if id is .Some(i) && i.by_ctime() { return }
+            let o = go(.Checked { expect: Checks.new(.Search, [(item.clone(), id)]), op: Box.new(.PutBack([item.clone()])) })
+            assert o.refused is .None && o.errors == []
+            assert text(d, "b") == "edited in the Trash"
+            let (items, _) = counted(root)
+            put(root, "files/a", "edited in the Trash")?
+            bump(root, "files/a")?
+            let o = empty(move items)
+            assert o.errors == []
+            assert names(root, "files") == [] && names(root, "info") == []
+        }?
+    }
+}
+
+/// What the tests below keep outside the Trash, made anew.
+fn outside(d: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "outside")?
+    for f in ["a", "a.trashinfo", "precious"] { put(d, "outside/$f", "not trash")? }
+}
+
+fn untouched(d: str) -> bool needs { satchel.Os } { names(d, "outside") == ["a", "a.trashinfo", "precious"] }
+
+/// Each folder of a trash is opened without following a link and checked against the one
+/// counted, and items and records are removed relative to them: a trash whose `files/` or `info/`
+/// is a link, or became one after the count, can't have Empty Trash delete things outside it.
+test "Empty Trash never deletes outside the Trash" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty-outside") { d =>
+            outside(d)?
+            // The home trash's files/ is a link: it isn't read, and nothing is deleted.
+            mkdir(d, "home/Trash")?
+            satchel.fs.symlink(at(d, "outside"), at(d, "home/Trash/files"), true)?
+            let (items, problem) = counted("$d/home/Trash")
+            assert items.is_empty() && problem.contains("isn't a folder of yours")
+            // A disk's trash whose info/ is a link: its records aren't touched.
+            let root = "$d/disk/.Trash-x"
+            mkdir(root, "files")?
+            put(root, "files/a", "trashed")?
+            satchel.fs.symlink(at(d, "outside"), at(root, "info"), true)?
+            let (items, problem) = counted(root)
+            assert items.is_empty() && problem.contains("isn't a folder of yours")
+            // Counted, then files/ moved away and a link to it put in its place, with the very item
+            // counted behind it.
+            gone(at(root, "info"))
+            mkdir(root, "info")?
+            put(root, "info/a.trashinfo", "[Trash Info]\nPath=a\n")?
+            let (items, _) = counted(root)
+            assert items.len() == 1
+            satchel.fs.rename(at(root, "files"), at(d, "moved"))?
+            satchel.fs.rename(at(d, "moved/a"), at(d, "outside/a"))?
+            satchel.fs.symlink(at(d, "outside"), at(root, "files"), true)?
+            let o = empty(move items)
+            assert o.removed == []
+            assert o.errors.len() == 1 && o.errors[0].starts_with("Nothing in “") && o.errors[0].contains("isn't a folder of yours")
+            assert untouched(d) && there(root, "info/a.trashinfo")
+            // And a real folder put in its place (no link) is refused the same way.
+            gone(at(root, "files"))
+            mkdir(root, "files")?
+            put(root, "files/a", "trashed")?
+            let (items, _) = counted(root)
+            satchel.fs.rename(at(root, "files"), at(d, "moved2"))?
+            mkdir(root, "files")?
+            put(root, "files/a", "trashed")?
+            let o = empty(move items)
+            assert o.removed == [] && there(root, "files/a") && there(d, "moved2/a")
+            assert o.errors.len() == 1 && o.errors[0].contains("was moved or replaced since it was counted")
+        }?
+    }
+}
+
+/// One trash that can't be emptied any more doesn't keep the others from it.
+test "each trash is emptied on its own" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty-two") { d =>
+            mkdir(d, "one")?
+            mkdir(d, "two")?
+            let one = fixture("$d/one", [("a", "a"), ("b", "b")])?
+            let two = fixture("$d/two", [("c", "c")])?
+            let (items, _) = counted(one)
+            let (more, _) = counted(two)
+            for it in move more { items.push(move it) }
+            satchel.fs.rename(at(one, "files"), at(d, "aside"))?
+            let o = empty(move items)
+            assert rel(two, o.removed) == ["files/c"] && o.errors.len() == 1
+            assert names(d, "aside") == ["a", "b"] && names(one, "info") == ["a.trashinfo", "b.trashinfo"]
+            assert names(two, "files") == [] && names(two, "info") == []
+        }?
+    }
+}
+
+/// Esc stops it between entries: what's gone stays gone, the rest stays in the Trash.
+test "Empty Trash stops when cancelled" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty-cancel") { d =>
+            let root = fixture(d, [("a", "a"), ("b", "b"), ("c", "c")])?
+            let (items, _) = counted(root)
+            let o = go_with(.EmptyTrash(.Some(move items)), Rig {}) { t, stop =>
+                if t is .About(p) && is_called(p, "b") { stop.set() }
+                .Go
+            }
+            assert o.cancelled
+            assert rel(root, o.removed) == ["files/a"]
+            assert names(root, "files") == ["b", "c"] && names(root, "info") == ["b.trashinfo", "c.trashinfo"]
+        }?
+    }
+}
+
+/// Another disk mounted in a trashed folder is never emptied with it.
+test "Empty Trash never enters another disk" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty-mount") { d =>
+            let root = fixture(d, [("dir/", "dir")])?
+            let (items, _) = counted(root)
+            let inner = satchel.fs.canonicalize(at(root, "files/dir/inner"))?
+            let o = go_with(.EmptyTrash(.Some(move items)), Rig { mounts: .Some(satchel.mounts.Mounts.of([inner])) }, { _, _ => .Go })
+            assert o.removed == [] && o.errors.len() == 1 && o.errors[0].contains("another disk is mounted there")
+            assert text(root, "files/dir/inner/f") == "x" && there(root, "info/dir.trashinfo")
+        }?
+    }
+}
+
+/// A worker that isn't for the platform's own trash never looks for it: nothing to empty.
+test "a test's worker never looks for the user's own Trash" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let o = go(.EmptyTrash(.None))
+        assert o.said == .Some("The ${satchel.trash.BIN} is already empty") && o.removed == [] && o.errors == []
+        let o = empty([])
+        assert o.said == .Some("The ${satchel.trash.BIN} is already empty")
+    }
+}
+
+/// The home trash and a disk's, found as the platform's are ([`satchel.trash.bins_in`]), then
+/// emptied together. (Never with no items given and the platform's own trash: that would empty the
+/// real one of every disk here.)
+test "the home trash and a disk's are emptied together" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-empty-both") { d =>
+            let root = fixture(d, [("a", "a"), ("b", "b")])?
+            mkdir(d, "home/Trash/files")?
+            put(d, "home/Trash/files/c", "c")?
+            let stop = satchel.Stop.new()
+            defer satchel.Stop.release(move stop)
+            let bins = satchel.trash.bins_in(at(d, "home/Trash"), [at(d, "")], satchel.trash.me())
+            let .Some((items, problem)) = satchel.trash.list(bins, stop) else { assert false; return }
+            assert problem is .None && items.len() == 3
+            let o = empty(move items)
+            assert o.errors == [] && o.removed.len() == 3
+            assert names(root, "files") == [] && names(d, "home/Trash/files") == []
+        }?
+    }
+}
+
+/// Put Back reads each item's record: back where it came from (a relative record from the
+/// disk's top folder), or beside it under a free name when that's taken (never over it), which
+/// the result says; one whose folder is gone stays in the Trash, said so. Records go with the
+/// items restored. Undo puts them in the Trash again.
+test "Put Back restores from the records and never clobbers" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-putback") { d =>
+            mkdir(d, "docs")?
+            put(d, "docs/b.txt", "someone else's")?
+            let root = fixture(d, [("a.txt", "docs/a.txt"), ("b.txt", satchel.trash.url_escape(at(d, "docs/b.txt"))), ("c.txt", "gone/c.txt"), ("dir/", "docs/dir")])?
+            let o = go(.PutBack(paths("$root/files", ["a.txt", "b.txt", "c.txt", "dir"])))
+            assert text(d, "docs/a.txt") == "a.txt"
+            // Never over what's there.
+            assert text(d, "docs/b.txt") == "someone else's" && text(d, "docs/b 2.txt") == "b.txt"
+            assert there(d, "docs/dir/inner/f")
+            assert o.notes == ["“b.txt” went back as “b 2.txt”: “b.txt” is taken in “${satchel.fs.pretty(at(d, "docs"))}”"]
+            assert o.errors.len() == 1 && o.errors[0].starts_with("“c.txt” stayed in the Trash: the folder it came from")
+            assert names(root, "files") == ["c.txt"] && names(root, "info") == ["c.txt.trashinfo"]
+            assert rel(d, o.results) == ["docs/a.txt", "docs/b 2.txt", "docs/dir"]
+            assert o.moved.len() == 3 && o.moved[0] == (at(root, "files/a.txt"), at(d, "docs/a.txt"))
+            // The pane on its folder reads it again.
+            assert o.folders.any { f => f.0 == at(d, "docs") }
+            let u = the(o.undo)
+            assert u.what == .PutBack && !u.redo
+            undo_ok(move u)
+            assert names(d, "docs") == [".trash", "b.txt"]
+            assert there(d, "docs/.trash/a.txt")
+        }?
+    }
+}
+
+/// A name taken between choosing it and using it: the next free one, and nothing replaced.
+test "Put Back takes the next name when one is taken at the last moment" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-putback-race") { d =>
+            let root = fixture(d, [("a", "a")])?
+            let o = go_with(.PutBack([at(root, "files/a")]), Rig {}) { t, _ =>
+                if t is .BeforeAct(p) && is_called(p, "a") { intrude(p) }
+                .Go
+            }
+            assert o.errors == [] && rel(d, o.results) == ["a 2"]
+            assert text(d, "a") == "intruder" && text(d, "a 2") == "a"
+            assert names(root, "files") == [] && names(root, "info") == []
+        }?
+    }
+}
+
+/// A move that fails leaves the item in the Trash with its record.
+test "an item that can't be put back keeps its record" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-putback-fails") { d =>
+            let root = fixture(d, [("a", "a")])?
+            let o = go_with(.PutBack([at(root, "files/a")]), Rig {}) { t, _ => if t is .Renaming(_) { .Refuse } else { .Go } }
+            assert o.errors == ["“a” stayed in the Trash: permission denied"]
+            assert o.results == [] && o.undo is .None
+            assert names(root, "files") == ["a"] && names(root, "info") == ["a.trashinfo"] && !there(d, "a")
+        }?
+    }
+}
+
+/// A disk's trash is trusted only when it passes the freedesktop.org checks (this user's, no
+/// links), and the place must be inside its disk, through real folders on it: a record naming an
+/// absolute place outside it, or a relative one through a link on it to elsewhere, stays.
+test "Put Back stays on the trash's disk" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-putback-escape") { d =>
+            mkdir(d, "outside")?
+            mkdir(d, "disk/real")?
+            let top = "$d/disk"
+            let root = fixture(top, [("a", satchel.trash.url_escape(at(d, "outside/a"))), ("b", "docs/b"), ("c", "real/c")])?
+            satchel.fs.symlink(at(d, "outside"), at(top, "docs"), true)?
+            let o = go(.PutBack(paths("$root/files", ["a", "b", "c"])))
+            assert names(d, "outside") == []
+            assert names(root, "files") == ["a", "b"]
+            assert there(top, "real/c")
+            assert o.errors.len() == 2
+            assert o.errors[0].contains("outside the disk its Trash is on") && o.errors[1].contains("is a link or not a folder")
+            // Another user's trash, by its name, isn't one Put Back trusts.
+            let theirs = "$top/.Trash-${satchel.trash.me() + 1}"
+            mkdir(theirs, "files")?
+            mkdir(theirs, "info")?
+            put(theirs, "files/x", "x")?
+            put(theirs, "info/x.trashinfo", "[Trash Info]\nPath=real/x\n")?
+            let o = go(.PutBack([at(theirs, "files/x")]))
+            assert !there(top, "real/x") && o.errors.len() == 1 && o.errors[0].contains("another user's Trash")
+            // A trash whose info/ is a link isn't trusted either.
+            satchel.fs.rename(at(root, "info"), at(d, "info-elsewhere"))?
+            satchel.fs.symlink(at(d, "info-elsewhere"), at(root, "info"), true)?
+            let o = go(.PutBack([at(root, "files/b")]))
+            assert there(root, "files/b") && o.errors.len() == 1 && o.errors[0].contains("isn't a folder of yours")
+        }?
+    }
+}
+
+/// An item replaced in the Trash since it was listed is left alone (its record too).
+test "Put Back checks each item is still the one listed" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-putback-swap") { d =>
+            mkdir(d, "docs")?
+            let root = fixture(d, [("a.txt", "docs/a.txt")])?
+            let item = at(root, "files/a.txt")
+            let id = satchel.fs.ident_at(item)
+            swap_in(item, "another")
+            let o = go(.Checked { expect: Checks.new(.Search, [(item.clone(), id)]), op: Box.new(.PutBack([item.clone()])) })
+            assert o.refused is .Some(why) && why.contains("“a.txt”")
+            assert there(root, "files/a.txt") && there(root, "info/a.txt.trashinfo") && !there(d, "docs/a.txt")
+        }?
+    }
+}

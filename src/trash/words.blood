@@ -1,0 +1,104 @@
+/// What Empty Trash's dialog says, and Windows' own Recycle Bin, which the shell counts and empties.
+namespace satchel.trash
+
+/// What Empty Trash's dialog says and offers, for what the count found.
+@derive(Eq)
+pub struct Words {
+    pub title: str
+    pub body: str
+    /// The destructive button's label; `None` when there's nothing Satchel can empty (the Trash
+    /// is empty, or it can't be read), so the dialog only informs and has no such button.
+    pub action: Option<str> = .None
+    /// macOS refused to read a trash: the dialog offers "Open Privacy Settings".
+    pub settings: bool = false
+    /// The count hasn't landed: nothing can be emptied yet, but the dialog still asks (its
+    /// Cancel says Cancel).
+    pub counting: bool = false
+}
+
+/// The dialog's words for what the count found. Before it lands: counting, and no destructive
+/// button (only a count says what the button would delete). Nothing to empty (an empty Trash, or
+/// one Satchel can't read): no destructive button. Some trashes unreadable and others not: the
+/// count is of what can be emptied, the body names the trash that can't be read, and only the
+/// readable ones are emptied.
+pub fn ask_words(got: Option<Summary>) -> Words needs { satchel.Os } {
+    let title = "Empty the $BIN?"
+    let .Some(g) = got else { return still_counting(title) }
+    let .Some(n) = g.count else { return still_counting(title) }
+    let settings = g.problem is .Some(.NeedsAccess(_))
+    if n == 0 {
+        return match g.problem {
+            .None => Words { title: "Nothing to Empty", body: "The $BIN is already empty." }
+            .Some(p) => Words { title: "Satchel Can't Read the $BIN", body: "${p.say()}.", settings }
+        }
+    }
+    let size = match g.bytes {
+        .Some((b, true)) => " (${satchel.fs.fmt_size(b)})"
+        .Some((b, false)) => " (at least ${satchel.fs.fmt_size(b)})"
+        .None => ""
+    }
+    let body = match g.problem {
+        .None => "The ${if n == 1 { "item" } else { items_word(n) }} in the $BIN$size will be deleted permanently. This can't be undone."
+        .Some(p) => {
+            let unread = match p {
+                .NeedsAccess(dir) => "“${satchel.fs.pretty(dir)}” can't be read, so what's in it stays: Satchel needs Full Disk Access (System Settings → Privacy & Security → Full Disk Access) to empty it."
+                .Unreadable(why) => "$why, so what's in it stays."
+            }
+            "The ${items_word(n)} Satchel can read in the $BIN$size will be deleted permanently. This can't be undone. $unread"
+        }
+    }
+    Words { title, body, action: .Some("Empty $BIN"), settings }
+}
+
+priv fn still_counting(title: str) -> Words {
+    Words {
+        title: title.clone(), counting: true
+        body: "Counting what's in the $BIN… Emptying it deletes everything in it permanently. This can't be undone."
+    }
+}
+
+fn items_word(n: u64) -> str { if n == 1 { "1 item" } else { "${satchel.archive.group(n)} items" } }
+
+/// Windows: how many items the Recycle Bin holds on every drive, and their size.
+pub fn shell_totals() -> Option<(u64, u64)> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let got = BinTotals {}
+        if Calls.bin_totals(0, mut got) >= 0 { return .Some((from_zero(got.items), from_zero(got.bytes))) }
+    }
+    .None
+}
+
+priv fn from_zero(n: i64) -> u64 { if n < 0 { 0 } else { n.to_u64() } }
+
+/// Windows: empties the Recycle Bin of every drive, after Satchel's own dialog asked:
+/// `SHERB_NOCONFIRMATION` (Satchel asked already), `SHERB_NOPROGRESSUI` (Satchel's status bar shows
+/// it, and the shell's window would be a second dialog), `SHERB_NOSOUND` (Satchel makes no sounds).
+/// What's left is counted again afterwards, so the result says what really happened.
+pub fn shell_empty() -> str needs { satchel.Os } fails { satchel.Refused } {
+    if std.os.target() is .Windows {
+        let before = shell_totals()
+        if before is .Some((0, _)) { return "The $BIN is already empty" }
+        let hr = Calls.empty_bin(0, 0, 1 | 2 | 4)
+        return shell_note(before, hr, shell_totals())?
+    }
+    fail satchel.Refused { say: "there's no $BIN here" }
+}
+
+/// The result of emptying the Recycle Bin, from its totals `before` and `after` and what the
+/// call returned.
+pub fn shell_note(before: Option<(u64, u64)>, hr: i32, after: Option<(u64, u64)>) -> str fails { satchel.Refused } {
+    let code = "(code ${hex_code(hr)})"
+    match after {
+        .Some((0, _)) => match before {
+            .Some((n, b)) => "Emptied the $BIN: deleted ${items_word(n)} (${satchel.fs.fmt_size(b)}) permanently"
+            .None => "Emptied the $BIN"
+        }
+        .Some((left, _)) => {
+            if before is .Some((n, _)) && left < n {
+                fail satchel.Refused { say: "Emptied part of the $BIN: deleted ${items_word(n - left)}, ${items_word(left)} still in it $code" }
+            }
+            fail satchel.Refused { say: "Couldn't empty the $BIN: ${items_word(left)} still in it $code" }
+        }
+        .None => if hr >= 0 { "Emptied the $BIN" } else { fail satchel.Refused { say: "Couldn't empty the $BIN $code" } }
+    }
+}
