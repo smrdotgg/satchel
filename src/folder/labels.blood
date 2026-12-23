@@ -1,0 +1,271 @@
+/// New names: shown on a row before the disk has them, and taken once it does.
+namespace satchel.folder
+
+/// A row's new name while it can't take it yet ([`Folder.labels`]): only shown; every action on the
+/// row waits until the folder is read again.
+@derive(Eq, Show)
+pub struct Label {
+    /// The name shown on its row.
+    pub name: str
+    /// Its index in the listing when the rename started (checked before it's used).
+    pub at: Option<u64> = .None
+    /// An inline rename whose outcome hasn't come back (else, one that landed in a listing too big to
+    /// look through: the read that follows brings it).
+    pub waiting: bool
+    /// The identity the row was read with: a read that lands keeps a label only on that item.
+    pub id: Option<satchel.fs.Ident> = .None
+}
+
+/// The item `old` is being renamed `new` on a worker: its row shows the new name at once, but it's still
+/// `old` until the outcome lands, and every action on it waits: a rename that fails (the name was taken)
+/// never points the row at the other item. A label beside the listing: nothing in it changes. `at`: its
+/// index in the listing, if known.
+pub fn Folder.rename_pending(mut f: Folder, old: std.path.OsPath, new: str, at: Option<u64>) {
+    let id: Option<satchel.fs.Ident> = if f.entry_at(old, at) is .Some(i) { f.entries[i].id } else { .None }
+    f.labels.insert(old.clone(), Label { name: new.clone(), at, waiting: true, id })
+    f.bump()
+}
+
+/// The name row `e` shows: its label's ([`Folder.labels`]), or its own.
+pub fn Folder.label(f: Folder, e: satchel.fs.Entry) -> str {
+    if !f.labels.is_empty() && f.labels.get_cloned(e.os) is .Some(l) { l.name } else { e.name.clone() }
+}
+
+/// Whether row `e` shows a label: nothing acts on it until the folder is read again.
+pub fn Folder.labelled(f: Folder, e: satchel.fs.Entry) -> bool { !f.labels.is_empty() && f.labels.contains(e.os) }
+
+/// Whether an action on the selection has to wait: one of its items shows a label (its rename on its way, or
+/// landed in a listing too big to look through) until the folder is read again. Checks nothing without
+/// labels.
+pub fn Folder.updating(f: Folder) -> bool { !f.labels.is_empty() && f.targets().any({ i => f.labels.contains(f.entries[i].os) }) }
+
+/// [`Folder.updating`] for a drag out of row `i` (the selection, if the row is in it).
+pub fn Folder.drag_updating(f: Folder, i: u64) -> bool {
+    if f.labels.is_empty() { return false }
+    if f.is_selected(i) { return f.updating() }
+    f.entry(i) is .Some(e) && f.labelled(e)
+}
+
+/// The most entries a rename landing looks through on the window's thread (a pass over 50,000 takes under a
+/// millisecond); a bigger listing waits for the read that follows instead.
+pub const SCAN_MAX: u64 = 50_000
+
+/// An inline rename's outcome landed (`moved`: the items' old and new paths, matched by name, so through
+/// whichever path this pane reached the folder by). A row it renamed takes its new name in the listing
+/// itself. A rename that failed loses its label. Returns the renames it took in, for
+/// [`Folder.renamed_paths`] to skip.
+pub fn Folder.land_pending(mut f: Folder, moved: Vec<(std.path.OsPath, std.path.OsPath)>) -> Vec<(std.path.OsPath, std.path.OsPath)> needs { satchel.Os } {
+    let done: Vec<(std.path.OsPath, std.path.OsPath)> = []
+    if f.labels.is_empty() || !f.labels.values_view().any({ l => l.waiting }) { return done }
+    let labels = std.mem.take(mut f.labels)
+    f.bump()
+    for old in labels.keys() {
+        let .Some(l) = labels.get_cloned(old) else { continue }
+        if !l.waiting {
+            f.labels.insert(old.clone(), l.clone())
+            continue
+        }
+        let .Some(m) = moved.find_index({ m => named_so(m.0, old.view_of()) && named_so(m.1, l.name) }) else { continue }
+        done.push(moved[m].clone())
+        f.renamed(old, std.path.OsPath.from_str(l.name), l.at)
+    }
+    done
+}
+
+/// Whether `path`'s last part is `name`.
+priv fn named_so(path: std.path.OsPath, name: [u8]) -> bool { path.file_name() is .Some(n) && n == name }
+
+/// The item `old` was renamed `new` on disk: in the listing itself (one entry, found by its index when `at` is
+/// it). Nothing to do when the listing was read since (no `old`, or `old` a newcomer while the disk has the
+/// item at `new`).
+priv fn Folder.renamed(mut f: Folder, old: std.path.OsPath, new: std.path.OsPath, at: Option<u64>) needs { satchel.Os } {
+    let .Some(ix) = f.entry_at(old, at) else { return }
+    // Too big to look through for a stale entry under the new name within a frame: renamed by its row, and
+    // every row of that name waits (a label) for the read that follows.
+    if f.entries.len() > SCAN_MAX {
+        f.rename_entry(ix, new)
+        f.labels.insert(new.clone(), Label { name: satchel.fs.lossy(new), at: .Some(ix), waiting: false })
+        return
+    }
+    let .Some(j) = f.entries.find_index({ e => e.os == new }) else { return f.rename_entry(ix, new) }
+    // Listed under both names: the entry under the new one is stale (gone before the rename found the name free)
+    // when the disk has this item there.
+    let id = f.entries[ix].id
+    if id is .Some(_) && satchel.fs.ident_at(f.cwd.join_path(new)) == id { f.rename_listed([(ix, new.clone())], [(j, ix)]) }
+}
+
+/// Renames entries in the listing itself: `renames`, by index, where each entry `stale.0` was listed under a new
+/// name but gone before the rename found it free: entry `stale.1`, renamed to it, takes its place (its row, and
+/// its selection when it's the same kind of item, as a read of the folder would have it). Without stale entries,
+/// only the entries renamed change (the rows too, if one is hidden or filtered out now, or back).
+priv fn Folder.rename_listed(mut f: Folder, renames: Vec<(u64, std.path.OsPath)>, stale: Vec<(u64, u64)>) {
+    if stale.is_empty() {
+        for r in renames { f.rename_entry(r.0, r.1) }
+        return
+    }
+    let gone: Map<u64, u64> = Map.new()
+    for s in stale { gone.insert(s.0, s.1) }
+    // The cursor stays on its item; on a stale row, it goes to the item that takes its place.
+    let at = f.cursor_entry()
+    if at is .Some(c) && gone.get_cloned(c) is .Some(heir) { at = .Some(heir) }
+    f.carry_marks()
+    let old = std.mem.take(mut f.carry)
+    // The item renamed takes the stale row's selection when it's the same kind of thing, as a read of the folder
+    // would ([`find_named`]).
+    for s in stale {
+        let alike = f.entries[s.0].is_dir == f.entries[s.1].is_dir && f.entries[s.0].is_link == f.entries[s.1].is_link
+        if alike && old.get(s.0) { old.set(s.1) }
+    }
+    for r in renames { set_name(mut f.entries[r.0], r.1) }
+    let carry = satchel.marked.Bits.new()
+    let kept: Vec<satchel.fs.Entry> = Vec.with_capacity(f.entries.len())
+    let to: Option<u64> = .None
+    let i: u64 = 0
+    for e in move std.mem.take(mut f.entries) {
+        if !gone.contains(i) {
+            if old.get(i) { carry.set(kept.len()) }
+            if at == .Some(i) { to = .Some(kept.len()) }
+            kept.push(e)
+        }
+        i += 1
+    }
+    f.entries = move kept
+    f.carry = move carry
+    let _ = f.refilter_carried(to)
+}
+
+/// Entry `ix` is called `new` now, in the listing itself.
+priv fn Folder.rename_entry(mut f: Folder, ix: u64, new: std.path.OsPath) {
+    let q = f.query()
+    let before = passes(f.entries[ix], q, f.show_hidden)
+    set_name(mut f.entries[ix], new)
+    if passes(f.entries[ix], q, f.show_hidden) == before {
+        // The same rows: its row shows the new name.
+        f.bump()
+        return
+    }
+    f.refilter_here()
+}
+
+/// Entry `e` is called `new` now: its name, sort key and (a dot) whether it's hidden; other ways of hiding (a
+/// flag) come with the fresh read.
+pub fn set_name(mut e: satchel.fs.Entry, new: std.path.OsPath) {
+    let was_dot = e.name.starts_with(".")
+    e.os = new.clone()
+    e.name = satchel.fs.lossy(new)
+    e.lower = satchel.fs.lower(e.name)
+    e.key = "f:${e.name}"
+    e.hidden = e.name.starts_with(".") || (e.hidden && !was_dot)
+}
+
+/// A new listing landed: labels of renames that landed go (it has them), and so does every label when it's
+/// another folder; an inline rename still on its way keeps its label on a row still called what it was. Looks
+/// through the listing only while a rename is on its way.
+pub fn Folder.listing_replaced(mut f: Folder, moved: bool) {
+    if f.labels.is_empty() { return }
+    if moved { return f.labels.clear() }
+    let labels = std.mem.take(mut f.labels)
+    for old in labels.keys() {
+        let .Some(l) = labels.get_cloned(old) else { continue }
+        if l.waiting && f.entries.any({ e => e.os == old && (l.id is .None || e.id is .None || e.id == l.id) }) { f.labels.insert(old.clone(), l.clone()) }
+    }
+}
+
+/// [`Folder.renamed_paths`] in a folder's own listing, by the items' names (`pairs`: old and new). An item listed
+/// under both names was read since the rename (the one under the old name is a newcomer: left alone), or the entry
+/// under the new name is stale (gone before the rename found the name free: the item takes its place); the disk
+/// says which. One pass, however many there are.
+priv fn Folder.rename_names(mut f: Folder, pairs: Vec<(std.path.OsPath, std.path.OsPath)>) needs { satchel.Os } {
+    let olds = names_for(pairs.len())
+    let news = names_for(pairs.len())
+    for p in 0..pairs.len() {
+        olds.at.insert(std.slice.to_vec(pairs[p].0.view_of()), p)
+        news.at.insert(std.slice.to_vec(pairs[p].1.view_of()), p)
+    }
+    let from: Vec<Option<u64>> = [.None for _ in pairs]
+    let to: Vec<Option<u64>> = [.None for _ in pairs]
+    for i in 0..f.entries.len() {
+        let name: [u8] = f.entries[i].os.view_of()
+        if olds.at.index_of_slice_opt(name) is .Some(p) { from[p] = .Some(i) }
+        if news.at.index_of_slice_opt(name) is .Some(p) { to[p] = .Some(i) }
+    }
+    let renames: Vec<(u64, std.path.OsPath)> = []
+    let stale: Vec<(u64, u64)> = []
+    for p in 0..pairs.len() {
+        let .Some(i) = from[p] else { continue }
+        let new = pairs[p].1.clone()
+        let .Some(j) = to[p] else {
+            renames.push((i, new))
+            continue
+        }
+        let id = f.entries[i].id
+        if id is .Some(_) && satchel.fs.ident_at(f.cwd.join_path(new)) == id {
+            renames.push((i, new))
+            stale.push((j, i))
+        }
+    }
+    f.rename_listed(renames, stale)
+}
+
+/// Items renamed on disk (`(from, to)`, absolute, each within its own folder): shows the ones in this folder (or,
+/// in a search, among the results) under their new names at once, keeping them selected if they were (a fresh read
+/// follows). In a search, results inside a renamed folder follow it. One pass, however many were renamed.
+pub fn Folder.renamed_paths(mut f: Folder, pairs: Vec<(std.path.OsPath, std.path.OsPath)>) needs { satchel.Os } {
+    let searching = f.searching()
+    let here: Vec<(std.path.OsPath, std.path.OsPath)> = []
+    for p in pairs {
+        if searching {
+            if satchel.fs.strip_prefix(p.0, f.cwd) is .Some(a) && satchel.fs.strip_prefix(p.1, f.cwd) is .Some(b) { here.push((a, b)) }
+        } else if p.0.parent() is .Some(d) && f.cwd.eq_bytes(d) {
+            if satchel.fs.file_name(p.0) is .Some(a) && satchel.fs.file_name(p.1) is .Some(b) { here.push((a, b)) }
+        }
+    }
+    if here.is_empty() { return }
+    if searching { return f.rename_results(here) }
+    // A listing too big to look through within a frame isn't changed: each row renamed shows its new name as a
+    // label, and every action on it waits, until the read the change asks for lands.
+    if f.entries.len() > SCAN_MAX {
+        for p in here { f.labels.insert(p.0.clone(), Label { name: satchel.fs.lossy(p.1), waiting: false }) }
+        f.bump()
+        return
+    }
+    f.rename_names(here)
+}
+
+/// [`Folder.renamed_paths`] among a search's results, by their paths from the folder searched.
+priv fn Folder.rename_results(mut f: Folder, pairs: Vec<(std.path.OsPath, std.path.OsPath)>) needs { satchel.Os } {
+    let names = names_for(pairs.len())
+    for p in 0..pairs.len() { names.at.insert(std.slice.to_vec(pairs[p].0.view_of()), p) }
+    let at = f.cursor_entry()
+    f.carry_marks()
+    for e in mut f.entries {
+        if names.at.index_of_slice_opt(e.os.view_of()) is .Some(p) {
+            let new = pairs[p].1.clone()
+            let was_dot = e.name.starts_with(".")
+            e.name = if new.file_name() is .Some(n) { satchel.fs.lossy_of(n) } else { "" }
+            e.lower = satchel.fs.lower(e.name)
+            e.hidden = e.name.starts_with(".") || (e.hidden && !was_dot)
+            e.os = new
+            continue
+        }
+        // In a folder that was renamed: the nearest one says.
+        let up = satchel.fs.parent(e.os)
+        while up is .Some(dir) && !dir.is_empty() {
+            if names.at.index_of_slice_opt(dir.view_of()) is .Some(p) {
+                if satchel.fs.strip_prefix(e.os, dir) is .Some(rest) { e.os = pairs[p].1.join_path(rest) }
+                break
+            }
+            up = satchel.fs.parent(dir)
+        }
+    }
+    let _ = f.refilter_carried(at)
+}
+
+/// Rows whose identity is one an operation's own change replaced ([`satchel.ops.Outcome.reidentified`]: where
+/// identity is told by ctime alone) take the new one, whatever their name: the item renamed, and other names for the
+/// same inode (hard links). A row whose identity was already stale (changed by another app first) matches nothing and
+/// stays so.
+pub fn Folder.reidentify(mut f: Folder, pairs: Vec<(satchel.fs.Ident, satchel.fs.Ident)>) {
+    if pairs.is_empty() { return }
+    for e in mut f.entries { if e.id is .Some(id) { e.id = .Some(satchel.ops.reidentified(id, pairs)) } }
+}

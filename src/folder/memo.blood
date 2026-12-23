@@ -1,0 +1,193 @@
+/// What a hidden tab keeps, and a folder shown again from it.
+namespace satchel.folder
+
+/// What a hidden tab keeps. No entries: its folder is read again when it's shown.
+@derive(Eq, Show)
+pub struct TabMemo {
+    pub path: std.path.OsPath
+    pub back: Vec<std.path.OsPath> = []
+    pub fwd: Vec<std.path.OsPath> = []
+    /// The selection, exactly, in display order (only the cursor's name: just it).
+    pub select: Vec<std.path.OsPath> = []
+    /// The cursor's item (which may be deselected).
+    pub cursor: Option<std.path.OsPath> = .None
+    /// Nothing was selected.
+    pub none: bool = false
+    /// How far the list was scrolled, in points.
+    pub scroll: f32 = 0.0
+    pub filter: str = ""
+    /// The go-to field was open ([`Folder.goto`]), with `filter` its text (or emptied).
+    pub goto: bool = false
+    pub sort: satchel.fs.Sort
+    /// The user chose this tab's sort (see [`Folder.sort_set`]).
+    pub sort_set: bool = false
+    /// It was showing a search for this: showing the tab again searches again (nothing of the results
+    /// is kept).
+    pub search: Option<str> = .None
+    /// List, icons, columns or tiles.
+    pub view: satchel.grid.ViewMode = .List
+    /// The identities of `select` and the cursor's item: shown again, the tab finds an item renamed
+    /// meanwhile under its new name ([`Pending.ids`]).
+    pub ids: Ids = Ids {}
+}
+
+/// This tab's lightweight state, to keep while it's hidden.
+pub fn Folder.memo(f: Folder) -> TabMemo {
+    // Searching: the plain listing's state, and the query to search for again.
+    if f.search is .Some(s) && f.plain is .Some(plain) {
+        let m = plain.clone()
+        m.search = if s.edit.trim().is_empty() { .None } else { .Some(s.edit.clone()) }
+        m.view = f.view
+        return m
+    }
+    let m = TabMemo { path: f.cwd.clone(), sort: f.sort, sort_set: f.sort_set, view: f.view }
+    // On its way somewhere (a folder opened, a request from another app) when it's hidden: keep where
+    // it's going and what it was going to select, with the history as landing would leave it, so the
+    // hidden tab shows that folder (independent of disk timing).
+    if f.pending is .Some(p) && p.nav.goes() {
+        m.path = p.path.clone()
+        m.back = f.back.clone()
+        m.fwd = f.fwd.clone()
+        went(mut m.back, mut m.fwd, p.nav, f.cwd)
+        m.select = p.select.clone()
+        m.cursor = p.cursor.clone()
+        m.none = p.none
+        m.ids = p.ids.clone()
+        return m
+    }
+    m.back = f.back.clone()
+    m.fwd = f.fwd.clone()
+    m.filter = f.filter.clone()
+    m.goto = f.goto
+    // Hidden again before its read landed: keep what it was going to restore.
+    if f.pending is .Some(p) && p.nav is .Show {
+        m.select = p.select.clone()
+        m.cursor = p.cursor.clone()
+        m.none = p.none
+        m.scroll = p.scroll
+        m.ids = p.ids.clone()
+        return m
+    }
+    m.scroll = f.scroll
+    if f.is_drives() {
+        if f.selected_drive() is .Some(d) { m.select = [d.path.clone()] }
+        m.none = f.drives is .Some(d) && d.none
+        return m
+    }
+    // The selection exactly (in display order, so it reads back the same), and the cursor apart: it may
+    // be off the selection. With their identities, so an item renamed while the tab is hidden is found
+    // under its new name.
+    let items = f.targets()
+    m.ids = Ids { select: [f.entries[i].id for i in items], cursor: if f.cursor() is .Some(e) { e.id } else { .None } }
+    m.select = [f.entries[i].os.clone() for i in items]
+    m.cursor = f.cursor_name()
+    m.none = m.select.is_empty()
+    m
+}
+
+/// What going from `cwd` the way `nav` says does to the history.
+priv fn went(mut back: Vec<std.path.OsPath>, mut fwd: Vec<std.path.OsPath>, nav: Nav, cwd: std.path.OsPath) {
+    match nav {
+        .New => {
+            back.push(cwd.clone())
+            fwd.clear()
+        }
+        .Back => {
+            let _ = back.try_pop()
+            fwd.push(cwd.clone())
+        }
+        .Forward => {
+            let _ = fwd.try_pop()
+            back.push(cwd.clone())
+        }
+        .Fresh => {
+            back.clear()
+            fwd.clear()
+        }
+        .Reload | .Show => {}
+    }
+}
+
+/// Shows a hidden tab: its path, history, filter and sort at once, an empty list until its fresh read
+/// (request `req`) lands, then its selection and scroll. The caller sends the read ([`Folder.read`]) and
+/// waits a frame at most for it: a local folder lands in the same frame, a slow one later.
+pub fn Folder.show(mut f: Folder, req: u64, move m: TabMemo, mut q: satchel.volinfo.Queue) {
+    // The tab that was here is hidden now: its search, if any, stops, and an answer about its volume
+    // isn't wanted. (Its read stops when this one takes its place.)
+    f.leave(mut q)
+    f.end_search()
+    f.grid_rows = .None
+    f.tiles_for = .None
+    f.drop_columns()
+    f.adopted = .None
+    f.clear()
+    f.labels.clear()
+    f.reread = false
+    f.drop_target = .None
+    f.dir_id = .None
+    f.cwd = m.path.clone()
+    f.back = m.back.clone()
+    f.fwd = m.fwd.clone()
+    f.filter = m.filter.clone()
+    f.goto = m.goto
+    f.sort = m.sort
+    f.sort_set = m.sort_set
+    f.view = m.view
+    f.scroll = m.scroll
+    let p = Pending {
+        req, path: m.path.clone(), nav: .Show, select: m.select.clone(), cursor: m.cursor.clone(), none: m.none,
+        scroll: m.scroll, picks: f.selection.picks, ids: m.ids.clone(),
+    }
+    f.ask = .Some(.Read { req, path: p.path.clone(), sort: f.sort, pick: pick_of(p), user: "" })
+    f.pending = .Some(move p)
+}
+
+/// No entries, no rows, nothing selected.
+pub fn Folder.clear(mut f: Folder) {
+    f.entries = []
+    f.visible = satchel.marked.Rows.new()
+    f.selection.marked.clear()
+    f.selection.sel = 0
+    f.selection.anchor = 0
+    f.bump()
+}
+
+/// The most entries a second pane copies on the window's thread (2 ms); a bigger folder it reads.
+const COPY_MAX: u64 = 20_000
+
+/// The same folder as `other`, as a second pane opened on it: its listing as on screen, the cursor on the
+/// same name, no history or filter. It may have something to read ([`Folder.read`]), as request `req`:
+/// what `other` is still reading, or a folder too big to copy within a frame.
+pub fn Folder.same_as(id: u64, lane: u64, other: Folder, req: u64, mut q: satchel.volinfo.Queue) -> Folder {
+    let f = Folder.new(id, lane, other.cwd.clone(), other.sort, other.show_hidden)
+    f.sort_set = other.sort_set
+    f.view = other.view
+    f.dir_id = other.dir_id
+    f.free_read = other.free_read.clone()
+    if other.is_drives() {
+        if other.is_loading() {
+            f.request(req, satchel.drives.path(), .Reload, [], false)
+        } else if other.drives is .Some(d) {
+            let n = satchel.drives.Drives.new(d.items.clone())
+            n.sel = if n.visible.is_empty() { 0 } else { std.num.min(d.sel, n.visible.len() - 1) }
+            n.none = d.none
+            n.ask_spaces(mut q)
+            f.drives = .Some(move n)
+        }
+        return f
+    }
+    // A search's results stay its own: the new pane reads the folder.
+    if other.is_loading() || other.searching() {
+        f.request(req, other.cwd.clone(), .Reload, [], false)
+        return f
+    }
+    if other.entries.len() > COPY_MAX {
+        f.request(req, other.cwd.clone(), .Reload, if other.cursor_name() is .Some(n) { [n] } else { [] }, false)
+        return f
+    }
+    f.entries = other.entries.clone()
+    f.now = other.now
+    let _ = f.refilter_carried(other.cursor_entry())
+    f.selection.anchor = f.selection.sel
+    f
+}
