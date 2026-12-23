@@ -50,6 +50,8 @@ fn State.fail_note(mut s: State, move why: str) {
 
 /// Sends the read pane `ix`'s folder has asked for, if it has one to send.
 pub fn State.send(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    // A search it left stops first: its threads are wanted for the folder.
+    s.end_searches(mut app, ix)
     let lane = s.panes[ix].f.lane
     if s.panes[ix].f.read(mut app.spaces, app.user) is .Some(ask) { app.ask_as(lane, ask.req(), .Folder(move ask)) }
 }
@@ -93,6 +95,7 @@ pub fn State.parent(mut s: State, mut app: App) needs { satchel.Os } {
 
 /// Opens the Drives ("This PC" on Windows) view in the active pane.
 pub fn State.go_drives(mut s: State, mut app: App) needs { satchel.Os } {
+    s.leave_search(mut app, s.active)
     if !s.panes[s.active].f.is_drives() { s.go(mut app, satchel.drives.path(), .New, .None) }
 }
 
@@ -124,8 +127,10 @@ pub fn State.reload_selecting(mut s: State, mut app: App, move names: Vec<std.pa
     s.reload_pane(mut app, s.active, move names, rename)
 }
 
-/// ⌘R: reads the folder again.
-pub fn State.reload(mut s: State, mut app: App) needs { satchel.Os } { s.reload_selecting(mut app, [], false) }
+/// ⌘R: reads the folder again, or in a search walks again.
+pub fn State.reload(mut s: State, mut app: App) needs { satchel.Os } {
+    if s.panes[s.active].f.searching() { s.restart_search(mut app, s.active) } else { s.reload_selecting(mut app, [], false) }
+}
 
 /// Whether one of `paths` (items chosen earlier: an open box's, a menu's, a dialog's) shows a label in
 /// a pane on its folder now: acting on it waits for the folder to be read again.
