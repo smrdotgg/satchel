@@ -6,12 +6,13 @@
 namespace satchel.view
 
 priv fn card_style(l: Look, radius: f32, dy: f32, blur: f32) -> ui.Style {
-    // `ui`'s shadows are black: the light look's, which is nearly so, is that much of it.
-    filled(ui.Style { radius, border_w: 1.0, border: .Some(l.t.card_border), shadow_dy: dy, shadow_blur: blur, shadow_alpha: l.t.shadow.a, clip_children: true, ..ui.Style {} }, l.t.card)
+    // `ui`'s shadows are black, and the light look's is nearly so.
+    let shadow = l.veil(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: l.t.shadow.a }).a
+    filled(ui.Style { radius, border_w: 1.0, border: .Some(l.t.card_border), shadow_dy: dy, shadow_blur: blur, shadow_alpha: shadow, clip_children: true, ..ui.Style {} }, l, l.t.card)
 }
 
 /// A layer over the whole window that keeps every press from what's under it.
-priv fn layer_style() -> ui.Style { filled(ui.Style { overlay: true, ..ui.Style {} }, CLEAR) }
+priv fn layer_style(l: Look) -> ui.Style { filled(ui.Style { overlay: true, ..ui.Style {} }, l, CLEAR) }
 
 /// What the layer around a card does with input that isn't the card's: a press closes it, and nothing
 /// else gets through.
@@ -31,25 +32,25 @@ priv fn inside<Msg>(e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-/// A card that's open: what [`close_card`] ends.
-pub struct Card { priv layer: ui.Group, priv room: ui.Group, priv card: ui.Group }
+/// A card that's open: the look of what's on it, and what [`close_card`] ends.
+pub struct Card { priv layer: ui.Group, priv room: ui.Group, priv card: ui.Group, pub look: Look }
 
 /// Opens a card `max_w` points wide at most, near the window's top, with the window behind it out of
 /// reach. `name` is what a reader calls it.
 pub fn open_card<Msg>(mut v: ui.View<Msg>, key: str, name: str, max_w: f32, l: Look) -> Card {
-    let under = v.style(layer_style())
+    let under = v.style(layer_style(l))
     let s = v.style(card_style(l, 10.0, 4.0, 10.0))
     let layer = v.open_stack(key, ui.Box { w: .Fill, h: .Fill, style: under })
     let room = v.open_row("room", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { left: 20.0, top: BAR_H + 6.0, right: 20.0, bottom: 0.0 } })
     let card = v.open_col("card", ui.Box { w: .Fill, h: .Hug, max_w, style: s })
     v.describe(0, name)
     v.describe_dialog()
-    Card { layer: move layer, room: move room, card: move card }
+    Card { layer: move layer, room: move room, card: move card, look: l.over(l.t.card) }
 }
 
 /// Ends the card. A press outside it sends `close`.
 pub fn close_card<Msg: std.Clone>(mut v: ui.View<Msg>, move c: Card, close: Msg) {
-    let Card { layer, room, card } = move c
+    let Card { layer, room, card, look: _ } = move c
     v.end(move card)
     v.on_input({ move e => inside(e) })
     v.end(move room)
@@ -57,21 +58,24 @@ pub fn close_card<Msg: std.Clone>(mut v: ui.View<Msg>, move c: Card, close: Msg)
     v.on_input({ move e => outside(e, close) })
 }
 
-/// [`open_card`], `body` and [`close_card`].
-pub fn overlay_card<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, max_w: f32, l: Look, close: Msg, body: |mut ui.View<Msg>| -> ()) {
+/// [`open_card`], `body` in the card's look, and [`close_card`].
+pub fn overlay_card<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, max_w: f32, l: Look, close: Msg, body: |mut ui.View<Msg>, move Look| -> ()) {
     let c = open_card(mut v, key, name, max_w, l)
-    body(mut v)
+    let inner = c.look
+    body(mut v, move inner)
     close_card(mut v, move c, close)
 }
 
 /// A question or a page of its own: its title and what it says, then `body` (its buttons, mostly). It
 /// has the window to itself until it's answered.
-pub fn dialog<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, says: str, w: f32, l: Look, close: Msg, body: |mut ui.View<Msg>| -> ()) {
+pub fn dialog<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, says: str, w: f32, l: Look, close: Msg, body: |mut ui.View<Msg>, move Look| -> ()) {
     let c = open_card(mut v, key, title, w, l)
+    let l = c.look
     let inner = v.open_col("inner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: pad(20.0, 18.0) })
     line(mut v, "title", title, TITLE, l.t.text, l)
     if says.len > 0 { para(mut v, "says", says, BODY, l.t.text_secondary, w - 40.0, l) }
-    body(mut v)
+    let on_card = c.look
+    body(mut v, move on_card)
     v.end(move inner)
     close_card(mut v, move c, close)
 }
@@ -125,16 +129,17 @@ pub fn menu_h(rows: [MenuRow]) -> f32 {
 pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, rows: [MenuRow], x: f32, y: f32, size: [f32; 2], at: Option<u64>, l: Look, close: Msg, pick: |u64| -> Msg) {
     let h = menu_h(rows)
     let (left, top) = menu_origin(x, y, MENU_W, h, .Some(size))
-    let layer = v.style(layer_style())
+    let layer = v.style(layer_style(l))
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: layer, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
         let s = v.style(card_style(l, 7.0, 4.0, 14.0))
         let g = v.open_col("card", ui.Box { w: .Fixed(MENU_W), h: .Fixed(h), pad: pad(MENU_PAD, MENU_PAD), style: s })
         v.describe(0, "Actions")
+        let l = l.over(l.t.card)
         for i in 0..rows.len() {
             match rows[i] {
                 .Separator => {
                     let g = v.open_stack("sep-$i", ui.Box { w: .Fill, h: .Fixed(MENU_SEP_H) })
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 4.0, MENU_W - 2.0 * MENU_PAD, 1.0), fill: l.t.separator })
+                    mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 4.0, MENU_W - 2.0 * MENU_PAD, 1.0), fill: l.t.separator })
                     v.end(move g)
                     v.decorative()
                 }
@@ -148,7 +153,7 @@ pub fn menu<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, rows: [MenuRow], x: f
 }
 
 priv fn menu_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, keys: str, on: bool, checked: Option<bool>, lit: bool, l: Look, move msg: Msg) {
-    let (ink, dim) = if lit { (l.sel_text, l.sel_text.with_alpha(0.8)) }
+    let (tint, dim) = if lit { (l.sel_text, l.sel_text.with_alpha(0.8)) }
         else if on { (l.t.text, l.t.text_secondary) }
         else { (l.t.text_secondary.with_alpha(0.55), l.t.text_secondary.with_alpha(0.45)) }
     let w = MENU_W - 2.0 * MENU_PAD
@@ -157,15 +162,16 @@ priv fn menu_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, keys
     // A toggle's check has a column of its own, so the titles line up.
     let left = if checked is .Some(_) { 36.0 } else { 10.0 }
     let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(MENU_ROW_H) })
-    let base = ui.Style { radius: 4.0, font, color: .Some(ink), pad: ui.Insets { left, top: 0.0, right: 26.0 + keys_w, bottom: 0.0 }, ..ui.Style {} }
-    let s = v.style(if lit { filled(base, l.accent) } else if on { hovers(base, l, CLEAR) } else { filled(base, CLEAR) })
+    let base = ui.Style { radius: 4.0, font, color: .Some(tint), pad: ui.Insets { left, top: 0.0, right: 26.0 + keys_w, bottom: 0.0 }, ..ui.Style {} }
+    let s = v.style(if lit { filled(base, l, l.accent) } else if on { hovers(base, l, CLEAR) } else { filled(base, l, CLEAR) })
     let again = msg.clone()
     v.button_box("press", title, .Fill, .Fill, s, move msg)
     v.describe((if on { 0 } else { ui.DISABLED }) | (if checked == .Some(true) { ui.CHECKED } else { 0 }), keys)
     if on { on_down(mut v, l, again) }
     let marks = open_marks(mut v)
-    if checked == .Some(true) { let _ = v.paint_text("✓", row_text(10.0, 16.0, l, BODY, ink)) }
-    if keys_w > 0.0 { let _ = v.paint_text(keys, row_text(w - 10.0 - keys_w, keys_w + 1.0, l, BODY, dim)) }
+    let l = if lit { l.over(l.accent) } else { l }
+    if checked == .Some(true) { print(mut v, l, "✓", row_text(10.0, 16.0, l, BODY, tint)) }
+    if keys_w > 0.0 { print(mut v, l, keys, row_text(w - 10.0 - keys_w, keys_w + 1.0, l, BODY, dim)) }
     v.end(move marks)
     v.end(move box)
 }
@@ -177,13 +183,16 @@ fn row_text(x: f32, w: f32, l: Look, t: TextStyle, color: ui.Color) -> ui.PaintT
 
 /// A card that isn't modal, with its lower left corner at (`x`, `bottom`) in a window `h` points tall: the
 /// completions over the line being typed. The window behind it stays in reach.
-pub fn popup<Msg>(mut v: ui.View<Msg>, key: str, name: str, x: f32, bottom: f32, w: f32, l: Look, body: |mut ui.View<Msg>| -> ()) {
-    let layer = v.style(filled(ui.Style { overlay: true, blocks_input: false, ..ui.Style {} }, CLEAR))
-    v.col(key, ui.Box { w: .Fill, h: .Fill, justify: .End, style: layer, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom } }) { mut v =>
-        let s = v.style(ui.Style { blocks_input: false, ..card_style(l, 7.0, 4.0, 10.0) })
-        v.col("card", ui.Box { w: .Fixed(w), h: .Hug, pad: pad(4.0, 4.0), style: s }, body)
-        v.describe(0, name)
-    }
+pub fn popup<Msg>(mut v: ui.View<Msg>, key: str, name: str, x: f32, bottom: f32, w: f32, l: Look, body: |mut ui.View<Msg>, move Look| -> ()) {
+    let layer = v.style(filled(ui.Style { overlay: true, blocks_input: false, ..ui.Style {} }, l, CLEAR))
+    let s = v.style(ui.Style { blocks_input: false, ..card_style(l, 7.0, 4.0, 10.0) })
+    let g = v.open_col(key, ui.Box { w: .Fill, h: .Fill, justify: .End, style: layer, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom } })
+    let card = v.open_col("card", ui.Box { w: .Fixed(w), h: .Hug, pad: pad(4.0, 4.0), style: s })
+    v.describe(0, name)
+    let inner = l.over(l.t.card)
+    body(mut v, move inner)
+    v.end(move card)
+    v.end(move g)
 }
 
 /// The tooltip of a control at `of` (window points): a small card under it, or over it when there's no
@@ -194,9 +203,9 @@ pub fn tip<Msg>(mut v: ui.View<Msg>, key: str, text: str, of: ui.Rect, size: [f3
     let x = std.f32.round(std.f32.max(std.f32.min(of.x + of.w / 2.0 - w / 2.0, size[0] - 4.0 - w), 4.0))
     let y = if of.y + of.h + 6.0 + TIP_H <= size[1] - 4.0 { of.y + of.h + 6.0 } else { of.y - 4.0 - TIP_H }
     let (fill, ink, edge) = if l.dark { (grey(0.17), grey(0.93), WHITE.with_alpha(0.14)) } else { (grey(0.98), grey(0.11), ui.Color { a: 0.16, ..grey(0.0) }) }
-    let layer = v.style(filled(ui.Style { overlay: true, blocks_input: false, ..ui.Style {} }, CLEAR))
+    let layer = v.style(filled(ui.Style { overlay: true, blocks_input: false, ..ui.Style {} }, l, CLEAR))
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: layer, pad: ui.Insets { left: x, top: std.f32.round(y), right: 0.0, bottom: 0.0 } }) { mut v =>
-        let s = v.style(filled(ui.Style { overlay: true, blocks_input: false, radius: 5.0, border_w: 1.0, border: .Some(edge), font, color: .Some(ink), ..ui.Style {} }, fill))
+        let s = v.style(filled(ui.Style { overlay: true, blocks_input: false, radius: 5.0, border_w: 1.0, border: .Some(edge), font, color: .Some(ink), ..ui.Style {} }, l, fill))
         v.row("card", ui.Box { w: .Fixed(w), h: .Fixed(TIP_H), pad: pad(7.0, 4.0), style: s }) { mut v =>
             v.text_box("text", text, .Fill, .Fill, s)
         }
