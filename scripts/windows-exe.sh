@@ -16,7 +16,14 @@ set -euo pipefail
 
 if [ "${1:-}" = export ]; then
 	entry=$2 ir=$3
-	rm -rf "$ir"
+	# Only an earlier export is thrown away, never another folder named by mistake.
+	if [ -e "$ir" ]; then
+		if [ ! -f "$ir/MANIFEST.txt" ] || [ ! -f "$ir/bootstrap.ps1" ]; then
+			echo "windows-exe.sh: $ir is there and isn't a program exported before" >&2
+			exit 1
+		fi
+		rm -rf "$ir"
+	fi
 	mkdir -p "$(dirname "$ir")"
 	# Any 64-bit PC, as Satchel has always run on: Blood's own choice needs one from 2013 or later.
 	BLOOD_CPU=x86-64 blood build "$entry" "${PROFILE:---release}" --emit ir --target x86_64-pc-windows-msvc -o "$ir"

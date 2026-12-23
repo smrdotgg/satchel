@@ -14,11 +14,6 @@
   1.21.4). It's told to follow none, and Satchel reads each and asks for the next itself, over HTTPS
   only. wget2, which some systems install as `wget`, wasn't tried.
 - **Which processor this is.** `std.os` doesn't say on Windows, so the environment is asked.
-- **One file is no longer all of Satchel on Linux.** A Blood binary needs `libwgpu_native.so`. The
-  updater swaps both, the library first, and puts both back if either fails. The package, the install
-  scripts and the binary's `rpath` don't carry the library yet. Satchels already installed take only
-  `satchel` out of a package, so one that needs the library beside it would leave them unable to
-  start.
 
 ## Compress and Extract
 
