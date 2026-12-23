@@ -79,11 +79,12 @@ test "what took a renamed item's name is never trashed or deleted for it" {
                     assert rig.s.unavailable(rig.app, how) == .Some("Select an item first")
                 }
                 rig.s.note = .None
+                // (In a folder too big to change, the row waits for the read.)
                 let refusal = if big { UPDATING } else if how is .Trash { "was replaced since the folder was read" } else { "isn't the item you chose" }
                 rig.run(how)
                 if rig.s.asking is .Some(_) { rig.on(.Answer(.Action)) }
                 rig.settle()
-                assert rig.text("d/renamed/theirs") == "someone else's" && rig.has("d/parked/mine") && rig.has("d/other.txt")
+                assert rig.text("d/renamed/theirs") == "someone else's" && rig.has("aside/mine") && rig.has("d/other.txt")
                 assert rig.app.undo.len() == 1 && rig.picked() == ""
                 // It says why, plainly.
                 assert wait || rig.note().contains(refusal)
@@ -92,13 +93,11 @@ test "what took a renamed item's name is never trashed or deleted for it" {
     }
 }
 
-/// The folder at `~/d/name` is moved aside, and another is made in its place.
+/// The folder at `~/d/name` is moved to `~/aside`, and another is made in its place.
 priv fn Rig.swap(r: Rig, name: str) needs { satchel.Os } fails { satchel.fs.IoError } {
-    satchel.fs.rename(r.path("d/$name"), r.path("d/parked"))?
+    satchel.fs.rename(r.path("d/$name"), r.path("aside"))?
     satchel.fs.create_dir(r.path("d/$name"))?
     r.write("d/$name/theirs", "someone else's")?
-    // (Out of the way of what's selected and what's listed.)
-    satchel.fs.create_dir_all(r.path("aside"))?
 }
 
 /// The same for a file and for a batch, whose results the read selects by name.
