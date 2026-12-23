@@ -15,7 +15,7 @@ _The project was called Arbor until 14 November 2026._
   rewritten in [Blood](https://github.com/anomalyco/blood), with Blood's `ui` as the UI library. It's one
   pull request, and merging it publishes it to users, so it's a draft until the points below are settled.
   Entries further down name files of the Rust version (`src/foo.rs` is `src/foo.blood` now, or a file in
-  `src/foo/`). The judgment calls:
+  `src/foo/`) and `RUNE-GAPS.md`, which is in git's history up to e7d3add. The judgment calls:
   - **The same app, not a new one.** Same commands, keys, words, files on disk and safety rules, and the
     Rust tests came along. What `ui` can't do is worked around in Satchel and listed in `BLOOD-GAPS.md`.
   - **Blood is pinned** (`BLOOD_REV`, 0.0.19). It's young, and each release may change the language.
