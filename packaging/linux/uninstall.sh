@@ -12,11 +12,9 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${PREFIX:-}" ]; then
 	bin=$PREFIX/bin
-	lib=$PREFIX/lib/satchel
 	data=$PREFIX/share
 else
 	bin=$HOME/.local/bin
-	lib=$HOME/.local/lib/satchel
 	data=${XDG_DATA_HOME:-$HOME/.local/share}
 fi
 config=${XDG_CONFIG_HOME:-$HOME/.config}
@@ -148,8 +146,7 @@ if [ -z "$restored" ]; then
 	rm -f "$backup"
 fi
 
-rm -f "$bin/satchel" "$data/applications/satchel.desktop" "$lib/libwgpu_native.so"
-rmdir "$lib" 2>/dev/null || true
+rm -f "$bin/satchel" "$data/applications/satchel.desktop"
 for n in 16 24 32 48 64 128 256 512; do
 	rm -f "$data/icons/hicolor/${n}x${n}/apps/satchel.png"
 done
