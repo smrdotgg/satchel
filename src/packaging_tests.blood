@@ -188,36 +188,7 @@ test "uninstall never strands the folder default" {
     }
 }
 
-/// A package that brings the library that draws: it goes where the installed binary looks for it
-/// (`../lib/satchel`), an older one is replaced, and it goes again with the rest.
-test "the library is installed and removed with Satchel" {
-    if !(std.os.target() is .Linux) { return }
-    provide { satchel.Live, std.Unsafe } {
-        std.r#test.with_temp_dir("satchel-pkg-library") { root =>
-            let pkg = package(root)
-            let (home, lib) = ("$root/my home", "$root/my home/.local/lib/satchel")
-            folder(home)
-            // A package without one leaves no folder for it.
-            assert run(pkg, "install.sh", home).ok
-            assert !here(lib)
-            put("$pkg/libwgpu_native.so", "old")
-            assert run(pkg, "install.sh", home).ok
-            put("$pkg/libwgpu_native.so", "new")
-            assert run(pkg, "install.sh", home).ok
-            assert text("$lib/libwgpu_native.so") == "new"
-            assert !here("$lib/libwgpu_native.so.new")
-            assert run(pkg, "uninstall.sh", home).ok
-            assert !here(lib) && !here("$home/.local/bin/satchel")
-            // What else is in there isn't Satchel's to remove.
-            assert run(pkg, "install.sh", home).ok
-            put("$lib/other", "theirs")
-            assert run(pkg, "uninstall.sh", home).ok
-            assert text("$lib/other") == "theirs" && !here("$lib/libwgpu_native.so")
-        }?
-    }
-}
-
-/// A `satchel` whose library is gone can't start (the loader says 127), so it can't restore either:
+/// A `satchel` that lacks a library of the system's can't start (the loader says 127), so it can't restore either:
 /// the one beside the script does, or the script itself. One that starts and then can't restore
 /// still stops everything.
 test "a Satchel that doesn't start doesn't strand the folder default" {

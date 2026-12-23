@@ -3,10 +3,6 @@
 /// that fails halfway.
 namespace satchel.update
 
-/// The library the Linux binary draws with, which its package has beside it: the two change
-/// together. macOS and Windows draw with what the system has.
-pub const LIBRARY: str = "libwgpu_native.so"
-
 priv const PIECE: u64 = 65536
 
 /// Extracts `satchel.exe` from a Windows release ZIP into `out_path` using Satchel's CRC-checked
@@ -37,31 +33,25 @@ pub fn extract_exe_from_zip(zip_path: std.path.OsPath, out_path: std.path.OsPath
     out.sync_all() catch { e => fail refused("Couldn't flush staged update: ${e.say}") }
 }
 
-/// Extracts the `satchel` binary from a Linux release `.tar.gz` into `out_path`, and the library
-/// beside it ([`LIBRARY`]) into `lib_path` if the package has one, using Satchel's CRC-checked
-/// gzip and tar reader ([`satchel.archive.tar`]); whether it had the library.
-pub fn extract_bin_from_targz(tar_path: std.path.OsPath, out_path: std.path.OsPath, lib_path: std.path.OsPath, stop: satchel.Stop) -> bool needs { satchel.Os } fails { satchel.Refused } {
+/// Extracts the `satchel` binary from a Linux release `.tar.gz` into `out_path`, using Satchel's
+/// CRC-checked gzip and tar reader ([`satchel.archive.tar`]).
+pub fn extract_bin_from_targz(tar_path: std.path.OsPath, out_path: std.path.OsPath, stop: satchel.Stop) needs { satchel.Os } fails { satchel.Refused } {
     let f = satchel.fs.File.open(tar_path) catch { e => fail refused("Couldn't open update archive: ${e.say}") }
     defer satchel.fs.File.close(move f)
     let rd = satchel.archive.tar.Reader.new(satchel.archive.tar.Gz.new())
-    let bin = false
-    let lib = false
+    let found = false
     loop {
         let .Some(e) = rd.next(f, stop, { _ => }) catch { e => fail refused("Invalid update archive: ${e.say()}") } else { break }
-        if !(e.kind is .File { .. }) { continue }
-        let name = last_part(e.name)
-        if name == "satchel" && !bin { unpack(mut rd, f, out_path, "satchel", stop)?; bin = true }
-        if name == LIBRARY && !lib { unpack(mut rd, f, lib_path, LIBRARY, stop)?; lib = true }
+        if e.kind is .File { .. } && last_part(e.name) == "satchel" { unpack(mut rd, f, out_path, stop)?; found = true; break }
     }
-    if !bin { fail refused("Update archive doesn't contain the satchel binary") }
+    if !found { fail refused("Update archive doesn't contain the satchel binary") }
     // Verify the gzip member's CRC and length before accepting the extracted binary.
     rd.last()
     rd.drain(f, stop, { _ => }) catch { e => fail refused("Update archive verification failed: ${e.say()}") }
-    lib
 }
 
 /// The entry just met, into the new file `to`.
-priv fn unpack(mut rd: satchel.archive.tar.Reader, f: satchel.fs.File, to: std.path.OsPath, name: str, stop: satchel.Stop) needs { satchel.Os } fails { satchel.Refused } {
+priv fn unpack(mut rd: satchel.archive.tar.Reader, f: satchel.fs.File, to: std.path.OsPath, stop: satchel.Stop) needs { satchel.Os } fails { satchel.Refused } {
     let out = stage(to)?
     defer satchel.fs.File.close(move out)
     let buf = std.bytes.Bytes.new()
@@ -69,7 +59,7 @@ priv fn unpack(mut rd: satchel.archive.tar.Reader, f: satchel.fs.File, to: std.p
         buf.clear()
         let n = rd.read_data(f, stop, mut buf) catch {
             satchel.archive.Error.Cancelled => fail cancelled()
-            e => fail refused("Couldn't extract $name: ${e.say()}")
+            e => fail refused("Couldn't extract satchel: ${e.say()}")
         }
         if n == 0 { break }
         out.write_all(buf.view_of()) catch { e => fail refused("Couldn't write staged update: ${e.say}") }
@@ -119,39 +109,9 @@ pub fn cleanup_old_exe() needs { satchel.Os } {
 }
 
 /// Puts `staged` in `exe`'s place on Linux, in one step: whatever starts Satchel meanwhile gets the
-/// old one or the new one. A new library (`lib`, staged too) goes in first, with the old one kept
-/// under another name until the binary is in, and put back if that fails: the two are only ever
-/// left as they were or both new.
-pub fn swap_linux_bin(exe: std.path.OsPath, staged: std.path.OsPath, lib: Option<std.path.OsPath>) needs { satchel.Os } fails { satchel.Refused } {
-    let .Some(dir) = satchel.fs.parent(exe) else { fail no_folder() }
-    let at = dir.join_str(LIBRARY)
-    let kept = dir.join_str(".$LIBRARY.old.${std.sys.Process.pid()}")
-    let had = false
-    if lib is .Some(new_lib) {
-        let _ = try satchel.fs.remove_file(kept)
-        // A second name for it, so it's never gone; a disk without those has it moved.
-        satchel.fs.hard_link(at, kept) catch { e => if e.kind != .NotFound {
-            satchel.fs.rename(at, kept) catch { e => fail refused("Couldn't keep the current $LIBRARY aside: ${e.say}") }
-        } }
-        had = (try satchel.fs.symlink_metadata(kept)) is .Ok(_)
-        satchel.fs.rename(new_lib, at) catch { e => fail refused("Couldn't replace ${satchel.fs.pretty(at)} (check write permissions): ${e.say}${put_back(kept, at, had)}") }
-    }
-    satchel.fs.rename(staged, exe) catch { e => {
-        let left = if lib is .Some(_) { put_back(kept, at, had) } else { "" }
-        fail refused("Couldn't replace ${satchel.fs.pretty(exe)} (check write permissions): ${e.say}$left")
-    } }
-    if had { let _ = try satchel.fs.remove_file(kept) }
-}
-
-/// The old library back in its place, or the new one gone when there was none; what to say if
-/// that couldn't be done.
-priv fn put_back(kept: std.path.OsPath, at: std.path.OsPath, had: bool) -> str needs { satchel.Os } {
-    if !had { let _ = try satchel.fs.remove_file(at); return "" }
-    if (try satchel.fs.rename(kept, at)) is .Err(_) { return left_at(kept) }
-    // Renaming one name of a file onto another of the same file does nothing, so this one can
-    // still be there.
-    let _ = try satchel.fs.remove_file(kept)
-    ""
+/// old one or the new one.
+pub fn swap_linux_bin(exe: std.path.OsPath, staged: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    satchel.fs.rename(staged, exe) catch { e => fail refused("Couldn't replace ${satchel.fs.pretty(exe)} (check write permissions): ${e.say}") }
 }
 
 priv fn left_at(p: std.path.OsPath) -> str needs { satchel.Os } { " (the current one is at ${satchel.fs.pretty(p)})" }
@@ -216,13 +176,9 @@ pub fn install_downloaded(archive: std.path.OsPath, exe: std.path.OsPath, stop: 
         return exe.clone()
     }
     if std.os.target() is .MacOs { return install_mac(archive, exe, dir, staged, stop)? }
-    let lib = dir.join_str(".$LIBRARY.update.${std.sys.Process.pid()}.new")
-    let _ = try satchel.fs.remove_file(lib)
-    defer { let _ = try satchel.fs.remove_file(lib) }
-    let has_lib = extract_bin_from_targz(archive, staged, lib, stop)?
+    extract_bin_from_targz(archive, staged, stop)?
     satchel.fs.set_mode(staged, 0o755) catch { e => fail refused("Couldn't mark updated binary executable: ${e.say}") }
-    if has_lib { satchel.fs.set_mode(lib, 0o644) catch { e => fail refused("Couldn't mark updated $LIBRARY readable: ${e.say}") } }
-    swap_linux_bin(exe, staged, if has_lib { .Some(lib.clone()) } else { .None })?
+    swap_linux_bin(exe, staged)?
     exe.clone()
 }
 
