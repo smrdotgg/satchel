@@ -1,0 +1,533 @@
+/// Undo and redo.
+namespace satchel.ops
+
+/// `f.txt` moved into `into`: how to undo it.
+fn moved(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "into")?
+    put(d, "f.txt", "1")?
+    take(go(.Move { sources: paths(d, ["f.txt"]), dest: at(d, "into") }))
+}
+
+/// `src` holding `sub/f`, copied into `dst`: how to undo it.
+fn copied_folder(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "src/sub")?
+    put(d, "src/sub/f", "x")?
+    mkdir(d, "dst")?
+    take(go(.Copy { sources: paths(d, ["src"]), dest: at(d, "dst") }))
+}
+
+/// `a` copied into `to`.
+fn copied(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "to")?
+    put(d, "a", "a")?
+    take(go(.Copy { sources: paths(d, ["a"]), dest: at(d, "to") }))
+}
+
+fn trashed(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    put(d, "a", "a")?
+    take(go(.Trash(paths(d, ["a"]))))
+}
+
+/// `a`, renamed to `b` by hand: how to undo it.
+fn renamed(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    put(d, "a", "1")?
+    satchel.fs.rename(at(d, "a"), at(d, "b"))?
+    the(Undo.renamed(at(d, "b"), at(d, "a")))
+}
+
+test "a move is undone, redone, and undone again" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-move") { d =>
+            let redo = reverse(moved(d)?)
+            assert there(d, "f.txt") && !there(d, "into/f.txt")
+            assert Op.Undo(redo.clone()).verb() == "Redoing"
+            let undo = reverse(redo)
+            assert !there(d, "f.txt") && there(d, "into/f.txt")
+            let _ = reverse(undo)
+            assert there(d, "f.txt")
+        }?
+    }
+}
+
+test "a redo refuses when the disk changed" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-refuse") { d =>
+            let redo = reverse(moved(d)?)
+            edit(d, "f.txt")?
+            let o = go(.Undo(redo))
+            assert o.refused == .Some("Can't redo the move: “f.txt” was edited. Nothing was changed.")
+            // It stays a redo.
+            assert the(o.undo).redo
+            assert o.inverse is .None
+            assert there(d, "f.txt") && !there(d, "into/f.txt")
+        }?
+    }
+}
+
+test "a redo refuses when something is where it would go back to" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-taken") { d =>
+            let redo = reverse(moved(d)?)
+            put(d, "into/f.txt", "someone else's")?
+            assert undo_refused(redo).contains("already taken")
+            assert text(d, "into/f.txt") == "someone else's"
+        }?
+    }
+}
+
+test "redoing a copy takes it back out of the Trash" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-copy") { d =>
+            let redo = reverse(copied_folder(d)?)
+            assert !there(d, "dst/src") && there(d, "dst/.trash/src/sub/f")
+            let undo = reverse(redo)
+            assert text(d, "dst/src/sub/f") == "x"
+            // Worked in since: the undo of the redone copy refuses, as the first undo would.
+            put(d, "dst/src/new", "mine")?
+            let why = undo_refused(undo)
+            assert why.starts_with("Can't undo the copy: items were added") && why.contains("“src”")
+        }?
+    }
+}
+
+/// Its record covers what's inside, as the first undo's did, not the folder alone.
+test "redoing a copy refuses a folder edited in the Trash" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-copy-edited") { d =>
+            let redo = reverse(copied_folder(d)?)
+            satchel.fs.write(redo.steps[0].at.join_str("sub/f"), "edited in the trash")?
+            assert undo_refused(redo).contains("something inside “src” was edited")
+            assert !there(d, "dst/src")
+        }?
+    }
+}
+
+test "a trash is undone, redone, and undone again" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-redo-trash") { d =>
+            let redo = reverse(trashed(d)?)
+            assert there(d, "a")
+            let undo = reverse(redo)
+            assert !there(d, "a")
+            let _ = reverse(undo)
+            assert text(d, "a") == "a"
+            // One that finds the item gone from the Trash refuses.
+            let again = reverse(reverse(take(go(.Trash(paths(d, ["a"]))))))
+            for n in names(d, ".trash") { gone(at(d, ".trash/$n")) }
+            assert undo_refused(again).contains("no longer in the Trash")
+        }?
+    }
+}
+
+test "a rename is undone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-ren-ok") { d =>
+            undo_ok(renamed(d)?)
+            assert text(d, "a") == "1"
+        }?
+    }
+}
+
+test "undoing a rename refuses an item edited since" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-ren-edit") { d =>
+            let u = renamed(d)?
+            edit(d, "b")?
+            assert undo_refused(u).contains("“b” was edited")
+            assert there(d, "b") && !there(d, "a")
+        }?
+    }
+}
+
+test "undoing a rename refuses an item replaced since" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-ren-repl") { d =>
+            let u = renamed(d)?
+            // Same name, size and time, but another file.
+            let t = satchel.fs.metadata(at(d, "b"))?.modified
+            put(d, "c", "2")?
+            satchel.fs.set_times(at(d, "c"), t, .None)?
+            gone(at(d, "b"))
+            satchel.fs.rename(at(d, "c"), at(d, "b"))?
+            assert undo_refused(u).contains("replaced by another item")
+            assert text(d, "b") == "2"
+        }?
+    }
+}
+
+test "a rename that changed only the case is undone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-ren-case") { d =>
+            put(d, "a.txt", "1")?
+            satchel.fs.rename(at(d, "a.txt"), at(d, "A.txt"))?
+            // On a disk that ignores case, "a.txt" still finds the file itself: that isn't taken.
+            undo_ok(the(Undo.renamed(at(d, "A.txt"), at(d, "a.txt"))))
+            assert names(d, "") == ["a.txt"]
+        }?
+    }
+}
+
+test "undoing a move refuses an item deleted since" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-del") { d =>
+            let u = moved(d)?
+            assert u.what == .Move
+            gone(at(d, "into/f.txt"))
+            assert undo_refused(u).contains("moved or deleted")
+        }?
+    }
+}
+
+test "undoing a move refuses when the item's folder is gone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-folder-gone") { d =>
+            let u = moved(d)?
+            satchel.fs.rename(at(d, "into"), at(d, "elsewhere"))?
+            assert undo_refused(u).contains("the folder “f.txt” was in is gone")
+        }?
+    }
+}
+
+test "undoing a move refuses when the folder it came from is gone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-home-gone") { d =>
+            mkdir(d, "from")?
+            mkdir(d, "into")?
+            put(d, "from/f", "1")?
+            let u = take(go(.Move { sources: paths(d, ["from/f"]), dest: at(d, "into") }))
+            satchel.fs.remove_dir(at(d, "from"))?
+            assert undo_refused(u).contains("the folder it came from, “${satchel.fs.lossy(at(d, "from"))}”, is gone")
+            assert there(d, "into/f")
+        }?
+    }
+}
+
+test "undoing a move refuses when its spot is taken" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-taken") { d =>
+            let u = moved(d)?
+            put(d, "f.txt", "someone else's")?
+            assert undo_refused(u).contains("already taken")
+            assert text(d, "f.txt") == "someone else's"
+        }?
+    }
+}
+
+/// One changed item stops the whole undo: the unchanged one stays put too.
+test "an undo is all or nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-all") { d =>
+            mkdir(d, "into")?
+            put(d, "a", "a")?
+            put(d, "b", "b")?
+            let u = take(go(.Move { sources: paths(d, ["a", "b"]), dest: at(d, "into") }))
+            edit(d, "into/b")?
+            assert undo_refused(u) == "Can't undo the move: “b” was edited. Nothing was changed."
+            assert there(d, "into/a") && !there(d, "a")
+        }?
+    }
+}
+
+/// Moves check only the folder itself: it carries what's in it.
+test "a folder moved back takes an edit deep inside with it" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-deep") { d =>
+            mkdir(d, "f/sub")?
+            put(d, "f/sub/x", "x")?
+            mkdir(d, "into")?
+            let u = take(go(.Move { sources: paths(d, ["f"]), dest: at(d, "into") }))
+            edit(d, "into/f/sub/x")?
+            undo_ok(u)
+            assert text(d, "f/sub/x") == "z"
+        }?
+    }
+}
+
+test "undoing a copy trashes it" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-cp-ok") { d =>
+            let u = copied(d)?
+            assert u.what == .Copy
+            undo_ok(u)
+            assert !there(d, "to/a") && there(d, "to/.trash/a") && there(d, "a")
+        }?
+    }
+}
+
+test "undoing a copy refuses one edited since" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-cp-edit") { d =>
+            let u = copied(d)?
+            edit(d, "to/a")?
+            assert undo_refused(u).starts_with("Can't undo the copy: “a” was edited")
+            assert there(d, "to/a")
+        }?
+    }
+}
+
+test "undoing a folder's copy trashes all of it" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-cpdir-ok") { d =>
+            let u = copied_folder(d)?
+            assert u.steps[0].print.tree is .Some(t) && t.items == 2
+            undo_ok(u)
+            assert !there(d, "dst/src")
+        }?
+    }
+}
+
+/// An edit deep inside doesn't move the folder's own time; the walk sees it.
+test "undoing a folder's copy refuses one edited deep inside" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-cpdir-edit") { d =>
+            let u = copied_folder(d)?
+            bump(d, "dst/src/sub/f")?
+            assert undo_refused(u).contains("something inside “src” was edited")
+            assert there(d, "dst/src/sub/f")
+        }?
+    }
+}
+
+test "undoing a folder's copy refuses one added to deep inside" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-cpdir-add") { d =>
+            let u = copied_folder(d)?
+            put(d, "dst/src/sub/new", "mine")?
+            assert undo_refused(u).contains("inside “src”")
+        }?
+    }
+}
+
+test "undoing a folder's copy says when something inside was removed" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-cpdir-less") { d =>
+            let u = copied_folder(d)?
+            gone(at(d, "dst/src/sub/f"))
+            assert undo_refused(u).contains("items were removed from inside “src”")
+        }?
+    }
+}
+
+test "a duplicate is undone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-dup-ok") { d =>
+            put(d, "a.txt", "a")?
+            let u = take(go(.Copy { sources: paths(d, ["a.txt"]), dest: at(d, "") }))
+            assert u.what == .Duplicate
+            undo_ok(u)
+            assert !there(d, "a copy.txt") && there(d, "a.txt")
+        }?
+    }
+}
+
+test "undoing a duplicate refuses a folder put in its place" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-dup-repl") { d =>
+            put(d, "a.txt", "a")?
+            let u = take(go(.Copy { sources: paths(d, ["a.txt"]), dest: at(d, "") }))
+            gone(at(d, "a copy.txt"))
+            mkdir(d, "a copy.txt")?
+            assert undo_refused(u).contains("replaced by a folder")
+        }?
+    }
+}
+
+test "a new folder is undone while it's empty" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nf") { d =>
+            let o = go(.NewFolder(at(d, "")))
+            assert o.quiet
+            assert rel(d, o.results) == ["untitled folder"]
+            assert o.made == satchel.fs.ident_at(at(d, "untitled folder"))
+            assert rel(d, go(.NewFolder(at(d, ""))).results) == ["untitled folder 2"]
+            undo_ok(the(o.undo))
+            assert !there(d, "untitled folder")
+            mkdir(d, "used")?
+            let u = the(Undo.new_folder(at(d, "used")))
+            put(d, "used/notes.txt", "keep me")?
+            assert undo_refused(u).starts_with("Can't undo the new folder:")
+            assert there(d, "used/notes.txt")
+        }?
+    }
+}
+
+test "undoing a trash puts it back" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-tr-ok") { d =>
+            let u = trashed(d)?
+            assert !there(d, "a")
+            undo_ok(u)
+            assert text(d, "a") == "a"
+        }?
+    }
+}
+
+test "undoing a trash refuses once it's gone from there" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-tr-gone") { d =>
+            let u = trashed(d)?
+            gone(at(d, ".trash/a"))
+            assert undo_refused(u).contains("no longer in the Trash")
+        }?
+    }
+}
+
+test "undoing a trash refuses when its spot is taken" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-tr-taken") { d =>
+            let u = trashed(d)?
+            put(d, "a", "new a")?
+            assert undo_refused(u).contains("already taken")
+            assert text(d, "a") == "new a"
+        }?
+    }
+}
+
+/// A trash that fails (a declined prompt, a permission error) leaves the whole record.
+test "an undo that failed keeps its record" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-fail-keep") { d =>
+            put(d, "a", "a")?
+            let u = take(go(.Copy { sources: paths(d, ["a"]), dest: at(d, "") }))
+            let o = go_with(.Undo(u), Rig {}, { t, _ => if t is .Trashing(_) { .Refuse } else { .Go } })
+            assert o.errors == ["a copy: permission denied"]
+            let left = the(o.undo)
+            assert left.steps.len() == 1
+            // And it can be tried again.
+            undo_ok(left)
+            assert !there(d, "a copy")
+        }?
+    }
+}
+
+/// So trying again never repeats the part that worked.
+test "an undo that went halfway keeps only the rest" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-fail-part") { d =>
+            mkdir(d, "to")?
+            put(d, "a", "a")?
+            put(d, "b", "b")?
+            let u = take(go(.Copy { sources: paths(d, ["a", "b"]), dest: at(d, "to") }))
+            let o = go_with(.Undo(u), Rig {}, { t, _ => if t is .Trashing(p) && is_called(p, "b") { .Refuse } else { .Go } })
+            assert o.refused == .None
+            assert rel(d, o.results) == ["to/a"]
+            assert o.errors == ["b: permission denied"]
+            let left = the(o.undo)
+            assert left.steps.len() == 1 && left.steps[0].at == at(d, "to/b")
+            undo_ok(left)
+            assert !there(d, "to/b") && there(d, "to/.trash/a")
+        }?
+    }
+}
+
+/// The undo passes its check, then another app takes the spot before the move back: that
+/// item stays put, its record stays on the stack, and the newcomer is untouched.
+test "an undo never overwrites a spot taken after the check" {
+    provide { satchel.Live, std.Unsafe } {
+        for cross_device in [false, true] {
+            std.r#test.with_temp_dir("satchel-ops-race-undo") { d =>
+                let u = moved(d)?
+                let o = go_with(.Undo(u), Rig { cross_device }, { t, _ => if t is .BeforeAct(p) { intrude(p) }; .Go })
+                assert o.refused == .None
+                assert o.errors == ["“$d/f.txt” was taken just now, so “f.txt” stayed where it is"]
+                assert the(o.undo).steps.len() == 1
+                assert text(d, "f.txt") == "intruder"
+                assert text(d, "into/f.txt") == "1"
+            }?
+        }
+        std.r#test.with_temp_dir("satchel-ops-race-undo-tr") { d =>
+            let o = go_with(.Undo(trashed(d)?), Rig {}, { t, _ => if t is .BeforeAct(p) { intrude(p) }; .Go })
+            assert o.errors.len() == 1
+            assert text(d, "a") == "intruder"
+            assert text(d, ".trash/a") == "a"
+        }?
+    }
+}
+
+/// An item edited while an earlier step was being undone stays put.
+test "an undo checks each step again right before it" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-recheck") { d =>
+            mkdir(d, "into")?
+            put(d, "a", "a")?
+            put(d, "b", "b")?
+            let u = take(go(.Move { sources: paths(d, ["a", "b"]), dest: at(d, "into") }))
+            let once = false
+            let o = go_with(.Undo(u), Rig {}) { t, _ =>
+                if t is .BeforeAct(_) && !once { once = true; assert (try edit(d, "into/b")) is .Ok(_) }
+                .Go
+            }
+            assert o.refused == .None
+            assert rel(d, o.results) == ["a"]
+            assert o.errors == ["Not undone: “b” was edited"]
+            let left = the(o.undo)
+            assert left.steps.len() == 1 && left.steps[0].at == at(d, "into/b")
+            assert there(d, "into/b") && !there(d, "b")
+        }?
+    }
+}
+
+test "Esc during an undo's check changes nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-undo-esc") { d =>
+            let u = moved(d)?
+            let stop = satchel.Stop.new()
+            stop.set()
+            let w = Worker.new(.Beside)
+            let o = w.run(.Undo(u), stop, { move _ => .Go })
+            stop.release()
+            assert o.cancelled
+            assert the(o.undo).steps.len() == 1
+            assert there(d, "into/f.txt") && !there(d, "f.txt")
+        }?
+    }
+}
+
+/// Pins a documented limit (see [`Print`]): contents aren't hashed, so a same-size edit that leaves
+/// the modified time where it was isn't seen, and the undo goes through. If this starts failing, the
+/// check got stronger: update the docs.
+test "a same-size edit within the clock's granularity isn't seen" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-coarse") { d =>
+            let u = renamed(d)?
+            let t = satchel.fs.metadata(at(d, "b"))?.modified
+            put(d, "b", "2")?
+            satchel.fs.set_times(at(d, "b"), t, .None)?
+            undo_ok(u)
+            assert text(d, "a") == "2"
+        }?
+    }
+}
+
+test "an item that can't be recorded for undo is said" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-record-or-say") { d =>
+            put(d, "a", "a")?
+            let errors: Vec<str> = []
+            let u = Undo.record_or_say(.BatchRename, [(at(d, "a"), .Some(at(d, "x"))), (at(d, "gone"), .Some(at(d, "y")))], mut errors)
+            assert the(u).steps.len() == 1
+            assert errors.len() == 1 && errors[0].starts_with("“gone” can't be undone")
+        }?
+    }
+}
+
+test "every kind of undo and redo says what it did in its own words" {
+    let one = [std.path.OsPath.from_str("/d/a.txt")]
+    let two = [std.path.OsPath.from_str("/d/a"), std.path.OsPath.from_str("/d/b")]
+    let bin = satchel.trash.BIN
+    assert undone_note(.Rename, false, one) == "Renamed “a.txt” back"
+    assert undone_note(.BatchRename, true, two) == "Renamed 2 items again"
+    assert undone_note(.Move, false, two) == "Moved 2 items back"
+    assert undone_note(.Move, true, one) == "Moved “a.txt” again"
+    assert undone_note(.Copy, false, two) == "Moved 2 copies to the $bin"
+    assert undone_note(.Duplicate, true, one) == "Made “a.txt” again"
+    assert undone_note(.NewFolder, false, one) == "Moved “a.txt” to the $bin"
+    assert undone_note(.NewFile, true, one) == "Made “a.txt” again"
+    assert undone_note(.Link, false, one) == "Removed 1 link"
+    assert undone_note(.Link, false, two) == "Removed 2 links"
+    assert undone_note(.Link, true, two) == "Made 2 links again"
+    assert undone_note(.Trash, false, one) == "Put back “a.txt” from the $bin"
+    assert undone_note(.Trash, true, two) == "Moved 2 items to the $bin again"
+    assert undone_note(.PutBack, false, one) == "Moved “a.txt” back to the $bin"
+    assert undone_note(.PutBack, true, two) == "Put back 2 items again"
+}

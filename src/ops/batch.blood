@@ -1,0 +1,232 @@
+/// Batch rename on the worker: every item checked first, swaps and chains through temporary
+/// names, each step re-checked, and a rollback that never puts anything over anything.
+namespace satchel.ops
+
+/// Where one item of a batch is while it's renamed, in the order it got there.
+priv struct Moved { item: u64, now: std.path.OsPath, was: std.path.OsPath }
+
+/// One item of a batch: where it is, where it goes, and its fingerprint when the plan was made.
+priv struct Plan { from: std.path.OsPath, to: std.path.OsPath, seen: Print }
+
+/// Why a batch rename's rollback left an item where it was.
+@derive(Copy, Eq)
+priv enum Stuck {
+    /// Something else took its old name.
+    Taken,
+    /// What's at its new name isn't the item that went there any more (replaced or edited).
+    Changed,
+}
+
+priv fn pairs_of(plan: [Plan]) -> Vec<(std.path.OsPath, std.path.OsPath)> { [(p.from.clone(), p.to.clone()) for p in plan] }
+
+/// A batch rename. Before touching anything, every item must still be as the preview saw it
+/// and every new name free (or held by another item of the batch, which moves out of the
+/// way); otherwise nothing is renamed and it says which item and why. Then
+/// [`Worker.rename_all`]: all of it, or none of it.
+pub fn Worker.batch_rename(mut w: Worker, items: [Renaming], mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    let plan = [Plan { from: r.from.clone(), to: r.to.clone(), seen: r.seen.print.clone() } for r in items]
+    if w.check_batch(plan, stop) is .Some(why) {
+        out.refused = .Some("Nothing was renamed: $why.")
+        return
+    }
+    // Where identity is told by ctime alone, what each was just before (checked above) and
+    // what the rename made of it, for the rows still showing it ([`Outcome`]'s `reidentified`).
+    let before = [satchel.fs.ident_at(p.from) for p in plan]
+    if !w.rename_all(plan, mut out, stop, on) { return }
+    for i in 0..plan.len() {
+        if before[i] is .Some(was) && was.by_ctime() && satchel.fs.ident_at(plan[i].to) is .Some(now) && now.same_but_ctime(was) {
+            out.reidentified.push((was, now))
+        }
+    }
+    out.results = [p.to.clone() for p in plan]
+    let back: Vec<(std.path.OsPath, Option<std.path.OsPath>)> = []
+    for p in plan { back.push((p.to.clone(), .Some(p.from.clone()))) }
+    out.undo = Undo.record_or_say(.BatchRename, back, mut out.errors)
+    out.moved = pairs_of(plan)
+}
+
+/// Undoes a batch rename as one: every item must be as the batch left it and its old name
+/// free or held by another item of the batch, or nothing is undone. Then the same two-step
+/// plan, which swaps and chains need going back too. A failed or cancelled undo stays on
+/// the stack.
+pub fn Worker.undo_batch_rename(mut w: Worker, move undo: Undo, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    let plan: Vec<Plan> = []
+    for s in undo.steps { if s.back is .Some(back) { plan.push(Plan { from: s.at.clone(), to: back.clone(), seen: s.print.clone() }) } }
+    if w.check_batch(plan, stop) is .Some(why) {
+        out.refused = .Some("Can't ${undo.word()} the batch rename: $why. Nothing was changed.")
+        out.undo = .Some(move undo)
+        return
+    }
+    if !w.rename_all(plan, mut out, stop, on) {
+        out.undo = .Some(move undo)
+        return
+    }
+    out.results = [p.to.clone() for p in plan]
+    // Redo (or undo again) goes through the same plan, the other way.
+    let steps: Vec<Step> = []
+    for p in plan { if w.inverse_step(p.to, .Some(p.from.clone()), false, stop) is .Some(s) { steps.push(s) } }
+    if !steps.is_empty() { out.inverse = .Some(Undo { what: .BatchRename, redo: !undo.redo, steps: move steps }) }
+    out.moved = pairs_of(plan)
+}
+
+/// Whether everything in `plan` can go: each item still has its fingerprint, and its new name is in
+/// the same folder and free, or is an item of the batch (which moves first). Says the first
+/// problem.
+priv fn Worker.check_batch(w: Worker, plan: [Plan], stop: satchel.Stop) -> Option<str> needs { satchel.Os } {
+    for p in plan {
+        if w.diff(p.from, p.seen, stop) is .Some(d) {
+            let name = "“${name_of(p.from)}”"
+            return .Some(match d { .Unreachable(e) => "$name can't be checked (${e.say})", d => "${d.say(name, p.seen.kind)} since the preview" })
+        }
+    }
+    // An item inside another one being renamed: the folder's rename would move it from under
+    // its own step, and undo couldn't find it (the preview says so first).
+    let froms: Set<std.path.OsPath> = Set.new()
+    for p in plan { froms.insert(p.from.clone()) }
+    for p in plan {
+        let up = satchel.fs.parent(p.from)
+        while up is .Some(dir) {
+            if froms.contains(dir) {
+                return .Some("“${name_of(p.from)}” is inside “${name_of(dir)}”, which is being renamed too; rename them separately")
+            }
+            up = satchel.fs.parent(dir)
+        }
+    }
+    let ids: Set<(u64, u64)> = Set.new()
+    for p in plan { if p.seen.id is .Some(id) { ids.insert(id) } }
+    let folded: Set<str> = Set.new()
+    for p in plan { folded.insert(fold_path(p.from)) }
+    for p in plan {
+        if !(satchel.fs.parent(p.to) is .Some(dir) && is_in(p.from, dir)) { return .Some("“${name_of(p.from)}” would leave its folder") }
+        let .Ok(m) = (try satchel.fs.symlink_metadata(p.to)) else { continue }
+        let ours = match satchel.noclobber.file_id(m) {
+            .Some(id) => ids.contains(id),
+            // No identity to tell by: only a name the batch itself holds.
+            .None => folded.contains(fold_path(p.to)),
+        }
+        if !ours { return .Some("“${name_of(p.to)}” already exists in “${parent_of(p.to)}”") }
+    }
+    .None
+}
+
+/// Renames each item of `plan` (each in its own folder), never over anything, as one step
+/// that either all happens or is put back. An item whose new name is another item's old one
+/// (a swap, a chain, a case-only change) first steps aside to a temporary name beside it
+/// (`.satchel-…`, as [`satchel.noclobber.rename`]'s case-only renames do); then the others get
+/// their new names, freeing the old ones; then the ones aside get theirs. A failure or a
+/// cancel midway puts every item back, last step first, again never over anything; what
+/// can't go back (another app took its old name meanwhile, or changed the item since it was
+/// renamed) stays where it is and the message says exactly where. Each item is checked
+/// against its fingerprint when the plan was made right before each of its steps
+/// and before it's put back, so an item replaced or edited while the batch runs is never
+/// renamed, and a replacement is never put back in an item's place. True when every item
+/// has its new name.
+priv fn Worker.rename_all(mut w: Worker, plan: [Plan], mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) -> bool needs { satchel.Os } {
+    w.p.items_total = plan.len
+    let done: Vec<Moved> = []
+    let r = try w.rename_steps(plan, mut done, stop, on)
+    let .Err(why) = r else { return true }
+    let stuck = w.put_back(done, plan, on)
+    let lead = if stop.now() { "Cancelled" } else { why.say }
+    if stuck.is_empty() {
+        out.errors.push("$lead. Nothing was renamed: every item has its old name again")
+        return false
+    }
+    let lines: Vec<str> = []
+    for s in stuck {
+        let (now, was) = (name_of(s.1), name_of(plan[s.0].from))
+        lines.push(match s.2 {
+            .Taken => "“$was” is now “$now” in “${parent_of(s.1)}” (something else took its old name)",
+            .Changed => "“$now” in “${parent_of(s.1)}” changed after it was renamed (it was “$was”), so it was left there",
+        })
+    }
+    let first = lines.clone()
+    first.truncate(3)
+    let shown = std.text.join(first, "; ")
+    let more = if stuck.len() > 3 { " (and ${stuck.len() - 3} more)" } else { "" }
+    out.errors.push("$lead. ${plan.len - stuck.len()} of ${plan.len} items have their old names again; $shown$more")
+    for i in 3..lines.len() { out.errors.push(lines[i].clone()) }
+    false
+}
+
+/// Whether the item at `at` (first at `p.from`) is still the one the plan was made for; fails with
+/// how it changed when not.
+priv fn Worker.step_check(w: Worker, at: std.path.OsPath, p: Plan, stop: satchel.Stop) needs { satchel.Os } fails { satchel.Refused } {
+    let name = "“${name_of(p.from)}”"
+    match w.diff(at, p.seen, stop) {
+        .None => {},
+        .Some(.Unreachable(e)) => fail satchel.Refused { say: "$name can't be checked (${e.say})" },
+        .Some(d) => fail satchel.Refused { say: "${d.say(name, p.seen.kind)} while the batch was renaming" },
+    }
+}
+
+/// The steps of [`Worker.rename_all`], recording each in `done`. The first failure (or a
+/// cancel) stops it and says why.
+priv fn Worker.rename_steps(mut w: Worker, plan: [Plan], mut done: Vec<Moved>, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.Refused } {
+    let froms: Set<str> = Set.new()
+    for p in plan { froms.insert(fold_path(p.from)) }
+    // Compared case aside on every disk: a needless step aside costs one rename.
+    let aside = [froms.contains(fold_path(p.to)) for p in plan]
+    let at = [p.from.clone() for p in plan]
+    let cancelled = satchel.Refused { say: "Cancelled" }
+    for i in 0..plan.len {
+        if !aside[i] { continue }
+        if stop.now() { fail cancelled }
+        w.step_check(plan[i].from, plan[i], stop)?
+        let tmp = w.step_aside(plan[i].from, on)?
+        done.push(Moved { item: i, now: tmp.clone(), was: plan[i].from.clone() })
+        at[i] = tmp
+        w.tick(0, on)
+    }
+    for pass in [false, true] {
+        for i in 0..plan.len {
+            if aside[i] != pass { continue }
+            if stop.now() { fail cancelled }
+            let (from, to) = (plan[i].from.clone(), plan[i].to.clone())
+            w.before_act(to, on)
+            // Right before its own step: still the item the plan was made for.
+            w.step_check(at[i], plan[i], stop)?
+            try { w.rename_excl(at[i], to, on)? } catch { e => fail satchel.Refused {
+                say: if e.kind == .AlreadyExists {
+                    "“${name_of(to)}” was taken just now, so “${name_of(from)}” couldn't have that name"
+                } else { "Couldn't rename “${name_of(from)}” to “${name_of(to)}”: ${e.say}" }
+            } }
+            done.push(Moved { item: i, now: to.clone(), was: at[i].clone() })
+            at[i] = to
+            w.item_done(on)
+        }
+    }
+}
+
+/// Moves `from` to a free temporary name beside it; returns the name.
+priv fn Worker.step_aside(w: Worker, from: std.path.OsPath, on: (move Told) -> Say) -> std.path.OsPath needs { satchel.Os } fails { satchel.Refused } {
+    for _ in 0..TRIES {
+        let tmp = try { satchel.noclobber.temp_sibling(from)? } catch { e => fail satchel.Refused { say: e.say } }
+        match (try w.rename_excl(from, tmp, on)) {
+            .Ok(_) => return tmp,
+            .Err(e) => if e.kind != .AlreadyExists { fail satchel.Refused { say: "Couldn't rename “${name_of(from)}”: ${e.say}" } },
+        }
+    }
+    fail satchel.Refused { say: "Couldn't find a free temporary name beside “${name_of(from)}”" }
+}
+
+/// Undoes `done`, last step first, never over anything, and only while what's at each
+/// step's new name is still the item that went there: a replacement or an edited
+/// item is never moved into an item's old name. An item that can't go back stays where it is
+/// (its earlier steps aren't tried). Returns those, with where each is and why.
+priv fn Worker.put_back(w: Worker, done: [Moved], plan: [Plan], on: (move Told) -> Say) -> Vec<(u64, std.path.OsPath, Stuck)> needs { satchel.Os } {
+    let stuck: Vec<(u64, std.path.OsPath, Stuck)> = []
+    // Whatever stopped the batch, putting it back goes through to the end.
+    let never = satchel.Stop.new()
+    defer satchel.Stop.release(move never)
+    for i in 0..done.len {
+        let d = done[done.len - 1 - i].clone()
+        if stuck.any({ s => s.0 == d.item }) { continue }
+        w.before_act(d.was, on)
+        if w.diff(d.now, plan[d.item].seen, never) is .Some(_) { stuck.push((d.item, d.now.clone(), .Changed)) } else if (try w.rename_excl(d.now, d.was, on)) is .Err(_) {
+            stuck.push((d.item, d.now.clone(), .Taken))
+        }
+    }
+    stuck.sort_by_key { s => s.0 }
+    stuck
+}
