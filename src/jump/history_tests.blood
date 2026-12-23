@@ -1,0 +1,325 @@
+namespace satchel.jump
+
+/// Does everything that waits, as a worker would, one job after another: how many there were.
+priv fn work(mut h: History) -> u64 needs { satchel.Os } {
+    let n: u64 = 0
+    while h.start() is .Some(j) {
+        let _ = h.done(j.run())
+        n += 1
+    }
+    n
+}
+
+priv fn text_of(p: std.path.OsPath) -> str needs { satchel.Os } { (try satchel.fs.read_to_string(p)).ok() ?? "none" }
+
+priv fn line_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// The names in the folder `log` is in, but the lock's.
+priv fn beside(log: std.path.OsPath) -> Vec<str> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let v: Vec<str> = []
+    if satchel.fs.parent(log) is .Some(dir) {
+        satchel.fs.each(dir) { move e => if e.name != "history.lock" { v.push(e.name.clone()) }; true }?
+    }
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    v
+}
+
+priv fn known(h: History, s: str) -> Option<f64> { if h.agg is .Some(a) && a.get(p(s)) is .Some(d) { .Some(d.rank) } else { .None } }
+
+test "excluded folders are kept out" {
+    provide { std.sys.Clock.Live } {
+        let h = History.new(.None, nowhere())
+        assert h.load()
+        h.exclude = exclude_globs(["${t("/tmp")}/**", "**/node_modules", "[".repeat(5000)], nowhere())
+        // The one that can't be a pattern is left out.
+        assert h.exclude.len() == 2
+        for s in ["/tmp/x/y", "/tmp", "/w/node_modules", "/w/src"] { h.record(p(s)) }
+        assert h.agg is .Some(a) && a.len() == 1
+        assert known(h, "/w/src") == .Some(1.0)
+        h.enabled = false
+        h.record(p("/w/other"))
+        assert h.agg is .Some(a) && a.len() == 1
+    }
+}
+
+test "visits append to the log and load back" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-append") { d =>
+            let log = std.path.OsPath.from_str("$d/history.log")
+            // A cut-short last line from an earlier crash: the next append ends it so it stays invalid,
+            // and starts a new line.
+            let before = "5\t1\t${t("/a")}\n6\t1\t${t("/cut")}"
+            satchel.fs.write(log, before)?
+            let h = History.new(.Some(log.clone()), nowhere())
+            // Nothing is read before Jump opens.
+            assert h.idle() && h.start() is .None
+            h.record(p("/b"))
+            h.record(p("/b"))
+            assert !h.idle()
+            assert work(mut h) == 1 && h.idle()
+            let text = text_of(log)
+            assert text.starts_with("$before\0\n") && text.ends_with("\t1\t${t("/b")}\n") && line_count(text) == 4
+            assert !h.load() && h.is_loading()
+            assert work(mut h) == 1 && h.loads == 1 && h.error is .None
+            assert known(h, "/b") == .Some(2.0) && known(h, "/a") == .Some(1.0)
+            // A line cut short never comes back as a visit.
+            assert h.agg is .Some(a) && a.len() == 2
+            // Forgetting records a drop, which the next session's load honours.
+            h.forget(p("/b"))
+            assert known(h, "/b") is .None && work(mut h) == 1
+            assert text_of(log).ends_with("\t-\t${t("/b")}\n")
+            let again = History.new(.Some(log.clone()), nowhere())
+            let _ = again.load()
+            assert work(mut again) == 1
+            assert again.agg is .Some(a) && a.len() == 1 && known(again, "/a") == .Some(1.0)
+            // Clear removes the file, and says so once it has.
+            again.clear()
+            assert again.agg is .Some(a) && a.is_empty()
+            assert again.is_clearing() && again.cleared() is .None
+            assert work(mut again) == 1
+            assert again.cleared() is .Some(.Ok(_)) && again.cleared() is .None && !again.is_clearing()
+            assert !satchel.fs.exists(log)
+        }?
+    }
+}
+
+/// Clear takes a compaction's leftover temporary files with it (they hold the same paths), whoever
+/// named them.
+test "clear removes a compaction's leftovers and nothing else" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-clear") { d =>
+            let log = std.path.OsPath.from_str("$d/history.log")
+            for n in ["history.log", "history.log.tmp", "history.log.4242-0.tmp", "history.log.0a1b2c.tmp", "notes.tmp", "history.logs.tmp", "history.log.old"] {
+                satchel.fs.write(std.path.OsPath.from_str("$d/$n"), "5\t1\t${t("/private")}\n")?
+            }
+            let h = History.new(.Some(log.clone()), nowhere())
+            h.clear()
+            let _ = work(mut h)
+            assert h.cleared() is .Some(.Ok(_))
+            assert beside(log)? == ["history.log.old", "history.logs.tmp", "notes.tmp"]
+            // Nothing there to clear is cleared too.
+            h.clear()
+            let _ = work(mut h)
+            assert h.cleared() is .Some(.Ok(_))
+        }?
+    }
+}
+
+test "a clear that fails says so and keeps the history readable" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-readonly") { d =>
+            let (log, dir) = (std.path.OsPath.from_str("$d/history.log"), std.path.OsPath.from_str(d))
+            satchel.fs.write(log, "5\t1\t${t("/kept")}\n")?
+            // The lock file first, so only the removal fails.
+            satchel.fs.write(std.path.OsPath.from_str("$d/history.lock"), "")?
+            satchel.fs.set_mode(dir, 0o555)?
+            let root = (try satchel.fs.write(std.path.OsPath.from_str("$d/probe"), "")) is .Ok(_)
+            let h = History.new(.Some(log.clone()), nowhere())
+            h.clear()
+            let _ = work(mut h)
+            satchel.fs.set_mode(dir, 0o755)?
+            // Root may remove anything.
+            if !root {
+                assert h.cleared() is .Some(.Err(e)) && e.contains("ermission denied")
+                assert satchel.fs.exists(log)
+                // Read again next time, not shown as empty.
+                assert h.agg is .None
+                let _ = h.load()
+                let _ = work(mut h)
+                assert known(h, "/kept") == .Some(1.0)
+            }
+        }?
+    }
+}
+
+/// A write that fails (here the log's folder is a file) is said once for a run of them.
+test "a failed write says so once" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-blocked") { d =>
+            let blocker = std.path.OsPath.from_str("$d/not-a-folder")
+            satchel.fs.write(blocker, "")?
+            let h = History.new(.Some(blocker.join_str("history.log")), std.path.OsPath.from_str(d))
+            h.record(p("/a"))
+            assert work(mut h) == 1
+            h.record(p("/b"))
+            assert work(mut h) == 1
+            let e = h.write_error() ?? ""
+            let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+            assert e.starts_with("Couldn't save the Jump history (~${sep}not-a-folder${sep}history.log): ") && !e.ends_with(": ")
+            assert h.write_error() is .None
+            // It works again, then fails again: that's another run.
+            satchel.fs.remove_file(blocker)?
+            h.record(p("/c"))
+            assert work(mut h) == 1 && h.write_error() is .None && line_count(text_of(blocker.join_str("history.log"))) == 1
+            // Loading what can't be read says so, with nothing in it.
+            let h = History.new(.Some(std.path.OsPath.from_str(d)), nowhere())
+            let _ = h.load()
+            let _ = work(mut h)
+            assert h.error is .Some(say) && say.starts_with("Couldn't read the Jump history: ")
+            assert h.agg is .Some(a) && a.is_empty()
+        }?
+    }
+}
+
+/// However many wait, they're written in order, in one go.
+test "visits that waited are all written" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-queued") { d =>
+            let log = std.path.OsPath.from_str("$d/sub/history.log")
+            let h = History.new(.Some(log.clone()), nowhere())
+            h.record(p("/first"))
+            let .Some(j) = h.start() else { assert false; return }
+            for i in 0..1000u64 { h.record(p("/d/$i")) }
+            // One job at a time, so they can't pass each other.
+            assert h.start() is .None && !h.idle()
+            let _ = h.done(j.run())
+            assert work(mut h) == 1 && h.idle()
+            let lines: Vec<str> = text_of(log).split("\n")
+            assert lines.len() == 1002 && lines[0].ends_with(t("/first")) && lines[1000].ends_with(t("/d/999")) && lines[1001] == ""
+        }?
+    }
+}
+
+/// Another process holding the history's lock (compacting) holds up an append until it's done.
+test "an append waits for another process holding the lock" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
+        if std.os.target() is .Windows || !satchel.archive.made.has("python3") { return }
+        std.r#test.with_temp_dir("satchel-jump-lock") { d =>
+            let log = std.path.OsPath.from_str("$d/history.log")
+            satchel.fs.write(log, "")?
+            // Takes the lock, says so, and just before letting go writes down how long the log is.
+            let hold = """
+                import fcntl, os, sys, time
+                d = sys.argv[1]
+                lock = open(d + "/history.lock", "w")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                open(d + "/held", "w").close()
+                time.sleep(0.3)
+                open(d + "/seen", "w").write(str(os.path.getsize(d + "/history.log")))
+                """
+            let c = std.sys.command("python3")
+            for a in ["-I", "-c", hold, d.clone()] { c.args.push(a.clone()) }
+            let other = std.sys.spawn_stdin(c)?
+            defer std.sys.PipeChild.abort(move other)
+            let held = std.path.OsPath.from_str("$d/held")
+            let since = std.sys.Clock.now()
+            while !satchel.fs.exists(held) && std.sys.Clock.now() - since < 10_000_000_000 { std.sys.Clock.sleep(std.time.millis(2)) }
+            assert satchel.fs.exists(held)
+            append(log, "1\t1\t${t("/waits")}\n")?
+            assert text_of(std.path.OsPath.from_str("$d/seen")) == "0"
+            assert line_count(text_of(log)) == 1
+        }?
+    }
+}
+
+test "a long log is compacted when it's loaded" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-compact") { d =>
+            let log = std.path.OsPath.from_str("$d/history.log")
+            let at = now()
+            let text = ""
+            for i in 0..COMPACT_AT + 10 { text.push("${at - i}\t1\t${t("/d/${i % (KEEP + 100)}")}\n") }
+            satchel.fs.write(log, text)?
+            let h = History.new(.Some(log.clone()), nowhere())
+            let _ = h.load()
+            assert work(mut h) == 1 && h.error is .None
+            // Over MAX_AGE in ranks, so aging dropped the folders seen once; the rest stay in the
+            // session, and the file keeps the top KEEP of them.
+            let n = if h.agg is .Some(a) { a.len() } else { 0 }
+            assert n > 0
+            let after = text_of(log)
+            assert line_count(after) == std.num.min(n, KEEP)
+            assert beside(log)? == ["history.log"]
+            // One line fewer than it takes isn't touched.
+            let short = "1\t1\t${t("/a")}\n".repeat(COMPACT_AT)
+            satchel.fs.write(log, short)?
+            assert load(log, nowhere()).error is .None && text_of(log) == short
+            satchel.fs.write(log, "$short\n")?
+            let l = load(log, nowhere())
+            // Compacted, it's one folder, with the rank it had after aging.
+            assert line_count(text_of(log)) == 1
+            assert Frecency.from_log(text_of(log), nowhere()).0.get(p("/a")) is .Some(d) && l.agg.get(p("/a")) is .Some(e)
+                && std.f64.abs(d.rank - e.rank) < 0.001
+        }?
+    }
+}
+
+/// A load that takes long lands later, with the visits made meanwhile.
+test "a visit made while loading isn't lost" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-slow") { d =>
+            let log = std.path.OsPath.from_str("$d/history.log")
+            let h = History.new(.Some(log.clone()), nowhere())
+            h.record(p("/before"))
+            assert !h.load() && !h.load()
+            h.record(p("/during"))
+            h.forget(p("/before"))
+            assert h.agg is .None
+            // The visit before it, the load, and what came after it: in that order.
+            let kinds: Vec<str> = []
+            while h.start() is .Some(j) {
+                kinds.push(match j { .Append { .. } => "append", .Clear { .. } => "clear", .Load { .. } => "load" })
+                let load = j is .Load { .. }
+                assert h.done(j.run()) == load
+            }
+            assert kinds == ["append", "load", "append"]
+            assert h.loads == 1 && known(h, "/during") == .Some(1.0) && known(h, "/before") is .None
+            assert Frecency.from_log(text_of(log), nowhere()).0.len() == 1
+        }?
+    }
+}
+
+/// A clear while a load is out: what the load read is gone, and mustn't come back.
+test "a load answered after a clear is dropped" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-jump-stale") { d =>
+            let log = std.path.OsPath.from_str("$d/history.log")
+            satchel.fs.write(log, "5\t1\t${t("/old")}\n")?
+            let h = History.new(.Some(log.clone()), nowhere())
+            let _ = h.load()
+            let .Some(j) = h.start() else { assert false; return }
+            let did = j.run()
+            h.clear()
+            h.record(p("/new"))
+            assert !h.done(move did)
+            assert known(h, "/old") is .None && known(h, "/new") == .Some(1.0)
+            // Two clears are answered once.
+            h.clear()
+            assert work(mut h) == 3 && h.cleared() is .Some(.Ok(_)) && h.cleared() is .None
+            assert !satchel.fs.exists(log)
+        }?
+    }
+}
+
+/// Without a file (no home folder to put one in), it lasts as long as the session.
+test "a history without a file is kept in memory" {
+    provide { std.sys.Clock.Live } {
+        let h = History.new(.None, nowhere())
+        h.record(p("/a"))
+        assert h.idle() && h.start() is .None
+        assert h.load() && known(h, "/a") == .Some(1.0)
+        h.clear()
+        assert h.cleared() is .Some(.Ok(_)) && known(h, "/a") is .None
+    }
+}
+
+test "the log is beside the settings file" {
+    assert log_path(p("/home/ann/.config/satchel/settings.json")) == .Some(p("/home/ann/.config/satchel").join_str("history.log"))
+}
+
+/// Jobs go to a worker and their answers come back.
+test "jobs and answers can go between threads" {
+    let c = std.sync.Channel.unbounded<Job>()
+    let _ = c.send(.Clear { log: p("/x") })
+    assert c.try_recv() is .Ok(.Clear { .. })
+    std.sync.Channel.release(move c)
+    let c = std.sync.Channel.unbounded<Did>()
+    let _ = c.send(.Loaded(Loaded { agg: no_visits(), error: .None }))
+    assert c.try_recv() is .Ok(.Loaded(_))
+    std.sync.Channel.release(move c)
+}

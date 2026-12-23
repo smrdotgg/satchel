@@ -103,6 +103,19 @@ pub fn check(name: str, n: u64, case: (mut Rng) -> bool) -> Option<u64> {
     .None
 }
 
+/// The least time `f` takes of `n` runs, each on its own copy of `start`, in nanoseconds: the least,
+/// so a busy machine's noise doesn't decide.
+pub fn best<T: std.Clone + std.Storable>(n: u64, start: T, f: (mut T) -> ()) -> u64 needs { std.sys.Clock } {
+    let least = std.u64.MAX
+    for _ in 0..n {
+        let x = start.clone()
+        let t = std.sys.Clock.now()
+        f(mut x)
+        least = std.num.min(least, std.sys.Clock.now() - t)
+    }
+    least
+}
+
 test "the generator is deterministic and spreads" {
     let (a, b) = (Rng.new(7), Rng.new(7))
     assert (for _ in 0..100 { if a.next() != b.next() { break false } } else { true })
