@@ -319,39 +319,42 @@ test "sizes that lie never overflow" {
 }
 
 /// Changed at random, an archive reads or is refused; it never stops Satchel.
-test "changed ZIPs never trap" {
-    provide { satchel.Live, std.Unsafe } {
-        let t = std.r#test.TempDir.with_prefix("zip")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let text: Vec<u8> = []
-        for i in 0..300u64 { text.push_str("$i ") }
-        let r = satchel.archive.made.Raw.new()
-        let body = satchel.archive.made.deflated(text)
-        r.stored("a/b.txt", "stored")
-        r.entry("a/c.txt", satchel.archive.made.Says { method: 8, crc: std.hash.crc32(text), csize: body.len().to_u32(), size: text.len().to_u32() }, body)
-        r.entry("a/l", satchel.archive.made.Says { crc: std.hash.crc32("b.txt"), csize: 5, size: 5, mode: 0o120777, extra: wide([5, 5, 0]) }, "b.txt")
-        r.stored("caf\u{e9}", "é")
-        let good = r.bytes()
-        let cd = r.data.len()
-        assert wrong(t, good)? == ""
-        let bad = satchel.prop.check("changed zips", 4000) { mut r =>
-            let v = good.clone()
-            for _ in 0..1 + r.below(3) {
-                // Mostly in the directory, where the numbers are.
-                let i = if r.one_in(3) { r.below(v.len()) } else { cd + r.below(v.len() - cd) }
-                match r.below(4) {
-                    0 => if i + 4 <= v.len() { v.put_u32_le(i, 0xFFFF_FFFF) }
-                    1 => if i + 2 <= v.len() { v.put_u16_le(i, 0xFFFF) }
-                    2 => v.set(i, r.byte())
-                    _ => v.set(i, v.byte(i) ^ (1u64 << r.below(8)).to_u8())
-                }
+priv fn never_traps(seeds: str) -> bool needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let t = std.r#test.TempDir.with_prefix("zip")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let text: Vec<u8> = []
+    for i in 0..300u64 { text.push_str("$i ") }
+    let r = satchel.archive.made.Raw.new()
+    let body = satchel.archive.made.deflated(text)
+    r.stored("a/b.txt", "stored")
+    r.entry("a/c.txt", satchel.archive.made.Says { method: 8, crc: std.hash.crc32(text), csize: body.len().to_u32(), size: text.len().to_u32() }, body)
+    r.entry("a/l", satchel.archive.made.Says { crc: std.hash.crc32("b.txt"), csize: 5, size: 5, mode: 0o120777, extra: wide([5, 5, 0]) }, "b.txt")
+    r.stored("caf\u{e9}", "é")
+    let good = r.bytes()
+    let cd = r.data.len()
+    if wrong(t, good)? != "" { return false }
+    let bad = satchel.prop.check(seeds, 1000) { mut r =>
+        let v = good.clone()
+        for _ in 0..1 + r.below(3) {
+            // Mostly in the directory, where the numbers are.
+            let i = if r.one_in(3) { r.below(v.len()) } else { cd + r.below(v.len() - cd) }
+            match r.below(4) {
+                0 => if i + 4 <= v.len() { v.put_u32_le(i, 0xFFFF_FFFF) }
+                1 => if i + 2 <= v.len() { v.put_u16_le(i, 0xFFFF) }
+                2 => v.set(i, r.byte())
+                _ => v.set(i, v.byte(i) ^ (1u64 << r.below(8)).to_u8())
             }
-            if r.one_in(8) { v.truncate(r.below(v.len())) }
-            try { let _ = wrong(t, v)?; true } catch { _ => false }
         }
-        assert bad == .None
+        if r.one_in(8) { v.truncate(r.below(v.len())) }
+        try { let _ = wrong(t, v)?; true } catch { _ => false }
     }
+    bad is .None
 }
+
+test "changed ZIPs never trap, part 1" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed zips 1")? } }
+test "changed ZIPs never trap, part 2" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed zips 2")? } }
+test "changed ZIPs never trap, part 3" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed zips 3")? } }
+test "changed ZIPs never trap, part 4" { provide { satchel.Live, std.Unsafe } { assert never_traps("changed zips 4")? } }
 
 test "data in front of the archive, comments and names said twice" {
     provide { satchel.Live, std.Unsafe } {
