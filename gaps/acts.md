@@ -20,4 +20,6 @@
   and Batch Rename's, a second letter typed in the middle of the text lands at its end, and Ctrl+Z does
   nothing. The rename's field is kept in the state instead (`edit_field`, `Rename.edit`), and has neither
   problem; it also opens with the name before the extension selected, which `View.field` can't do. The others
-  need the same.
+  need the same. Nor does `ui` measure a field's letters by itself: it draws the cursor as if all were as wide,
+  through the letters, and puts it there on a click. The rename's are measured (`measure_rename`); the others
+  need that too.

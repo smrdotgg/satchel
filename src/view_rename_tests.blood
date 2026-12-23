@@ -56,3 +56,35 @@ test "typing in the middle of a name stays there" {
         assert d.rig.s.rename is .None && d.has("d/notes.txt")
     }
 }
+
+/// How far right the cursor is in the field that has the keys.
+priv fn cursor(d: Deck) -> f32 {
+    for p in d.w.slab.shown.field_paints { if p.caret_ink { return p.mark.at.x } }
+    -1.0
+}
+
+/// The cursor is drawn between letters, narrow ones and wide ones. (With no screen there are no fonts, and only
+/// Chinese and the like are wider than the rest.)
+test "a rename's cursor is where its letters are" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for view in [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles, .AsColumns] {
+            let rig = satchel.app.Rig.new("satchel-view-rename-cursor")?
+            let _ = rig.fill(["d/", "d/iiii日本日本"]) ?? ()
+            rig.start(rig.path("d"), 10_000)
+            rig.settle()
+            rig.run(view)
+            let d = window(move rig)
+            defer d.close()
+            d.rig.pick("iiii日本日本")
+            d.settle()
+            d.key("f2")
+            d.key("home")
+            let from = cursor(d)
+            for _ in 0..4 { d.key("right") }
+            let mid = cursor(d)
+            d.key("end")
+            let to = cursor(d)
+            assert from >= 0.0 && mid > from && (mid - from) * 1.5 < to - mid
+        }
+    }
+}
