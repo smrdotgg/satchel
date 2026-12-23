@@ -246,11 +246,6 @@ test "a row listed without an identity is never moved or removed" {
         rig.on(.Rows(RowDrag { pane: from, i, version, stage: .Drop { on: .Some(.List { pane: to }), copy: false } }))
         rig.settle()
         rig.untouched("d-drop", unsure)
-        rig.pick("g-delete")
-        rig.run(.Delete)
-        rig.on(.Answer(.Action))
-        rig.settle()
-        assert rig.text("d/g-delete") == "someone else's" && rig.note().starts_with("Deleted 0 of 1 item permanently. ")
         assert rig.inside("into") == ""
         rig.pick("e-batch")
         rig.can(.BatchRename)
@@ -260,6 +255,12 @@ test "a row listed without an identity is never moved or removed" {
         rig.pick("f-copy")
         rig.did(.CopyToOther)
         assert rig.text("into/f-copy") == "someone else's"
+        // Last, because the folder is read again after a delete, and then its items are known.
+        rig.pick("g-delete")
+        rig.run(.Delete)
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert rig.text("d/g-delete") == "someone else's" && rig.note().starts_with("Deleted 0 of 1 item permanently. ")
     }
 }
 
@@ -405,13 +406,14 @@ test "the other window reads what an operation changed" {
 test "Put Back returns an item to where it was" {
     if !(std.os.target() is .Linux) { return }
     provide { satchel.Live, std.Unsafe } {
-        let rig = on_d("satchel-acts-put-back", ["d/", ".Trash-1000/", ".Trash-1000/files/", ".Trash-1000/info/", ".Trash-1000/files/gone"])?
+        let bin = ".Trash-${satchel.trash.me()}"
+        let rig = on_d("satchel-acts-put-back", ["d/", "$bin/", "$bin/files/", "$bin/info/", "$bin/files/gone"])?
         defer rig.close()
-        rig.write(".Trash-1000/info/gone.trashinfo", "[Trash Info]\nPath=d/was%20here\nDeletionDate=2026-01-01T00:00:00\n")?
+        rig.write("$bin/info/gone.trashinfo", "[Trash Info]\nPath=d/was%20here\nDeletionDate=2026-01-01T00:00:00\n")?
         assert rig.s.unavailable(rig.app, .PutBack) == .Some("Put Back works on items in the Trash: Go to Trash first")
-        rig.go(rig.path(".Trash-1000/files"))
+        rig.go(rig.path("$bin/files"))
         rig.pick("gone")
         rig.did(.PutBack)
-        assert rig.note() == "Put back 1 item" && rig.text("d/was here") == ".Trash-1000/files/gone" && rig.inside(".Trash-1000/files") == ""
+        assert rig.note() == "Put back 1 item" && rig.text("d/was here") == "$bin/files/gone" && rig.inside("$bin/files") == ""
     }
 }

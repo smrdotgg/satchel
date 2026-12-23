@@ -109,3 +109,32 @@ pub fn Rig.beside(mut r: Rig, name: str) needs { satchel.Os } {
     r.go(r.path(name))
     r.did(.OtherPane)
 }
+
+/// The menu for the item called `name`, or for the empty space around the items.
+pub fn Rig.menu_on(mut r: Rig, name: Option<str>) needs { satchel.Os } {
+    let (pane, version) = (r.s.cur().id, r.s.cur().version)
+    let on: satchel.menu.On = match name {
+        .None => .Space { pane }
+        .Some(n) => .Row { pane, i: r.row(n) ?? r.s.cur().visible.len(), version }
+    }
+    r.on(.Menu(.Open { on, x: 300.0, y: 200.0 }))
+}
+
+/// The open menu's titles, `—` for a separator and `(off)` after what can't run.
+pub fn Rig.menu_titles(r: Rig) -> Vec<str> {
+    let .Some(m) = r.s.menu else { return ["no menu"] }
+    [match it { .Act { title, on, .. } => if on { title.clone() } else { "$title (off)" }, .Separator => "—" } for it in m.items]
+}
+
+/// Clicks the open menu's row called `title`.
+pub fn Rig.choose(mut r: Rig, title: str) needs { satchel.Os } {
+    let at = r.menu_titles().find_index({ t => t == title })
+    assert at is .Some(_)
+    if at is .Some(i) { r.on(.Menu(.Pick(i))) }
+}
+
+/// Lets go of the active pane's row called `name` over `on`, dragged there inside the window.
+pub fn Rig.let_go(mut r: Rig, name: str, move on: Option<Spot>, copy: bool) needs { satchel.Os } {
+    let (pane, i, version) = (r.s.cur().id, r.row(name) ?? r.s.cur().visible.len(), r.s.cur().version)
+    r.on(.Rows(RowDrag { pane, i, version, stage: .Drop { on: move on, copy } }))
+}
