@@ -1,0 +1,234 @@
+/// Extract Here: the list read and checked first, then a folder made for it and everything
+/// written there, and all of it removed again if it doesn't go to the end.
+namespace satchel.ops
+
+/// [`Op`]'s `Extract`: each archive into a folder beside it.
+pub fn Worker.extract(mut w: Worker, move archives: Vec<std.path.OsPath>, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } { w.extract_onto(archives, .None, mut out, stop, on) }
+
+/// [`Worker.extract`] with `free` bytes free on the disk, where a test says so.
+pub fn Worker.extract_onto(mut w: Worker, archives: Vec<std.path.OsPath>, free: Option<u64>, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = archives.len()
+    let steps: Vec<Step> = []
+    for a in archives {
+        if stop.now() { break }
+        if w.changed(a) is .Some(why) { out.errors.push(why) } else {
+            match (try w.extract_one(a, free, mut out.notes, stop, on)) {
+                .Ok(made) => {
+                    out.results.push(made.0.clone())
+                    steps.push(Step { at: made.0.clone(), print: made.1.clone() })
+                }
+                .Err(e) => if !stop.now() { out.errors.push("Couldn't extract “${name_of(a)}”: ${e.say}") }
+            }
+        }
+        w.item_done(on)
+    }
+    let n = out.results.len()
+    if stop.now() {
+        out.said = .Some(if n == 0 { "Cancelled: nothing was extracted" } else { "Cancelled after extracting $n archive${if n == 1 { "" } else { "s" }}" })
+    } else if out.errors.is_empty() {
+        out.said = .Some(if archives.len() == 1 && n == 1 { "Extracted “${name_of(archives[0])}” into “${name_of(out.results[0])}”" } else { "Extracted $n archives" })
+    }
+    if !steps.is_empty() { out.undo = .Some(Undo { what: .Extract, redo: false, steps: move steps }) }
+}
+
+priv fn refuse(why: str) -> satchel.Refused { satchel.Refused { say: why.clone() } }
+
+/// Extracts `archive` beside it: the folder it made, fingerprinted with everything inside,
+/// or why not (what it made removed again).
+priv fn Worker.extract_one(mut w: Worker, archive: std.path.OsPath, free: Option<u64>, mut notes: Vec<str>, stop: satchel.Stop, on: (move Told) -> Say) -> (std.path.OsPath, Print) needs { satchel.Os } fails { satchel.Refused } {
+    let name = name_of(archive)
+    let .Some(fmt) = satchel.archive.Format.of(name) else { fail refuse("it isn't an archive Satchel can extract (.zip, .tar, .tar.gz)") }
+    let .Some(parent) = satchel.fs.parent(archive) else { fail refuse("it has no folder") }
+    let file = satchel.fs.File.open(archive) catch { e => fail refuse(e.say) }
+    defer satchel.fs.File.close(move file)
+    let len = (file.metadata() catch { e => fail refuse(e.say) }).len
+    w.p.bytes_done = 0
+    let free = if free is .Some(_) { free } else { satchel.archive.free_space(parent) }
+    let list = w.list_archive(fmt, file, len, free, stop, on) catch { e => fail refuse(e.say()) }
+    if list.entries.is_empty() { fail refuse("it's empty: there's nothing in it to extract") }
+    let plan = satchel.archive.plan(name, list.entries, satchel.rename.Platform.current()) catch { e => fail refuse(e.say()) }
+    if free is .Some(free) { satchel.archive.room(plan.total, free)? }
+    w.p.bytes_total = plan.total
+    w.p.bytes_done = 0
+    // The folder, under a free name, made exclusively.
+    let made_root: Option<std.path.OsPath> = .None
+    for _ in 0..TRIES {
+        let root = free_name(parent, std.path.OsPath.from_str(plan.root), false)
+        w.before_act(root, on)
+        match (try satchel.fs.create_dir(root)) {
+            .Ok(_) => { made_root = .Some(root); break }
+            .Err(e) => if e.kind != .AlreadyExists { fail refuse("couldn't make a folder for it: ${e.say}") }
+        }
+    }
+    let .Some(root) = made_root else { fail refuse("every free name for its folder was taken before it could be used") }
+    // Its identity at once (on Windows read through a handle on the path), before anything
+    // else can take its place.
+    let meta = satchel.fs.symlink_metadata(root) catch { e => fail refuse(e.say) }
+    let print = Print.of(meta)
+    // Told of as each item is made, for the leftovers record (quitting mid-extraction).
+    let mark = creation_mark(meta, print.id)
+    created(root, mark, on)
+    w.after_made(root, on)
+    let made: Vec<Made> = [Made { src: std.path.OsPath.new(), dst: root.clone(), dir: true, was: .None, made: .Some(print.clone()), mark }]
+    let .Some(id) = print.id else { fail refuse(with_kept("its folder couldn't be identified", w.unmake(made, on))) }
+    let o = satchel.archive.out.Out.new(root, id) catch { e => fail refuse(with_kept(e.say(), w.unmake(made, on))) }
+    let written = try w.write_entries(mut o, fmt, file, len, list, plan, stop, on)
+    for m in move o.close() {
+        made.push(Made {
+            src: std.path.OsPath.new(), dst: m.path.clone(), dir: m.dir, was: .None,
+            made: .Some(Print.with_id(m.meta, m.id)), mark: creation_mark(m.meta, m.id),
+        })
+    }
+    match written {
+        .Err(e) => fail refuse(with_kept(e.say(), w.unmake(made, on)))
+        .Ok(dups) => {
+            for n in plan.notes { notes.push(n.clone()) }
+            if dups > 0 { notes.push("$dups name${if dups == 1 { " was" } else { "s were" }} in it already taken (twice in the archive, or by case) and got free ones (“name 2”)") }
+        }
+    }
+    // Whole: the folder is the result now, not a leftover.
+    made_whole(on)
+    let whole = w.print_all(root, stop) catch { e => fail refuse("it was extracted into “${name_of(root)}”, but that can't be read back: ${e.say}") }
+    (root, whole)
+}
+
+/// An archive's list; for a ZIP, with where each entry's data is.
+priv struct Listed {
+    entries: Vec<satchel.archive.Entry>
+    zip: Option<satchel.archive.zip.Listing> = .None
+}
+
+/// The archive's list. A gzipped tar is decompressed for it, with its compressed bytes as the
+/// progress. `free`: the disk's free space, which a tar's running total is held to while it's
+/// listed.
+priv fn Worker.list_archive(mut w: Worker, fmt: satchel.archive.Format, file: satchel.fs.File, len: u64, free: Option<u64>, stop: satchel.Stop, on: (move Told) -> Say) -> Listed needs { satchel.Os } fails { satchel.archive.Error } {
+    match fmt {
+        .Zip => {
+            let l = satchel.archive.zip.list(file, len, stop)?
+            let entries = std.mem.take(mut l.entries)
+            Listed { entries: move entries, zip: .Some(move l) }
+        }
+        .Tar => {
+            let rd = satchel.archive.tar.Reader.seeking(len)
+            Listed { entries: satchel.archive.tar.list_from(file, mut rd, stop, free, { _ => })? }
+        }
+        .TarGz => {
+            w.p.bytes_total = len
+            let rd = satchel.archive.tar.Reader.new(satchel.archive.tar.Gz.new())
+            let entries = satchel.archive.tar.list_from(file, mut rd, stop, free, { n => w.reached(n, on) })?
+            rd.last()
+            rd.drain(file, stop, { n => w.reached(n, on) })?
+            Listed { entries: move entries }
+        }
+    }
+}
+
+/// `n` bytes of the archive are read.
+priv fn Worker.reached(mut w: Worker, n: u64, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.bytes_done = n
+    w.tick(0, on)
+}
+
+/// Tells of an item it just made.
+priv fn tell_made(path: std.path.OsPath, m: satchel.fs.Meta, id: Option<(u64, u64)>, on: (move Told) -> Say) { created(path, creation_mark(m, id), on) }
+
+/// Writes `plan`'s entries into `o`: files and folders in archive order, then links, then
+/// folders' times (deepest first, once nothing more changes inside them). How many names
+/// were taken and got free ones.
+priv fn Worker.write_entries(mut w: Worker, mut o: satchel.archive.out.Out, fmt: satchel.archive.Format, file: satchel.fs.File, len: u64, list: Listed, plan: satchel.archive.Plan, stop: satchel.Stop, on: (move Told) -> Say) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    let dups = if list.zip is .Some(zip) { w.write_zipped(mut o, file, zip, plan, stop, on)? } else { w.write_tarred(mut o, fmt, file, len, list.entries, plan, stop, on)? }
+    for it in plan.items {
+        if it.kind is .Link(target) {
+            if stop.now() { fail satchel.archive.Error.Cancelled }
+            if o.link(it.rel, target, it.mtime, { p, m, id => tell_made(p, m, id, on) })? { dups += 1 }
+        }
+    }
+    let times: Vec<(u64, u64)> = []
+    for i in 0..plan.items.len() { if plan.items[i].kind is .Dir && plan.items[i].mtime is .Some(_) { times.push((plan.items[i].rel.len(), i)) } }
+    times.sort_by { a, b => b.0.cmp(a.0) }
+    for t in times { if plan.items[t.1].mtime is .Some(at) { o.dir_time(plan.items[t.1].rel, at, { p, m, id => tell_made(p, m, id, on) })? } }
+    if plan.root_mtime is .Some(at) { o.dir_time([], at, { p, m, id => tell_made(p, m, id, on) })? }
+    dups
+}
+
+/// A ZIP's files and folders.
+priv fn Worker.write_zipped(mut w: Worker, mut o: satchel.archive.out.Out, file: satchel.fs.File, zip: satchel.archive.zip.Listing, plan: satchel.archive.Plan, stop: satchel.Stop, on: (move Told) -> Say) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    let dups = 0u64
+    let buf = std.bytes.Bytes.new()
+    // One reader for all of them, so its memory is made once.
+    let data: Vec<satchel.archive.zip.Data> = []
+    for it in plan.items {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        if it.kind is .Dir { o.dir(it.rel, { p, m, id => tell_made(p, m, id, on) })? }
+        if it.kind is .File { .. } {
+            if data.is_empty() { data.push(zip.open(file, it.index)?) } else { zip.reopen(file, it.index, mut data[0])? }
+            let nf = o.file(it.rel, it.mode, { p, m, id => tell_made(p, m, id, on) })?
+            if nf.renamed { dups += 1 }
+            w.cancel_hook(nf.path, on)
+            let poured = try {
+                loop {
+                    buf.clear()
+                    if data[0].read(file, stop, mut buf)? == 0 { break }
+                    w.pour(nf.file, buf.view_of(), stop, on)?
+                }
+                data[0].finish(file, stop)?
+            }
+            match poured {
+                .Ok(_) => o.done(move nf, it.mtime)?
+                .Err(e) => { o.abandon(move nf); fail e }
+            }
+        }
+    }
+    dups
+}
+
+/// A tar's files and folders: it's read again from the start, each entry matched against the
+/// list.
+priv fn Worker.write_tarred(mut w: Worker, mut o: satchel.archive.out.Out, fmt: satchel.archive.Format, file: satchel.fs.File, len: u64, entries: Vec<satchel.archive.Entry>, plan: satchel.archive.Plan, stop: satchel.Stop, on: (move Told) -> Say) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    let dups = 0u64
+    let buf = std.bytes.Bytes.new()
+    let gz = fmt == .TarGz
+    let rd = if gz { satchel.archive.tar.Reader.new(satchel.archive.tar.Gz.new()) } else { satchel.archive.tar.Reader.seeking(len) }
+    let next = 0u64
+    for i in 0..entries.len() {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        let .Some(e) = rd.next(file, stop, { _ => })? else { fail archive_changed() }
+        if e.name != entries[i].name || e.kind != entries[i].kind { fail archive_changed() }
+        if next == plan.items.len() || plan.items[next].index != i { continue }
+        let at = next
+        next += 1
+        if plan.items[at].kind is .Dir { o.dir(plan.items[at].rel, { p, m, id => tell_made(p, m, id, on) })? }
+        if plan.items[at].kind is .File { .. } {
+            let nf = o.file(plan.items[at].rel, plan.items[at].mode, { p, m, id => tell_made(p, m, id, on) })?
+            if nf.renamed { dups += 1 }
+            w.cancel_hook(nf.path, on)
+            let poured = try {
+                loop {
+                    buf.clear()
+                    if rd.read_data(file, stop, mut buf)? == 0 { break }
+                    w.pour(nf.file, buf.view_of(), stop, on)?
+                }
+            }
+            match poured {
+                .Ok(_) => o.done(move nf, plan.items[at].mtime)?
+                .Err(e) => { o.abandon(move nf); fail e }
+            }
+        }
+    }
+    // Its gzip stream to the end again: it was checked while listing, but it's read afresh here.
+    if gz {
+        if rd.next(file, stop, { _ => })? is .Some(_) { fail archive_changed() }
+        rd.last()
+        rd.drain(file, stop, { _ => })?
+    }
+    dups
+}
+
+priv fn archive_changed() -> satchel.archive.Error { .Corrupt("it changed while it was being extracted") }
+
+/// Writes `bytes` at the end of `to`, ticking the progress; stops on a cancel.
+priv fn Worker.pour(mut w: Worker, to: satchel.fs.File, bytes: [u8], stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.archive.Error } {
+    to.write_all(bytes) catch { e => fail .Io(e) }
+    w.tick(bytes.len, on)
+    if stop.now() { fail satchel.archive.Error.Cancelled }
+}
