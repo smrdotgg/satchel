@@ -1,0 +1,176 @@
+/// Batch Rename: its fields and switches, and every item's new name before any of them changes.
+namespace satchel.view
+
+/// Rows its list shows before it scrolls.
+pub const BATCH_ROWS: u64 = 12
+priv const BATCH_W: f32 = 820.0
+priv const BATCH_TITLE: TextStyle = TextStyle { size: 14.0, face: .SemiBold }
+/// The arrow between an item's two names, and the gap at each side of it.
+priv const ARROW_W: f32 = 14.0
+priv const NAME_GAP: f32 = 12.0
+
+/// `n` items of the list, scrolled down by `at`.
+pub fn batch_rows(n: u64, at: f64) -> CardRows { CardRows { n, h: ROW_H, most: BATCH_ROWS, room: 0.0, at: 0.0 }.to(at) }
+
+/// The dialog. `busy`: why no file operation can start now. A press outside closes it, and the rule is kept
+/// for the next time.
+pub fn batch_view(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, busy: Option<str>, at: f64, win: f32, l: Look) {
+    let c = open_card(mut v, "batch", "Batch Rename", BATCH_W, l)
+    let l = c.look
+    let head = v.open_row("title", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 0.0 } })
+    line(mut v, "text", "Batch Rename", BATCH_TITLE, l.t.text, l)
+    v.end(move head)
+    let fields = v.open_col("batch-fields", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: pad(16.0, 12.0) })
+    find_row(mut v, b, l)
+    replace_row(mut v, b, l)
+    number_row(mut v, b, l)
+    v.end(move fields)
+    hr(mut v, "fields-line", l)
+    names_list(mut v, b, at, card_w(BATCH_W, win), l)
+    hr(mut v, "list-line", l)
+    batch_foot(mut v, b, busy, l)
+    close_card(mut v, move c, .Batch(.Close))
+}
+
+/// The keys of the dialog's fields that are the dialog's: Enter renames, Escape closes, and ⌥R, ⌥C and ⌥E
+/// turn its switches.
+priv fn batch_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Enter { return !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift }
+    if key is .Escape { return !mods.cmd && !mods.ctrl && !mods.opt }
+    if !mods.opt { return false }
+    for spec in ["alt+r", "alt+c", "alt+e"] { if (try satchel.commands.parse_chord(spec)) is .Ok(c) && c.matches(key, mods) { return true } }
+    false
+}
+
+/// One of its fields, called `name`.
+priv fn batch_field(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, f: satchel.batch.Field, name: str, hint: str, w: ui.Sizing, l: Look) {
+    field(mut v, f.key(), name, hint, b.text(f), Field { w }, l, { move t => .Batch(.Edit { field: f, text: move t }) })
+    v.on_input({ move e => match e.kind {
+        .Key { key, .. } => if batch_key(key, e.mods) { .Send(.Key { key, mods: e.mods }) } else { .Pass }
+        .Focus => .Send(.Batch(.Into(f)))
+        _ => .Pass
+    } })
+}
+
+/// Opens a row of the dialog that starts with what it's about. The fields and switches carry names of
+/// their own, so a reader doesn't hear this one.
+priv fn open_row_of(mut v: ui.View<satchel.app.Msg>, key: str, name: str, l: Look) -> ui.Group {
+    let g = v.open_row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center })
+    let s = v.style(inked(l, SMALL, l.t.text_secondary))
+    v.text_box("name", name, .Fixed(BATCH_LABEL_W), .Fixed(SMALL.line()), s)
+    v.decorative()
+    g
+}
+
+priv fn aside(mut v: ui.View<satchel.app.Msg>, key: str, text: str, l: Look) {
+    word(mut v, key, text, SMALL, l.t.text_secondary, l)
+    v.decorative()
+}
+
+priv fn find_row(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, l: Look) {
+    let row = open_row_of(mut v, "find", "Find", l)
+    batch_field(mut v, b, .Find, "Find", if b.regex { "Regular expression, e.g. ^IMG_(\\d+)" } else { "Text to find (empty: replace the whole name)" }, .Fill, l)
+    let (dots, letters) = (chip_w(mut v, l, ".*"), chip_w(mut v, l, "Aa"))
+    chip(mut v, "batch-regex", ".*", "Regular expression", b.regex, dots, l, .Batch(.Flip(.Regex)))
+    chip(mut v, "batch-case", "Aa", "Match capitals", b.case_sensitive, letters, l, .Batch(.Flip(.MatchCase)))
+    v.end(move row)
+}
+
+priv fn replace_row(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, l: Look) {
+    let row = open_row_of(mut v, "replace", "Replace", l)
+    let hint = if b.regex { "With: text, $$1, {n}, {n:3}, {name}, {ext}, {parent}" } else { "With: text, {n}, {n:3}, {name}, {ext}, {parent}" }
+    batch_field(mut v, b, .Replace, "Replace with", hint, .Fill, l)
+    v.end(move row)
+}
+
+priv fn number_row(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, l: Look) {
+    let row = open_row_of(mut v, "number", "Number", l)
+    aside(mut v, "start", "Start", l)
+    batch_field(mut v, b, .Start, "Number start", "1", .Fixed(64.0), l)
+    aside(mut v, "step", "Step", l)
+    batch_field(mut v, b, .Step, "Number step", "1", .Fixed(52.0), l)
+    let g = v.open_row("room", ui.Box { w: .Fixed(10.0), h: .Fixed(1.0) })
+    v.end(move g)
+    v.decorative()
+    aside(mut v, "case", "Case", l)
+    choices(mut v, "batch-cases", l, { mut v, move l =>
+        for c in satchel.rename.ALL { choice(mut v, "case-${c.label()}", c.label(), b.case == c, 8.0, l, .Batch(.Case(c))) }
+    })
+    v.describe(0, "Case")
+    gap(mut v, "gap")
+    checkbox(mut v, "batch-ext", "Include extension", b.include_ext, l, .Batch(.Flip(.IncludeExt)))
+    v.end(move row)
+}
+
+/// Every item with its new name, under a line that counts them. Only the rows in view are built. `w`: how
+/// wide the card is inside.
+priv fn names_list(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, at: f64, w: f32, l: Look) {
+    let n = b.items.len()
+    let col = (w - 32.0 - ARROW_W - 2.0 * NAME_GAP) / 2.0
+    let head = v.open_row("batch-head", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 2.0 * NAME_GAP + ARROW_W, align: .Center, pad: pad(16.0, 0.0) })
+    line(mut v, "count", "${satchel.search.count(n)} item${if n == 1 { "" } else { "s" }}", SMALL, l.t.text_secondary, l)
+    line(mut v, "new", "New name", SMALL, l.t.text_secondary, l)
+    v.end(move head)
+    hr(mut v, "head-line", l)
+    let names = advances(mut v, l, BODY)
+    let g = open_rows(mut v, "batch-list", "New names", batch_rows(n, at), 0.0)
+    for i in g.first..g.end { batch_row(mut v, i, b, col, w, names, l) }
+    close_rows(mut v, move g)
+}
+
+/// An item's old name and its new one. One that stays as it is is dim; one that can't be renamed so is red
+/// and says why.
+priv fn batch_row(mut v: ui.View<satchel.app.Msg>, i: u64, b: satchel.batch.BatchBox, col: f32, w: f32, names: Advances, l: Look) {
+    let old: view str = b.items[i].name
+    let new: str = if i < b.plan.new.len() { b.plan.new[i].clone() } else { b.items[i].name.clone() }
+    let same: satchel.rename.Status = .Same
+    let status: view satchel.rename.Status = if i < b.plan.status.len() { b.plan.status[i] } else { same }
+    let dim = l.t.text_secondary.with_alpha(0.55)
+    let (old_ink, new_ink) = match status {
+        .Same | .Kept(_) => (dim, dim)
+        .Change => (l.t.text_secondary, l.t.text)
+        .Problem(_) => (l.t.text_secondary, red())
+    }
+    let why = match status { .Kept(why) => why.clone(), .Problem(why) => why.clone(), _ => "" }
+    let fill = if status is .Problem(_) { red().with_alpha(0.1) } else if i % 2 == 1 { l.stripe } else { CLEAR }
+    let g = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW_H) })
+    v.describe(0, "$old becomes $new${if why.is_empty() { "" } else { ", $why" }}")
+    if fill.a > 0.0 { mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill }) }
+    let l = l.over(fill)
+    print(mut v, l, names.fit_middle(old, col) ?? old, row_text(16.0, col + 1.0, l, BODY, old_ink))
+    let x = 16.0 + col + NAME_GAP
+    print(mut v, l, "→", row_text(x, ARROW_W, l, BODY, dim))
+    let x = x + ARROW_W + NAME_GAP
+    // The reason takes what the new name leaves, and the name gives way when there's too little.
+    let whole = std.f32.ceil(v.measure_text(new, l.font(BODY, .Left)))
+    let need = if why.is_empty() { 0.0 } else { std.f32.min(std.f32.ceil(v.measure_text(why, l.font(SMALL, .Left))) + 1.0, col / 2.0) }
+    let room = if why.is_empty() { col } else { std.f32.min(whole, std.f32.max(col - need - 8.0, 0.0)) }
+    let shown = if whole > room { names.fit_middle(new, room) ?? new } else { new }
+    print(mut v, l, shown, row_text(x, room + 1.0, l, BODY, new_ink))
+    if !why.is_empty() { print(mut v, l, why, row_text(x + room + 8.0, col - room - 8.0, l, SMALL, if status is .Problem(_) { red() } else { dim })) }
+    v.end(move g)
+}
+
+/// What the rule does, or what's wrong with it.
+fn batch_says(b: satchel.batch.BatchBox) -> str {
+    let says = b.error.clone() ?? b.plan.summary()
+    if b.stale() || !b.known() { says.push(" …") }
+    says
+}
+
+/// What the rule does, and the two buttons.
+priv fn batch_foot(mut v: ui.View<satchel.app.Msg>, b: satchel.batch.BatchBox, busy: Option<str>, l: Look) {
+    let blocked: Option<str> = if b.blocked() is .Some(why) { .Some(why) } else { busy.clone() }
+    let says = batch_says(b)
+    let color = if b.error is .Some(_) || b.plan.problems > 0 { red() } else if b.plan.changes > 0 { l.accent } else { l.t.text_secondary }
+    let foot = v.open_row("batch-foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: pad(16.0, 10.0) })
+    line(mut v, "batch-summary", says, NUM, color, l)
+    let hint = "${chord("enter")} Rename   ${chord("escape")} Cancel"
+    if blocked is .Some(why) && b.error is .None && b.plan.problems == 0 && b.plan.changes > 0 { hint = why.clone() }
+    word(mut v, "hint", hint, SMALL, l.t.text_secondary, l)
+    button(mut v, "batch-cancel", "Cancel", Button {}, l, .Batch(.Close))
+    let able = blocked is .None
+    // Off, it's as grey as Cancel.
+    button(mut v, "batch-apply", if able && b.plan.changes > 0 { "Rename ${satchel.search.count(b.plan.changes)}" } else { "Rename" }, Button { tone: if able { .Primary } else { .Plain }, enabled: able }, l, .Batch(.Apply))
+    v.end(move foot)
+}

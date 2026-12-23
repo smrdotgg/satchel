@@ -1,8 +1,8 @@
 /// Keys and commands: a key goes to the open overlay or field first, then through the keymap to a
 /// command; `run` does each command (`unavailable` says when one can't run).
 ///
-/// Here are the commands that go places, choose what's shown and handle tabs, panes and windows. The
-/// rest say that they can't run yet.
+/// Here are the commands that go places, choose what's shown and handle tabs, panes and windows; those that
+/// act on files are in `doing.blood`.
 namespace satchel.app
 
 /// The mouse's Back and Forward side buttons: the same as Go Back and Go Forward on the active pane.
@@ -10,6 +10,7 @@ namespace satchel.app
 pub fn State.mouse_nav(mut s: State, mut app: App, knob: satchel.host.Knob) needs { satchel.Os } {
     let cmd: satchel.commands.Cmd = match knob { .Back => .Back, .Forward => .Forward, _ => return }
     if s.rename is .Some(_) || s.unavailable(app, cmd) is .Some(_) { return }
+    s.forget_leftovers(mut app)
     s.run(mut app, cmd)
 }
 
@@ -18,6 +19,9 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
     s.clicks.clicks_done()
     s.forget_leftovers(mut app)
     let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if s.dialog_key(mut app, key, mods) { return true }
+    if s.batch is .Some(_) { return s.batch_key(mut app, key, mods) }
+    if s.open_with is .Some(_) { s.open_with_key(mut app, key); return true }
     // A card over the panes has every key.
     if s.card_key(mut app, key, mods) { return true }
     let ix = s.active
@@ -41,9 +45,9 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
         if cmd is .Clear && !app.owns_op(s.win) && s.panes[ix].f.searching() { s.search_escape(mut app, ix); return true }
         if s.unavailable(app, cmd) is .Some(why) {
             // Closing the last tab does nothing, the same on every platform: passed on, ⌘W would close
-            // the window on macOS. An action on a row whose rename is on its way says why, rather than
-            // doing nothing silently.
-            if cmd is .CloseTab || why == UPDATING { s.note = .Some(why); return true }
+            // the window on macOS. A command that would start a file operation while one runs, and an
+            // action on a row whose rename is on its way, say why rather than doing nothing silently.
+            if cmd is .CloseTab || why == BUSY || why == BUSY_ELSEWHERE || why == UPDATING { s.note = .Some(why); return true }
             // Any other command that can't run lets the key go on (Esc with nothing to clear).
             return false
         }
@@ -118,7 +122,8 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     let empty = if f.drives is .Some(d) { d.visible.is_empty() } else { f.visible.is_empty() }
     let pick = if drives { "Select a drive first" } else { "Select an item first" }
     if boxed(cmd) { return s.box_unavailable(app, cmd) }
-    if cmd is .Open | .Into | .Reveal | .OpenInNewWindow | .ShowOriginal && f.updating() { return .Some(UPDATING) }
+    if on_items(cmd) && f.updating() { return .Some(UPDATING) }
+    if acting(cmd) { return s.act_unavailable(app, cmd) }
     match cmd {
         .Open => no(nothing, pick)
         .Into => if drives { no(nothing, pick) } else { no(!(f.selected() is .Some(e) && e.is_dir), "Select a folder first") }
@@ -127,7 +132,7 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
         .Back => no(!searching && f.back.is_empty(), "Nothing to go back to")
         .Forward => no(f.fwd.is_empty(), "Nothing to go forward to")
         .GoDrives => no(drives, if std.os.target() is .Windows { "Already showing This PC" } else { "Already showing Drives" })
-        .Clear => no(!searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
+        .Clear => no(!app.owns_op(s.win) && !searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
         .Up | .Down | .PageUp | .PageDown | .First | .Last => no(empty, if drives { "No drives" } else { "Nothing to select" })
         .ExtendUp | .ExtendDown | .ExtendPageUp | .ExtendPageDown | .ExtendFirst | .ExtendLast | .SelectAll => if drives { .Some("Open a drive first") } else { no(empty, "Nothing to select") }
         .SortName => sorted(f, .Name, "name")
@@ -166,8 +171,18 @@ priv fn sorted(f: satchel.folder.Folder, key: satchel.fs.SortKey, by: str) -> Op
     if f.sort.key == key { .Some("Already sorted by $by") } else { .None }
 }
 
-/// Runs `cmd`, from a key, the palette or a menu. Check [`State.unavailable`] first.
+/// Runs `cmd`, from a key, the palette or a menu. Check [`State.unavailable`] first. What can't be undone,
+/// or changes the system, asks first; only the dialog's button runs it ([`State.run_now`]).
 pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    if cmd.asks() { s.ask(mut app, cmd) } else { s.run_now(mut app, cmd) }
+}
+
+/// Runs `cmd`, which asked already when it's one that asks.
+fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    // From a menu, the palette or a click as much as a key: an action on an item showing a label is refused,
+    // saying so.
+    if on_items(cmd) && s.refuse_updating() { return }
+    if acting(cmd) { s.run_acting(mut app, cmd); return }
     let ix = s.active
     if boxed(cmd) { s.run_boxed(mut app, cmd); return }
     match cmd {
@@ -201,7 +216,7 @@ pub fn State.run(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
             s.go_to(mut app, p)
         }
         .Search => s.open_search(mut app)
-        .Clear => if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
+        .Clear => if app.owns_op(s.win) { s.cancel_job(mut app) } else if s.panes[ix].f.searching() { s.search_escape(mut app, ix) } else { s.clear() }
         .Up => s.step(-1, false)
         .Down => s.step(1, false)
         .PageUp => s.step(0 - s.page(), false)

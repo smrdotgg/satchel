@@ -1,0 +1,158 @@
+/// A window for the tests of what opens over the panes: a whole Satchel ([`satchel.app.Rig`]) with its
+/// cards and its panel drawn on nothing, hearing the pointer and the keys as the main loop passes them
+/// on, and read as a screen reader reads it.
+namespace satchel.view
+
+/// Where the panel is: at the window's right edge.
+pub const DECK_PANEL: f32 = 360.0
+
+pub linear struct Deck {
+    pub rig: satchel.app.Rig
+    pub sh: ui.Window
+    pub w: ui.Scene<satchel.app.Msg>
+    pub heard: Heard = Heard {}
+    /// What a reader has been told as it happened. A `!` is before what can't wait.
+    pub told: Vec<str> = []
+    /// When the next event is, in milliseconds: far enough from the last not to be a double-click.
+    now: u64 = 1000
+}
+
+/// Shows `rig`'s window.
+pub fn deck(move rig: satchel.app.Rig) -> Deck needs { ui.WindowHost, satchel.Os } {
+    rig.s.size = [980.0, 620.0]
+    let d = Deck { rig: move rig, sh: ui.Window.headless(.Dark), w: ui.Scene.open<satchel.app.Msg>(64, 980.0, 620.0) }
+    calm(mut d.w)
+    d.show()
+    d
+}
+
+pub fn Deck.close(move d: Deck) needs { satchel.Os } {
+    let Deck { rig, .. } = move d
+    rig.close()
+}
+
+fn deck_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App) {
+    let l = look(s.dark, s.settings.click_on_press, s.faces)
+    let root = v.open_stack("window", ui.Box { w: .Fill, h: .Fill })
+    // Something behind the cards, to be out of reach.
+    button(mut v, "under", "Reload", Button {}, l, .Run(.Reload))
+    if s.panel_docked() {
+        let row = v.open_row("panel", ui.Box { w: .Fill, h: .Fill, justify: .End })
+        side_panel(mut v, s, app, DECK_PANEL, s.size[1], l)
+        v.end(move row)
+    }
+    overlays(mut v, s, app, s.size, l)
+    v.end(move root)
+}
+
+priv fn step(mut w: ui.Scene<satchel.app.Msg>, mut sh: ui.Window, rig: satchel.app.Rig) needs { ui.WindowHost } {
+    let _ = w.step_with(rig.s, mut sh, ui.OutlineText {}, { s, mut v => deck_view(mut v, s, rig.app) })
+}
+
+priv fn hear(mut w: ui.Scene<satchel.app.Msg>, rig: satchel.app.Rig, ev: ui.Input, mut said: Vec<satchel.app.Msg>) {
+    w.input_with(mut said, ev, { _, mut v => deck_view(mut v, rig.s, rig.app) }, { mut a, move m, move c => a.push(move m); c })
+}
+
+priv fn route(mut sh: ui.Window, mut w: ui.Scene<satchel.app.Msg>, rig: satchel.app.Rig, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+    sh.route_event_with(ev, mut w, mut said, { _, mut v => deck_view(mut v, rig.s, rig.app) }, { mut a, move m, move c => a.push(move m); c })
+}
+
+/// Draws what there is now, and puts the keys where the state asked for them.
+pub fn Deck.show(mut d: Deck) needs { ui.WindowHost, satchel.Os } {
+    d.rig.s.fit_panel()
+    d.w.invalidate()
+    step(mut d.w, mut d.sh, d.rig)
+    for t in d.heard.next(d.rig.s, d.rig.app) { d.told.push(if t.polite { t.text.clone() } else { "!${t.text}" }) }
+    let to: Option<ui.Id> = .None
+    for fx in std.mem.take(mut d.rig.fx) {
+        match fx {
+            .Focus(key) => to = .Some(d.control(key))
+            .Blur => to = .Some(ui.Id.none())
+            .Reveal { list, row } => { let _ = d.rig.s.reveal_card(list, row) }
+            _ => ()
+        }
+    }
+    if to is .None { to = card_control(d.w, d.rig.s) }
+    let .Some(id) = to else { return }
+    if id == d.w.focused() { return }
+    d.input(.Focus { id })
+}
+
+/// The control called `key`, wherever it is.
+pub fn Deck.control(d: Deck, key: str) -> ui.Id {
+    let decl = d.w.slab.v.decl
+    for i in 0..d.w.node_count() { if decl.parent[i] != ui.NO_NODE && decl.id[decl.parent[i].to_u64()].child(key) == decl.id[i] { return decl.id[i] } }
+    ui.Id.none()
+}
+
+/// Something happens, and what the views say about it is done; then the next frame.
+pub fn Deck.input(mut d: Deck, ev: ui.Input) needs { ui.WindowHost, satchel.Os } {
+    let said: Vec<satchel.app.Msg> = []
+    hear(mut d.w, d.rig, ev, mut said)
+    while said.try_remove(0) is .Some(m) { d.rig.on(move m) }
+    d.show()
+}
+
+/// The same for the pointer, which is only heard through the window. `mods`: 1 ⌘, 2 ⇧, 4 ⌥, 8 ⌃.
+pub fn Deck.point(mut d: Deck, kind: u32, x: f32, y: f32, mods: u32) needs { ui.WindowHost, satchel.Os } {
+    d.now += 10
+    let ev = ui.engine.HostEvent { kind, mods, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: d.now * 1_000_000 }
+    d.host(ev)
+    d.show()
+}
+
+/// An event of the window's, with no frame after it.
+pub fn Deck.host(mut d: Deck, ev: ui.engine.HostEvent) needs { ui.WindowHost, satchel.Os } {
+    let said: Vec<satchel.app.Msg> = []
+    assert route(mut d.sh, mut d.w, d.rig, ev, mut said)
+    while said.try_remove(0) is .Some(m) { d.rig.on(move m) }
+}
+
+pub fn Deck.down(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.now += 1000; d.point(ui.engine.EV_MOVE, at.0, at.1, 0); d.point(ui.engine.EV_DOWN, at.0, at.1, 0) }
+pub fn Deck.up(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.point(ui.engine.EV_UP, at.0, at.1, 0) }
+pub fn Deck.click(mut d: Deck, at: (f32, f32)) needs { ui.WindowHost, satchel.Os } { d.down(at); d.up(at) }
+
+/// Presses keys ([`satchel.app.keys_of`]): a text field's before they're the window's.
+pub fn Deck.key(mut d: Deck, keys: str) needs { ui.WindowHost, satchel.Os } {
+    let (key, mods) = satchel.app.keys_of(keys)
+    if typing(d.w) { d.input(.Key { key, mods }); return }
+    let _ = d.rig.s.key(mut d.rig.app, key, mods)
+    d.rig.carry()
+    d.show()
+}
+
+/// Types into whatever has the keys.
+pub fn Deck.type(mut d: Deck, text: str) needs { ui.WindowHost, satchel.Os } {
+    if typing(d.w) { d.input(.Commit { text: text.clone() }); return }
+    d.rig.type(text)
+    d.show()
+}
+
+pub fn Deck.run(mut d: Deck, cmd: satchel.commands.Cmd) needs { ui.WindowHost, satchel.Os } { d.rig.run(cmd); d.rig.settle(); d.show() }
+
+/// The part at `path` under the window.
+pub fn part(path: str) -> ui.Id {
+    let id = ui.key("window")
+    for p in path.split("/") { id = id.child(p) }
+    id
+}
+
+/// What a reader says of it; nothing for what isn't there, or is behind a card.
+pub fn Deck.says(d: Deck, path: str) -> str { d.w.a11y.speak(part(path)) }
+
+/// Where it is.
+pub fn Deck.rect(d: Deck, path: str) -> ui.Rect {
+    let .Some(r) = d.w.rect_of(part(path)) else { assert path == "a part that's drawn"; return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    r
+}
+
+pub fn Deck.mid(d: Deck, path: str) -> (f32, f32) { let r = d.rect(path); (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// The last thing a reader was told as it happened.
+pub fn Deck.last(d: Deck) -> str { if d.told.is_empty() { "" } else { d.told[d.told.len() - 1].clone() } }
+
+/// The part that has the keys.
+pub fn Deck.focused(d: Deck, path: str) -> bool { d.w.focused() == part(path) }
+
+/// Nothing is drawn, or waited for, unless something happens.
+pub fn Deck.idle(d: Deck) -> bool { !d.w.wants_frame() && d.w.next_deadline_ns() is .None }

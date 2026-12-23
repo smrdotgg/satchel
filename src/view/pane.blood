@@ -1,0 +1,331 @@
+/// A pane's own parts, over its files: the path bar with its breadcrumbs, the tabs, and a search's
+/// field.
+namespace satchel.view
+
+pub enum PaneMsg {
+    /// A press in the pane that nothing in it took: it's the active one now.
+    Activate(u64)
+    Run { pane: u64, cmd: satchel.commands.Cmd }
+    /// A breadcrumb.
+    Go { pane: u64, path: std.path.OsPath }
+    ShowTab { pane: u64, j: u64 }
+    /// The pointer on tab `j`; the tabs are `step` points apart.
+    Tab { pane: u64, j: u64, step: f32, t: Touch }
+    NewTab(u64)
+    /// The search's field was pressed, and has the keys.
+    InSearch(u64)
+    /// It says this now.
+    Search { pane: u64, text: str }
+}
+
+/// Space between breadcrumbs (and their separators), and each crumb's padding on either side.
+pub const CRUMB_GAP: f32 = 2.0
+pub const CRUMB_PAD: f32 = 4.0
+/// What the path bar spends besides the crumbs: its padding, three buttons, a spacer, the gaps between
+/// those five, then another spacer and the view switch (four buttons 2 points apart) and their gaps.
+pub const PATHBAR_CHROME: f32 = 2.0 * 8.0 + 3.0 * 24.0 + 6.0 + 4.0 * 2.0 + 6.0 + 4.0 * 24.0 + 3.0 * 2.0 + 2.0 * 2.0
+
+/// The path bar of `f`, `w` points wide.
+fn path_bar(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, w: f32, l: Look) {
+    let id = f.id
+    let bar = v.open_row("pathbar", ui.Box { w: .Fill, h: .Fixed(BAR_H), gap: 2.0, align: .Center, pad: pad(8.0, 0.0) })
+    v.describe(0, "Navigation")
+    // As their keys do: in a search, Back leaves it and Up waits until it has.
+    nav(mut v, "back", "‹", .Back, !f.back.is_empty() || f.searching(), id, l)
+    nav(mut v, "forward", "›", .Forward, !f.fwd.is_empty(), id, l)
+    nav(mut v, "up", "↑", .Parent, !f.is_drives() && (f.cwd.parent() is .Some(_) || std.os.windows()) && !f.searching(), id, l)
+    v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+    let switch = !f.is_drives()
+    let room = w - if switch { PATHBAR_CHROME } else { PATHBAR_CHROME - 6.0 - 4.0 * 24.0 - 3.0 * 2.0 - 2.0 * 2.0 }
+    crumbs(mut v, f, w - PATHBAR_CHROME, room, l)
+    if switch {
+        v.spacer("room", .Fixed(6.0), .Fixed(1.0))
+        let g = v.open_row("view-mode", ui.Box { w: .Hug, h: .Hug, gap: 2.0 })
+        v.describe(0, "View")
+        for m in [satchel.grid.ViewMode.List, .Icons, .Columns, .Tiles] {
+            let cmd: satchel.commands.Cmd = match m { .List => .AsList, .Icons => .AsIcons, .Columns => .AsColumns, .Tiles => .AsTiles }
+            view_button(mut v, m.id(), m, cmd.title(), f.view == m, l, .Pane(.Run { pane: id, cmd }))
+        }
+        v.end(move g)
+    }
+    v.end(move bar)
+}
+
+priv fn nav(mut v: ui.View<satchel.app.Msg>, key: str, text: str, cmd: satchel.commands.Cmd, on: bool, id: u64, l: Look) {
+    glyph_button(mut v, key, text, cmd.title(), Glyph { color: l.t.text, enabled: on }, l, .Pane(.Run { pane: id, cmd }))
+}
+
+/// The folders `f` is in, each one a press away. `avail` decides which show, and they lie in `room`.
+priv fn crumbs(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, avail: f32, room: f32, l: Look) {
+    let g = v.open_row("crumbs", ui.Box { w: .Fill, h: .Hug, gap: CRUMB_GAP, align: .Center })
+    v.describe(0, "Path")
+    let all = crumbs_of(f.cwd)
+    let font = l.font(CRUMB, .Left)
+    let widths: Vec<f32> = []
+    for c in all { widths.push(v.measure_text(c.label, font)) }
+    let (sep_w, more_w) = (v.measure_text("›", font), v.measure_text("…", font))
+    let shown = shown_crumbs(all, avail, widths, sep_w, more_w)
+    let used: f32 = 0.0
+    let first: u64 = 0
+    if shown is .From { first: k, ellipsis } {
+        first = k
+        if ellipsis {
+            // The deepest hidden folder: one click up from the first crumb shown.
+            let w = std.f32.ceil(more_w) + 2.0 * CRUMB_PAD
+            crumb(mut v, "more", "…", w, all[k - 1].target, false, f.id, l)
+            v.describe(0, "Enclosing folders")
+            separator(mut v, "more-sep", sep_w, l)
+            used = w + sep_w + 2.0 * CRUMB_GAP
+        }
+    }
+    for i in first..all.len() {
+        if all[i].sep && i > first {
+            separator(mut v, "sep-$i", sep_w, l)
+            used += sep_w + CRUMB_GAP
+        }
+        // Only the folder that's shown is cut, when it doesn't fit even alone.
+        let w = std.f32.max(std.f32.min(std.f32.ceil(widths[i]) + 2.0 * CRUMB_PAD, room - used), 2.0 * CRUMB_PAD)
+        crumb(mut v, "crumb-$i", all[i].label, w, all[i].target, i + 1 == all.len(), f.id, l)
+        used += w + CRUMB_GAP
+    }
+    v.end(move g)
+}
+
+priv fn separator(mut v: ui.View<satchel.app.Msg>, key: str, w: f32, l: Look) {
+    let s = v.style(inked(l, CRUMB, l.t.text_secondary.with_alpha(0.5)))
+    v.text_box(key, "›", .Fixed(w), .Fixed(CRUMB.line()), s)
+    v.decorative()
+}
+
+priv fn crumb(mut v: ui.View<satchel.app.Msg>, key: str, label: str, w: f32, to: std.path.OsPath, last: bool, id: u64, l: Look) {
+    let base = ui.Style { font: l.font(CRUMB, .Left), color: .Some(if last { l.t.text } else { l.t.text_secondary }), pad: pad(CRUMB_PAD, 2.0), radius: 4.0, ..ui.Style {} }
+    let s = v.style(hovers(base, l, CLEAR))
+    let msg: satchel.app.Msg = .Pane(.Go { pane: id, path: to.clone() })
+    v.button_box(key, label, .Fixed(w), .Fixed(CRUMB.line() + 4.0), s, msg.clone())
+    on_down(mut v, l, msg)
+}
+
+/// One breadcrumb: its label, the folder it opens, and whether a "›" goes before it (not after the root
+/// or a Windows drive).
+@derive(Eq, Show)
+pub struct Crumb { pub label: str, pub target: std.path.OsPath, pub sep: bool }
+
+pub fn crumbs_of(path: std.path.OsPath) -> Vec<Crumb> {
+    if satchel.drives.is_drives(path) { return [Crumb { label: satchel.drives.TITLE, target: satchel.drives.path(), sep: false }] }
+    crumbs_from(parts_of(path), if std.os.windows() { "\\" } else { "/" })
+}
+
+/// A part of a path, as [`crumbs_from`] needs it.
+@derive(Eq, Show)
+pub enum Part {
+    /// A Windows drive (`C:`) or share (`\\server\share`).
+    Prefix(std.path.OsPath)
+    Root
+    Normal(std.path.OsPath)
+}
+
+priv fn parts_of(path: std.path.OsPath) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let b = path.view_of()
+    let at: u64 = 0
+    if std.os.windows() {
+        let n = prefix_len(b)
+        if n > 0 { out.push(.Prefix(std.path.OsPath.from_bytes(b[0..n]))); at = n }
+    }
+    if at < b.len && is_sep_byte(b[at]) { out.push(.Root) }
+    while at < b.len {
+        let end = at
+        while end < b.len && !is_sep_byte(b[end]) { end += 1 }
+        let name = b[at..end]
+        if name.len > 0 && !(name.len == 1 && name[0] == '.') && !(name.len == 2 && name[0] == '.' && name[1] == '.') { out.push(.Normal(std.path.OsPath.from_bytes(name))) }
+        at = end + 1
+    }
+    out
+}
+
+priv fn slash(b: u8) -> bool { b == '/' || b == '\\' }
+priv fn is_sep_byte(b: u8) -> bool { b == '/' || (std.os.windows() && b == '\\') }
+
+/// How much of a Windows path is its drive or share: `C:`, `\\server\share`, `\\?\C:`.
+fn prefix_len(b: [u8]) -> u64 {
+    if b.len >= 2 && b[1] == ':' { return 2 }
+    if b.len < 3 || !slash(b[0]) || !slash(b[1]) { return 0 }
+    // A server and a share, or what comes after `\\?\` or `\\.\`.
+    let long = b.len >= 4 && (b[2] == '?' || b[2] == '.') && slash(b[3])
+    let left: u64 = if long && b.len >= 6 && b[5] == ':' { return 6 } else { 2 }
+    let at: u64 = 2
+    while at < b.len {
+        if slash(b[at]) { left -= 1; if left == 0 { return at } }
+        at += 1
+    }
+    b.len
+}
+
+/// The breadcrumbs of a path's parts, joined with `sep`. A drive or share and the root after it are one
+/// crumb, which opens the drive's root (`C:\`), not the drive-relative `C:` (the current folder on that
+/// drive). Pure path logic, so it's tested for Windows paths everywhere.
+pub fn crumbs_from(parts: [Part], sep: str) -> Vec<Crumb> {
+    let acc = std.bytes.Bytes.new()
+    let out: Vec<Crumb> = []
+    let after_name = false
+    for i in 0..parts.len {
+        let label = match parts[i] {
+            .Prefix(p) => {
+                acc.push_bytes(p.view_of())
+                if i + 1 < parts.len && parts[i + 1] is .Root { acc.push_str(sep) }
+                satchel.fs.lossy(p)
+            }
+            .Root => {
+                // After a drive, its root is already in the drive's crumb.
+                if i > 0 && parts[i - 1] is .Prefix(_) { continue }
+                acc.push_str(sep)
+                sep.clone()
+            }
+            .Normal(n) => {
+                if !acc.is_empty() && acc.view_of()[acc.len() - 1] != sep.byte(0) { acc.push_str(sep) }
+                acc.push_bytes(n.view_of())
+                satchel.fs.lossy(n)
+            }
+        }
+        out.push(Crumb { label, target: std.path.OsPath.from_bytes(acc.view_of()), sep: after_name })
+        after_name = parts[i] is .Normal(_)
+    }
+    out
+}
+
+/// Which breadcrumbs fit.
+@derive(Copy, Eq, Show)
+pub enum Shown {
+    All
+    /// From crumb `first` on, after one "…" crumb standing for the ones before (when there's room for it).
+    From { first: u64, ellipsis: bool }
+}
+
+/// Which crumbs fit in `avail` points: `widths` are their labels', and `sep_w` and `more_w` those of
+/// "›" and "…". The leading crumbs fold into one "…" crumb until the rest fit whole. The last (the
+/// folder that's shown) always shows, and is cut only when it doesn't fit even alone.
+pub fn shown_crumbs(crumbs: [Crumb], avail: f32, widths: [f32], sep_w: f32, more_w: f32) -> Shown {
+    let n = crumbs.len
+    if n < 2 { return .All }
+    // Room to spare for rounding, so the last crumb is never cut by a fraction of a point.
+    let avail = avail - 2.0
+    let sep = sep_w + 2.0 * CRUMB_GAP
+    if crumbs_w(crumbs, 0, widths, sep) <= avail { return .All }
+    let more = more_w + 2.0 * CRUMB_PAD + sep
+    for k in 1..n { if more + crumbs_w(crumbs, k, widths, sep) <= avail { return .From { first: k, ellipsis: true } } }
+    .From { first: n - 1, ellipsis: false }
+}
+
+/// How wide crumbs `k` on are, with a "›" (`sep` with its gaps) before each but the first, and the gaps
+/// between them.
+priv fn crumbs_w(crumbs: [Crumb], k: u64, widths: [f32], sep: f32) -> f32 {
+    let all: f32 = 0.0
+    for i in k..crumbs.len { all += widths[i] + 2.0 * CRUMB_PAD + if i == k { 0.0 } else if crumbs[i].sep { sep } else { CRUMB_GAP } }
+    all
+}
+
+/// The narrowest a tab gets before the strip shows fewer tabs, the widest it gets, the gap between tabs,
+/// and the width of a "‹ 3" or "5 ›" for the tabs that don't fit.
+pub const TAB_MIN: f32 = 64.0
+pub const TAB_MAX: f32 = 220.0
+pub const TAB_GAP: f32 = 4.0
+pub const TAB_MORE: f32 = 34.0
+/// What the strip spends besides tabs: its padding, and "+" with the gap before it.
+pub const TABBAR_CHROME: f32 = 2.0 * 6.0 + 22.0 + TAB_GAP
+
+/// Which of `n` tabs the strip shows in `avail` points, the first and the one after the last: all of
+/// them while each can be at least [`TAB_MIN`] wide, else as many as fit beside the two markers, centred
+/// on the `active` one (which always shows).
+pub fn tab_window(n: u64, active: u64, avail: f32) -> (u64, u64) {
+    if n <= tabs_in(avail) { return (0, n) }
+    let slots = std.num.min(tabs_in(avail - 2.0 * (TAB_MORE + TAB_GAP)), n)
+    let before = (slots - 1) / 2
+    let start = std.num.min(if active > before { active - before } else { 0 }, n - slots)
+    (start, start + slots)
+}
+
+/// How many of the narrowest tabs fit in `w` points.
+priv fn tabs_in(w: f32) -> u64 { std.f32.max(std.f32.floor((w + TAB_GAP) / (TAB_MIN + TAB_GAP)), 1.0).to_u64() }
+
+/// How a strip `w` points wide lies: which tabs show, how wide each is, and where the first starts.
+priv struct Strip { from: u64, to: u64, tab_w: f32, x: f32 }
+
+priv fn strip_of(n: u64, active: u64, w: f32) -> Strip {
+    let avail = w - TABBAR_CHROME
+    let (from, to) = tab_window(n, active, avail)
+    let markers: f32 = (if from > 0 { 1.0 } else { 0.0 }) + (if to < n { 1.0 } else { 0.0 })
+    let k = std.num.max(to - from, 1).to_f32()
+    let room = avail - markers * (TAB_MORE + TAB_GAP)
+    Strip { from, to, tab_w: std.f32.clamp((room - TAB_GAP * (k - 1.0)) / k, 1.0, TAB_MAX), x: 6.0 + if from > 0 { TAB_MORE + TAB_GAP } else { 0.0 } }
+}
+
+/// Where a tab dragged over a pane at `r` with `n` tabs, `active` showing, would go in its strip, from
+/// the pointer at (`x`, `y`): before the tab under the pointer's left half or after one under its right
+/// half while it's over the strip, and at the end anywhere else in the pane (and when it has no strip,
+/// with one tab).
+pub fn strip_slot(r: ui.Rect, n: u64, active: u64, x: f32, y: f32) -> u64 {
+    let top = r.y + BAR_H + 1.0
+    if n < 2 || y < top || y >= top + TABS_H { return n }
+    let s = strip_of(n, active, r.w)
+    let i = std.f32.max(std.f32.floor((x - r.x - s.x) / (s.tab_w + TAB_GAP) + 0.5), 0.0).to_u64()
+    std.num.min(s.from + i, s.to)
+}
+
+/// A pane's tabs, `w` points wide: each shows its folder's name. A click shows it, a middle click closes
+/// it, "+" opens another. When they don't all fit, the ones around the active tab show, with "‹ 3" and
+/// "5 ›" for how many are hidden on each side (a click shows the nearest of them).
+fn tab_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app.Pane, w: f32, l: Look) {
+    let id = p.f.id
+    let n = p.tabs.len()
+    let at = strip_of(n, p.tab, w)
+    let bar = v.open_row("tabs", ui.Box { w: .Fill, h: .Fixed(TABS_H), gap: TAB_GAP, align: .Center, pad: pad(6.0, 0.0) })
+    v.describe(0, "Tabs")
+    if at.from > 0 { more_tabs(mut v, "before", "‹ ${at.from}", at.from, .Pane(.ShowTab { pane: id, j: at.from - 1 }), l) }
+    let drag: Option<(u64, u64)> = if s.tab_drag is .Some((pane, from, to)) && pane == id { .Some((from, to)) } else { .None }
+    for j in at.from..at.to {
+        let on = j == p.tab
+        let (fill, k): (ui.Color, f32) = match drag {
+            // The dragged tab, dimmed, and where it would land.
+            .Some((from, _)) if from == j => (l.t.control_off.scale_alpha(0.6), 0.6)
+            .Some((_, to)) if to == j => (l.accent.with_alpha(0.22), 1.0)
+            _ => (if on { l.t.control_off } else { CLEAR }, 1.0)
+        }
+        let ink = (if on { l.t.text } else { l.t.text_secondary }).scale_alpha(k)
+        let base = ui.Style { font: l.font(TAB, .Center), color: .Some(ink), pad: pad(10.0, 0.0), radius: 5.0, ..ui.Style {} }
+        let look = v.style(if on || drag is .Some(_) { filled(base, l, fill) } else { hovers(base, l, fill) })
+        v.button_box("tab-$j", satchel.folder.tab_label(p.tab_path(j)), .Fixed(at.tab_w), .Fixed(22.0), look, .Pane(.ShowTab { pane: id, j }))
+        chosen(mut v, on)
+        let held = s.held is .Some(h) && h.on is .Tab { pane, j: k, .. } && pane == id && k == j
+        let step = at.tab_w + TAB_GAP
+        on_touch(mut v, held, { t => .Pane(.Tab { pane: id, j, step, t }) })
+    }
+    if at.to < n { more_tabs(mut v, "after", "${n - at.to} ›", n - at.to, .Pane(.ShowTab { pane: id, j: at.to }), l) }
+    glyph_button(mut v, "new", "+", "New Tab", Glyph { w: 22.0, h: 22.0, t: PLUS, color: l.t.text_secondary }, l, .Pane(.NewTab(id)))
+    v.end(move bar)
+}
+
+priv const PLUS: TextStyle = TextStyle { size: 15.0, face: .Medium }
+
+priv fn more_tabs(mut v: ui.View<satchel.app.Msg>, key: str, text: str, hidden: u64, move msg: satchel.app.Msg, l: Look) {
+    let base = ui.Style { font: l.font(TAB, .Center), color: .Some(l.t.text_secondary), radius: 5.0, ..ui.Style {} }
+    let s = v.style(hovers(base, l, CLEAR))
+    let again = msg.clone()
+    v.button_box(key, text, .Fixed(TAB_MORE), .Fixed(22.0), s, move msg)
+    v.describe(0, "$hidden more tab${if hidden == 1 { "" } else { "s" }}")
+    on_down(mut v, l, again)
+}
+
+/// The key of the search's field in pane `id`.
+pub fn search_key(id: u64) -> str { "search-field-$id" }
+
+/// A search's field, over what it found.
+fn search_bar(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, q: satchel.search.Search, l: Look) {
+    let id = f.id
+    let bar = v.open_row("search", ui.Box { w: .Fill, h: .Fixed(SEARCH_H), gap: 10.0, align: .Center, pad: pad(12.0, 0.0) })
+    word(mut v, "name", "Search", SMALL, l.accent, l)
+    v.decorative()
+    field(mut v, search_key(id), "Search names", "Search names in ${satchel.folder.tab_label(f.cwd)}", q.edit, Field { h: BODY.line() + 4.0, x: 0.0, radius: 0.0, look: .Bare }, l, { move t => .Pane(.Search { pane: id, text: move t }) })
+    let says = if q.walking() { "Searching…" } else if q.stopped { "Stopped" } else { "" }
+    if says.len > 0 { word(mut v, "state", says, SMALL, l.t.text_secondary, l) }
+    v.end(move bar)
+}

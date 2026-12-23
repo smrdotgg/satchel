@@ -1,0 +1,87 @@
+/// Open With, from the window's side: its list, its keys, and opening the files with the app chosen. The
+/// apps are found by `satchel.openwith`.
+namespace satchel.app
+
+/// The files the selection holds (folders aren't opened with an app), each with its identity.
+fn State.open_with_files(s: State) -> Vec<satchel.openwith.Chosen> {
+    let f = s.panes[s.active].f
+    [satchel.openwith.Chosen { path: f.cwd.join_path(f.entries[i].os), id: f.entries[i].id } for i in f.targets() if !f.entries[i].is_dir]
+}
+
+/// "Open With…": the box listing the apps for the selected files (read on a worker; the box waits at most a
+/// frame, then says it's looking). Windows: its own dialog.
+pub fn State.open_open_with(mut s: State, mut app: App) needs { satchel.Os } {
+    let files = s.open_with_files()
+    if files.is_empty() { return }
+    if std.os.target() is .Windows {
+        satchel.openwith.windows_dialog(files[0].path, app.opened is .Some(_))
+        return
+    }
+    s.close_overlays(app)
+    let req = app.ask(s.lanes.apps, .OpenWith(.Apps(files[0].path.clone())))
+    let apps: Option<Result<Vec<satchel.openwith.Handler>, str>> = .None
+    if app.wait_for(s.lanes.apps, req, s.show_wait) is .Some(.OpenWith(.Apps(got))) { apps = .Some(got.clone()) }
+    s.open_with = .Some(satchel.openwith.OpenWithBox { files: move files, apps: move apps, req })
+}
+
+pub fn State.close_open_with(mut s: State, app: App) {
+    if s.open_with is .None { return }
+    s.open_with = .None
+    app.cancel(s.lanes.apps)
+}
+
+/// What a worker says about Open With: the apps, or how opening went. True when the view changes.
+fn State.land_open_with(mut s: State, mut app: App, lane: u64, req: u64, move got: satchel.openwith.Got) -> bool {
+    match move got {
+        .Apps(apps) => {
+            let .Some(took) = std.mem.take(mut s.open_with) else { return false }
+            let b = move took
+            let ours = b.req == req
+            if ours { b.apps = .Some(move apps) }
+            s.open_with = .Some(move b)
+            ours
+        }
+        .Launched(why) => {
+            app.give_back(lane)
+            if move why is .Some(w) { s.fail_note(move w) }
+            true
+        }
+    }
+}
+
+/// Opens the box's files with app `i`, off the window's thread, and closes the box.
+pub fn State.open_with_pick(mut s: State, mut app: App, i: u64) needs { satchel.Os } {
+    let .Some(b) = std.mem.take(mut s.open_with) else { return }
+    if b.apps is .Some(.Ok(apps)) && i < apps.len() { s.launch_with(mut app, apps[i].clone(), b.files.clone()) }
+}
+
+/// Opens `files` (chosen when the box or the menu opened) with `h` on a worker; a failure lands in the
+/// status bar. Refused, saying so, while one shows a label (its rename on its way, or the folder being read
+/// again); on the worker, right before opening, each must still be the item chosen (by identity), or
+/// nothing opens.
+fn State.launch_with(mut s: State, mut app: App, h: satchel.openwith.Handler, move files: Vec<satchel.openwith.Chosen>) needs { satchel.Os } {
+    if s.any_labelled([f.path.clone() for f in files]) { s.note = .Some(UPDATING); return }
+    let what = if files.len() == 1 { "“${satchel.ops.name_of(files[0].path)}”" } else { "${files.len()} files" }
+    s.note = .Some("Opening $what with ${h.name}")
+    // A lane of its own: opening something else right after doesn't take its place.
+    let lane = app.lane(s.win)
+    let _ = app.ask(lane, .OpenWith(.Launch { app: h.clone(), files: move files, headless: app.opened is .Some(_) }))
+}
+
+/// The box's keys: ↑↓ move, Enter opens, Esc closes. It has every key while it's open.
+fn State.open_with_key(mut s: State, mut app: App, key: ui.KeyIn) needs { satchel.Os } {
+    if key is .Escape { s.close_open_with(app); return }
+    let .Some(took) = std.mem.take(mut s.open_with) else { return }
+    let b = move took
+    let n = b.count()
+    match key {
+        .Down => if n > 0 { b.sel = (b.sel + 1) % n }
+        .Up => if n > 0 { b.sel = (b.sel + n - 1) % n }
+        .Home => b.sel = 0
+        .End => b.sel = if n > 0 { n - 1 } else { 0 }
+        _ => ()
+    }
+    let sel = b.sel
+    s.open_with = .Some(move b)
+    if key is .Enter { s.open_with_pick(mut app, sel) }
+}
