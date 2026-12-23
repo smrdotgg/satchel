@@ -1158,48 +1158,32 @@ a running copy or move.
 
 ## Accessibility
 
-Rune exposes Satchel's window to each platform's accessibility API through AccessKit
-(VoiceOver and Voice Control on macOS, Narrator, NVDA and JAWS on Windows, Orca on Linux), and
-Satchel gives every part a role and a name (`src/view/`; `src/a11y_tests.rs` checks the tree):
+**Blood's `ui` can say less than Satchel would need, and nothing at all on Linux.** What's missing, and what
+Satchel does about it, is in [`BLOOD-GAPS.md`](BLOOD-GAPS.md). No screen reader has been run against this
+version on any system: what follows is what the tests check in the tree `ui` hands over
+(`src/a11y_*tests.blood`) and what its adapters' source says they pass on.
 
-- **The file list** is a list box named for its folder ("Files in Downloads"). Each row is an
-  option named from its cells in reading order (name, kind, size, modified: "notes.txt, txt,
-  5 KB, Today 10:30"; a folder says "Folder" when the Kind column is hidden), selected when it
-  is, with its place in the whole folder ("2 of 120", not of the rows built). The list's active
-  descendant is the cursor's row, so a reader follows ↑↓, typing and every other key. The
-  extra columns (Extension, Date Created, Permissions) join a row's name when they're shown; a
-  "—" (no extension, no creation time) is left out. In a
-  split window both lists point at the active pane's cursor row. In the icon and tiles views
-  each cell is an option the same way (a tile named from its name, kind and size). **The
-  column view** is a group ("Columns, 3 folders") of list boxes, one per column, each named for
-  its folder; in the columns to the left the folder on the way is the selected option, the
-  active column is the focusable list with the cursor as its active descendant, and the
-  preview is its complementary region.
-- **The sidebar** is a list box of places, favorites then volumes (the folder on screen
-  selected, ⌘1–9 as each one's shortcut, a volume's ⏏ a button named "Eject …"); **the path bar** a toolbar of named buttons (Go Back, Go Forward, Go to Parent
-  Folder, dimmed when they can't) and the breadcrumbs as links; **the tab strip** a tab list
-  with the shown tab selected; the column headers say which one sorts and which way, and the
-  edge before each is a splitter named "Size column width" whose value is its width. The
-  header's menu (Satchel's own on Linux) has its columns and Folders First as checkbox items,
-  checked when on; native menus on macOS and Windows show the same checks.
-- **The status bar's note is a live region**: results ("Moved 3 items to the Trash", "Restored
-  1 item", "Redid 2 items") are announced when the user is idle, and failures (a refused undo,
-  an operation's errors, a folder that can't be read) at once, as alerts. Progress isn't
-  announced (it changes many times a second).
-- **Overlays** are modal dialogs that keep focus while open and give it back when they close
-  (Esc or a click outside): the palette (field "Command"; its options carry their shortcuts,
-  unavailable ones are dimmed, the highlighted one is the field's active descendant), Jump,
-  Select by Pattern (its count is a status), Batch Rename (named fields, switches for
-  regular expressions and capitals, a radio group for case, a checkbox for the extension, the
-  summary a status), the in-window context menu on Linux (a menu of items with shortcuts) and
-  go-to's completion card. **The confirm dialog** is an alert dialog named by its title and
-  described by what it says; the button with the focus (Cancel when it opens) is its active
-  descendant.
-- **Get Info** is a complementary region named Get Info, the item's name a heading and its
-  running total a status; **Open With** a modal list box of apps.
-- **The preview** is a complementary region named Preview, the item's name a heading, an image
-  named for its file, and a text file's contents a document that Tab reaches; while it has
-  focus ↑↓ ←→ scroll three lines, Page Up/Down a page, Home and End to the ends.
+- **Linux:** a screen reader hears nothing. `ui`'s Linux adapter is switched off.
+- **Windows:** files, folders, lists and panels have no name of their own there, so each carries its words as
+  text inside it. Whether an item is selected is only among those words.
+- **macOS:** nearly every part has its words, with plainer roles than before. VoiceOver's press does nothing
+  on a file; the arrow keys and Enter do.
+
+On macOS and Windows:
+
+- **The file list** is a list named for its folder ("Files in Downloads"). Each row is an item named from its
+  cells in reading order (name, kind, size, modified: "notes.txt, txt, 5 KB, Today 10:30"; a folder says
+  "Folder" when the Kind column is hidden), with its place in the whole folder. The keys act on the list
+  whenever no field has them, and each item they go to is announced; the reader's own cursor doesn't follow.
+  The columns of the column view are lists the same way.
+- **The sidebar's places, the tabs, the path bar, the column headers and the menus' rows** are buttons. The one
+  that's on says "selected", the header that sorts says which way, and a shortcut is read as the button's value.
+- **What Satchel says by itself:** results ("Moved 3 items to the Trash") when the user is idle, failures at
+  once, a question's title and text as it opens, the command or folder the arrows are on in the palette and
+  Jump, how many items a pattern matches, and Get Info's total once it's counted. Progress isn't announced
+  (it changes many times a second).
+- **Cards and dialogs** take what's behind them out of reach, take the keys as they open and give them back when
+  they close.
 
 **Keyboard only.** Every command is in the palette (⌘K), including those with no key (Sort by
 Name, Kind, Size or Date, Batch Rename, Select All of This Kind, Open With, Add to Sidebar…),
@@ -1207,27 +1191,15 @@ and every column's Show/Hide and Folders First; "Column Options…" opens the he
 itself, under the header, for the arrows and Enter. Widths
 can't be changed from the keyboard yet (Reset Columns puts them back).
 Sidebar places are ⌘1–9 and "Go to …" in the palette, ⌘I is Get Info and ⌘E ejects; the breadcrumbs are ⌘↑ (parent) and ⌘L (type a path, Tab completes).
-Tab moves focus to the list, the search field and the preview's contents (and switches panes
+Tab walks the window's buttons and fields and the preview's contents (and switches panes
 when the window is split). Focus shows as the selection (the accent colour in the active pane,
 grey in the other, with an accent line along the active pane's top), the caret in a field, a
-ring on the dialog's focused button, the menu's highlight, and Rune's focus ring on the
-preview's contents.
+ring on the dialog's focused button, the menu's highlight, and a ring on the preview's contents.
 
-**The tree is built only when a screen reader asks.** Rune builds it only when an assistive
-client asks for it (`AccessibilityLink`; until then a frame builds no tree), and Satchel adds no
-per-row work for it: rows are named from the text they already draw. What does cost everyone a
-little is the roles and labels on the window's chrome, which Rune can't build lazily
-(`RUNE-GAPS.md`): about 0.05 ms per key, measured (BENCH.md, milestone 11). The test
-`nothing_is_built_until_a_client_asks` checks that nothing is sent before activation and
-nothing on an idle frame after it.
+**The tree is built with every frame**, reader or not: `ui` has no way to build it only when one asks.
 
-**OS settings.** Satchel never animates, so reduce motion changes nothing. Rune doesn't report
-increased contrast or a larger text size, so those settings don't change Satchel yet
-(`RUNE-GAPS.md`). **Limits** (`RUNE-GAPS.md`): Rune can't move keyboard focus from a handler, so
-at launch focus is on the window until the first Tab or click puts it in the list (in a split
-window, a click: Tab switches panes); readers aren't told the list allows several selected; a
-note identical to the last one isn't announced again. Checked only through the tree Rune
-builds (unit tests); no screen reader has been run against it yet.
+**OS settings.** Satchel never animates, so reduce motion changes nothing. `ui` doesn't report
+increased contrast or a larger text size, so those settings don't change Satchel.
 
 ## Settings
 
