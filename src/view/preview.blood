@@ -1,0 +1,172 @@
+/// The quick preview: the item's name and what the listing knows about it at once, then its contents when
+/// a worker has them (`src/preview.blood`).
+namespace satchel.view
+
+/// A text preview's line height, and the room beside and over its lines.
+pub const LINE_H: f32 = 17.0
+pub const LINE_PAD: f32 = 12.0
+priv const LINES_PAD: f32 = 6.0
+/// The room around a picture, both sides together.
+priv const PICTURE_PAD: f32 = 24.0
+
+/// The preview in `w` by `h` points: beside the list, or a column of the column view.
+pub fn preview_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app.Preview, w: f32, h: f32, l: Look) needs { satchel.Os } {
+    let .Some(t) = p.target else {
+        let bg = v.style(filled(ui.Style {}, l, l.t.bg))
+        let g = v.open_col("preview", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, style: bg })
+        v.describe(0, "Preview")
+        word(mut v, "none", "Nothing selected", BODY, l.t.text_secondary, l)
+        v.end(move g)
+        return
+    }
+    let head = PanelHead { title: t.name.clone(), meta: preview_says(p, t, s.panes[s.active].f.now), status: if p.body is .Loading { "Loading…" } else { "" }, link: p.link.clone() }
+    let tall = std.f32.max(h - head.h(), 0.0)
+    let g = open_panel(mut v, "preview", "Preview", head, w, l)
+    match p.body {
+        .Empty | .Loading => ()
+        .Error(why) => {
+            let box = v.open_col("preview-body", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: pad(20.0, 0.0) })
+            middle(mut v, why, w - 40.0, l)
+            v.end(move box)
+        }
+        .Card(c) => if c.note is .Some(note) {
+            let box = v.open_col("preview-body", ui.Box { w: .Fill, h: .Fill, pad: pad(14.0, 12.0) })
+            para(mut v, "note", note, BODY, l.t.text_secondary, w - 28.0, l)
+            v.end(move box)
+        }
+        .Image(img) => {
+            let box = v.open_col("preview-body", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center })
+            if p.pic is .Some(pic) { decoded_picture(mut v, t.name, img, s.pictures.id(pic), w, tall, s.ui_scale) }
+            v.end(move box)
+        }
+        .Text(text) => text_view(mut v, text, s.preview_scroll(), w, tall, l)
+    }
+    v.end(move g)
+}
+
+/// What a line under its name says: its kind, what's in it, its size and when it was changed.
+priv fn preview_says(p: satchel.app.Preview, t: satchel.preview.Target, now: satchel.fs.LocalTime) -> str needs { satchel.Os } {
+    let out: str = if t.is_dir { "Folder" } else { satchel.fs.kind_of(t.name) }
+    match p.body {
+        .Card(c) => if c.items is .Some(n) { out.push(" · $n item${if n == 1 { "" } else { "s" }}") }
+        // A picture the system made is as large as it made it, not as the file's: the kind says enough.
+        .Image(img) => if !(img.format is .Thumbnail) { out.push(" · ${img.width} × ${img.height} ${img.format.name()}") }
+        _ => ()
+    }
+    if !t.is_dir { out.push(" · ${satchel.fs.fmt_size(t.size)}") }
+    out.push(" · ${satchel.fs.fmt_time(t.mtime_ms, now)}")
+    out
+}
+
+/// Text on as many lines as it takes, each in the middle.
+priv fn middle(mut v: ui.View<satchel.app.Msg>, text: str, w: f32, l: Look) {
+    let s = v.style(ui.Style { font: l.font(BODY, .Center), ..inked(l, BODY, l.t.text_secondary) })
+    let lines = advances(mut v, l, BODY).wrap(text, w)
+    for i in 0..lines.len() { v.text_box("line-$i", text[lines[i].0..lines[i].1], .Fill, .Fixed(BODY.line()), s) }
+}
+
+/// A picture at its own size at most, fitted into the room with a margin.
+priv fn decoded_picture(mut v: ui.View<satchel.app.Msg>, name: str, img: satchel.preview.Picture, id: ui.ImageId, w: f32, h: f32, scale: f32) {
+    let (bw, bh) = (std.f32.max(w - PICTURE_PAD, 1.0), std.f32.max(h - PICTURE_PAD, 1.0))
+    let (iw, ih) = (std.f32.max(img.shown[0].to_f32() / scale, 0.01), std.f32.max(img.shown[1].to_f32() / scale, 0.01))
+    let own = std.f32.max(img.width.to_f32() / scale, iw)
+    let k = std.f32.min(std.f32.min(bw / iw, bh / ih), own / iw)
+    v.image("preview-image", ui.Size { w: std.f32.max(std.f32.floor(iw * k), 1.0), h: std.f32.max(std.f32.floor(ih * k), 1.0) }, id)
+    v.describe(0, name)
+}
+
+/// The box, in device pixels, that the next picture is decoded to fit: the room for it in a preview of `w`
+/// by `h` points that shows `p`.
+pub fn preview_fit(p: satchel.app.Preview, w: f32, h: f32, scale: f32) -> [u32; 2] {
+    let head = PanelHead { title: "", meta: "", link: p.link.clone() }
+    [pixels(w * scale), pixels((h - head.h()) * scale)]
+}
+
+priv fn pixels(x: f32) -> u32 { std.f32.max(std.f32.round(x), 1.0).to_u32() }
+
+// ---- text ---------------------------------------------------------------------------------------
+
+/// How a text preview lies: how far it's scrolled, how far it can be, and how much of it shows.
+@derive(Copy, Eq, Show)
+pub struct TextAt { pub at: [f32; 2], pub most: [f32; 2], pub view: [f32; 2] }
+
+/// `lines` lines of text, the longest `long` points wide, in `w` by `h` points.
+pub fn TextAt.of(lines: u64, long: f32, w: f32, h: f32, at: (f32, f32)) -> TextAt {
+    let most = [std.f32.max(long + 2.0 * LINE_PAD - w, 0.0), std.f32.max(lines.to_f32() * LINE_H + 2.0 * LINES_PAD - h, 0.0)]
+    TextAt { at: [std.f32.clamp(at.0, 0.0, most[0]), std.f32.clamp(at.1, 0.0, most[1])], most, view: [w, h] }
+}
+
+/// What a key scrolls by: an arrow three lines (or as far sideways), Page Up and Down a page, Home to where
+/// it starts, End to its end. `None`: it isn't a key of the text's, and goes on to the window.
+pub fn TextAt.key(t: TextAt, key: ui.KeyIn, mods: ui.Mods) -> Option<[f32; 2]> {
+    if mods.cmd || mods.ctrl || mods.opt || mods.shift { return .None }
+    let step = 3.0 * LINE_H
+    .Some(match key {
+        .Up => [0.0, -step]
+        .Down => [0.0, step]
+        .Left => [-step, 0.0]
+        .Right => [step, 0.0]
+        .PageUp => [0.0, -t.view[1]]
+        .PageDown => [0.0, t.view[1]]
+        .Home => [-t.most[0], -t.most[1]]
+        .End => [0.0, t.most[1]]
+        _ => return .None
+    })
+}
+
+/// What the text does with input: its keys and the wheel scroll it, and a press gives it the keys. With Shift
+/// held a mouse's wheel goes sideways, on every platform.
+priv fn TextAt.does(t: TextAt, e: ui.InputEvent) -> ui.Reply<satchel.app.Msg> {
+    match e.kind {
+        .Wheel { dx, dy, precise } => {
+            let by = if e.mods.shift && !precise && dx == 0.0 { [dy, 0.0] } else { [dx, dy] }
+            .Send(.Box(.TextBy { by, most: t.most }))
+        }
+        .Down { .. } => .Take
+        .Key { key, .. } => if t.key(key, e.mods) is .Some(by) { .Send(.Box(.TextBy { by, most: t.most })) }
+            else if key is .Tab { .Pass }
+            // It's no button: the keys that press one are the window's.
+            else { .Send(.Key { key, mods: e.mods }) }
+        _ => .Pass
+    }
+}
+
+/// Whether a key pressed while the text preview has the keys is for it, rather than the window's.
+pub fn text_key(key: ui.KeyIn, mods: ui.Mods) -> bool { TextAt { at: [0.0; 2], most: [0.0; 2], view: [0.0; 2] }.key(key, mods) is .Some(_) }
+
+/// The start of a text file: a note about what's left out, and the lines that show.
+priv fn text_view(mut v: ui.View<satchel.app.Msg>, t: satchel.preview.Text, at: (f32, f32), w: f32, h: f32, l: Look) {
+    let h = h
+    if t.note is .Some(note) {
+        let s = v.style(filled(ui.Style {}, l, l.stripe))
+        let strip = v.open_col("note", ui.Box { w: .Fill, h: .Hug, pad: pad(LINE_PAD, 5.0), style: s })
+        let lines = advances(mut v, l, SMALL).wrap(note, w - 2.0 * LINE_PAD).len()
+        para(mut v, "says", note, SMALL, l.t.text_secondary, w - 2.0 * LINE_PAD, l.over(l.stripe))
+        v.end(move strip)
+        hr(mut v, "note-line", l)
+        h = std.f32.max(h - 11.0 - lines.to_f32() * SMALL.line(), 0.0)
+    }
+    if t.lines.is_empty() { return }
+    let long = std.f32.ceil(t.cols.to_f32() * v.measure_text("0", l.font(CODE, .Left)))
+    let to = TextAt.of(t.lines.len(), long, w, h, at)
+    let clip = v.style(still(ui.Style { clip_children: true, ..ui.Style {} }))
+    let g = v.open_stack("preview-text", ui.Box { w: .Fill, h: .Fixed(h), style: clip })
+    // What Tab reaches, to scroll it with the keys.
+    let s = v.style(filled(ui.Style { color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }, l, CLEAR))
+    v.button_box("contents", "Contents", .Fill, .Fill, s, .Box(.TextBy { by: [0.0; 2], most: to.most }))
+    v.on_input({ move e => to.does(e) })
+    let from = std.f32.max(to.at[1] - LINES_PAD, 0.0)
+    let first = (from / LINE_H).to_u64()
+    let end = std.num.min(std.f32.ceil((to.at[1] - LINES_PAD + h) / LINE_H).to_u64(), t.lines.len())
+    let rows = v.open_list("lines", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first, end, anchor: first, top: LINES_PAD + first.to_f32() * LINE_H - to.at[1], sticky: .None, count: t.lines.len() })
+    let ink = v.style(ui.Style { blocks_input: false, ..inked(l, CODE, l.t.text) })
+    for i in first..end {
+        let row = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(LINE_H), pad: pad(LINE_PAD, 0.0) })
+        v.text_box("line", t.line(i), .Fixed(long), .Fill, ink)
+        let _ = v.slide_text(-to.at[0], 0.0, 0.0)
+        v.end(move row)
+    }
+    v.end(move rows)
+    v.end(move g)
+    v.on_input({ move e => to.does(e) })
+}
