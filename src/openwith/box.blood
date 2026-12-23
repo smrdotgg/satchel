@@ -1,0 +1,55 @@
+/// Open With's list, while it's open, and its worker's part. What the window does with it is in
+/// `src/app/opening.blood`.
+namespace satchel.openwith
+
+/// The Open With box: the files it opens (each with the identity its listing read, checked again right
+/// before they're opened), and the apps once they're read.
+pub struct OpenWithBox {
+    pub files: Vec<Chosen>
+    /// `None` while they're being read; else the apps, the default first, or why there are none to show.
+    pub apps: Option<Result<Vec<Handler>, str>> = .None
+    pub sel: u64 = 0
+    /// Which read is waited for.
+    pub req: u64 = 0
+}
+
+/// How many apps it lists.
+pub fn OpenWithBox.count(b: OpenWithBox) -> u64 { if b.apps is .Some(.Ok(a)) { a.len() } else { 0 } }
+
+/// What happens in it.
+@derive(Eq, Show)
+pub enum Msg {
+    /// This app was clicked.
+    Pick(u64)
+    /// A click outside.
+    Close
+}
+
+/// What Open With wants from a worker.
+pub enum Ask {
+    /// The apps for this file.
+    Apps(std.path.OsPath)
+    /// These files opened with this app; `headless`: only checked.
+    Launch { app: Handler, files: Vec<Chosen>, headless: bool }
+}
+
+pub enum Got {
+    Apps(Result<Vec<Handler>, str>)
+    /// Why it didn't open them, if it didn't.
+    Launched(Option<str>)
+}
+
+/// Does it: on a worker.
+pub fn run(ask: Ask) -> Got needs { satchel.Os } {
+    match ask {
+        .Apps(file) => .Apps(match (try list(file, Env.read())) { .Ok(apps) => .Ok(move apps), .Err(e) => .Err(e.say.clone()) })
+        .Launch { app, files, headless } => .Launched(open_with(app, files, headless))
+    }
+}
+
+/// Opens `files` with `app`, if each is still the item chosen: otherwise nothing opens. What went wrong.
+priv fn open_with(app: Handler, files: Vec<Chosen>, headless: bool) -> Option<str> needs { satchel.Os } {
+    if changed_since(files) is .Some(why) { return .Some(why) }
+    let paths = [f.path.clone() for f in files]
+    match (try launch(app, paths, Env.read(), headless)) { .Ok(_) => .None, .Err(e) => .Some("Couldn't open with ${app.name}: ${e.say}") }
+}
