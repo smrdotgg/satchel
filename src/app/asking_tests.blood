@@ -1,0 +1,257 @@
+/// The question before anything that can't be undone: what it says, which keys and buttons answer it, and
+/// that nothing goes without the button.
+namespace satchel.app
+
+/// Satchel with one folder in its Jump history, on that folder.
+priv fn one_visit(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = on_d(name, ["d/", "d/a/"])?
+    rig.go(rig.path("d/a"))
+    rig.run(.Jump)
+    rig.settle()
+    let _ = rig.key("escape")
+    assert rig.visits() == 1
+    rig
+}
+
+priv fn Rig.visits(r: Rig) -> u64 { if r.app.history.agg is .Some(a) { a.len() } else { 99 } }
+
+/// The dialog on screen.
+fn asking(r: Rig) -> satchel.confirm.Ask {
+    let .Some(a) = r.s.asking else { assert false; return satchel.confirm.Ask { cmd: .Delete, title: "", body: "" } }
+    a.clone()
+}
+
+/// From the palette, as most people run it: it asks, Enter (on Cancel) keeps the history, and only the
+/// destructive button clears it. Running it twice never clears.
+test "Clear Jump History asks, and clears only on the destructive button" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = one_visit("satchel-ask-jump")?
+        defer rig.close()
+        for _ in 0..2 {
+            rig.run(.Palette)
+            rig.type("Clear Jump")
+            let _ = rig.key("enter")
+            assert rig.s.palette is .None
+            let a = asking(rig)
+            assert a.title == "Clear Jump History?" && a.focus == .Cancel
+            assert a.body.contains("the folder you've been to") && a.body.ends_with("This can't be undone.")
+            assert rig.visits() == 1
+        }
+        // Enter on Cancel cancels; so does Esc.
+        assert rig.key("enter") && rig.s.asking is .None && rig.visits() == 1
+        rig.run(.ClearJump)
+        assert rig.key("escape") && rig.s.asking is .None && rig.visits() == 1
+        // Other keys don't leak to the window while it's open.
+        rig.run(.ClearJump)
+        let sel = rig.s.cur().selection.sel
+        assert rig.key("down")
+        rig.type("x")
+        assert rig.s.cur().selection.sel == sel && rig.s.cur().filter == "" && asking(rig).focus == .Cancel
+        // Tab to the destructive button, Enter: cleared.
+        assert rig.key("tab") && asking(rig).focus == .Action
+        assert rig.key("enter") && rig.s.asking is .None && rig.visits() == 0
+        rig.settle()
+    }
+}
+
+test "a click on the button confirms, and the commands that ask are marked" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = one_visit("satchel-ask-click")?
+        defer rig.close()
+        rig.run(.ClearJump)
+        rig.on(.Answer(.Action))
+        assert rig.s.asking is .None && rig.visits() == 0
+        rig.settle()
+        let all = satchel.commands.Cmd.ALL
+        assert [c for c in all if c.permanent()] == [satchel.commands.Cmd.ClearJump, .Delete, .EmptyTrash]
+        let asks = [c for c in all if c.asks()]
+        assert asks == [satchel.commands.Cmd.ClearJump, .MakeDefault, .RestoreDefault, .Delete, .EmptyTrash]
+        for c in asks { assert c.title().ends_with("…") }
+    }
+}
+
+/// Changing the folder default is never silent: it asks, says what changes and how to undo it (not "can't
+/// be undone"), and Enter on Cancel changes nothing.
+test "the folder default commands ask, and say how to undo" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-ask-default", ["d/", "d/a"])?
+        defer rig.close()
+        rig.run(.MakeDefault)
+        let a = asking(rig)
+        assert a.title == "Make Satchel the Default for Folders?" && a.action == .Some("Make Default") && a.focus == .Cancel
+        assert a.body.contains("To undo it, run \"Restore the System Default for Folders\"") && !a.body.contains("can't be undone")
+        assert rig.key("enter") && rig.s.asking is .None && rig.s.note is .None
+        rig.run(.RestoreDefault)
+        assert asking(rig).title == "Restore the System Default for Folders?"
+        rig.on(.Answer(.Action))
+        assert rig.note() == "Restoring the system default for folders…"
+        rig.settle()
+        assert rig.note() == "The default for folders isn't changed in tests or headless runs"
+    }
+}
+
+/// Delete Permanently always asks, naming the items and saying it can't be undone; Enter (on Cancel) keeps
+/// them, and only the destructive button deletes, with nothing to undo.
+test "Delete Permanently asks, and deletes only on the button" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-ask-delete", ["d/", "d/a.txt", "d/b.txt", "d/sub/", "d/sub/inside"])?
+        defer rig.close()
+        rig.run(.SelectAll)
+        rig.run(.Delete)
+        let a = asking(rig)
+        assert a.title == "Delete 3 Items Permanently?" && a.focus == .Cancel && a.action == .Some("Delete Permanently")
+        for n in ["“a.txt”", "“b.txt”", "“sub”"] { assert a.body.contains(n) }
+        assert a.body.contains("folders with everything in them") && a.body.ends_with("This can't be undone.")
+        assert rig.key("enter") && rig.s.asking is .None && !rig.app.busy() && rig.has("d/a.txt") && rig.has("d/sub/inside")
+        rig.run(.Delete)
+        assert rig.key("tab") && rig.key("enter")
+        rig.settle()
+        assert rig.inside("d") == "" && rig.note() == "Deleted 3 items permanently"
+        assert rig.app.undo.is_empty() && rig.picked() == ""
+        // One item: named in the title.
+        rig.write("d/c.txt", "c")?
+        rig.did(.Reload)
+        rig.run(.SelectAll)
+        rig.run(.Delete)
+        assert asking(rig).title == "Delete “c.txt” Permanently?"
+        assert asking(rig).body == "“c.txt” will be deleted permanently. This can't be undone."
+        // What the dialog named goes, whatever is selected by then.
+        rig.write("d/other", "o")?
+        rig.s.reload(mut rig.app)
+        rig.settle()
+        rig.pick("other")
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert rig.inside("d") == " other"
+    }
+}
+
+/// A trash whose items' disk has no trash: the others go to the trash, and the rest are never deleted
+/// without the dialog, which names them and says why; Esc keeps them.
+test "a trash the disk can't take asks before deleting" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-ask-no-trash", ["d/", "d/a", "d/notrash-b", "d/notrash-c"])?
+        defer rig.close()
+        let bin = satchel.trash.BIN
+        rig.run(.SelectAll)
+        rig.did(.Trash)
+        assert !rig.has("d/a") && rig.note() == "Moved 1 item to the $bin"
+        let a = asking(rig)
+        assert a.title == "Can't Move to the $bin" && a.focus == .Cancel
+        assert a.body == "“notrash-b” and “notrash-c” can't go to the $bin: the test disk has no trash. Delete them permanently? This can't be undone."
+        assert rig.key("escape") && rig.s.asking is .None && rig.has("d/notrash-b") && rig.has("d/notrash-c")
+        // Again, and this time the button.
+        rig.run(.SelectAll)
+        rig.did(.Trash)
+        assert rig.note() == "Nothing was moved to the $bin"
+        rig.on(.Answer(.Action))
+        rig.settle()
+        assert !rig.has("d/notrash-b") && !rig.has("d/notrash-c") && rig.note() == "Deleted 2 items permanently"
+        // Undo puts back only what went to the trash.
+        rig.did(.Undo)
+        assert rig.has("d/a") && !rig.has("d/notrash-b")
+    }
+}
+
+/// A trash of the test's own, holding `a` and `b` (512 bytes each) and `sub` with 1024 bytes in it.
+priv fn Rig.trash_here(mut r: Rig) needs { satchel.Os } fails { satchel.fs.IoError } {
+    r.fill([".Trash-1000/", ".Trash-1000/info/", ".Trash-1000/files/", ".Trash-1000/files/sub/"])?
+    let half = std.text.repeat("x", 512)
+    for n in ["a", "b"] {
+        r.write(".Trash-1000/files/$n", half)?
+        r.write(".Trash-1000/info/$n.trashinfo", "[Trash Info]\nPath=/x\n")?
+    }
+    r.write(".Trash-1000/files/sub/c", "$half$half")?
+    r.app.bins = [satchel.trash.Bin.freedesktop(r.path(".Trash-1000"), satchel.trash.me())]
+}
+
+/// Empty Trash asks at once (the dialog never waits for the count), says the count and size once they're
+/// known, keeps everything on Enter (Cancel), and only the destructive button empties, with a truthful
+/// result and nothing to undo. Then an empty Trash says so.
+test "Empty Trash asks, counts, and empties only on the button" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-ask-empty", ["d/"])?
+        defer rig.close()
+        rig.trash_here()?
+        let bin = satchel.trash.BIN
+        rig.run(.EmptyTrash)
+        let a = asking(rig)
+        assert a.title == "Empty the $bin?" && a.focus == .Cancel && a.body.ends_with("This can't be undone.")
+        rig.settle()
+        assert asking(rig).body == "The 3 items in the $bin (2.0 KB) will be deleted permanently. This can't be undone."
+        assert rig.key("enter") && rig.s.asking is .None && rig.s.trash_count is .None
+        assert rig.has(".Trash-1000/files/a") && rig.has(".Trash-1000/files/sub/c")
+        rig.run(.EmptyTrash)
+        rig.settle()
+        assert rig.key("tab") && rig.key("enter")
+        rig.settle()
+        assert rig.note() == "Emptied the $bin: deleted 3 items permanently"
+        assert rig.inside(".Trash-1000/files") == "" && rig.inside(".Trash-1000/info") == "" && rig.app.undo.is_empty()
+        // Now empty: the dialog says so, and has nothing to press but Close.
+        rig.run(.EmptyTrash)
+        rig.settle()
+        let a = asking(rig)
+        assert a.body == "The $bin is already empty." && a.action is .None && a.buttons() == [satchel.confirm.Button.Cancel] && a.cancel_label() == "Close"
+        rig.on(.Answer(.Action))
+        assert rig.s.asking is .None && !rig.app.busy()
+    }
+}
+
+/// Before the count lands, Empty Trash's dialog says it's counting and offers only Cancel: no key, click or
+/// stale focus can empty anything yet, and Empty Trash never runs without a count.
+test "nothing can be emptied before the count lands" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-ask-counting", ["d/"])?
+        defer rig.close()
+        if !(std.os.target() is .Windows) { rig.trash_here()? }
+        rig.run(.EmptyTrash)
+        let a = asking(rig)
+        assert a.body.starts_with("Counting") && a.action is .None && a.buttons() == [satchel.confirm.Button.Cancel] && a.cancel_label() == "Cancel"
+        for k in ["tab", "right", "enter"] { assert rig.key(k) }
+        assert rig.s.asking is .None && !rig.app.busy()
+        rig.run(.EmptyTrash)
+        rig.on(.Answer(.Action))
+        assert rig.s.asking is .None && !rig.app.busy()
+        // Even run directly (as the dialog's button would) without a count, it refuses.
+        rig.s.empty_trash(mut rig.app)
+        assert !rig.app.busy() && rig.note() == "Empty the ${satchel.trash.BIN} once it's counted"
+        rig.settle()
+        if !(std.os.target() is .Windows) { assert rig.has(".Trash-1000/files/a") && rig.has(".Trash-1000/files/sub/c") }
+    }
+}
+
+/// macOS refused to read the Trash: the dialog explains Full Disk Access, offers "Open Privacy Settings"
+/// and Close, and has no destructive button: no key, click or stale focus can run Empty Trash from it.
+test "a Trash that can't be read informs, and offers the settings" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-ask-refused", ["d/"])?
+        defer rig.close()
+        rig.refused()
+        assert asking(rig).focus == .Cancel
+        let a = asking(rig)
+        assert a.action is .None && a.settings && a.buttons() == [satchel.confirm.Button.Settings, .Cancel] && a.cancel_label() == "Close"
+        assert a.body.contains("Full Disk Access") && !a.body.contains("deleted")
+        // Tab, ← and → only ever reach the two buttons it has.
+        for k in ["tab", "tab", "right", "left", "left"] { assert rig.key(k) && asking(rig).focus != .Action }
+        assert asking(rig).focus == .Settings
+        assert rig.key("enter") && rig.s.asking is .None && !rig.app.busy()
+        assert rig.app.opened == .Some([std.path.OsPath.from_str(satchel.confirm.PRIVACY_SETTINGS)])
+        // Even a forced "yes" (a click where the button was) runs nothing.
+        rig.refused()
+        rig.on(.Answer(.Action))
+        assert rig.s.asking is .None && !rig.app.busy()
+        // Close (Enter on it, as it opens) closes it.
+        rig.refused()
+        assert rig.key("enter") && rig.s.asking is .None && !rig.app.busy()
+        assert rig.app.opened is .Some(v) && v.len() == 1
+    }
+}
+
+/// Empty Trash's dialog, once macOS has said Satchel may not look.
+priv fn Rig.refused(mut r: Rig) needs { satchel.Os } {
+    r.run(.EmptyTrash)
+    let found = satchel.trash.Counted.Listed { items: [], problem: .Some(.NeedsAccess(r.path(".Trash"))) }
+    assert r.s.land_count(.Some(move found))
+    r.app.cancel(r.s.lanes.count)
+}
