@@ -35,7 +35,7 @@ priv fn refuse(why: str) -> satchel.Refused { satchel.Refused { say: why.clone()
 
 /// Extracts `archive` beside it: the folder it made, fingerprinted with everything inside,
 /// or why not (what it made removed again).
-priv fn Worker.extract_one(mut w: Worker, archive: std.path.OsPath, free: Option<u64>, mut notes: Vec<str>, stop: satchel.Stop, on: (move Told) -> Say) -> (std.path.OsPath, Print) needs { satchel.Os } fails { satchel.Refused } {
+priv fn Worker.extract_one(mut w: Worker, archive: std.path.OsPath, said_free: Option<u64>, mut notes: Vec<str>, stop: satchel.Stop, on: (move Told) -> Say) -> (std.path.OsPath, Print) needs { satchel.Os } fails { satchel.Refused } {
     let name = name_of(archive)
     let .Some(fmt) = satchel.archive.Format.of(name) else { fail refuse("it isn't an archive Satchel can extract (.zip, .tar, .tar.gz)") }
     let .Some(parent) = satchel.fs.parent(archive) else { fail refuse("it has no folder") }
@@ -43,11 +43,11 @@ priv fn Worker.extract_one(mut w: Worker, archive: std.path.OsPath, free: Option
     defer satchel.fs.File.close(move file)
     let len = (file.metadata() catch { e => fail refuse(e.say) }).len
     w.p.bytes_done = 0
-    let free = if free is .Some(_) { free } else { satchel.archive.free_space(parent) }
+    let free = if said_free is .Some(_) { said_free } else { satchel.archive.free_space(parent) }
     let list = w.list_archive(fmt, file, len, free, stop, on) catch { e => fail refuse(e.say()) }
     if list.entries.is_empty() { fail refuse("it's empty: there's nothing in it to extract") }
     let plan = satchel.archive.plan(name, list.entries, satchel.rename.Platform.current()) catch { e => fail refuse(e.say()) }
-    if free is .Some(free) { satchel.archive.room(plan.total, free)? }
+    if free is .Some(n) { satchel.archive.room(plan.total, n)? }
     w.p.bytes_total = plan.total
     w.p.bytes_done = 0
     // The folder, under a free name, made exclusively.
