@@ -1,0 +1,245 @@
+/// Get Info's total: a walk that only counts.
+namespace satchel.info
+
+/// How often a walk tells the window at most while it counts.
+priv const TELL_EVERY_NS: u64 = 30_000_000
+
+/// Where a walk starts, and what it must still be when it's opened.
+pub enum Root {
+    /// A selected folder: opened without following a link, and only while it's still the item
+    /// the listing showed (its identity), so one replaced by a link since is never followed.
+    Picked(std.path.OsPath, Option<satchel.fs.Ident>)
+    /// The folder on screen, reached as the user reached it (a link in its path, or the path
+    /// itself, is how they navigated there), and only while it's still the folder listed.
+    Here(std.path.OsPath, Option<satchel.noclobber.DirId>)
+}
+
+pub fn Root.path(r: Root) -> view std.path.OsPath from { r } { match r { .Picked(p, _) => p, .Here(p, _) => p } }
+
+/// Adds up what's inside the folders `roots` (not the folders themselves), never following
+/// links or entering another file system, until done or `stop` is set. A hard link counts as a
+/// file of its own, as often as it's met. `seed` is already counted (the selected files' sizes,
+/// which the listing had). Calls `tell` with the count so far, at most every
+/// [`TELL_EVERY_NS`], and answers the whole of it, `done`; a stopped one isn't.
+pub fn walk(roots: [Root], seed: Total, stop: satchel.Stop, tell: (Total) -> ()) -> Total needs { satchel.Os } {
+    walk_with(roots, seed, stop, satchel.mounts.Mounts.read(), tell, { _, _ => })
+}
+
+/// [`walk`], with the mount points to stop at (besides another device), and `seen`, for tests:
+/// told of each folder as the walk reaches it (with 0) and after each entry in it (how many so
+/// far).
+priv fn walk_with(roots: [Root], seed: Total, stop: satchel.Stop, mounts: satchel.mounts.Mounts, tell: (Total) -> (), seen: (std.path.OsPath, u64) -> ()) -> Total needs { satchel.Os } {
+    let c = Counting { t: seed, n: 0, last: std.sys.Clock.now() }
+    for root in roots {
+        let fence = satchel.mounts.Fence.below(root.path(), mounts)
+        let on = if std.os.target() is .Windows { win_tree(root, fence, mut c, stop, tell, seen) } else { unix_tree(root, fence, mut c, stop, tell, seen) }
+        if !on { return c.t }
+    }
+    c.t.done = true
+    c.t
+}
+
+/// A walk's running count, told at most every [`TELL_EVERY_NS`].
+priv struct Counting { t: Total, n: u64, last: u64 }
+
+/// One more entry counted.
+priv fn tick(mut c: Counting, tell: (Total) -> ()) needs { satchel.Os } {
+    c.n += 1
+    if c.n % 64 != 0 { return }
+    let now = std.sys.Clock.now()
+    if now < c.last + TELL_EVERY_NS { return }
+    c.last = now
+    tell(c.t)
+}
+
+/// A file, a link, or anything else that isn't a folder. (A sparse file can claim any size.)
+priv fn count_file(mut c: Counting, bytes: u64) {
+    c.t.files += 1
+    c.t.bytes = c.t.bytes.saturating_add(bytes)
+}
+
+/// A folder listed and not entered yet: it's entered only if what's there then is still it.
+priv struct Waiting { at: std.path.OsPath, dev: u64, ino: u64 }
+
+/// Counts everything under folder `root` (see [`Root`] for how it's opened: a selected folder
+/// without following a link, the folder on screen as the user reached it; either only while
+/// it's still the one listed). Below it nothing is followed: each folder is opened without
+/// following a link and only if it's still the folder that was listed, and its entries are
+/// described through it, so a folder swapped for a link mid-walk is never entered. A folder
+/// whose entries can't be described (readable but not searchable) counts as one that couldn't
+/// be read. False when stopped.
+priv fn unix_tree(root: Root, fence: satchel.mounts.Fence, mut c: Counting, stop: satchel.Stop, tell: (Total) -> (), seen: (std.path.OsPath, u64) -> ()) -> bool needs { satchel.Os } {
+    let .Ok(top) = (try satchel.dirfd.open_dir(satchel.dirfd.CWD, root.path(), root is .Here(_, _))) else {
+        c.t.unreadable += 1
+        return true
+    }
+    let waiting: Vec<Waiting> = []
+    seen(root.path(), 0)
+    let on = true
+    if still(root, top) { on = unix_folder(root.path(), top, fence, mut c, mut waiting, stop, tell, seen) } else { c.t.unreadable += 1 }
+    (move top).close()
+    while on && (try waiting.pop()).ok() is .Some(w) {
+        if stop.now() { return false }
+        seen(w.at, 0)
+        let .Ok(dir) = (try satchel.dirfd.open_dir(satchel.dirfd.CWD, w.at, false)) else {
+            c.t.unreadable += 1
+            continue
+        }
+        if (try satchel.dirfd.fstat(dir)) is .Ok(m) && satchel.dirfd.node(m) == (w.dev, w.ino) {
+            on = unix_folder(w.at, dir, fence, mut c, mut waiting, stop, tell, seen)
+        } else {
+            c.t.unreadable += 1
+        }
+        (move dir).close()
+    }
+    on
+}
+
+/// A selected folder: the object listed, birth time and all (a folder made where it was, that got
+/// its inode back, isn't it). The folder on screen: the one listed, links followed.
+priv fn still(root: Root, top: satchel.fs.File) -> bool needs { satchel.Os } {
+    match root {
+        .Picked(_, id) => if id is .Some(was) { (try satchel.dirfd.ident_of_fd(top)) is .Ok(now) && now == was } else { true }
+        .Here(_, id) => if id is .Some(was) { (try satchel.dirfd.fstat(top)) is .Ok(m) && satchel.dirfd.node(m) == was.file_id() } else { true }
+    }
+}
+
+/// Counts what's in the open folder `dir`, at `path`, and leaves its folders in `waiting`. False
+/// when stopped.
+priv fn unix_folder(path: std.path.OsPath, dir: satchel.fs.File, fence: satchel.mounts.Fence, mut c: Counting, mut waiting: Vec<Waiting>, stop: satchel.Stop, tell: (Total) -> (), seen: (std.path.OsPath, u64) -> ()) -> bool needs { satchel.Os } {
+    // A buffer of names at a time: a stop between two reads reads nothing more, and a read error
+    // counts the folder as unreadable rather than ending it quietly.
+    let names = satchel.dirfd.Names.new()
+    let denied = false
+    let n = 0u64
+    loop {
+        if stop.now() { return false }
+        match (try names.step(dir.fd())) {
+            .Ok(more) => if !more { break }
+            .Err(_) => { denied = true; break }
+        }
+        match (try satchel.fs.unix_meta(dir.fd(), names.raw(), std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(m) => if m.is_dir() {
+                let at = path.join_path(bare(names.raw()))
+                if fence.crosses_dev(at, .Some(m.dev), true) {
+                    c.t.mounts += 1
+                    continue
+                }
+                c.t.folders += 1
+                waiting.push(Waiting { at, dev: m.dev, ino: m.ino })
+            } else {
+                count_file(mut c, m.len)
+            }
+            .Err(e) => {
+                if e.kind == .NotFound { continue }
+                denied = true
+            }
+        }
+        tick(mut c, tell)
+        n += 1
+        seen(path, n)
+    }
+    if denied { c.t.unreadable += 1 }
+    true
+}
+
+/// The name in `raw`, which ends at its first NUL.
+priv fn bare(raw: [u8]) -> std.path.OsPath {
+    let n = 0u64
+    while n < raw.len && raw[n] != 0 { n += 1 }
+    std.path.OsPath.from_bytes(raw[0..n])
+}
+
+/// [`Waiting`], with the whole identity it was listed with.
+priv struct Listed { at: std.path.OsPath, id: Option<satchel.fs.Ident> }
+
+/// [`unix_tree`] where nothing is relative to an open folder: each folder is checked right before
+/// it's read to be a folder, not a link or junction, with the identity it was listed with.
+priv fn win_tree(root: Root, fence: satchel.mounts.Fence, mut c: Counting, stop: satchel.Stop, tell: (Total) -> (), seen: (std.path.OsPath, u64) -> ()) -> bool needs { satchel.Os } {
+    let same = match root {
+        .Picked(p, id) => is_still(p, id, true)
+        .Here(p, id) => id is .None || satchel.noclobber.dir_id(p) == id
+    }
+    if !same {
+        c.t.unreadable += 1
+        return true
+    }
+    let waiting: Vec<Listed> = [Listed { at: root.path().to_owned(), id: .None }]
+    while (try waiting.pop()).ok() is .Some(w) {
+        if stop.now() { return false }
+        seen(w.at, 0)
+        // The same folder (its object identity, with its volume and file id: a creation time
+        // alone can be a predecessor's; its times changing as things in it do don't touch it).
+        if is_still(w.at, w.id, false) {
+            if !win_folder(w.at, fence, mut c, mut waiting, stop, tell, seen) { return false }
+        } else {
+            c.t.unreadable += 1
+        }
+    }
+    true
+}
+
+/// [`unix_folder`], by path. False when stopped.
+priv fn win_folder(path: std.path.OsPath, fence: satchel.mounts.Fence, mut c: Counting, mut waiting: Vec<Listed>, stop: satchel.Stop, tell: (Total) -> (), seen: (std.path.OsPath, u64) -> ()) -> bool needs { satchel.Os } {
+    let denied = false
+    let n = 0u64
+    let whole = win_names(path, { name =>
+        if stop.now() { return false }
+        let p = path.join_path(name)
+        // Itself: a link is counted, never followed.
+        match (try satchel.fs.symlink_metadata(p)) {
+            .Ok(m) => if m.is_dir() {
+                if fence.crosses(p, m) {
+                    c.t.mounts += 1
+                    return true
+                }
+                c.t.folders += 1
+                let id = satchel.fs.ident_of(p, m)
+                waiting.push(Listed { at: p, id })
+            } else {
+                count_file(mut c, m.len)
+            }
+            .Err(e) => {
+                if e.kind == .NotFound { return true }
+                denied = true
+            }
+        }
+        tick(mut c, tell)
+        n += 1
+        seen(path, n)
+        true
+    })
+    if stop.now() { return false }
+    if denied || !whole { c.t.unreadable += 1 }
+    true
+}
+
+/// A folder is at `p` itself, and the one with identity `id`. With none, `known` says whether
+/// that's still asked.
+priv fn is_still(p: std.path.OsPath, id: Option<satchel.fs.Ident>, known: bool) -> bool needs { satchel.Os } {
+    if id is .None && !known { return true }
+    (try satchel.fs.symlink_metadata(p)) is .Ok(m) && m.is_dir() && (id is .None || satchel.fs.ident_of(p, m) == id)
+}
+
+/// Windows: the names in folder `dir`, one at a time and nothing else about them (what a link
+/// points to may be a machine that doesn't answer), until `f` says stop. False when the folder
+/// couldn't be read, or not to its end.
+priv fn win_names(dir: std.path.OsPath, f: (std.path.OsPath) -> bool) -> bool needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let .Ok(all) = (try satchel.ffi.wide_path(dir.join_str("*"))) else { return false }
+        let zero = satchel.ffi.FileTime { lo: 0, hi: 0 }
+        let d = satchel.ffi.FindData { attrs: 0, created: zero, accessed: zero, modified: zero, size_hi: 0, size_lo: 0, tag: 0, reserved: 0, name: [0; 260], short: [0; 14] }
+        // FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH
+        let h = satchel.ffi.Win.find_first(all.view_of(), 1, mut d, 0, .None, 2)
+        // An empty drive's root has no `.` either: nothing found is an empty folder.
+        if h == satchel.ffi.NO_HANDLE { return satchel.fs.IoError.last_win().code == 2 && satchel.fs.is_dir(dir) }
+        defer { let _ = satchel.ffi.Win.find_close(h) }
+        loop {
+            let name = satchel.ffi.from_wide(d.name)
+            if !(name.eq_bytes(".") || name.eq_bytes("..")) && !f(name) { return true }
+            // ERROR_NO_MORE_FILES
+            if satchel.ffi.Win.find_next(h, mut d) == 0 { return satchel.fs.IoError.last_win().code == 18 }
+        }
+    }
+    false
+}
