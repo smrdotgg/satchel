@@ -18,3 +18,9 @@
 - **A second thread in tests.** `fork` takes no work that reaches a system function that isn't marked
   shareable, so a test can't hold a real read partway and act on the window meanwhile. The tests of that use
   Satchel's own threads and hold at any timing, with one more that stops a read from inside it.
+- **A field forgets what's typed fast.** `ui` works out a field's new text from what it built last, and what its
+  messages do can only be done after it has routed the key (its handler takes nothing that reaches the
+  system). Two letters in one batch gave the second on the old text, and one was lost. The window is built again
+  between them (`Win.catch_up`), which costs a build for each letter that comes before the last was drawn.
+- **What's painted after a child is dropped, saying nothing.** `paint_text` and `paint_rect` give `false` for a
+  part that holds another one already. A cell's picture, and the words a reader finds on Windows, come last in it.
