@@ -1,0 +1,474 @@
+/// Batch rename's rules, as pure functions on names (NORTHSTAR Core: "regex, numbering, preview
+/// before apply"). Nothing here touches the disk: the dialog gives it the items and what's already
+/// in their folders, and gets back each new name and what's wrong with it. Applying is one file
+/// operation.
+///
+/// A rule:
+///
+/// - **Find**: plain text (every occurrence), or a regular expression (Perl syntax, classes and case
+///   folding ASCII only; `rename/regex.blood` says what it may hold). Capitals count only when asked.
+///   Empty Find makes **Replace with** the whole new name (or stem).
+/// - **Replace with**: text and tokens. `{n}` is the counter (`{n:3}` pads it to 3 digits), `{name}`
+///   the original stem, `{ext}` the original extension (without the dot) and `{parent}` the item's
+///   folder's name. In regex mode `$1`, `${1}` and `${name}` are what a group matched (`$$` is a
+///   dollar sign). Anything else in braces stays as typed.
+/// - **Numbering**: the counter starts at Start and goes up by Step for each item, in the order the
+///   items are listed.
+/// - **Case**: keep, lower, UPPER or Title, applied last.
+/// - **Include extension**: off by default, so only the stem changes and the extension stays. A
+///   folder has no extension (as inline rename treats it), and neither has a name whose only dot is
+///   its first character (`.bashrc`).
+namespace satchel.rename
+
+/// What Case does to the new name.
+@derive(Copy, Eq, Show)
+pub enum CaseMode { Keep, Lower, Upper, Title }
+
+impl std.Default for CaseMode { fn default() -> CaseMode { .Keep } }
+
+/// Every one, in the order the dialog shows them.
+pub const ALL: [CaseMode; 4] = [CaseMode.Keep, CaseMode.Lower, CaseMode.Upper, CaseMode.Title]
+
+pub fn CaseMode.label(c: CaseMode) -> str {
+    match c {
+        .Keep => "Keep"
+        .Lower => "lower"
+        .Upper => "UPPER"
+        .Title => "Title"
+    }
+}
+
+pub fn CaseMode.apply(c: CaseMode, s: str) -> str {
+    match c {
+        .Keep => s.clone()
+        .Lower => satchel.casing.lower(s)
+        .Upper => satchel.casing.upper(s)
+        .Title => title_case(s)
+    }
+}
+
+/// Each word's first letter capital and the rest small. A word starts after anything that isn't a
+/// letter, digit or apostrophe ("don't" stays one word).
+pub fn title_case(s: str) -> str {
+    let out = ""
+    let start = true
+    for c in s.chars() {
+        if std.text.is_alphanumeric(c) {
+            if start { satchel.casing.push_upper(mut out, c) } else { satchel.casing.push_lower(mut out, c) }
+            start = false
+        } else {
+            out.push_char(c)
+            start = code(c) != '\'' && code(c) != 0x2019
+        }
+    }
+    out
+}
+
+/// A rule as the dialog's fields hold it.
+@derive(Eq, Show)
+pub struct Rule {
+    pub find: str = ""
+    pub regex: bool = false
+    pub case_sensitive: bool = false
+    pub replace: str = ""
+    pub start: str = "1"
+    pub step: str = "1"
+    pub case: CaseMode = CaseMode.Keep
+    pub include_ext: bool = false
+}
+
+impl std.Default for Rule { fn default() -> Rule { Rule {} } }
+
+/// A piece of Replace with.
+@derive(Eq, Show)
+priv enum Piece {
+    Text(str)
+    /// `{n}`, padded to this many digits.
+    Counter(u64)
+    Name
+    Ext
+    Parent
+}
+
+/// What Find looks for.
+priv enum Find {
+    Nothing
+    /// Plain text, capitals counting or (ASCII) not: no regex needed, so 10,000 names take a fraction
+    /// of what the regex engine would.
+    Text { needle: str, fold: bool }
+    Regex(regex.Pike)
+}
+
+/// A rule ready to run on names.
+pub struct Compiled {
+    priv find: Find
+    priv pieces: Vec<Piece>
+    priv start: i64
+    priv step: i64
+    priv case: CaseMode
+    priv include_ext: bool
+}
+
+/// The longest padding `{n:…}` takes (more is surely a typo).
+priv const MAX_PAD: u64 = 32
+
+/// The largest compiled regex, in bytes as `rename/regex.blood` counts them. Matching takes time in
+/// proportion to it for each character of each name, so without a limit one pattern could take
+/// minutes over a folder. Patterns people write for renaming are a few hundred bytes.
+pub const REGEX_SIZE: u64 = 64 * 1024
+
+/// Checks the rule and gets it ready, or says what's wrong with it.
+pub fn Rule.compile(r: Rule) -> Compiled fails { satchel.Refused } {
+    let start = field(r.start, "Start")?
+    let step = field(r.step, "Step")?
+    let find: Find = if r.find == "" {
+        .Nothing
+    } else if r.regex {
+        check_regex(r.find, !r.case_sensitive)?
+        .Regex(engine(if r.case_sensitive { r.find.clone() } else { "(?i)${r.find}" })?)
+    } else {
+        .Text { needle: r.find.clone(), fold: !r.case_sensitive }
+    }
+    Compiled { find: find, pieces: pieces(r.replace, r.regex), start: start, step: step, case: r.case, include_ext: r.include_ext }
+}
+
+/// The engine for a pattern [`check_regex`] has passed. It has a few rules of its own (a repeat right
+/// after `(?i)`, groups more than 32 deep), and says so in its own words.
+priv fn engine(pattern: str) -> regex.Pike fails { satchel.Refused } {
+    try {
+        regex.pike_from_parsed(regex.parse_runtime_with_unicode(pattern, regex.ascii())?)?
+    } catch {
+        regex.Refused { why, .. } => fail wrong(why)
+    }
+}
+
+/// A number field of the dialog's, 1 when it's empty.
+priv fn field(s: str, what: str) -> i64 fails { satchel.Refused } {
+    let t = s.trim()
+    if t == "" { return 1 }
+    let minus = t.starts_with("-")
+    let sign: u64 = if minus || t.starts_with("+") { 1 } else { 0 }
+    if digits(t[sign..]) is .Some(n) && n < 1 << 40 {
+        let size = n.to_i64()
+        return if minus { 0 - size } else { size }
+    }
+    fail satchel.Refused { say: "$what must be a whole number" }
+}
+
+/// The number `s` spells, all digits. One too big to hold comes out as the biggest there is.
+priv fn digits(s: str) -> Option<u64> {
+    let d: [u8] = s
+    if d.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in d {
+        if b < '0' || b > '9' { return .None }
+        n = more(times(n, 10), (b - '0').to_u64())
+    }
+    .Some(n)
+}
+
+/// As [`digits`], with a `+` before them or not.
+priv fn count_of(s: str) -> Option<u64> { if s.starts_with("+") { digits(s[1..]) } else { digits(s) } }
+
+/// Replace with, split into text and tokens. In regex mode a group reference (`$$`, or `${…}` around
+/// a group's name or number) is text, kept whole for the regex to fill in, before any token is looked
+/// for, so `${name}` is the group named "name", not a `$` and the `{name}` token.
+priv fn pieces(s: str, in_regex: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let d: [u8] = s
+    let i: u64 = 0
+    // Where the text since the last token starts.
+    let from: u64 = 0
+    while i < d.len() {
+        if in_regex && d[i] == '$' {
+            i += reference(d, i)
+            continue
+        }
+        if d[i] == '{' && close(d, i + 1) is .Some(end) && token(s[i + 1..end]) is .Some(piece) {
+            if i > from { out.push(.Text(s[from..i].clone())) }
+            out.push(piece)
+            i = end + 1
+            from = i
+            continue
+        }
+        i += 1
+    }
+    if d.len() > from { out.push(.Text(s[from..].clone())) }
+    out
+}
+
+/// The first `}` at or after `i`.
+priv fn close(d: [u8], i: u64) -> Option<u64> {
+    for j in i..d.len() { if d[j] == '}' { return .Some(j) } }
+    .None
+}
+
+/// How many bytes the `$` at `i` keeps with it: `$$`, a group in braces, or just itself.
+priv fn reference(d: [u8], i: u64) -> u64 {
+    if i + 1 < d.len() && d[i + 1] == '$' { return 2 }
+    if i + 1 < d.len() && d[i + 1] == '{' && close(d, i + 2) is .Some(end) && end > i + 2 {
+        for j in i + 2..end { if !group_letter(d[j]) { return 1 } }
+        return end + 1 - i
+    }
+    1
+}
+
+priv fn group_letter(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// What `{inner}` stands for, if anything.
+priv fn token(inner: str) -> Option<Piece> {
+    match inner {
+        "n" => return .Some(.Counter(0))
+        "name" => return .Some(.Name)
+        "ext" => return .Some(.Ext)
+        "parent" => return .Some(.Parent)
+        _ => {}
+    }
+    if inner.starts_with("n:") && count_of(inner[2..]) is .Some(w) && w <= MAX_PAD { .Some(.Counter(w)) } else { .None }
+}
+
+/// A name's stem and extension (without its dot), as inline rename splits it: the last dot, unless
+/// it's the first character; folders have no extension.
+pub fn split_ext(name: str, is_dir: bool) -> (str, str) {
+    let at = stem_end(name, is_dir)
+    if at < name.len { (name[..at].clone(), name[at + 1..].clone()) } else { (name.clone(), "") }
+}
+
+/// Where a name's stem ends: at the dot before its extension, or with the name.
+priv fn stem_end(name: str, is_dir: bool) -> u64 {
+    if is_dir { return name.len }
+    let d: [u8] = name
+    let i = d.len()
+    while i > 1 {
+        i -= 1
+        if d[i] == '.' { return i }
+    }
+    name.len
+}
+
+/// Whether Find is a regular expression (which can take a while on many names).
+pub fn Compiled.is_regex(c: Compiled) -> bool { c.find is .Regex(_) }
+
+/// The new name for an item, `index` being how many items before it Find matched (the counter counts
+/// only those), and whether Find matched this one.
+pub fn Compiled.apply(c: Compiled, name: str, is_dir: bool, parent: str, index: u64) -> (str, bool) {
+    let room = room_for(c)
+    apply_in(c, mut room, name, is_dir, parent, index)
+}
+
+/// What the regex engine writes on as it matches, for as many names as there are.
+priv fn room_for(c: Compiled) -> Vec<regex.PikeWork> { if c.find is .Regex(re) { [re.work()] } else { [] } }
+
+priv fn apply_in(c: Compiled, mut room: Vec<regex.PikeWork>, name: str, is_dir: bool, parent: str, index: u64) -> (str, bool) {
+    let dot = stem_end(name, is_dir)
+    let end = if c.include_ext { name.len } else { dot }
+    let n = std.i64.saturating_add(c.start, std.i64.saturating_mul(c.step, index.to_i64()))
+    let out = ""
+    let matched = true
+    match c.find {
+        .Nothing => if c.pieces.is_empty() { out.push(name[..end]) } else { c.expand(mut out, name, dot, parent, n, false) }
+        .Text { needle, fold } => {
+            let with = ""
+            c.expand(mut with, name, dot, parent, n, false)
+            matched = replace_text(mut out, name[..end], needle, with, fold)
+        }
+        .Regex(re) => {
+            let with = ""
+            c.expand(mut with, name, dot, parent, n, true)
+            matched = replace_all(mut out, re, mut room[0], name[..end], with)
+        }
+    }
+    if c.case != .Keep { out = c.case.apply(out) }
+    // Its dot goes back even when nothing follows it ("a." stays "a.").
+    if !c.include_ext && dot < name.len { out.push(name[dot..]) }
+    (out, matched)
+}
+
+/// Adds Replace with to `out`, its tokens filled in for the item called `name` (whose stem ends at
+/// `dot`) and counter `n`. `dollars`: a `$` in what a token stands for is doubled, for the regex to
+/// make one again. Typed text keeps its `$1`: that's what it's for.
+priv fn Compiled.expand(c: Compiled, mut out: str, name: str, dot: u64, parent: str, n: i64, dollars: bool) {
+    for p in c.pieces {
+        match p {
+            .Text(t) => out.push(t)
+            .Counter(w) => {
+                if n < 0 { out.push("-") }
+                let size = "${std.i64.unsigned_abs(n)}"
+                for _ in size.len..std.num.max(w, size.len) { out.push("0") }
+                out.push(size)
+            }
+            .Name => plain(mut out, name[..dot], dollars)
+            .Ext => if dot < name.len { plain(mut out, name[dot + 1..], dollars) }
+            .Parent => plain(mut out, parent, dollars)
+        }
+    }
+}
+
+priv fn plain(mut out: str, s: str, dollars: bool) { if dollars && s.contains("$$") { out.push(s.replace("$$", "$$$$")) } else { out.push(s) } }
+
+/// Adds `hay` to `out` with every `needle` replaced by `with`, left to right without overlaps. True
+/// when there was one. With `fold`, ASCII capitals don't count (as in a regex here). Byte by byte is
+/// safe in UTF-8: a byte that isn't ASCII only ever equals itself.
+priv fn replace_text(mut out: str, hay: str, needle: str, with: str, fold: bool) -> bool {
+    let h: [u8] = hay
+    let n: [u8] = needle
+    let (i, from): (u64, u64) = (0, 0)
+    while i + n.len() <= h.len() {
+        if same(h, i, n, fold) {
+            out.push(hay[from..i])
+            out.push(with)
+            i += n.len()
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(hay[from..])
+    from > 0
+}
+
+/// Whether `n` is in `h` at `i`, where it fits.
+priv fn same(h: [u8], i: u64, n: [u8], fold: bool) -> bool {
+    for j in 0..n.len() {
+        let (a, b) = (h[i + j], n[j])
+        if a != b && !(fold && std.text.ascii_lower(a) == std.text.ascii_lower(b)) { return false }
+    }
+    true
+}
+
+/// Adds `hay` to `out` with everything `re` matches replaced by `with`, its group references filled
+/// in. True when it matched anything.
+priv fn replace_all(mut out: str, re: regex.Pike, mut work: regex.PikeWork, hay: str, with: str) -> bool {
+    let from: u64 = 0
+    if !with.contains("$$") {
+        let all = regex.find_all_first_bytes(re, mut work, hay)
+        for i in 0..all.len() {
+            let at = all.get(i)
+            out.push(hay[from..at.lo])
+            out.push(with)
+            from = at.hi
+        }
+        out.push(hay[from..])
+        return all.len() > 0
+    }
+    let all = regex.captures_all_bytes(re, mut work, hay)
+    for i in 0..all.len() {
+        let groups = all.get(i)
+        if groups.get(0) is .Some(at) {
+            out.push(hay[from..at.lo])
+            fill(mut out, hay, groups, with)
+            from = at.hi
+        }
+    }
+    out.push(hay[from..])
+    all.len() > 0
+}
+
+/// Adds `with` to `out`, each `$1`, `$name`, `${1}` and `${name}` as what that group matched in `hay`
+/// (nothing, for one there isn't) and `$$` as a dollar sign. A `$` that's none of those stays.
+priv fn fill(mut out: str, hay: str, groups: regex.Captures, with: str) {
+    let d: [u8] = with
+    let (i, from): (u64, u64) = (0, 0)
+    while i < d.len() {
+        if d[i] != '$' {
+            i += 1
+            continue
+        }
+        // The `$` itself stays, for a `$$`.
+        if i + 1 < d.len() && d[i + 1] == '$' {
+            out.push(with[from..i + 1])
+            i += 2
+            from = i
+            continue
+        }
+        let (lo, hi, next) = (i + 1, i + 1, i + 1)
+        if lo < d.len() && d[lo] == '{' {
+            if close(d, lo + 1) is .Some(end) {
+                lo += 1
+                hi = end
+                next = end + 1
+            }
+        } else {
+            while hi < d.len() && group_letter(d[hi]) { hi += 1 }
+            next = hi
+        }
+        if next == i + 1 {
+            i += 1
+            continue
+        }
+        out.push(with[from..i])
+        let which = with[lo..hi]
+        let group: Option<regex.Span> = if which == "" { .None } else if count_of(which) is .Some(n) { groups.get(n) } else { groups.name(which) }
+        if group is .Some(at) { out.push(hay[at.lo..at.hi]) }
+        i = next
+        from = next
+    }
+    out.push(with[from..])
+}
+
+// ---- what's wrong with a name -------------------------------------------------------------------
+
+/// Whose rules a name must follow.
+@derive(Copy, Eq, Show)
+pub enum Platform { Linux, Mac, Windows }
+
+pub fn Platform.current() -> Platform {
+    match std.os.target() {
+        .Windows => .Windows
+        .MacOs => .Mac
+        _ => .Linux
+    }
+}
+
+/// Whether its usual disks ignore case (APFS and NTFS by default). The dialog asks each folder's disk
+/// instead when it can.
+pub fn Platform.ignores_case(p: Platform) -> bool { p != .Linux }
+
+/// The longest name: 255 bytes of UTF-8 on Linux and macOS (ext4, APFS), 255 UTF-16 units on Windows
+/// (NTFS).
+pub const MAX_NAME: u64 = 255
+
+/// Names Windows reserves for devices, with or without an extension.
+priv const RESERVED: [str; 28] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+]
+
+/// Why `name` can't be a file name on `p`, or `None` when it can.
+pub fn invalid(name: str, p: Platform) -> Option<str> {
+    if name == "" { return .Some("Empty name") }
+    if name == "." || name == ".." { return .Some("“$name” can't be a name") }
+    let d: [u8] = name
+    for b in d {
+        if b == '/' { return .Some("Names can't contain “/”") }
+    }
+    for b in d {
+        if b == 0 { return .Some("Names can't contain a NUL character") }
+    }
+    if p is .Windows && refused_by_windows(name) is .Some(why) { return .Some(why) }
+    let (len, unit) = (name.len, "bytes")
+    if p is .Windows {
+        // Two units for a character past the first 65,536.
+        len = 0
+        for c in name.chars() { len += if code(c) > 0xffff { 2 } else { 1 } }
+        unit = "characters"
+    }
+    if len > MAX_NAME { .Some("Too long: $len $unit (the limit is $MAX_NAME)") } else { .None }
+}
+
+priv fn refused_by_windows(name: str) -> Option<str> {
+    let d: [u8] = name
+    for b in d {
+        if b == '<' || b == '>' || b == ':' || b == '"' || b == '\\' || b == '|' || b == '?' || b == '*' {
+            return .Some("Names can't contain “${std.text.from_scalar(b.to_u32())}” on Windows")
+        }
+    }
+    for b in d { if b < 32 { return .Some("Names can't contain control characters on Windows") } }
+    if name.ends_with(".") || name.ends_with(" ") { return .Some("Names can't end with a dot or a space on Windows") }
+    let end: u64 = 0
+    while end < d.len() && d[end] != '.' { end += 1 }
+    while end > 0 && d[end - 1] == ' ' { end -= 1 }
+    let device = satchel.casing.upper(name[..end].clone())
+    for r in RESERVED { if r == device { return .Some("“$device” is a reserved name on Windows") } }
+    .None
+}

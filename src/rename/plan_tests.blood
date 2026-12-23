@@ -1,0 +1,211 @@
+namespace satchel.rename
+
+priv fn refuses(name: str, p: Platform, about: str) -> bool { if invalid(name, p) is .Some(why) { why.contains(about) } else { false } }
+
+test "invalid names on every platform" {
+    for p in [Platform.Linux, Platform.Mac, Platform.Windows] {
+        assert invalid("", p) == .Some("Empty name")
+        assert invalid(".", p) == .Some("“.” can't be a name") && invalid("..", p) == .Some("“..” can't be a name")
+        assert refuses("a/b", p, "/") && refuses("a\0b", p, "NUL")
+        assert invalid("photo 001.jpg", p) is .None && invalid("...a", p) is .None
+        assert invalid("x".repeat(255), p) is .None && refuses("x".repeat(256), p, "Too long: 256")
+    }
+    for c in ["<", ">", ":", "\"", "\\", "|", "?", "*"] {
+        assert invalid("a${c}b", .Windows) == .Some("Names can't contain “$c” on Windows")
+        assert invalid("a${c}b", .Linux) is .None && invalid("a${c}b", .Mac) is .None
+    }
+    assert refuses("a\tb", .Windows, "control")
+    for name in ["trailing.", "trailing "] { assert refuses(name, .Windows, "end with") && invalid(name, .Linux) is .None }
+    for name in ["CON", "con.txt", "Prn", "aux.tar.gz", "NUL", "COM1", "com9.log", "LPT1", "lpt9", "COM¹", "nul .txt"] {
+        assert refuses(name, .Windows, "reserved") && invalid(name, .Linux) is .None && invalid(name, .Mac) is .None
+    }
+    for name in ["CONSOLE", "COM10", "LPT0", "xcon"] { assert invalid(name, .Windows) is .None }
+    // Lengths: bytes on Linux and macOS, UTF-16 units on Windows.
+    let e = "é".repeat(200)
+    assert invalid(e, .Linux) == .Some("Too long: 400 bytes (the limit is 255)") && invalid(e, .Mac) is .Some(_)
+    assert invalid(e, .Windows) is .None
+    assert invalid("😀".repeat(128), .Windows) == .Some("Too long: 256 characters (the limit is 255)")
+    assert Platform.current().ignores_case() == !(std.os.target() is .Linux)
+}
+
+test "duplicates within the batch are problems" {
+    let p = run(rule("", "same"), ["a.txt", "b.txt", "c.jpg"], dir([], false))?
+    // Another extension is another name.
+    assert p.status == [.Problem("Same new name as “b.txt”"), .Problem("Same new name as “a.txt”"), .Change]
+    assert p.changes == 1 && p.problems == 2 && p.summary() == "1 will change · 2 problems"
+    let three = run(rule("", "same"), ["a.txt", "b.txt", "c.txt"], dir([], false))?
+    for s in three.status { assert s == .Problem("2 other items get this name too") }
+    // Renaming onto a batch item that keeps its own name.
+    let onto = run(rule("b", "a"), ["a.txt", "b.txt"], dir([], false))?
+    assert onto.status[0] is .Same && problem(onto.status[1], "“a.txt”")
+    // In different folders, one name is fine.
+    let its = items(["a.txt", "b.txt"])
+    its[1].dir = 1
+    assert plan(rule("", "same").compile()?, its, [dir([], false), dir([], false)], .Linux).status == [.Change, .Change]
+}
+
+/// Many names, some shared: each clash is found, however the names sort.
+test "clashes in a big batch" {
+    let names: Vec<str> = ["n${10_000 + i * 7919 % 5000}" for i in 0..5000]
+    // The last digit goes: ten to a name.
+    let p = run(re("\\d$$", ""), names, dir([], false))?
+    assert p.problems == 5000 && p.status[17] == .Problem("9 other items get this name too")
+    assert run(rule("n", "y"), names, dir([], false))?.summary() == "5,000 will change"
+    // Pairs: each names the other.
+    let pairs = run(re("[ab]$$", ""), ["1a", "2a", "3a", "2b", "1b"], dir([], false))?
+    assert pairs.status[0] == .Problem("Same new name as “1b”") && pairs.status[1] == .Problem("Same new name as “2b”")
+    assert pairs.status[2] is .Change
+    assert pairs.status[3] == .Problem("Same new name as “2a”") && pairs.status[4] == .Problem("Same new name as “1a”")
+}
+
+test "names already in the folder are problems unless their item moves" {
+    assert run(rule("a", "b"), ["a.txt"], dir(["b.txt"], false))?.status == [.Problem("“b.txt” already exists here")]
+    // Swaps and chains: each name a batch item leaves is free.
+    assert run(re("^(a|b)$$", "x"), ["a", "b"], dir([], false))?.problems == 2
+    let up = Rule { find: "^.*$$", replace: "{n}", regex: true, start: "2" }
+    let p = run(up, ["1", "2", "3"], dir([], false))?
+    assert p.new == ["2", "3", "4"] && p.status == [.Change, .Change, .Change]
+    // Not known yet: no check (the dialog doesn't let Apply run until it is).
+    let d = dir(["b.txt"], false)
+    d.known = false
+    assert run(rule("a", "b"), ["a.txt"], d)?.status == [.Change]
+}
+
+test "case-only clashes count only where the disk ignores case" {
+    let mixed = Rule { find: "^a(.*)$$", replace: "Z$$1", regex: true, case_sensitive: true }
+    assert run(mixed, ["a.txt", "z.txt"], dir([], false))?.status == [.Change, .Same]
+    let p = run(mixed, ["a.txt", "z.txt"], dir([], true))?
+    assert p.status == [.Problem("Same name as “z.txt” once case is ignored (this disk ignores case)"), .Same]
+    // And against a name already there.
+    let there = run(rule("a", "B"), ["a.txt"], dir(["b.txt"], true))?
+    assert there.status == [.Problem("A name differing only in case is already here (this disk ignores case): “B.txt”")]
+    assert run(rule("a", "B"), ["a.txt"], dir(["b.txt"], false))?.status == [.Change]
+    // A case-only rename of an item itself is fine.
+    let own = run(Rule { case: .Upper }, ["a.txt"], dir([], true))?
+    assert own.new == ["A.txt"] && own.status == [.Change]
+}
+
+test "kept items hold their names" {
+    let its = items(["a", "b"])
+    its[0].keep = .Some("its name isn't valid Unicode")
+    let p = plan(rule("b", "a").compile()?, its, [dir([], false)], .Linux)
+    assert p.status[0] == .Kept("its name isn't valid Unicode") && p.status[1] is .Problem(_)
+    assert p.summary() == "Nothing will change · 1 problem"
+}
+
+/// An item its folder no longer has can't change, whatever its new name; it still counts.
+test "an item that's gone is a problem" {
+    let its = items(["a", "b"])
+    its[0].gone = .Some("It isn't there any more")
+    let p = plan(rule("", "{n}").compile()?, its, [dir([], false)], .Linux)
+    assert p.status == [.Problem("It isn't there any more"), .Change] && p.new == ["1", "2"]
+}
+
+/// An item inside another one of the batch can't change along with it; either alone can.
+test "an item inside another that changes is a problem" {
+    let its = items(["outer", "inner", "beside"])
+    its[1].inside = [0]
+    let p = plan(rule("", "new-{name}").compile()?, its, [dir([], false)], .Linux)
+    assert p.status == [.Change, .Problem("Inside “outer”, which is being renamed too: rename them separately"), .Change]
+    // The outer one keeps its name: the inner one can change.
+    assert plan(rule("inner", "x").compile()?, its, [dir([], false)], .Linux).status[1] is .Change
+}
+
+/// Every name a folder holds is found, wherever it sorts, and no other.
+test "a folder's names are looked up" {
+    let names = ["b", "Ä.txt", "a", "zz", "É", "a.txt", "B", "m"]
+    for n in 0..names.len() + 1 {
+        for i in 0..names.len() {
+            let to = Rule { replace: names[i].clone(), include_ext: true }
+            let taken = run(to, ["start"], dir(names[..n], false))?.problems == 1
+            assert taken == (i < n)
+            // Ignoring case, "B" is "b" too, which is always there before it.
+            let folded = run(to, ["start"], dir(names[..n], true))?.problems == 1
+            assert folded == (i < n || names[i] == "B" && n > 0)
+        }
+    }
+}
+
+/// A plan a newer keystroke replaced stops between names.
+test "a stopped plan stops" {
+    let c = rule("a", "b").compile()?
+    let stop = satchel.Stop.new()
+    let whole = plan_until(c, items(["a1", "a2"]), [dir([], false)], .Linux, stop)
+    stop.set()
+    let cut = plan_until(c, items(["a1", "a2"]), [dir([], false)], .Linux, stop)
+    stop.release()
+    assert whole is .Some(p) && p.changes == 2
+    assert cut is .None
+}
+
+/// Any rule on any names: never a crash, and every name the plan would give passes the platform's
+/// rules (no separator, no NUL, not too long; Windows' own on Windows).
+test "any rule gives only valid new names" {
+    let find = ["a", ".", "(", ")", "(a)", "(?P<x>.)", "$$", "^", "\\d+", "[", "]", "*", "+", "?", "{2}", "|", "é", "\\", "/"]
+    let replace = ["{n}", "{n:3}", "{n:99}", "{name}", "{ext}", "{parent}", "{", "}", "$$1", "$${1}", "$${x}", "$$$$", "/", "\\0", "é", "x", "."]
+    let ran: u64 = 0
+    let bad = satchel.prop.check("rename_any", 1500) { mut g =>
+        let r = Rule {
+            find: g.joined(find, 5)
+            regex: g.one_in(2)
+            case_sensitive: g.one_in(2)
+            replace: if g.one_in(5) { g.string(8) } else { g.joined(replace, 5) }
+            start: g.pick(["1", "-5", "", "x", "999999999999999"])
+            step: g.pick(["1", "-1", "0", "10"])
+            case: ALL[g.below(4)]
+            include_ext: g.one_in(2)
+        }
+        let its: Vec<Item> = []
+        for _ in 0..1 + g.below(5) {
+            let name = g.string(20).replace("/", "_").replace("\0", "_")
+            if name != "" { its.push(Item { name: name, is_dir: g.one_in(3) }) }
+        }
+        let good = true
+        let ready = try { Option.Some(r.compile()?) } catch { satchel.Refused { .. } => .None }
+        if ready is .Some(c) {
+            ran += 1
+            for p in [Platform.Linux, Platform.Mac, Platform.Windows] {
+                let made = plan(c, its, [Dir { name: g.string(6) }], p)
+                if made.new.len() != its.len() || made.status.len() != its.len() { good = false }
+                for i in 0..made.new.len() { if made.status[i] is .Change && invalid(made.new[i], p) is .Some(_) { good = false } }
+            }
+        }
+        good
+    }
+    // Enough of them were rules.
+    assert bad is .None && ran > 400
+}
+
+/// What each key costs in the dialog at 10,000 items: the regex rule is worked out off the window's
+/// thread, the others on it.
+@tag("speed")
+test "a plan for 10,000 items is quick" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let its: Vec<Item> = [Item { name: "IMG_${"${100_000 + i}"[1..]} holiday in Rome.JPG" } for i in 0..10_000]
+        let title = rule("", "{parent} {n:3}")
+        title.case = .Title
+        for (what, r, most) in [
+            ("nothing typed", rule("", ""), 100u64)
+            ("“Rome” to “Paris”", rule("Rome", "Paris"), 100)
+            ("a regex with groups and {n:4}", re("^IMG_(\\d+) (.*)$$", "$$2 {n:4} ($$1)"), 400)
+            ("{parent} {n:3}, Title", title, 100)
+        ] {
+            let c = r.compile()?
+            for ignores_case in [false, true] {
+                let d = [Dir.of("Rome", ["other $i.txt" for i in 0..10_000], ignores_case)]
+                let changes: u64 = 0
+                let ns = satchel.prop.best(7, 0u64) { mut _n => changes = plan(c, its, d, .Linux).changes }
+                std.sys.Stdio.write_out("$what, ignores case $ignores_case: ${ns / 1000} µs, $changes change\n")?
+                assert ns < most * 1_000_000
+            }
+        }
+        // The slowest a rule may be: a pattern at a limit, on the longest name.
+        let name = "a".repeat(255)
+        for find in ["(?:a?){544}[^a]", "(?:\\w?){480}[^a]", "(?:a|b|a|b|a|b){173}[^a]", "(?:a*){256}[^a]", "(?:(?:a*)+){128}[^a]", "(a?){355}[^a]"] {
+            let c = re(find, "y").compile()?
+            let ns = satchel.prop.best(5, 0u64) { mut _n => let _ = c.apply(name, false, "", 0) }
+            std.sys.Stdio.write_out("$find on one name: ${ns / 1000} µs\n")?
+            assert ns < 200_000_000
+        }
+    }
+}
