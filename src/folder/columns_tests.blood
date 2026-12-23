@@ -5,8 +5,8 @@ namespace satchel.folder
 fn with_tree(body: std.path.OsPath -> () from { body } fails E) needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError, E } {
     with_folder(["a/", "other/", "top.txt"]) { d =>
         fill(d.join_str("a"), ["b/", "x.txt", "y.txt"])?
-        fill(d.join_str("a/b"), ["c/", "x.txt"])?
-        fill(d.join_str("a/b/c"), ["deep.txt"])?
+        fill(satchel.fs.inside(d, "a/b"), ["c/", "x.txt"])?
+        fill(satchel.fs.inside(d, "a/b/c"), ["deep.txt"])?
         fill(d.join_str("other"), ["o.txt"])?
         body(d)?
     }?
@@ -122,7 +122,7 @@ test "columns open and close as the selection moves" {
             p.settle()
             p.into()
             p.settle()
-            assert p.f.cwd == d.join_str("a/b/c") && p.shown() == "root>a a>b b>c * preview"
+            assert p.f.cwd == satchel.fs.inside(d, "a/b/c") && p.shown() == "root>a a>b b>c * preview"
             p.press(d, "other")
             assert !p.f.is_loading() && p.f.cwd == d && p.picked() == " other"
             p.settle()
@@ -187,7 +187,7 @@ test "columns off screen hold no entries" {
                 p.into()
                 p.settle()
             }
-            assert p.f.cwd == d.join_str("a/b/c") && p.holding() == " root a b"
+            assert p.f.cwd == satchel.fs.inside(d, "a/b/c") && p.holding() == " root a b"
             // Room for three: a/b, the active one and the preview of deep.txt.
             p.f.cols_w = 3.0 * (satchel.columns.COL_W + satchel.columns.DIVIDER)
             assert p.sync()
@@ -228,12 +228,12 @@ test "actions act on the column they are in" {
             p.settle()
             p.into()
             p.pick("x.txt")
-            assert p.only(d.join_str("a/b/x.txt"))
+            assert p.only(satchel.fs.inside(d, "a/b/x.txt"))
             p.press(d.join_str("a"), "x.txt")
-            assert !p.f.is_loading() && p.only(d.join_str("a/x.txt")) && p.f.dest().path == d.join_str("a")
+            assert !p.f.is_loading() && p.only(satchel.fs.inside(d, "a/x.txt")) && p.f.dest().path == d.join_str("a")
             // Again in the same column, now the active one: a press like any other.
             p.press(d.join_str("a"), "y.txt")
-            assert p.only(d.join_str("a/y.txt"))
+            assert p.only(satchel.fs.inside(d, "a/y.txt"))
         }?
     }
 }
@@ -254,7 +254,7 @@ test "a column pressed before it's read selects what was pressed once it is" {
             // Pressed again elsewhere in it meanwhile: the last one counts.
             p.press(d.join_str("a"), "y.txt")
             p.settle()
-            assert p.only(d.join_str("a/y.txt")) && p.f.back == [d.clone()] && p.shown() == "root>a * preview"
+            assert p.only(satchel.fs.inside(d, "a/y.txt")) && p.f.back == [d.clone()] && p.shown() == "root>a * preview"
         }?
     }
 }
@@ -269,14 +269,14 @@ test "columns are read again after a change" {
             assert p.right_rows() == " o.txt"
             let to: Option<satchel.ops.Dest> = if p.f.cols is .Some(c) && c.right is .Some(r) { .Some(r.dest()) } else { .None }
             assert to is .Some(t) && t.path == d.join_str("other") && t.id is .Some(_)
-            satchel.fs.rename(d.join_str("top.txt"), d.join_str("other/top.txt"))?
+            satchel.fs.rename(d.join_str("top.txt"), satchel.fs.inside(d, "other/top.txt"))?
             // The operation says which folders it changed: this one, by another path.
             let id: Option<satchel.noclobber.DirId> = if p.f.cols is .Some(c) && c.right is .Some(r) { r.dir_id } else { .None }
             let req = p.next()
             let _ = p.f.refresh(req, [(d.clone(), p.f.dir_id), (os("/by/another/path"), id)], [])
             p.settle()
             assert p.right_rows() == " o.txt top.txt" && p.names() == " a other"
-            satchel.fs.write(d.join_str("other/new.txt"), "n")?
+            satchel.fs.write(satchel.fs.inside(d, "other/new.txt"), "n")?
             p.f.reread_columns()
             p.reload()
             let _ = p.sync()
@@ -300,7 +300,7 @@ test "columns are read again after a change" {
 test "a move between listed columns keeps their rows" {
     provide { satchel.Live, std.Unsafe } {
         with_tree() { d =>
-            for i in 0..30u64 { satchel.fs.write(d.join_str("a/f${10 + i}.txt"), "x")? }
+            for i in 0..30u64 { satchel.fs.write(satchel.fs.inside(d, "a/f${10 + i}.txt"), "x")? }
             let p = columns_in(d)
             let was = right_of(p)
             p.into()
@@ -328,8 +328,8 @@ fn right_of(p: Pane) -> (u64, str) { if p.f.cols is .Some(c) && c.right is .Some
 test "columns follow the sort and hidden files" {
     provide { satchel.Live, std.Unsafe } {
         with_tree() { d =>
-            satchel.fs.write(d.join_str("a/.dot"), "some more")?
-            satchel.fs.write(d.join_str("a/y.txt"), "the biggest one")?
+            satchel.fs.write(satchel.fs.inside(d, "a/.dot"), "some more")?
+            satchel.fs.write(satchel.fs.inside(d, "a/y.txt"), "the biggest one")?
             let p = columns_in(d)
             assert p.right_rows() == " b x.txt y.txt"
             let reads = p.reads
@@ -390,10 +390,10 @@ test "a drop in the columns lands in the folder under it" {
             assert drop_at(p, 50.0, 35.0) == (d.join_str("other"), "")
             assert drop_at(p, 50.0, 55.0) == (d.clone(), "")
             // The active column's "b", highlighted by its name; then its files, and the space below.
-            assert drop_at(p, 150.0, 15.0) == (d.join_str("a/b"), "b")
+            assert drop_at(p, 150.0, 15.0) == (satchel.fs.inside(d, "a/b"), "b")
             assert drop_at(p, 150.0, 35.0) == (d.join_str("a"), "")
             assert drop_at(p, 150.0, 95.0) == (d.join_str("a"), "")
-            assert drop_at(p, 250.0, 15.0) == (d.join_str("a/b/c"), "")
+            assert drop_at(p, 250.0, 15.0) == (satchel.fs.inside(d, "a/b/c"), "")
             // Scrolled a row down.
             p.f.scroll = 20.0
             assert drop_at(p, 150.0, 15.0) == (d.join_str("a"), "")
