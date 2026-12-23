@@ -1,0 +1,75 @@
+namespace satchel.palette
+
+/// Tests: the hits for `q`, with nothing selected in the folder: Rename can't run.
+priv fn found(q: str, places: u64 = 3) -> Vec<Hit> {
+    let keymap = satchel.commands.Keymap.defaults()
+    hits(q, places, keymap, { c => c.title() }, { c => if c is .Rename { .Some("Nothing is selected") } else { .None } })
+}
+
+test "the palette lists what matches, best first" {
+    let all = found("")
+    // Everything but itself and the places there aren't, in the table's order.
+    assert all.len() == satchel.commands.Cmd.ALL.len() - 1 - 6
+    assert all[0].cmd is .Open && all[1].cmd is .Into && all[0].enabled
+    assert found("", 0).len() == all.len() - 3 && found("", 40).len() == all.len() + 6
+    assert (for h in all { if h.cmd is .Palette { break false } } else { true })
+    let ren = found(" ren ")
+    assert ren[0].cmd is .Rename && !ren[0].enabled && ren[0].keys == "F2"
+    // An id only once it looks like one.
+    assert found("file.tr")[0].cmd is .Trash && found("batch_re")[0].cmd is .BatchRename
+    assert found("zzz").is_empty()
+    // Titles as they are right now.
+    let km = satchel.commands.Keymap.defaults()
+    let now = hits("quit it", 0, km, { c => if c is .Undo { "Quit It" } else { c.title() } }, { _ => .None })
+    assert now.len() == 1 && now[0].cmd is .Undo && now[0].title == "Quit It"
+    assert row_key(.Trash) == "pc-file.trash"
+}
+
+/// After paging down, a new query starts the cursor over at the best match, and its row is revealed;
+/// the same query again reveals nothing.
+test "a new query reveals the cursor" {
+    let p = Palette {}
+    let all = found("")
+    for _ in 0..3 { assert p.step(all, PAGE) is .Some(_) }
+    assert p.row(all) == 24
+    // Moving reveals its own row.
+    assert p.follow(all) is .None
+    p.text = "s"
+    let hits = found("s")
+    let best = hits[p.row(hits)].cmd
+    assert p.follow(hits) == .Some(best) && p.follow(hits) is .None
+    p.text = "so"
+    assert p.follow(found("so")) is .Some(_)
+}
+
+test "the cursor starts on the best match that can run" {
+    let p = Palette { text: "ren" }
+    let hits = found("ren")
+    assert hits[0].cmd is .Rename && p.row(hits) == 1
+    // Choosing one that can't run says why, until something else is typed.
+    p.refuse(hits, .Rename, "Nothing is selected")
+    assert p.row(hits) == 0 && p.why() == .Some("Nothing is selected")
+    p.text = "rena"
+    assert p.why() is .None
+    p.text = "ren"
+    assert p.step(hits, 1) == .Some(hits[1].cmd) && p.why() is .None
+    // It stops at the ends, and with nothing found there's nowhere to go.
+    assert p.step(hits, -40) == .Some(hits[0].cmd) && p.step(hits, 400) == .Some(hits[hits.len() - 1].cmd)
+    assert p.step([], 1) is .None && p.row([]) == 0
+}
+
+test "the palette's keys" {
+    let km = satchel.commands.Keymap.defaults()
+    let p = Palette {}
+    let all = found("")
+    let (none, cmd) = (ui.Mods {}, ui.Mods { cmd: true })
+    assert p.key(.Down, none, km, all) == .Reveal(all[1].cmd) && p.key(.PageDown, none, km, all) == .Reveal(all[9].cmd)
+    assert p.key(.PageUp, none, km, all) == .Reveal(all[1].cmd) && p.key(.Up, none, km, all) == .Reveal(all[0].cmd)
+    assert p.key(.Enter, none, km, all) == .Pick(all[0].cmd) && p.key(.Enter, none, km, []) is .Done
+    assert p.key(.Escape, none, km, all) is .Close && p.key(.Char('k'), cmd, km, all) is .Close
+    assert p.key(.Char('v'), cmd, km, all) is .Paste
+    assert p.key(.Char('x'), none, km, all) == .Type('x') && p.key(.Space, none, km, all) == .Type(' ')
+    // Nothing else reaches the folder behind it, and the field gets what it can use.
+    assert p.key(.Char('d'), cmd, km, all) is .Done && p.key(.Delete, none, km, all) is .Done
+    assert p.field_key(.Char('x'), none, all) is .Pass && p.field_key(.Left, none, all) is .Pass && p.field_key(.Down, cmd, all) is .Pass
+}

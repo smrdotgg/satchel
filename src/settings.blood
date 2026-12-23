@@ -1,0 +1,150 @@
+/// The Settings page (⌘, or Ctrl+,): the choices in the settings file (`config.blood`) worth a switch,
+/// over the window as the palette is.
+///
+/// A change applies at once, in every window, and is written to `settings.json` off the window's
+/// thread ([`satchel.config.save`]), that one setting only: the file stays yours to edit, comment and
+/// keep with your dotfiles. What isn't here (sort order, sidebar places, folders Jump leaves out,
+/// keys) is in the file, which "Open settings.json" opens.
+///
+/// Keys: ↑ ↓ (and Tab) move, Space or Enter flips a switch or takes the next choice, ← → step through
+/// choices, Esc closes.
+namespace satchel.settings
+
+/// A setting on the page.
+@derive(Copy, Eq, Show)
+pub enum Pref { ClickOnPress, ShowHidden, FoldersFirst, View, IconSize, Jump, CrossDevices, Prereleases }
+
+/// What a setting is set to: a switch, or which of its choices.
+@derive(Copy, Eq, Show)
+pub enum Value { On(bool), Choice(u64) }
+
+priv const VIEWS: [satchel.grid.ViewMode; 4] = [.List, .Icons, .Columns, .Tiles]
+priv const SIZES: [satchel.grid.IconSize; 3] = [.Small, .Medium, .Large]
+
+/// The page's settings, top to bottom.
+pub const Pref.ALL: [Pref; 8] = [.ClickOnPress, .ShowHidden, .FoldersFirst, .View, .IconSize, .Jump, .CrossDevices, .Prereleases]
+
+/// Its section and name in the settings file.
+pub fn Pref.id(p: Pref) -> (str, str) {
+    match p {
+        .ClickOnPress => ("mouse", "click_on_press")
+        .ShowHidden => ("general", "show_hidden")
+        .FoldersFirst => ("general", "folders_first")
+        .View => ("view", "default")
+        .IconSize => ("view", "icon_size")
+        .Jump => ("jump", "enabled")
+        .CrossDevices => ("search", "cross_devices")
+        .Prereleases => ("updates", "include_prereleases")
+    }
+}
+
+pub fn Pref.title(p: Pref) -> str {
+    match p {
+        .ClickOnPress => "Click on mouse down"
+        .ShowHidden => "Show hidden files"
+        .FoldersFirst => "Folders first"
+        .View => "New tabs open as"
+        .IconSize => "Icon size"
+        .Jump => "Remember visited folders for Jump"
+        .CrossDevices => "Search other disks mounted in a folder"
+        .Prereleases => "Include pre-releases in updates"
+    }
+}
+
+/// More about it, when its title doesn't say it all.
+pub fn Pref.detail(p: Pref) -> Option<str> {
+    if p is .ClickOnPress { .Some("Off: clicks act when you let go of the button") } else { .None }
+}
+
+/// Its choices, for a setting that isn't a switch.
+pub fn Pref.choices(p: Pref) -> Vec<str> {
+    match p {
+        .View => ["List", "Icons", "Columns", "Tiles"]
+        .IconSize => ["Small", "Medium", "Large"]
+        _ => []
+    }
+}
+
+pub fn Pref.get(p: Pref, s: satchel.config.Settings) -> Value {
+    match p {
+        .ClickOnPress => .On(s.click_on_press)
+        .ShowHidden => .On(s.show_hidden)
+        .FoldersFirst => .On(s.sort.dirs_first)
+        .View => .Choice(for i in 0..VIEWS.len() { if VIEWS[i] == s.view_default { break i } } else { 0 })
+        .IconSize => .Choice(for i in 0..SIZES.len() { if SIZES[i] == s.icon_size { break i } } else { 0 })
+        .Jump => .On(s.jump_enabled)
+        .CrossDevices => .On(s.search_cross_devices)
+        .Prereleases => .On(s.updates_include_prereleases)
+    }
+}
+
+/// Sets it in `s`, and says how the file does. `None`: that isn't a value of it.
+pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<satchel.config.Change> {
+    let value = match v {
+        .Choice(i) => match p {
+            .View => {
+                if i >= VIEWS.len() { return .None }
+                s.view_default = VIEWS[i]
+                satchel.json.quote(s.view_default.id())
+            }
+            .IconSize => {
+                if i >= SIZES.len() { return .None }
+                s.icon_size = SIZES[i]
+                satchel.json.quote(s.icon_size.id())
+            }
+            _ => return .None
+        }
+        .On(on) => {
+            match p {
+                .ClickOnPress => s.click_on_press = on
+                .ShowHidden => s.show_hidden = on
+                .FoldersFirst => s.sort.dirs_first = on
+                .Jump => s.jump_enabled = on
+                .CrossDevices => s.search_cross_devices = on
+                .Prereleases => s.updates_include_prereleases = on
+                .View | .IconSize => return .None
+            }
+            if on { "true" } else { "false" }
+        }
+    }
+    let (section, name) = p.id()
+    .Some(satchel.config.Change { section, name, value })
+}
+
+/// The value after the one it has: a switch flips, and past the last choice comes the first.
+pub fn Pref.next(p: Pref, s: satchel.config.Settings) -> Value {
+    match p.get(s) {
+        .On(on) => .On(!on)
+        .Choice(i) => .Choice((i + 1) % p.choices().len())
+    }
+}
+
+/// What a key does to the page.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Nothing,
+    Close,
+    /// The cursor goes to this row of [`Pref.ALL`].
+    Move(u64),
+    /// This setting is to be this.
+    Set(Pref, Value),
+}
+
+/// What `key` does with the cursor on row `at`.
+pub fn act(at: u64, key: ui.KeyIn, mods: ui.Mods, keymap: satchel.commands.Keymap, s: satchel.config.Settings) -> Act {
+    let n = Pref.ALL.len()
+    let p = Pref.ALL[std.num.min(at, n - 1)]
+    // The keys that opened it close it.
+    if keymap.pressed(key, mods) == .Some(.Settings) { return .Close }
+    match key {
+        .Escape => .Close
+        .Tab => .Move(if mods.shift { (at + n - 1) % n } else { (at + 1) % n })
+        .Up => .Move(if at == 0 { 0 } else { at - 1 })
+        .Down => .Move(std.num.min(at + 1, n - 1))
+        // Off is on the left.
+        .Left => .Set(p, match p.get(s) { .On(_) => .On(false), .Choice(i) => .Choice(if i == 0 { 0 } else { i - 1 }) })
+        .Right => .Set(p, match p.get(s) { .On(_) => .On(true), .Choice(i) => .Choice(std.num.min(i + 1, p.choices().len() - 1)) })
+        .Enter | .Space => .Set(p, p.next(s))
+        _ => .Nothing
+    }
+}
