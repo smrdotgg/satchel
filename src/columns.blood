@@ -36,8 +36,11 @@ pub struct Column {
     /// it shows the same folder.
     pub uid: u64
     pub dir_id: Option<satchel.noclobber.DirId> = .None
-    /// The whole folder, sorted (empty unless [`Load.Ready`]).
+    /// The whole folder, sorted (empty unless [`Load.Ready`]), and what goes with it, as a folder's
+    /// ([`satchel.folder.Folder.index`], [`satchel.folder.Folder.order`]).
     pub entries: Vec<satchel.fs.Entry> = []
+    pub index: Option<satchel.folder.Index> = .None
+    pub order: Vec<u32> = []
     /// Which of `entries` the hidden-file rule shows.
     pub visible: satchel.marked.Rows
     /// The item highlighted: in a column left of the active one, the next folder on the way.
@@ -114,12 +117,12 @@ pub fn Column.new(move path: std.path.OsPath, mut n: satchel.folder.Numbers) -> 
 /// as `hidden` says, drawn as element `uid` (the one it was drawn as) when there was one, with its `rows`
 /// as they were shown when they're its whole listing.
 pub fn Column.ready(
-    move path: std.path.OsPath, move entries: Vec<satchel.fs.Entry>, dir_id: Option<satchel.noclobber.DirId>, sort: satchel.fs.Sort, hidden: bool,
+    move path: std.path.OsPath, move list: satchel.folder.Listed, dir_id: Option<satchel.noclobber.DirId>, sort: satchel.fs.Sort, hidden: bool,
     uid: Option<u64>, move rows: Option<(satchel.marked.Rows, u64)>, mut n: satchel.folder.Numbers,
 ) -> Column {
     let c = Column.new(move path, mut n)
     c.uid = uid ?? c.uid
-    c.entries = move entries
+    c.put(move list)
     c.dir_id = dir_id
     c.sort = sort
     c.load = .Ready
@@ -146,12 +149,23 @@ pub fn Column.entry(c: Column, row: u64) -> Option<view satchel.fs.Entry> { if r
 
 pub fn Column.refilter(mut c: Column, hidden: bool, mut n: satchel.folder.Numbers) {
     c.hidden = hidden
-    let entries: [satchel.fs.Entry] = c.entries
-    c.visible = satchel.marked.Rows.of(0, entries.len) { i =>
-        let none: Option<satchel.marked.Weight> = .None
-        if hidden || !entries[i].hidden { .Some(satchel.marked.Weight { size: entries[i].size, is_dir: entries[i].is_dir }) } else { none }
-    }
+    c.visible = satchel.folder.rows_of(c.entries, c.index, c.order, c.entries.len(), "", hidden)
     c.version = n.next()
+}
+
+/// Sorted by `sort` now.
+pub fn Column.resort(mut c: Column, sort: satchel.fs.Sort, hidden: bool, mut n: satchel.folder.Numbers) {
+    c.sort = sort
+    let none = satchel.marked.Bits.new()
+    let _ = satchel.folder.sort_listed(mut c.entries, c.index, mut c.order, mut none, .None, sort)
+    c.refilter(hidden, mut n)
+}
+
+priv fn Column.put(mut c: Column, move list: satchel.folder.Listed) {
+    let satchel.folder.Listed { entries, index, order } = move list
+    c.entries = move entries
+    c.index = move index
+    c.order = move order
 }
 
 /// Where a drop on this column's background goes: its folder, as its read knew it.
@@ -188,7 +202,7 @@ pub fn Column.is_one_of(c: Column, folders: Vec<(std.path.OsPath, Option<satchel
 /// Scrolled off: its entries go, and any read stops.
 pub fn Column.drop_entries(mut c: Column, mut n: satchel.folder.Numbers, mut lanes: Vec<u64>) {
     c.stop(mut lanes)
-    c.entries = []
+    c.put(satchel.folder.Listed {})
     c.visible = satchel.marked.Rows.new()
     c.load = .Off
     c.version = n.next()
@@ -218,16 +232,15 @@ pub fn Column.land(mut c: Column, mut a: satchel.folder.Answer, mut n: satchel.f
     c.stop(mut lanes)
     match std.mem.replace(mut a.listing.result, .Ok([])) {
         .Ok(entries) => {
-            let list = move entries
-            if a.sort != c.sort { satchel.fs.sort_entries(mut list, c.sort) }
-            c.entries = move list
+            c.put(satchel.folder.Listed { entries, index: std.mem.take(mut a.index), order: std.mem.take(mut a.order) })
             c.dir_id = a.listing.dir_id
             c.load = .Ready
-            c.refilter(c.hidden, mut n)
+            let (sort, hidden) = (c.sort, c.hidden)
+            if a.sort != sort { c.resort(sort, hidden, mut n) } else { c.refilter(hidden, mut n) }
         }
         .Err(e) => {
             // An error isn't a listing: nothing from before stays behind it.
-            c.entries = []
+            c.put(satchel.folder.Listed {})
             c.visible = satchel.marked.Rows.new()
             c.load = .Failed(e.clone())
             c.version = n.next()

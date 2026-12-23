@@ -117,6 +117,10 @@ pub struct Answer {
     /// The selection it was asked to keep ([`Pick.Kept`], [`Pick.Chosen`]), found on the worker by name
     /// and identity: the names, and the cursor's ([`Pending.select`], [`Pending.cursor`]).
     pub chosen: Option<Chosen> = .None
+    /// What the listing is filtered and sorted by ([`Index`]), and the order it's sorted in when that isn't the one
+    /// it's in.
+    pub index: Option<Index> = .None
+    pub order: Vec<u32> = []
     /// The drives, when `listing.path` is the Drives view's (`drives.is_drives`).
     pub drives: Option<Vec<satchel.drives.Drive>> = .None
 }
@@ -145,6 +149,10 @@ pub fn read_until(move ask: Ask, stop: satchel.Stop) -> Option<Answer> needs { s
             }
             let .Some(listing) = satchel.fs.list_until(path, sort, stop) else { return .None }
             let a = Answer.new(req, sort, move listing)
+            if a.listing.result is .Ok(entries) {
+                a.index = Index.of(entries, sort)
+                if stop.now() { return .None }
+            }
             a.pick(move pick)
             .Some(a)
         }
