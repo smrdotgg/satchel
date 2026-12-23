@@ -1,0 +1,394 @@
+/// Copies and moves on the worker: never over anything, each thing made known by its handle or its
+/// fingerprint so a cleanup removes only what Satchel made, and across disks the original removed
+/// only once all of it is copied and only while it's what was copied.
+namespace satchel.ops
+
+/// Why a move didn't happen.
+pub enum MoveError {
+    /// Something is at the destination. Nothing changed.
+    Taken,
+    /// Nothing changed (a half-made copy was removed again).
+    Failed(str),
+    /// Across disks: everything was copied to the destination, but part of the original
+    /// couldn't be removed (`why`). Both halves fingerprinted as they are now.
+    Split { split: Split, why: str },
+}
+
+pub enum CopyError {
+    /// Something is at the destination. Nothing was made.
+    Taken,
+    Failed(str),
+}
+
+/// An item a copy made, and what it was copied from.
+pub struct Made {
+    pub src: std.path.OsPath
+    pub dst: std.path.OsPath
+    pub dir: bool
+    /// For a move, the source file or link as it was copied, so the delete afterwards removes
+    /// it only if it hasn't changed since. Folders are removed only once empty.
+    pub was: Option<Print>
+    /// `dst` right after the copy made it, so cleaning up a failed or cancelled copy removes it
+    /// only while it's still that (see [`Worker.unmake`]). `None` if it couldn't be read back.
+    pub made: Option<Print>
+    /// Its creation mark ([`creation_mark`]), taken as it was created: what the leftovers
+    /// record names it by.
+    pub mark: Option<str>
+}
+
+/// What a copy says when every name it tried was taken first.
+priv const NO_NAME: str = "every free name was taken before it could be used"
+
+/// Copies `src` into `dest_dir` under a free name; returns where it went and its fingerprint.
+pub fn Worker.copy_one(mut w: Worker, src: std.path.OsPath, dest_dir: std.path.OsPath, stop: satchel.Stop, on: (move Told) -> Say) -> (std.path.OsPath, Print) needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(name) = satchel.fs.file_name(src) else { fail satchel.Refused { say: "no file name" } }
+    if satchel.fs.is_dir(src) && satchel.fs.is_under(dest_dir, src) { fail satchel.Refused { say: "can't copy a folder into itself" } }
+    let same_dir = is_in(src, dest_dir)
+    for _ in 0..TRIES {
+        let to = free_name(dest_dir, name, same_dir)
+        w.before_act(to, on)
+        let tree: Option<Tree> = .Some(Tree {})
+        let made: Vec<Made> = []
+        match (try w.copy_tree(src, to, std.path.OsPath.new(), mut tree, mut made, false, stop, on)) {
+            .Ok(_) => {
+                let print = w.print_copy(to, made, tree, on)?
+                made_whole(on)
+                return (to, print)
+            },
+            // Taken since `free_name` looked: try the next free name.
+            .Err(.Taken) => {},
+            // Don't leave a half-made copy behind (what can't go is told as `Kept`).
+            .Err(.Failed(e)) => fail satchel.Refused { say: with_kept(e, w.unmake(made, on)) },
+        }
+    }
+    fail satchel.Refused { say: NO_NAME }
+}
+
+/// The record undo checks a finished copy at `to` against: a file as the copy knew it (by its
+/// handle, never by its name, which another app may have taken over while the copy stalled); a
+/// folder read now that its contents are in, but only while it's still the folder the copy made.
+priv fn Worker.print_copy(w: Worker, to: std.path.OsPath, made: Vec<Made>, tree: Option<Tree>, on: (move Told) -> Say) -> Print needs { satchel.Os } fails { satchel.Refused } {
+    let first: Option<Print> = if made.is_empty() { .None } else { made[0].made.clone() }
+    if first is .Some(file) && file.kind != .Folder { return file.clone() }
+    let print = try { Print.of(satchel.fs.symlink_metadata(to)?) } catch { e => fail satchel.Refused { say: e.say } }
+    if !(first is .Some(d) && d.id is .Some(_) && d.id == print.id) {
+        let why = "something else took the place of “${name_of(to)}” during the copy"
+        fail satchel.Refused { say: with_kept(why, w.unmake(made, on)) }
+    }
+    print.tree = tree
+    print
+}
+
+/// Why making `dst` failed: `Taken` when it's the top of the copy and something has its name.
+priv fn copy_error(e: satchel.fs.IoError, top: bool, dst: std.path.OsPath) -> CopyError {
+    if e.kind != .AlreadyExists { return .Failed(e.say.clone()) }
+    if top { .Taken } else { .Failed("something else appeared at “${satchel.fs.lossy(dst)}” during the copy") }
+}
+
+/// A folder or link just made, read by name at once (there's no handle on it).
+priv fn read_back(dst: std.path.OsPath) -> (Option<Print>, Option<str>) needs { satchel.Os } {
+    match (try satchel.fs.symlink_metadata(dst)) { .Ok(m) => (.Some(Print.of(m)), creation_mark(m, satchel.noclobber.file_id(m))), .Err(_) => (.None, .None) }
+}
+
+/// Copies `src` to `dst`, never over anything. Each item made is pushed to `made` as it
+/// lands; with `for_move`, with the source's fingerprint. With `tree`, adds each item made
+/// below the top (`rel` is its path from the top), which costs one `lstat` per item.
+pub fn Worker.copy_tree(mut w: Worker, src: std.path.OsPath, dst: std.path.OsPath, rel: std.path.OsPath, mut tree: Option<Tree>, mut made: Vec<Made>, for_move: bool, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { CopyError } {
+    if stop.now() { fail .Failed("cancelled") }
+    let top = rel.is_empty()
+    let m = try { satchel.fs.symlink_metadata(src)? } catch { e => fail copy_error(e, top, dst) }
+    let was: Option<Print> = if for_move && !m.is_dir() { .Some(Print.of(m)) } else { .None }
+    if m.is_symlink() {
+        try {
+            let target = satchel.fs.read_link(src)?
+            satchel.fs.symlink(target, dst, satchel.fs.is_dir(src))?
+        } catch { e => fail copy_error(e, top, dst) }
+        let (print, mark) = read_back(dst)
+        created(dst, mark, on)
+        made.push(Made { src: src.clone(), dst: dst.clone(), dir: false, was, made: print, mark })
+    } else if m.is_dir() {
+        try { satchel.fs.create_dir(dst)? } catch { e => fail copy_error(e, top, dst) }
+        let (print, mark) = read_back(dst)
+        created(dst, mark, on)
+        open_up(dst, m, for_move)
+        made.push(Made { src: src.clone(), dst: dst.clone(), dir: true, was, made: print.clone(), mark })
+        w.after_made(dst, on)
+        let names = try { satchel.fs.names_in(src)? } catch { e => fail copy_error(e, top, dst) }
+        for name in names {
+            w.copy_tree(src.join_path(name), dst.join_path(name), below(rel, name), mut tree, mut made, for_move, stop, on)?
+        }
+        finish_folder(src, dst, m, print)
+    } else { w.copy_file(src, dst, top, move was, mut made, stop, on)? }
+    // A folder's own entry goes in after its contents, once its mtime has settled.
+    if !top && tree is .Some(t) {
+        let now = try { Print.of(satchel.fs.symlink_metadata(dst)?) } catch { e => fail copy_error(e, top, dst) }
+        let sum = t
+        sum.add(rel, now)
+        tree = .Some(sum)
+    }
+}
+
+/// [`Worker.copy_tree`] for one file: its bytes counted as they go over.
+priv fn Worker.copy_file(mut w: Worker, src: std.path.OsPath, dst: std.path.OsPath, top: bool, move was: Option<Print>, mut made: Vec<Made>, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { CopyError } {
+    // Fingerprinted from the handle that made it, not by name: the copy may have stalled
+    // on a slow source while another app put a file of its own at `dst`, which cleanup
+    // must then leave alone.
+    let mark: Option<str> = .None
+    let file = try {
+        satchel.noclobber.copy_file(src, dst, stop) { c => match c {
+            .Opened(new) => {
+                mark = creation_mark(new.meta, new.id)
+                created(dst, mark, on)
+            },
+            .Bytes(n) => w.tick(n, on),
+        } }?
+    } catch { e => {
+        // It removed what it made. If that didn't go, or something else is at the name, cleanup
+        // looks at it again, and says so.
+        if mark is .Some(k) && is_there(dst) {
+            let print: Option<Print> = if still_made(dst, k) { read_back(dst).0 } else { .None }
+            made.push(Made { src: src.clone(), dst: dst.clone(), dir: false, was, made: print, mark })
+        }
+        fail copy_error(e, top, dst)
+    } }
+    w.copied(dst, on)
+    made.push(Made { src: src.clone(), dst: dst.clone(), dir: false, was, made: .Some(Print.with_id(file.meta, file.id)), mark })
+    w.after_made(dst, on)
+}
+
+/// Gives the folder just made at `dst` the permissions of `m`, the one it's a copy of. Its owner
+/// may write in it until it's filled ([`finish_folder`] takes that back), so a read-only folder
+/// copies with what's in it. Not for a move: what's in such a folder couldn't be removed after, so
+/// the copy fails first and nothing has changed.
+priv fn open_up(dst: std.path.OsPath, m: satchel.fs.Meta, for_move: bool) needs { satchel.Os } {
+    if std.os.target() is .Windows { let _ = try satchel.fs.set_attributes(dst, m.mode) } else {
+        let _ = try satchel.fs.set_mode(dst, if for_move { m.mode } else { m.mode | 0o700 })
+    }
+}
+
+/// Once the folder at `dst` is filled: its permissions, when it was changed, and its extended
+/// attributes, from `src` (`m`, as it was before the copy). Only while it's the folder the copy made
+/// (`print`). What its disk won't take is left at that: the copy is whole without it.
+priv fn finish_folder(src: std.path.OsPath, dst: std.path.OsPath, m: satchel.fs.Meta, print: Option<Print>) needs { satchel.Os } {
+    let _ = try {
+        let from = satchel.fs.File.open_how(src, satchel.fs.How { read: true, no_follow: true })?
+        defer satchel.fs.File.close(move from)
+        // Windows stamps times only through a handle that may write; Unix opens no folder for that.
+        let to = satchel.fs.File.open_how(dst, satchel.fs.How { read: true, write: std.os.target() is .Windows, no_follow: true })?
+        defer satchel.fs.File.close(move to)
+        if print is .Some(p) && p.id is .Some(_) && satchel.noclobber.file_id(to.metadata()?) == p.id { let _ = satchel.noclobber.carry(from, to, m)? }
+    }
+}
+
+pub fn Worker.move_one(mut w: Worker, src: std.path.OsPath, dest_dir: std.path.OsPath, stop: satchel.Stop, on: (move Told) -> Say) -> std.path.OsPath needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(name) = satchel.fs.file_name(src) else { fail satchel.Refused { say: "no file name" } }
+    // Already there.
+    if is_in(src, dest_dir) { return src.clone() }
+    if satchel.fs.is_dir(src) && satchel.fs.is_under(dest_dir, src) { fail satchel.Refused { say: "can't move a folder into itself" } }
+    for _ in 0..TRIES {
+        let to = free_name(dest_dir, name, false)
+        w.before_act(to, on)
+        match (try w.relocate(src, to, stop, on)) {
+            .Ok(_) => return to,
+            // Taken since `free_name` looked: try the next free name.
+            .Err(.Taken) => {},
+            .Err(.Failed(e)) => fail satchel.Refused { say: e },
+            .Err(.Split { why, .. }) => fail satchel.Refused { say: "copied to “${satchel.fs.lossy(to)}”, but part of the original couldn't be removed ($why)" },
+        }
+    }
+    fail satchel.Refused { say: NO_NAME }
+}
+
+/// Moves `from` to `to`, never over anything: a no-replace rename, or across disks a copy
+/// and then a delete of exactly what was copied.
+pub fn Worker.relocate(mut w: Worker, from: std.path.OsPath, to: std.path.OsPath, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { MoveError } {
+    if (try w.rename_excl(from, to, on)) is .Err(e) {
+        if e.kind == .AlreadyExists { fail .Taken }
+        if !satchel.noclobber.is_cross_device(e) { fail .Failed(e.say) }
+        w.copy_then_remove(from, to, stop, on)?
+    }
+}
+
+/// Across disks: copies `from` to `to`, then removes the original. If the copy fails, what
+/// it made is removed and nothing has changed. If the delete fails partway, everything is at
+/// `to` and the rest stays at `from`: [`MoveError`]'s `Split` says so, fingerprinting both.
+priv fn Worker.copy_then_remove(mut w: Worker, from: std.path.OsPath, to: std.path.OsPath, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { MoveError } {
+    w.p.bytes_total += tree_size(from, stop)
+    let tree: Option<Tree> = .Some(Tree {})
+    let made: Vec<Made> = []
+    match (try w.copy_tree(from, to, std.path.OsPath.new(), mut tree, mut made, true, stop, on)) {
+        .Ok(_) => made_whole(on),
+        .Err(.Taken) => fail .Taken,
+        .Err(.Failed(e)) => fail .Failed(with_kept(e, w.unmake(made, on))),
+    }
+    let .Some(why) = w.remove_sources(made, on) else { return }
+    let copy = try {
+        let m = satchel.fs.symlink_metadata(to)?
+        let p = Print.of(m)
+        p.tree = if m.is_dir() { tree } else { .None }
+        p
+    } catch { e => fail .Failed("copied, then the copy vanished: ${e.say}") }
+    w.split(from, copy, why, stop)?
+}
+
+/// After a failed delete, fingerprints what's left at `from` so a retry can finish.
+priv fn Worker.split(w: Worker, from: std.path.OsPath, copy: Print, why: str, stop: satchel.Stop) needs { satchel.Os } fails { MoveError } {
+    match (try w.print_all(from, stop)) {
+        .Ok(rest) => fail .Split { split: Split { copy: copy.clone(), rest }, why: why.clone() },
+        // The rest is gone after all.
+        .Err(e) => if !is_gone(e) {
+            // Unreadable: a fingerprint nothing matches, so a retry refuses and says where things are.
+            fail .Split { split: Split { copy: copy.clone(), rest: unmatchable() }, why: "$why; ${e.say}" }
+        },
+    }
+}
+
+/// Removes the originals of a cross-disk move, deepest first: each file or link only if
+/// it's unchanged since it was copied, each folder only once it's empty. Anything that
+/// changed or appeared meanwhile stays. Says what couldn't be removed.
+priv fn Worker.remove_sources(mut w: Worker, made: Vec<Made>, on: (move Told) -> Say) -> Option<str> needs { satchel.Os } {
+    if made.is_empty() { return .None }
+    let kept = 0u64
+    let first: Option<str> = .None
+    // The first item made is the moved item itself: nothing on another disk mounted inside
+    // it is removed (it was copied; the original stays where it's mounted).
+    let fence = satchel.mounts.Fence.new(made[0].src, w.mounts())
+    for i in 0..made.len() {
+        let m = made[made.len() - 1 - i].clone()
+        let at = satchel.fs.lossy(m.src)
+        let now = try satchel.fs.symlink_metadata(m.src)
+        if now is .Ok(meta) && fence.crosses(m.src, meta) {
+            // Counted and named once, at its mount point (what's in it comes first, deepest
+            // first, and is left alone without a word).
+            if satchel.fs.parent(m.src) is .Some(p) && (try satchel.fs.symlink_metadata(p)) is .Ok(pm) && !fence.crosses(p, pm) {
+                kept += 1
+                if first is .None { first = .Some("“$at”: another disk is mounted there") }
+            }
+            continue
+        }
+        let removed = try {
+            if m.was is .Some(was) {
+                if Print.of(satchel.fs.symlink_metadata(m.src)?) != was { fail satchel.fs.IoError.of(.Other, "it changed during the move") }
+                w.remove_one(m.src, false, on)?
+            } else { w.remove_one(m.src, m.dir, on)? }
+        }
+        if removed is .Err(e) {
+            if e.kind == .NotFound { continue }
+            // A folder that keeps something kept below it: that one's already counted.
+            if m.dir && first is .Some(_) { continue }
+            kept += 1
+            if first is .None { first = .Some("“$at”: ${e.say}") }
+        }
+    }
+    let .Some(f) = first else { return .None }
+    .Some(if kept == 1 { f } else { "$f, and ${kept - 1} more" })
+}
+
+/// Finishes a split step: removes what's left of the original at `at` (checked unchanged
+/// just before), deepest first, folders only once empty.
+pub fn Worker.remove_rest(mut w: Worker, at: std.path.OsPath, copy: Print, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } fails { MoveError } {
+    let kept: Option<str> = .None
+    let fence = satchel.mounts.Fence.new(at, w.mounts())
+    w.remove_tree_checked(at, fence, mut kept, on)
+    if kept is .Some(why) { w.split(at, copy, why, stop)? }
+}
+
+/// Only an item that's really gone counts as removed: one that can't be read (its folder
+/// lost its permissions, say) is kept, and the step's record with it. Never enters or
+/// removes a mount point (`fence`).
+priv fn Worker.remove_tree_checked(w: Worker, p: std.path.OsPath, fence: satchel.mounts.Fence, mut kept: Option<str>, on: (move Told) -> Say) needs { satchel.Os } {
+    let m = try { satchel.fs.symlink_metadata(p)? } catch { e => {
+        if !is_gone(e) { keep_why(mut kept, p, e.say) }
+        return
+    } }
+    if fence.crosses(p, m) {
+        keep_why(mut kept, p, "another disk is mounted there")
+        return
+    }
+    if m.is_dir() {
+        match (try satchel.fs.names_in(p)) {
+            .Ok(names) => for name in names { w.remove_tree_checked(p.join_path(name), fence, mut kept, on) },
+            .Err(e) => {
+                if is_gone(e) { return }
+                keep_why(mut kept, p, e.say)
+            },
+        }
+    }
+    if (try w.remove_one(p, m.is_dir(), on)) is .Err(e) && e.kind != .NotFound && !(m.is_dir() && kept is .Some(_)) { kept = .Some("“${satchel.fs.lossy(p)}”: ${e.say}") }
+}
+
+/// The first thing that couldn't be removed, and why.
+priv fn keep_why(mut kept: Option<str>, p: std.path.OsPath, why: str) { if kept is .None { kept = .Some("“${satchel.fs.lossy(p)}”: $why") } }
+
+/// Whether `e` means the item isn't there: not found, or a folder on its path is now a file.
+/// Anything else (a permission error, say) means it may still be there.
+pub fn is_gone(e: satchel.fs.IoError) -> bool { e.kind == .NotFound || e.kind == .NotADirectory }
+
+/// Removes what a failed or cancelled copy made, deepest first, and only what it made: each file
+/// or link only while its fingerprint (identity, size, modified time) still matches the one taken
+/// right after the copy made it, each folder only while it's the same folder (identity) and
+/// empty. Whatever another app replaced, edited or put inside meanwhile stays, and so do the
+/// folders holding it. Returns what was left and why, for the status bar.
+///
+/// Removed permanently, not to the Trash: these are Satchel's own fresh output from an operation
+/// that didn't finish, never handed to the user (no result, no undo record), and each is
+/// re-checked against its fingerprint right before it goes. Removing them puts the disk back
+/// as it was before the copy, which is what cancel means; the sources are untouched. Trashing
+/// them would fill the Trash with half-copies, and on a disk with no trash it would need a
+/// confirmation for data that was never the user's. Same limits as undo's checks (see
+/// [`Print`]): an edit within the timestamp granularity that keeps the size isn't seen, and
+/// there's an instant between the check and the removal.
+pub fn Worker.unmake(w: Worker, made: Vec<Made>, on: (move Told) -> Say) -> Option<str> needs { satchel.Os } {
+    let kept: Vec<(std.path.OsPath, str)> = []
+    for i in 0..made.len() {
+        let m = made[made.len() - 1 - i].clone()
+        // Gone already, or unreachable: nothing to remove.
+        let .Ok(meta) = (try satchel.fs.symlink_metadata(m.dst)) else { continue }
+        let now = Print.of(meta)
+        let ours = match m.made {
+            .Some(was) => if m.dir { now.kind == was.kind && now.id is .Some(_) && now.id == was.id } else { now == was },
+            .None => false,
+        }
+        if !ours {
+            kept.push((m.dst.clone(), "it changed after Satchel made it"))
+            continue
+        }
+        let gone = try {
+            if w.watched && on(.Unmaking(m.dst.clone())) == .Refuse { fail denied() }
+            if m.dir { satchel.fs.remove_dir(m.dst)? } else { satchel.fs.remove_file(m.dst)? }
+        }
+        // A folder holding something kept below it: that one is already said.
+        if gone is .Err(e) && e.kind != .NotFound && !kept.any({ k => satchel.fs.is_under(k.0, m.dst) }) {
+            let why = if m.dir { "something else is inside it" } else { "it couldn't be removed (${e.say})" }
+            if m.mark is .Some(mark) { let _ = on(.Kept(m.dst.clone(), mark, why.clone())) }
+            kept.push((m.dst.clone(), why))
+        }
+    }
+    // Everything it made is gone or told as kept now.
+    made_whole(on)
+    if kept.is_empty() { return .None }
+    // The shallowest, which holds or neighbours the rest.
+    let (at, why) = kept[kept.len() - 1].clone()
+    let more = if kept.len() > 1 { " (and ${kept.len() - 1} more)" } else { "" }
+    .Some("kept “${name_of(at)}” in “${parent_of(at)}”: $why$more")
+}
+
+/// `why` an operation failed, and what its cleanup had to leave.
+pub fn with_kept(why: str, kept: Option<str>) -> str { match kept { .Some(k) => "$why; $k", .None => why.clone() } }
+
+/// Whether what's at `path` is still the item a copy made with `mark` ([`creation_mark`]): one
+/// `lstat`, for the next launch's look at the leftovers record.
+pub fn still_made(path: std.path.OsPath, mark: str) -> bool needs { satchel.Os } { mark_of(path) is .Some(now) && now == mark }
+
+/// The mark of what's at `path` now.
+pub fn mark_of(path: std.path.OsPath) -> Option<str> needs { satchel.Os } { read_back(path).1 }
+
+/// Total bytes of regular files under `p`, not following links; short of it once `stop` says so.
+pub fn tree_size(p: std.path.OsPath, stop: satchel.Stop) -> u64 needs { satchel.Os } {
+    if stop.now() { return 0 }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(p)) else { return 0 }
+    if m.is_file() { return m.len }
+    let sum = 0u64
+    if m.is_dir() && (try satchel.fs.names_in(p)) is .Ok(names) { for name in names { sum += tree_size(p.join_path(name), stop) } }
+    sum
+}

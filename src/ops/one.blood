@@ -1,0 +1,29 @@
+/// The inline rename and New Folder: one item, one step.
+namespace satchel.ops
+
+/// Renames `from` to `to` in place (the inline rename), never over another item. A case-only
+/// change on a case-insensitive disk names the item itself and goes through. The refusal is the
+/// whole status-bar message.
+pub fn rename(from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } { rename_between(from, to, { => })? }
+
+/// [`rename`], running `between` after the up-front check (tests put an item at `to` there).
+pub fn rename_between(from: std.path.OsPath, to: std.path.OsPath, between: () -> ()) needs { satchel.Os } fails { satchel.Refused } {
+    let taken = satchel.Refused { say: "“${name_of(to)}” already exists" }
+    if is_there(to) && !satchel.noclobber.same_item(from, to) { fail taken }
+    between()
+    try { satchel.noclobber.rename(from, to)? } catch { e => if e.kind == .AlreadyExists { fail taken } else { fail satchel.Refused { say: "Couldn't rename: ${e.say}" } } }
+}
+
+/// Makes a new empty folder named `name` (or a free variant) in `dir`; returns its path.
+pub fn new_folder(dir: std.path.OsPath, name: str) -> std.path.OsPath needs { satchel.Os } fails { satchel.fs.IoError } {
+    let last = satchel.fs.IoError.of(.AlreadyExists, "file already exists")
+    for _ in 0..TRIES {
+        let path = free_name(dir, std.path.OsPath.from_str(name), false)
+        match (try satchel.fs.create_dir(path)) {
+            .Ok(_) => return path,
+            // Taken since `free_name` looked: try the next free name.
+            .Err(e) => if e.kind == .AlreadyExists { last = e } else { fail e },
+        }
+    }
+    fail last
+}

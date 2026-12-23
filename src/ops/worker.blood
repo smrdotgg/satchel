@@ -1,0 +1,427 @@
+/// The operation worker: runs one [`Op`] away from the window, with progress and cancel, and the
+/// identity re-checks right before each item. Copies and moves are in `ops/copy.blood`, permanent
+/// delete in `ops/delete.blood`, undo in `ops/undo.blood`, batch rename in `ops/batch.blood`.
+///
+/// Every step takes `stop`, which it looks at between items and within a big one, and `on`, which
+/// hears how far it is ([`Told`]).
+namespace satchel.ops
+
+pub struct Worker {
+    /// How far it is; told at most every [`TICK_NS`].
+    pub p: Progress = Progress {}
+    pub last_tick: u64
+    pub bin: Bin = Bin.System
+    /// Each copy's, move's and trash's sources as they were when it began (or, for search
+    /// results, as the walk found them): checked again right before each item is acted on, so
+    /// one replaced or removed while an earlier one was being handled is left alone
+    /// ([`Worker.changed`]).
+    pub seen: Map<std.path.OsPath, satchel.fs.Ident> = Map.new()
+    /// Where the items in `seen` were chosen (`None`: when the operation began).
+    pub chosen: Option<Chosen> = .None
+    /// Where other disks are mounted, read once per operation when a recursive removal first
+    /// needs it, so none crosses into one ([`Worker.mounts`]). Tests put a folder they say is one.
+    pub mount_table: Option<satchel.mounts.Mounts> = .None
+    /// Tests: every step is told before it happens, and can be refused ([`Told`]).
+    pub watched: bool = false
+    /// Tests: every rename is treated as crossing disks, so moves copy then delete.
+    pub cross_device: bool = false
+}
+
+/// The shortest time between two tellings of how far it is.
+priv const TICK_NS: u64 = 50_000_000
+
+pub fn Worker.new(bin: Bin) -> Worker needs { satchel.Os } { Worker { last_tick: std.sys.Clock.now(), bin } }
+
+/// Does what `ask` says, on the thread it's called from: what a desk's lane runs.
+pub fn run(move ask: Ask, stop: satchel.Stop, on: (move Told) -> Say) -> Outcome needs { satchel.Os } {
+    let Ask { op, dest_id, bin } = move ask
+    let w = Worker.new(bin)
+    w.run_into(move op, dest_id, stop, on)
+}
+
+/// The mount table (read on first use, then kept for this operation).
+pub fn Worker.mounts(mut w: Worker) -> satchel.mounts.Mounts needs { satchel.Os } {
+    if w.mount_table is .Some(m) { return m.clone() }
+    let m = satchel.mounts.Mounts.read()
+    w.mount_table = .Some(m.clone())
+    m
+}
+
+/// `bytes` more are done; says how far it is, at most ~20 times a second.
+pub fn Worker.tick(mut w: Worker, bytes: u64, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.bytes_done += bytes
+    let now = std.sys.Clock.now()
+    if now - w.last_tick < TICK_NS { return }
+    w.last_tick = now
+    let _ = on(.Far(w.p))
+}
+
+/// Another item is done, however it went.
+pub fn Worker.item_done(mut w: Worker, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_done += 1
+    w.tick(0, on)
+}
+
+pub fn Worker.before_act(w: Worker, dest: std.path.OsPath, on: (move Told) -> Say) { if w.watched { let _ = on(.BeforeAct(dest.clone())) } }
+
+pub fn Worker.after_made(w: Worker, dst: std.path.OsPath, on: (move Told) -> Say) { if w.watched { let _ = on(.AfterMade(dst.clone())) } }
+
+pub fn Worker.copied(w: Worker, dst: std.path.OsPath, on: (move Told) -> Say) { if w.watched { let _ = on(.Copied(dst.clone())) } }
+
+/// Tests press Esc here.
+pub fn Worker.cancel_hook(w: Worker, at: std.path.OsPath, on: (move Told) -> Say) { if w.watched { let _ = on(.About(at.clone())) } }
+
+/// `dst` was just created, with creation mark `mark`: said at once, before anything is written to
+/// it (one it can't mark isn't).
+pub fn created(dst: std.path.OsPath, mark: Option<str>, on: (move Told) -> Say) { if mark is .Some(m) { let _ = on(.Created(dst.clone(), m.clone())) } }
+
+/// The copy in progress finished: what it made is its result now, not a leftover.
+pub fn made_whole(on: (move Told) -> Say) { let _ = on(.Settled) }
+
+/// What a test's refusal reads as.
+pub fn denied() -> satchel.fs.IoError { satchel.fs.IoError.of(.PermissionDenied, "permission denied") }
+
+pub fn Worker.rename_excl(w: Worker, from: std.path.OsPath, to: std.path.OsPath, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if w.cross_device { fail satchel.fs.IoError.of(.CrossesDevices, "cross-device link or rename") }
+    if w.watched && on(.Renaming(to.clone())) == .Refuse { fail denied() }
+    satchel.noclobber.rename(from, to)?
+}
+
+/// Removes one file or link, or one empty folder.
+pub fn Worker.remove_one(w: Worker, p: std.path.OsPath, dir: bool, on: (move Told) -> Say) needs { satchel.Os } fails { satchel.fs.IoError } {
+    if w.watched && on(.Removing(p.clone())) == .Refuse { fail denied() }
+    if dir { satchel.fs.remove_dir(p)? } else { satchel.fs.remove_file(p)? }
+}
+
+/// Puts `p` in the Trash: where it went, when the Trash says.
+pub fn Worker.trash(w: Worker, p: std.path.OsPath, stop: satchel.Stop, on: (move Told) -> Say) -> Option<std.path.OsPath> needs { satchel.Os } fails { satchel.trash.TrashError } {
+    if w.watched && on(.Trashing(p.clone())) == .Refuse { fail .Failed("permission denied") }
+    match w.bin { .System => satchel.trash.trash(p, stop)?, .Beside => trash_beside(p)? }
+}
+
+/// [`Bin`]'s `Beside`.
+priv fn trash_beside(p: std.path.OsPath) -> Option<std.path.OsPath> needs { satchel.Os } fails { satchel.trash.TrashError } {
+    let (Option.Some(dir), Option.Some(name)) = (satchel.fs.parent(p), satchel.fs.file_name(p)) else { fail .Failed("it has no folder") }
+    if name.starts_with_bytes(b"notrash") { fail .NoTrash("the test disk has no trash") }
+    try {
+        let bin = dir.join_str(".trash")
+        satchel.fs.create_dir_all(bin)?
+        let to = free_name(bin, name, false)
+        satchel.noclobber.rename(p, to)?
+        .Some(to)
+    } catch { e => fail .Failed(e.say) }
+}
+
+/// [`Worker.run`], first checking that a copy's or move's destination is still the folder
+/// with identity `dest_id`.
+pub fn Worker.run_into(mut w: Worker, move op: Op, dest_id: Option<(DestId, str)>, stop: satchel.Stop, on: (move Told) -> Say) -> Outcome needs { satchel.Os } {
+    if dest_id is .Some(want) && op.goes_into() is .Some(dest) && !want.0.holds(dest) {
+        let why = if is_there(dest) { "is another folder now (the one there was moved or replaced)" } else { "isn't there any more" }
+        return Outcome { refused: .Some("Nothing was ${want.1}: “${name_of(dest)}” $why") }
+    }
+    w.run(move op, stop, on)
+}
+
+/// The folder a copy, a move, a new file or a new folder goes into, through the identity checks of
+/// the items (a paste of what Satchel cut, rows dragged).
+priv fn Op.goes_into(op: Op) -> Option<std.path.OsPath> {
+    match op {
+        .Copy { dest, .. } => .Some(dest.clone()),
+        .Move { dest, .. } => .Some(dest.clone()),
+        .NewFile(dir) => .Some(dir.clone()),
+        .NewFolder(dir) => .Some(dir.clone()),
+        .Checked { op: inner, .. } => inner.view().goes_into(),
+        _ => .None,
+    }
+}
+
+/// The items whose identities are read when it begins.
+priv fn Op.sources(op: Op) -> Vec<std.path.OsPath> {
+    match op {
+        .Copy { sources, .. } => sources.clone(),
+        .Move { sources, .. } => sources.clone(),
+        .Trash(sources) => sources.clone(),
+        .PutBack(items) => items.clone(),
+        .MakeLinks(items) => items.clone(),
+        .Compress { sources, .. } => sources.clone(),
+        .Extract(archives) => archives.clone(),
+        _ => [],
+    }
+}
+
+pub fn Worker.run(mut w: Worker, move op: Op, stop: satchel.Stop, on: (move Told) -> Say) -> Outcome needs { satchel.Os } {
+    // Identities from before: an operation never replaces the folders it works in.
+    let out = Outcome {}
+    for p in op.folders() {
+        out.folders.push((p.clone(), satchel.noclobber.dir_id(p)))
+        if (try satchel.fs.canonicalize(p)) is .Ok(c) { out.canon.push((p.clone(), c)) }
+    }
+    for src in op.sources() {
+        if !w.seen.contains(src) && satchel.fs.ident_at(src) is .Some(id) { w.seen.insert(src.clone(), id) }
+    }
+    match move op {
+        .Copy { sources, dest } => w.copy_all(sources, dest, mut out, stop, on),
+        .Move { sources, dest } => w.move_all(sources, dest, mut out, stop, on),
+        .Trash(sources) => w.trash_all(sources, mut out, stop, on),
+        .Delete(items) => w.delete(items, mut out, stop, on),
+        .EmptyTrash(items) => w.empty_trash(move items, mut out, stop, on),
+        .PutBack(items) => w.restore_from_trash(move items, mut out, stop, on),
+        .RenameOne { from, to } => w.rename_one(from, to, mut out),
+        .NewFolder(dir) => w.make_folder(dir, mut out),
+        .NewFile(dir) => w.make_file(dir, mut out, on),
+        .MakeLinks(items) => w.make_links(items, mut out, stop, on),
+        .Rename(items) => w.batch_rename(items, mut out, stop, on),
+        .Compress { sources, dir } => w.compress(move sources, dir, mut out, stop, on),
+        .Extract(archives) => w.extract(move archives, mut out, stop, on),
+        .Undo(u) => {
+            out.undid = .Some((u.what, u.redo))
+            match u.what {
+                .BatchRename => w.undo_batch_rename(move u, mut out, stop, on),
+                .Link => w.undo_links(move u, mut out, stop, on),
+                _ => w.undo(move u, mut out, stop, on),
+            }
+        },
+        .Checked { expect, op: inner } => {
+            let b = move inner
+            return w.run_checked(expect, b.take(), stop, on)
+        },
+    }
+    out.cancelled = stop.now()
+    out
+}
+
+priv fn Worker.copy_all(mut w: Worker, sources: Vec<std.path.OsPath>, dest: std.path.OsPath, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = sources.len()
+    for s in sources { w.p.bytes_total += tree_size(s, stop) }
+    let steps: Vec<Step> = []
+    for src in sources {
+        if stop.now() { break }
+        if w.changed(src) is .Some(why) { out.errors.push(why) } else {
+            match (try w.copy_one(src, dest, stop, on)) {
+                .Ok(made) => {
+                    out.results.push(made.0.clone())
+                    steps.push(Step { at: made.0.clone(), print: made.1.clone() })
+                },
+                .Err(e) => out.errors.push("${name_of(src)}: ${e.say}"),
+            }
+        }
+        w.item_done(on)
+    }
+    let dup = sources.all { s => is_in(s, dest) }
+    if !steps.is_empty() { out.undo = .Some(Undo { what: if dup { .Duplicate } else { .Copy }, redo: false, steps: move steps }) }
+}
+
+priv fn Worker.move_all(mut w: Worker, sources: Vec<std.path.OsPath>, dest: std.path.OsPath, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = sources.len()
+    let pairs: Vec<(std.path.OsPath, Option<std.path.OsPath>)> = []
+    for src in sources {
+        if stop.now() { break }
+        if w.changed(src) is .Some(why) { out.errors.push(why) } else {
+            match (try w.move_one(src, dest, stop, on)) {
+                .Ok(to) => {
+                    w.acted(src, .Some(to.clone()), mut out)
+                    if to != src {
+                        pairs.push((to.clone(), .Some(src.clone())))
+                        out.moved.push((src.clone(), to.clone()))
+                    }
+                    out.results.push(to)
+                },
+                .Err(e) => out.errors.push("${name_of(src)}: ${e.say}"),
+            }
+        }
+        w.item_done(on)
+    }
+    out.undo = Undo.record_or_say(.Move, pairs, mut out.errors)
+}
+
+priv fn Worker.trash_all(mut w: Worker, sources: Vec<std.path.OsPath>, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = sources.len()
+    let pairs: Vec<(std.path.OsPath, Option<std.path.OsPath>)> = []
+    let restorable = true
+    for src in sources {
+        if stop.now() { break }
+        if w.changed(src) is .Some(why) { out.errors.push(why) } else {
+            match (try w.trash(src, stop, on)) {
+                .Ok(.Some(at)) => {
+                    w.acted(src, .Some(at.clone()), mut out)
+                    pairs.push((at.clone(), .Some(src.clone())))
+                    out.removed.push(src.clone())
+                },
+                .Ok(.None) => {
+                    w.acted(src, .None, mut out)
+                    restorable = false
+                    out.removed.push(src.clone())
+                },
+                // Left where it was: gathered for one "delete permanently?" question.
+                .Err(.NoTrash(why)) => {
+                    if out.no_trash_why is .None { out.no_trash_why = .Some(why.clone()) }
+                    out.no_trash.push(Doomed.now(src))
+                },
+                .Err(.DeletedForGood) => {
+                    restorable = false
+                    out.removed.push(src.clone())
+                    out.errors.push("${name_of(src)}: ${satchel.trash.TrashError.DeletedForGood.say()}")
+                },
+                .Err(.Failed(e)) => out.errors.push("${name_of(src)}: $e"),
+                // Untouched; the loop sees the cancel.
+                .Err(.Cancelled) => {},
+            }
+        }
+        w.item_done(on)
+    }
+    if restorable { out.undo = Undo.record_or_say(.Trash, pairs, mut out.errors) }
+}
+
+priv fn Worker.rename_one(mut w: Worker, from: std.path.OsPath, to: std.path.OsPath, mut out: Outcome) needs { satchel.Os } {
+    w.p.items_total = 1
+    out.quiet = true
+    if (try rename(from, to)) is .Err(e) {
+        out.refused = .Some(e.say)
+        return
+    }
+    // No result to select: each pane keeps its own selection, which followed the
+    // item when the window showed the new name.
+    w.acted(from, .Some(to.clone()), mut out)
+    out.moved.push((from.clone(), to.clone()))
+    out.undo = Undo.renamed(to, from)
+    if out.undo is .None { out.said = .Some("Renamed, but it can't be undone: “${name_of(to)}” couldn't be read right after") }
+}
+
+priv fn Worker.make_folder(mut w: Worker, dir: std.path.OsPath, mut out: Outcome) needs { satchel.Os } {
+    w.p.items_total = 1
+    out.quiet = true
+    match (try new_folder(dir, "untitled folder")) {
+        .Ok(path) => {
+            out.made = satchel.fs.ident_at(path)
+            out.undo = Undo.new_folder(path)
+            out.results.push(path)
+        },
+        .Err(e) => out.refused = .Some("Couldn't make a folder: ${e.say}"),
+    }
+}
+
+priv fn Worker.make_file(mut w: Worker, dir: std.path.OsPath, mut out: Outcome, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = 1
+    out.quiet = true
+    match (try w.new_file(dir, on)) {
+        .Ok(path) => {
+            out.made = satchel.fs.ident_at(path)
+            out.undo = Undo.new_file(path)
+            if out.undo is .None { out.said = .Some("Made “${name_of(path)}”, but it can't be undone: it couldn't be read right after") }
+            out.results.push(path)
+        },
+        .Err(e) => out.refused = .Some("Couldn't make a file: ${e.say}"),
+    }
+}
+
+/// [`Op`]'s `Checked`: leaves out each item that isn't the one its listing or the search
+/// found, says why, and runs the rest.
+priv fn Worker.run_checked(mut w: Worker, expect: Checks, move op: Op, stop: satchel.Stop, on: (move Told) -> Say) -> Outcome needs { satchel.Os } {
+    let why: Vec<str> = []
+    let left_out: Set<std.path.OsPath> = Set.new()
+    // A copy (and Compress, and Extract) leaves its sources where they are: one that couldn't
+    // be identified is read as it is now. Anything that moves or removes it can't tell it
+    // from a replacement.
+    let copies = op is .Copy { .. } | .Compress { .. } | .Extract(_)
+    for item in expect.items {
+        let path = item.0
+        let problem = match item.1 {
+            .None => {
+                if copies { continue }
+                unverified(path, expect.from)
+            },
+            .Some(id) => match still(path, id) { .Same => continue, .Other => not_chosen(path, expect.from, true), .Gone => not_chosen(path, expect.from, false) },
+        }
+        why.push(problem)
+        left_out.insert(path.clone())
+    }
+    let (rest, any) = Op.without(move op, left_out)
+    // Each item is checked again right before it's acted on ([`Worker.changed`]).
+    for item in expect.items { if item.1 is .Some(id) { w.seen.insert(item.0.clone(), id) } }
+    w.chosen = .Some(expect.from)
+    if !any {
+        let more = if why.len() > 1 { " (and ${why.len() - 1} more)" } else { "" }
+        let first = if why.is_empty() { "" } else { why[0].clone() }
+        return Outcome { refused: .Some("Nothing was done: $first$more") }
+    }
+    let out = w.run(move rest, stop, on)
+    why.append_cloned(out.errors)
+    out.errors = why
+    out
+}
+
+/// What's at a path, next to the item that was there.
+@derive(Copy, Eq)
+priv enum Still { Same, Other, Gone }
+
+/// Whether the item at `path` is still `want`. One lstat.
+priv fn still(path: std.path.OsPath, want: satchel.fs.Ident) -> Still needs { satchel.Os } {
+    match (try satchel.fs.symlink_metadata(path)) { .Ok(m) => if satchel.fs.ident_of(path, m) == .Some(want) { .Same } else { .Other }, .Err(_) => .Gone }
+}
+
+/// Why `src` isn't the item it was when the operation began (or when the search found
+/// it), checked right before it's acted on; `None` when it still is, or there's nothing to
+/// compare with. One lstat.
+pub fn Worker.changed(w: Worker, src: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    let .Some(want) = w.seen.get_cloned(src) else { return .None }
+    let now = still(src, want)
+    if now == .Same { return .None }
+    let there = now == .Other
+    if w.chosen is .Some(from) { return .Some(not_chosen(src, from, there)) }
+    let how = if there { "replaced" } else { "moved or deleted" }
+    .Some("“${name_of(src)}” was $how while the operation ran, so it was left alone")
+}
+
+/// After Satchel renamed, moved, trashed or deleted `src` (now at `at`, when it's still
+/// somewhere it can be read), where identity is told by ctime alone: what Satchel's change
+/// made of it, read right away where it went or through another name for it (a hard link)
+/// this operation still has to act on, goes to those other names' expected identities and
+/// to the outcome ([`Outcome`]'s `reidentified`). Without it a second hard link was refused
+/// as "replaced", and so was the next action on an item Satchel had just renamed. Where
+/// identity has a birth time or a handle, Satchel's change doesn't touch it: nothing to do.
+pub fn Worker.acted(mut w: Worker, src: std.path.OsPath, at: Option<std.path.OsPath>, mut out: Outcome) needs { satchel.Os } {
+    let .Some(before) = w.seen.get_cloned(src) else { return }
+    if !before.by_ctime() { return }
+    let after: Option<satchel.fs.Ident> = .None
+    if at is .Some(p) && satchel.fs.ident_at(p) is .Some(a) && a.same_but_ctime(before) { after = .Some(a) }
+    let others: Vec<std.path.OsPath> = []
+    w.seen.for_each { p, id => if p != src && id == before { others.push(p.clone()) } }
+    for p in others {
+        // Still linked by this name, the inode can't have been reused: the same object.
+        if satchel.fs.ident_at(p) is .Some(now) && now.same_but_ctime(before) {
+            w.seen.insert(p.clone(), now)
+            if after is .None { after = .Some(now) }
+        }
+    }
+    if after is .Some(a) { out.reidentified.push((before, a)) }
+}
+
+/// Why `path`, chosen from `from`, was left alone: something else is at its path now
+/// (`there`), or nothing is.
+priv fn not_chosen(path: std.path.OsPath, from: Chosen, there: bool) -> str {
+    let name = name_of(path)
+    match from {
+        .Search => if there {
+            "“$name” isn't the item the search found (something else is at its path now), so it was left alone"
+        } else {
+            "“$name” isn't where the search found it any more, so it was left alone"
+        },
+        .Listing => {
+            let how = if there { "replaced" } else { "moved or deleted" }
+            "“$name” was $how since the folder was read, so it was left alone; press $RELOAD to read it again"
+        },
+    }
+}
+
+/// Why `path`, chosen from `from` without an identity (it couldn't be read then), was left
+/// alone.
+priv fn unverified(path: std.path.OsPath, from: Chosen) -> str {
+    let name = name_of(path)
+    match from {
+        .Search => "Couldn't verify “$name” when the search found it, so it was left alone; search again to retry",
+        .Listing => "Couldn't verify “$name” when the folder was read, so it was left alone; press $RELOAD to read it again",
+    }
+}
+
+/// The default key for Reload, as each platform writes it.
+priv const RELOAD: str = if std.os.target() is .MacOs { "⌘R" } else { "Ctrl+R" }

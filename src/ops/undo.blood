@@ -47,3 +47,266 @@ pub struct Split {
     /// What's still at `at`.
     pub rest: Print
 }
+
+/// A step just taken or about to be recorded, with nothing special about it.
+priv fn plain(at: std.path.OsPath, print: Print, back: Option<std.path.OsPath>) -> Step { Step { at: at.clone(), print: print.clone(), back: back.clone() } }
+
+/// Fingerprints each `(at, back)` as it is now. An item that can't be read (gone already)
+/// can't be undone: it's left out, and said so in `errors`, never silently.
+pub fn Undo.record_or_say(what: What, items: [(std.path.OsPath, Option<std.path.OsPath>)], mut errors: Vec<str>) -> Option<Undo> needs { satchel.Os } {
+    let steps: Vec<Step> = []
+    for item in items {
+        match (try satchel.fs.symlink_metadata(item.0)) {
+            .Ok(m) => steps.push(plain(item.0, Print.of(m), item.1.clone())),
+            .Err(e) => errors.push("“${name_of(item.0)}” can't be undone: it couldn't be read right after (${e.say})"),
+        }
+    }
+    if steps.is_empty() { .None } else { .Some(Undo { what, redo: false, steps: move steps }) }
+}
+
+/// Whether its steps' items are in the Trash, going back out of it: undoing a trash, or
+/// redoing what an undo trashed (a copy, a duplicate, a new folder).
+pub fn Undo.in_trash(u: Undo) -> bool {
+    match u.what {
+        .Trash => !u.redo,
+        .Copy | .Duplicate | .NewFolder | .NewFile | .PutBack | .Compress | .Extract => u.redo,
+        // Links are removed and made again, never trashed ([`Worker.undo_links`]).
+        .Rename | .BatchRename | .Move | .Link => false,
+    }
+}
+
+/// "undo" or "redo", for its messages.
+pub fn Undo.word(u: Undo) -> str { if u.redo { "redo" } else { "undo" } }
+
+/// [`Undo.record_or_say`] for one item: `None` (with nothing to undo) when it can't be read.
+priv fn record(what: What, at: std.path.OsPath, back: Option<std.path.OsPath>) -> Option<Undo> needs { satchel.Os } {
+    let unsaid: Vec<str> = []
+    Undo.record_or_say(what, [(at.clone(), back.clone())], mut unsaid)
+}
+
+/// A rename that just happened (`from` is now `to`).
+pub fn Undo.renamed(to: std.path.OsPath, from: std.path.OsPath) -> Option<Undo> needs { satchel.Os } { record(.Rename, to, .Some(from.clone())) }
+
+/// A folder just made, empty.
+pub fn Undo.new_folder(path: std.path.OsPath) -> Option<Undo> needs { satchel.Os } {
+    let .Ok(m) = (try satchel.fs.symlink_metadata(path)) else { return .None }
+    let print = Print.of(m)
+    print.tree = .Some(Tree {})
+    .Some(Undo { what: .NewFolder, redo: false, steps: [plain(path, print, .None)] })
+}
+
+/// A file just made (empty): undo trashes it only while it's still exactly that (its
+/// identity, size and modified time).
+pub fn Undo.new_file(path: std.path.OsPath) -> Option<Undo> needs { satchel.Os } {
+    let .Some(ident) = satchel.fs.ident_at(path) else { return .None }
+    let .Ok(m) = (try satchel.fs.symlink_metadata(path)) else { return .None }
+    let step = plain(path, Print.of(m), .None)
+    step.ident = .Some(ident)
+    .Some(Undo { what: .NewFile, redo: false, steps: [step] })
+}
+
+/// Why an undo that found `problems` changed nothing.
+pub fn Undo.refusal(u: Undo, problems: Vec<str>) -> str {
+    let more = if problems.len() > 1 { " (and ${problems.len() - 1} more)" } else { "" }
+    "Can't ${u.word()} the ${u.what.noun()}: ${problems[0]}$more. Nothing was changed."
+}
+
+/// Puts what an undo or a redo of `what` did in `out`: the steps that stayed, to try again, and
+/// what reverses the ones that went.
+pub fn undone(what: What, redo: bool, move left: Vec<Step>, move inverse: Vec<Step>, mut out: Outcome) {
+    if !left.is_empty() { out.undo = .Some(Undo { what, redo, steps: move left }) }
+    if !inverse.is_empty() { out.inverse = .Some(Undo { what, redo: !redo, steps: move inverse }) }
+}
+
+/// Checks every step first and changes nothing unless all pass (no partial undo of a
+/// changed disk). Then undoes them one by one, checking each again right before its own
+/// step, and keeps the steps that don't go back in `out.undo`.
+pub fn Worker.undo(mut w: Worker, move undo: Undo, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = undo.steps.len()
+    let trashed = undo.in_trash()
+    let problems: Vec<str> = []
+    for s in undo.steps { if w.check(trashed, s, stop) is .Some(why) { problems.push(why) } }
+    if stop.now() {
+        out.undo = .Some(move undo)
+        return
+    }
+    if !problems.is_empty() {
+        out.refused = .Some(undo.refusal(problems))
+        out.undo = .Some(move undo)
+        return
+    }
+    let Undo { what, redo, steps } = move undo
+    // With one step, the check above ran just now; with more, the others' checks (walks,
+    // possibly) ran in between, so each is checked again right before it's undone.
+    let recheck = steps.len() > 1
+    let (left, inverse): (Vec<Step>, Vec<Step>) = ([], [])
+    for step in steps {
+        if stop.now() {
+            left.push(step.clone())
+            continue
+        }
+        if recheck && w.check(trashed, step, stop) is .Some(why) {
+            out.errors.push("${if redo { "Not redone" } else { "Not undone" }}: $why")
+            left.push(step.clone())
+            continue
+        }
+        if w.undo_step(trashed, redo, step, mut out, mut inverse, stop, on) is .Some(kept) { left.push(kept) }
+        w.item_done(on)
+    }
+    undone(what, redo, move left, move inverse, mut out)
+}
+
+/// The step that reverses one that just went, read as the disk is now: an item that went
+/// back to `at` (`back: Some`), or one that should go to the Trash again (`back: None`,
+/// fingerprinted with everything inside, as a copy's undo is). `deep`: fingerprint
+/// everything inside for a `back: Some` step too (an item that went to the Trash, which
+/// redo takes back out: it may be edited there). `None` when it can't be read back (then it
+/// can't be reversed again, which loses nothing).
+pub fn Worker.inverse_step(w: Worker, at: std.path.OsPath, back: Option<std.path.OsPath>, deep: bool, stop: satchel.Stop) -> Option<Step> needs { satchel.Os } {
+    let print = try { if back is .None || deep { w.print_all(at, stop)? } else { Print.of(satchel.fs.symlink_metadata(at)?) } } catch { _ => return .None }
+    .Some(plain(at, print, back.clone()))
+}
+
+/// What the step's item is now, in the same terms as `strong` says it was known (its object
+/// identity too), for the record that reverses it.
+priv fn same_terms(move s: Step, strong: bool) -> Step needs { satchel.Os } {
+    let out = move s
+    if strong { out.ident = satchel.fs.ident_at(out.at) }
+    out
+}
+
+/// Undoes (or redoes) one checked step. Hands it back (updated if it got halfway) when it
+/// didn't go; when it went, adds the step that reverses it to `inverse`. `trashed`: the
+/// item is in the Trash and goes back out of it ([`Undo.in_trash`]).
+priv fn Worker.undo_step(mut w: Worker, trashed: bool, redo: bool, step: Step, mut out: Outcome, mut inverse: Vec<Step>, stop: satchel.Stop, on: (move Told) -> Say) -> Option<Step> needs { satchel.Os } {
+    let name = name_of(step.at)
+    let strong = step.ident is .Some(_)
+    let .Some(back) = step.back.clone() else {
+        w.before_act(step.at, on)
+        // Right before it goes: still the object Satchel made (one put in its place since the
+        // check, even at the same inode, is left alone).
+        if strong && satchel.fs.ident_at(step.at) != step.ident {
+            out.errors.push("“$name” was replaced just now, so it was left alone")
+            return .Some(step.clone())
+        }
+        match (try w.trash(step.at, stop, on)) {
+            .Ok(put) => {
+                // Where the Trash put it, when it says (the Recycle Bin doesn't): redo
+                // takes it back out from there.
+                if put is .Some(p) && w.inverse_step(p, .Some(step.at.clone()), true, stop) is .Some(s) { inverse.push(same_terms(s, strong)) }
+                out.removed.push(step.at.clone())
+                out.results.push(step.at.clone())
+                return .None
+            },
+            .Err(e) => {
+                out.errors.push("$name: ${e.say()}")
+                return .Some(step.clone())
+            },
+        }
+    }
+    w.before_act(back, on)
+    let moved = match step.split {
+        // An earlier try copied it back across disks; remove what's left of the original.
+        .Some(split) => try w.remove_rest(step.at, split.copy, stop, on),
+        .None => try w.relocate(step.at, back, stop, on),
+    }
+    match moved {
+        .Ok(_) => {
+            if trashed { satchel.trash.forget(step.at) }
+            // Out of the Trash, reversing means trashing it again; otherwise moving it back.
+            let to: Option<std.path.OsPath> = if trashed { .None } else { .Some(step.at.clone()) }
+            if w.inverse_step(back, to, false, stop) is .Some(s) { inverse.push(same_terms(s, strong)) }
+            out.moved.push((step.at.clone(), back.clone()))
+            out.results.push(back)
+            .None
+        },
+        .Err(.Taken) => {
+            out.errors.push("“${satchel.fs.lossy(back)}” was taken just now, so “$name” stayed where it is")
+            .Some(step.clone())
+        },
+        .Err(.Failed(e)) => {
+            out.errors.push("$name: $e")
+            .Some(step.clone())
+        },
+        .Err(.Split { split, why }) => {
+            let again = if redo { "Redo" } else { "Undo" }
+            out.errors.push("“$name” is back in “${parent_of(back)}”, but part of the original couldn't be removed from “${parent_of(step.at)}” ($why). $again again to remove the rest once that's fixed")
+            let kept = step.clone()
+            kept.split = .Some(split.clone())
+            .Some(kept)
+        },
+    }
+}
+
+/// Whether `step` can be undone: its item is still exactly as the operation left it, and
+/// where it goes back to is free. Says what changed when not.
+priv fn Worker.check(w: Worker, trashed: bool, step: Step, stop: satchel.Stop) -> Option<str> needs { satchel.Os } {
+    let name = "“${name_of(step.at)}”"
+    if step.split is .Some(split) && step.back is .Some(back) { return w.check_split(name, step, split, back, stop) }
+    if w.diff(step.at, step.print, stop) is .Some(d) {
+        if d is .Gone && trashed { return .Some("$name is no longer in the Trash") }
+        if d is .Gone && satchel.fs.parent(step.at) is .Some(p) && !is_there(p) {
+            return .Some("the folder $name was in is gone (moved, deleted, or its drive was ejected)")
+        }
+        return .Some(d.say(name, step.print.kind))
+    }
+    if step.ident is .Some(_) && satchel.fs.ident_at(step.at) != step.ident { return .Some("$name was replaced by another item with the same name") }
+    // The caller sees the cancel and changes nothing.
+    if stop.now() { return .None }
+    let .Some(back) = step.back.clone() else { return .None }
+    if is_there(back) && !satchel.noclobber.same_item(step.at, back) { return .Some("“${satchel.fs.lossy(back)}” is already taken, so $name can't go back") }
+    if satchel.fs.parent(back) is .Some(p) && !satchel.fs.is_dir(p) { return .Some("the folder it came from, “${satchel.fs.lossy(p)}”, is gone") }
+    .None
+}
+
+/// For a step an earlier try left split across disks: the copy at `back` and the rest at
+/// `at` must both be as that try left them (the rest may have been removed since).
+priv fn Worker.check_split(w: Worker, name: str, step: Step, split: Split, back: std.path.OsPath, stop: satchel.Stop) -> Option<str> needs { satchel.Os } {
+    let (here, there) = (parent_of(step.at), parent_of(back))
+    if w.diff(back, split.copy, stop) is .Some(_) {
+        return .Some("$name was copied back to “$there”, but that copy changed since, and part of the original is still in “$here”")
+    }
+    match w.diff(step.at, split.rest, stop) {
+        .None | .Some(.Gone) => .None,
+        .Some(.Unreachable(e)) => .Some("$name is back in “$there”, but what's left of the original in “$here” can't be checked (${e.say}), so it was left alone. Undo again once it can be read"),
+        .Some(_) => .Some("$name is back in “$there”, but what's left of the original in “$here” changed since, so it was left alone"),
+    }
+}
+
+/// How `path` differs from `was` (including everything inside when `was` has a tree).
+pub fn Worker.diff(w: Worker, path: std.path.OsPath, was: Print, stop: satchel.Stop) -> Option<Diff> needs { satchel.Os } {
+    let now = try { Print.of(satchel.fs.symlink_metadata(path)?) } catch { e => return .Some(if is_gone(e) { .Gone } else { .Unreachable(e) }) }
+    if now.kind != was.kind { return .Some(.Kind(now.kind)) }
+    if now.id != was.id { return .Some(.Replaced) }
+    if now.size != was.size || now.mtime != was.mtime { return .Some(.Edited) }
+    let .Some(tree) = was.tree else { return .None }
+    let seen = Tree {}
+    let read = try w.walk(path, std.path.OsPath.new(), tree.items, mut seen, stop)
+    // The caller sees the cancel and changes nothing.
+    if stop.now() { return .None }
+    if read is .Err(_) { return .Some(.Unreadable) }
+    if seen != tree { .Some(.Inside(seen.items.cmp(tree.items))) } else { .None }
+}
+
+/// Adds everything under `dir` to `seen`, stopping once it has seen more than `cap` items.
+priv fn Worker.walk(w: Worker, dir: std.path.OsPath, rel: std.path.OsPath, cap: u64, mut seen: Tree, stop: satchel.Stop) needs { satchel.Os } fails { satchel.fs.IoError } {
+    for name in satchel.fs.names_in(dir)? {
+        if stop.now() || seen.items > cap { return }
+        let path = dir.join_path(name)
+        let m = satchel.fs.symlink_metadata(path)?
+        let r = below(rel, name)
+        seen.add(r, Print.of(m))
+        if m.is_dir() { w.walk(path, r, cap, mut seen, stop)? }
+    }
+}
+
+/// `path`'s fingerprint, with everything inside when it's a folder.
+pub fn Worker.print_all(w: Worker, path: std.path.OsPath, stop: satchel.Stop) -> Print needs { satchel.Os } fails { satchel.fs.IoError } {
+    let p = Print.of(satchel.fs.symlink_metadata(path)?)
+    if p.kind == .Folder {
+        let t = Tree {}
+        w.walk(path, std.path.OsPath.new(), NO_LIMIT, mut t, stop)?
+        p.tree = .Some(t)
+    }
+    p
+}
