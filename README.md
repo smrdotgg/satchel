@@ -58,7 +58,7 @@ A small, fast file manager for macOS, Linux and Windows, written in
   the disk's timestamp granularity (2 s on FAT, 1 s on HFS+ and ext3; ext4 and NTFS stamp from
   a clock that ticks every few milliseconds).
 
-About 36,000 lines of Rust in `src/`, over a third of it tests. [`ARCHITECTURE.md`](ARCHITECTURE.md)
+About 87,000 lines of Blood in `src/`, over a third of it tests. [`ARCHITECTURE.md`](ARCHITECTURE.md)
 maps the modules, the threads, the patterns they share and where platform code lives.
 
 ## Install

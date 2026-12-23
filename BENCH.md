@@ -10,28 +10,50 @@ scripts/bench.sh 11 10 --search 5              # plus 5 cold starts searching a 
 scripts/bench.sh 11 10 --rename 5              # plus 5 cold starts typing in Batch Rename over 10k items
 scripts/bench.sh 1 10 --grid 4                 # plus 4 + 4 cold starts paging the icon view (10k, and 1,000 photos)
 scripts/bench.sh 1 10 --columns 5 --tiles 4    # plus 5 cold starts moving in and out of the 10k folder as columns, 4 paging tiles
-cargo test --release -- --ignored --nocapture column_cost   # the column view's ← and → over 10k, CPU only, beside the list's own landing
 scripts/bench.sh 1 12 --jump 5 --pace 120 --gap 1000   # the same, paced as a person types (report both)
 scripts/bench.sh 1 10 --window 4               # plus 4 cold starts opening a new window on the 10k folder 10 times each
 scripts/bench.sh 11 10 --all-columns           # the same with every list column shown (Extension, Date Created, Permissions)
 scripts/bench.sh 1 2 --idle 3                  # 3 starts left idle in each view, and 3 with two windows: CPU over 5 s, fails above 0.05 s
-cargo test --release -- --ignored --nocapture search_speed   # walk speed by thread count (vendor/, or SATCHEL_SEARCH_TREE)
 xvfb-run -a scripts/bench.sh 11 10             # Linux without a display
-cargo test --release -- --ignored --nocapture list_10k   # read + sort only, no window
+blood test src --release --tag bench            # everything timed without a window; -k picks one by its name
 ```
 
 Each run cold-starts the release build on a fresh 10,000-entry folder (250 folders, 9,750 files),
 then 10 times leaves it, comes back and presses ↓, then quits (`SATCHEL_BENCH`, see
-`src/timing.rs`). The first run is reported on its own (below). A run counts only if Satchel exits
+`src/timing.blood`). The first run is reported on its own (below). A run counts only if Satchel exits
 cleanly and logs its first frame and exactly 10 listings and 10 key presses; otherwise the bench
 says INVALID and exits non-zero.
 
 **Submission proxy.** Every time here ends when the frame is submitted to the GPU, not when its
-pixels are on screen. They land at least one refresh later, and Rune's own presentation timing
-runs two to three frames behind submission (`frame/present_time.rs`). Rune doesn't report when a
-frame reached the screen (see [`RUNE-GAPS.md`](RUNE-GAPS.md)). So "under" below means the
+pixels are on screen. They land at least one refresh later, and `ui` doesn't report when a frame
+reached the screen. So "under" below means the
 submission proxy is under the budget. It is **not** a pass of the "keypress to updated pixels"
 or "listing visible" budgets, which can't be verified yet.
+
+## 2026-12-23, Satchel in Blood, beside the last version in Rust
+
+On tabot-dev: 4 vCPU shared with other work (load average 9–16), no graphics card, Xvfb with Mesa's software
+Vulkan. `scripts/bench.sh 4 5`, twice for each version, alternating. **Neither version meets the budgets here,
+and this machine can't say whether either does on a real one:** most of each time is the processor
+drawing in the place of a graphics card. It has to be measured on real computers.
+
+| Median of 3 starts, 20 listings, 20 keys | Blood, two passes | Rust (alpha.10), two passes | Budget |
+| --- | --- | --- | --- |
+| Start to first frame | 448 / 293 ms | 787 / 285 ms | 30 ms |
+| 10,000 entries visible | 128 / 92 ms | 191 / 66 ms | 50 ms |
+| Key → frame | **44 / 31 ms** | 30 / 11 ms | 8 ms |
+
+Where a key's time goes, from single lines of `SATCHEL_BENCH=8`: Satchel's own part, building the frame
+(`update_ms`), is **0.5–0.6 ms** against 2.9–4.6 ms in Rust. The rest (`encode_ms`) is `ui` drawing it and
+waiting for a frame to draw into: 17–35 ms, every time. The Rust version waited as long on most keys and not at
+all on some (0.2 ms), which is why its median is lower. After a listing Satchel's part is 0.7 ms against
+20–23 ms.
+
+**Idle:** 0.00 s of processor time over 5 s in each view, and with two windows.
+
+The timing tests (`blood test src --release --tag bench`) all pass: 11 of 11.
+
+`RUNE-GAPS.md` and the `.rs` files that older entries name are in git's history, up to e7d3add.
 
 ## 2026-11-13, Rune 78d22ed → a7e2f2f (`chore/rune-bump`)
 
