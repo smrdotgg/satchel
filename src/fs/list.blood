@@ -168,8 +168,26 @@ priv const DENTS: u64 = 64 * 1024
 priv fn win_each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
     match (try win_dir_each(path, f)) {
         .Ok(()) => (),
-        .Err(e) => if e.kind == .Unsupported { win_find_each(path, f)? } else { fail e },
+        // Cut short, it shows what was read.
+        .Err(e) => if e.kind == .Unsupported { let _ = win_find_each(path, f)? } else { fail e },
     }
+}
+
+/// The names in the folder `path` (reached following links), all of them or an error: nothing is
+/// left out quietly, for whoever acts on what a folder holds.
+pub fn names_in(path: std.path.OsPath) -> Vec<std.path.OsPath> needs { satchel.Os } fails { IoError } {
+    if !(std.os.target() is .Windows) {
+        let dir = satchel.dirfd.open_dir(satchel.dirfd.CWD, path, true)?
+        defer File.close(move dir)
+        return satchel.dirfd.names(dir)?
+    }
+    let out: Vec<std.path.OsPath> = []
+    match (try win_dir_each(path, { move e => out.push(e.os.clone()); true })) {
+        .Ok(()) => return out,
+        .Err(e) => if e.kind != .Unsupported { fail e },
+    }
+    if win_find_each(path, { move e => out.push(e.os.clone()); true })? is .Some(e) { fail e }
+    out
 }
 
 /// Windows' listing with file ids: `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` on the
@@ -250,8 +268,9 @@ priv fn win_entry_of(dir: std.path.OsPath, move os: std.path.OsPath, move m: Met
     entry_of(move os, m.is_dir(), link, .Some(move m), move target)
 }
 
-/// Windows: a folder's entries as `FindFirstFileExW` gives them, without file ids.
-priv fn win_find_each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+/// Windows: a folder's entries as `FindFirstFileExW` gives them, without file ids. What cut it
+/// short, if anything did.
+priv fn win_find_each(path: std.path.OsPath, f: (move Entry) -> bool) -> Option<IoError> needs { satchel.Os } fails { IoError } {
     if std.os.target() is .Windows {
         let w = satchel.ffi.wide_path(path.join_str("*"))?
         let d = empty_find()
@@ -260,14 +279,19 @@ priv fn win_find_each(path: std.path.OsPath, f: (move Entry) -> bool) needs { sa
         if h == satchel.ffi.NO_HANDLE {
             let e = IoError.last_win()
             // An empty drive's root has no `.` either: nothing found is an empty folder.
-            if e.code == 2 && is_dir(path) { return }
+            if e.code == 2 && is_dir(path) { return .None }
             fail e
         }
         defer { let _ = satchel.ffi.Win.find_close(h) }
         loop {
             let os = satchel.ffi.from_wide(d.name)
-            if !(os.eq_bytes(".") || os.eq_bytes("..")) && !f(win_entry_of(path, move os, of_find(d))) { return }
-            if satchel.ffi.Win.find_next(h, mut d) == 0 { return }
+            if !(os.eq_bytes(".") || os.eq_bytes("..")) && !f(win_entry_of(path, move os, of_find(d))) { return .None }
+            if satchel.ffi.Win.find_next(h, mut d) == 0 {
+                let e = IoError.last_win()
+                // ERROR_NO_MORE_FILES
+                return if e.code == 18 { .None } else { .Some(e) }
+            }
         }
     }
+    .None
 }
