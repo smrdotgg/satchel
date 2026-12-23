@@ -1,7 +1,10 @@
 namespace satchel.config
 
 /// Tests: whose settings they are.
-priv fn someone() -> std.path.OsPath { std.path.OsPath.from_str("/home/t") }
+priv fn someone() -> std.path.OsPath { plain("/home/t") }
+
+/// The path `s`, as the system writes it.
+priv fn plain(s: str) -> std.path.OsPath { satchel.fs.native(std.path.OsPath.from_str(s)) }
 
 priv fn toml(text: str, on: satchel.commands.KeyPlatform = .Linux) -> Config { Config.parse_toml(text, on, someone()) }
 
@@ -52,7 +55,7 @@ test "parses settings and keys" {
     assert c.settings.show_hidden
     assert c.settings.sort == satchel.fs.Sort.new(.Size, true)
     assert c.settings.start_folder == .Some(someone().join_str("Projects"))
-    assert c.settings.places == .Some([someone(), std.path.OsPath.from_str("/tmp")])
+    assert c.settings.places == .Some([someone(), plain("/tmp")])
     assert keys_of(c, .Trash) == ["cmd+backspace", "shift+delete"]
     assert keys_of(c, .Duplicate) == []
     assert keys_of(c, .Palette) == ["ctrl+space"]
@@ -161,7 +164,7 @@ test "json sets everything" {
         show_hidden: true
         sort: satchel.fs.Sort { key: .Size, desc: true, dirs_first: false }
         start_folder: .Some(satchel.drives.path())
-        places: .Some([std.path.OsPath.from_str("/tmp")])
+        places: .Some([plain("/tmp")])
         jump_enabled: false
         jump_exclude: ["/tmp/**"]
         case_sensitive: .Some(true)
@@ -236,7 +239,7 @@ test "an edit changes only its own setting" {
 // ---- on the disk --------------------------------------------------------------------------------
 
 /// Tests: a path in the temp folder `d`.
-priv fn within(d: std.r#test.TempDir, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d.path()).join_str(name) }
+priv fn within(d: std.r#test.TempDir, name: str) -> std.path.OsPath { satchel.fs.inside(std.path.OsPath.from_str(d.path()), name) }
 
 priv fn put(p: std.path.OsPath, text: str) needs { satchel.Os } {
     if satchel.fs.parent(p) is .Some(dir) { assert (try satchel.fs.create_dir_all(dir)) is .Ok(_) }
@@ -393,11 +396,11 @@ test "what's said after a change" {
         let home = std.path.OsPath.from_str(d.path())
         let p = within(d, FILE)
         put(within(d, OLD_FILE), "[general]\nshow_hidden = true\n")
-        assert save(p, change("mouse", "click_on_press", "false"), home) == .Some(Note { say: "Your settings are now in ~/settings.json; config.toml isn't read any more", failed: false })
+        assert save(p, change("mouse", "click_on_press", "false"), home) == .Some(Note { say: "Your settings are now in ${satchel.fs.pretty_in(p, home)}; config.toml isn't read any more", failed: false })
         assert save(p, change("mouse", "click_on_press", "true"), home) is .None
         put(p, "{")
         let .Some(n) = save(p, change("mouse", "click_on_press", "true"), home) else { assert false; return }
-        assert n.failed && n.say.starts_with("Applied, but not saved: ~/settings.json has a mistake on line 1: ")
+        assert n.failed && n.say.starts_with("Applied, but not saved: ${satchel.fs.pretty_in(p, home)} has a mistake on line 1: ")
     }
 }
 
@@ -418,14 +421,19 @@ test "opening the settings file makes it when there's none" {
 
 priv fn os(s: str) -> Option<std.path.OsPath> { .Some(std.path.OsPath.from_str(s)) }
 
+/// Where [`config_in`] puts it, with `/` between the names.
+priv fn puts(v: Vars, on: satchel.commands.KeyPlatform) -> str {
+    if config_in(v, on) is .Some(p) { satchel.fs.slashed(p) } else { "nowhere" }
+}
+
 test "the path follows the platform" {
     let h = os("/home/ann")
-    assert config_in(Vars { home: h.clone() }, .Linux) == os("/home/ann/.config/satchel")
-    assert config_in(Vars { home: h.clone(), xdg_config: os("/etc/ann") }, .Linux) == os("/etc/ann/satchel")
-    assert config_in(Vars { home: h.clone(), xdg_config: os("relative") }, .Linux) == os("/home/ann/.config/satchel")
-    assert config_in(Vars { home: h.clone() }, .Mac) == os("/home/ann/Library/Application Support/Satchel")
-    assert config_in(Vars { root: os("/r"), home: h.clone(), xdg_config: os("/x") }, .Linux) == os("/r/config/satchel")
-    assert config_in(Vars { root: os("/r") }, .Mac) == os("/r/config/Satchel")
+    assert puts(Vars { home: h.clone() }, .Linux) == "/home/ann/.config/satchel"
+    assert puts(Vars { home: h.clone(), xdg_config: os("/etc/ann") }, .Linux) == "/etc/ann/satchel"
+    assert puts(Vars { home: h.clone(), xdg_config: os("relative") }, .Linux) == "/home/ann/.config/satchel"
+    assert puts(Vars { home: h.clone() }, .Mac) == "/home/ann/Library/Application Support/Satchel"
+    assert puts(Vars { root: os("/r"), home: h.clone(), xdg_config: os("/x") }, .Linux) == "/r/config/satchel"
+    assert puts(Vars { root: os("/r") }, .Mac) == "/r/config/Satchel"
     assert config_in(Vars {}, .Linux) is .None && config_in(Vars {}, .Mac) is .None && config_in(Vars {}, .Windows) is .None
     // Windows, with this machine's separator between what's put together.
     let sep = if std.os.windows() { "\\" } else { "/" }

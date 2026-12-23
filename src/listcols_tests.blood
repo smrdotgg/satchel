@@ -78,7 +78,7 @@ test "a bad file is an error, not a guess" {
     assert refusal("\n\nshown =\n").starts_with("line 3: ")
 }
 
-priv fn within(d: std.r#test.TempDir, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d.path()).join_str(name) }
+priv fn within(d: std.r#test.TempDir, name: str) -> std.path.OsPath { satchel.fs.inside(std.path.OsPath.from_str(d.path()), name) }
 
 /// A corrupt or unreadable file means the defaults, and a note saying the next change replaces it; no
 /// file means the defaults and nothing to say.
@@ -95,7 +95,7 @@ test "a corrupt file means the defaults and a note" {
         let l = load(.Some(p.clone()), home)
         assert l.cols == ListCols.defaults()
         let say = l.error ?? ""
-        assert say.starts_with("Columns: couldn't use ~/columns.toml (line ")
+        assert say.starts_with("Columns: couldn't use ${satchel.fs.pretty_in(p, home)} (line ")
         assert say.ends_with("); showing the default columns. Your next change to them replaces it")
         // Not text.
         satchel.fs.write(p, b"\xff\xfe")?
@@ -122,7 +122,7 @@ test "a save writes the whole file" {
         // A folder where the file goes: it can't be renamed over.
         satchel.fs.create_dir_all(within(d, "blocked/x"))?
         let said = match (try save(within(d, "blocked"), c, home)) { .Ok(_) => "saved", .Err(e) => e.say.clone() }
-        assert said.starts_with("Couldn't save the columns (~/blocked): ")
+        assert said.starts_with("Couldn't save the columns (${satchel.fs.pretty_in(within(d, "blocked"), home)}): ")
         assert satchel.fs.listed(d.path()).len() == 2
     }
 }

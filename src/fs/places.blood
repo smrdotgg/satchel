@@ -73,6 +73,16 @@ pub fn places_in(h: std.path.OsPath) -> Vec<(str, std.path.OsPath)> needs { satc
     v
 }
 
+/// `p` with Windows' own separator between its names, where `/` works too: paths are told apart by
+/// their bytes, so one typed with `/` would be another folder than the same one gone to by a click.
+/// No name on Windows holds a `/`. As it is everywhere else.
+pub fn native(p: std.path.OsPath) -> std.path.OsPath {
+    if !std.os.windows() { return p.clone() }
+    let out: Vec<u8> = Vec.with_capacity(p.len())
+    for b in p.view_of() { out.push(if b == '/' { '\\' } else { b }) }
+    std.path.OsPath.from_bytes(out.view_of())
+}
+
 /// Expands a leading `~`.
 pub fn expand(input: str) -> std.path.OsPath needs { satchel.Os } { expand_in(input, home()) }
 
@@ -80,8 +90,8 @@ pub fn expand(input: str) -> std.path.OsPath needs { satchel.Os } { expand_in(in
 pub fn expand_in(input: str, h: std.path.OsPath) -> std.path.OsPath {
     if input == "~" { return h.clone() }
     // `~\` only on Windows: elsewhere a backslash is part of a name.
-    if input.starts_with("~/") || (std.os.target() is .Windows && input.starts_with("~\\")) { return h.join_str(input[2..]) }
-    std.path.OsPath.from_str(input)
+    if input.starts_with("~/") || (std.os.target() is .Windows && input.starts_with("~\\")) { return native(h.join_str(input[2..])) }
+    native(std.path.OsPath.from_str(input))
 }
 
 /// What stands for the Drives view where a folder's path would be (`drives.SENTINEL`), and its

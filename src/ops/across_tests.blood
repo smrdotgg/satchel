@@ -34,7 +34,7 @@ fn split_undo(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } 
     let o = go_with(.Undo(u), Rig { cross_device: ACROSS }, { t, _ => if t is .Removing(p) && p == stuck { .Refuse } else { .Go } })
     assert o.refused == .None
     let into = satchel.fs.lossy(at(d, "into"))
-    assert o.errors == ["“f” is back in “$d”, but part of the original couldn't be removed from “$into” (“$into/f/y”: permission denied). Undo again to remove the rest once that's fixed"]
+    assert o.errors == ["“f” is back in “$d”, but part of the original couldn't be removed from “$into” (“${satchel.fs.lossy(stuck)}”: permission denied). Undo again to remove the rest once that's fixed"]
     // Nothing lost: all of it is back, and the rest is where it was.
     assert text(d, "f/x") == "x"
     assert text(d, "f/y") == "y"
@@ -206,7 +206,8 @@ test "cleaning up a cancelled copy keeps what another app replaced" {
 /// writing it (a copy stalls as long as its source does), then the copy is cancelled. The
 /// file Satchel made is known by the handle that wrote it, so cleanup leaves the other app's
 /// file alone and says so. With a move across disks, which copies first, the same. Stepping in
-/// before its first byte, before its last, and once it's written.
+/// before its first byte, before its last, and once it's written. Windows lets nobody move a file
+/// aside while it's written, so there the first of these is refused and nothing of the copy stays.
 test "a file replaced while it was copied is never taken for Satchel's" {
     provide { satchel.Live, std.Unsafe } {
         for moves in [false, true] {
@@ -214,23 +215,26 @@ test "a file replaced while it was copied is never taken for Satchel's" {
                 std.r#test.with_temp_dir("satchel-ops-mid-copy") { d =>
                     three(d, ["a", "b"])?
                     let done = false
+                    let held = std.os.windows() && !late
                     let o = go_with(copy_or_move(d, moves), Rig { cross_device: moves }) { t, stop =>
                         let p: Option<std.path.OsPath> = match t { .Copied(q) => if late { .Some(q.clone()) } else { .None }, .Created(q, _) => if late || satchel.fs.is_dir(q) { .None } else { .Some(q.clone()) }, _ => .None }
                         if p is .Some(q) && !done {
                             done = true
-                            assert (try satchel.fs.rename(q, at(d, "aside"))) is .Ok(_)
-                            assert (try satchel.fs.write(q, "OTHER APP DATA")) is .Ok(_)
+                            assert (try satchel.fs.rename(q, at(d, "aside"))) is .Ok(_) != held
+                            if !held { assert (try satchel.fs.write(q, "OTHER APP DATA")) is .Ok(_) }
                             stop.set()
                         }
                         .Go
                     }
-                    assert o.cancelled
+                    assert done && o.cancelled
                     assert o.results.is_empty()
-                    let left = names(d, "into/src")
-                    assert left.len() == 1
-                    assert text(d, "into/src/${left[0]}") == "OTHER APP DATA"
-                    assert o.errors.len() == 1
-                    assert o.errors[0].contains("it changed after Satchel made it")
+                    if held { assert names(d, "into").is_empty() } else {
+                        let left = names(d, "into/src")
+                        assert left.len() == 1
+                        assert text(d, "into/src/${left[0]}") == "OTHER APP DATA"
+                        assert o.errors.len() == 1
+                        assert o.errors[0].contains("it changed after Satchel made it")
+                    }
                     for n in ["a", "b"] { assert text(d, "src/$n") == n }
                 }?
             }
@@ -239,20 +243,28 @@ test "a file replaced while it was copied is never taken for Satchel's" {
 }
 
 /// The same with the copy going on to its end: its record is of the file Satchel wrote, so undo
-/// refuses instead of sending the other app's file to the Trash.
+/// refuses instead of sending the other app's file to the Trash. On Windows the name stays Satchel's
+/// until the file is written, so it's the copy's all along.
 test "a file replaced during a copy that finished is never trashed by its undo" {
     provide { satchel.Live, std.Unsafe } {
         std.r#test.with_temp_dir("satchel-ops-stalled") { d =>
             put(d, "gate", "gate")?
             mkdir(d, "into")?
+            let held = std.os.windows()
             let o = go_with(.Copy { sources: paths(d, ["gate"]), dest: at(d, "into") }, Rig {}) { t, _ =>
                 if t is .Created(p, _) {
-                    assert (try satchel.fs.rename(p, at(d, "aside"))) is .Ok(_)
-                    assert (try satchel.fs.write(p, "OTHER APP DATA")) is .Ok(_)
+                    assert (try satchel.fs.rename(p, at(d, "aside"))) is .Ok(_) != held
+                    if !held { assert (try satchel.fs.write(p, "OTHER APP DATA")) is .Ok(_) }
                 }
                 .Go
             }
             assert rel(d, o.results) == ["into/gate"]
+            if held {
+                assert text(d, "into/gate") == "gate"
+                undo_ok(the(o.undo))
+                assert !there(d, "into/gate") && text(d, "gate") == "gate"
+                return
+            }
             // What Satchel wrote went where the other app put it.
             assert text(d, "aside") == "gate"
             let _ = undo_refused(the(o.undo))
