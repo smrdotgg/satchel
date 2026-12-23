@@ -8,7 +8,7 @@
 /// satchel-drag t=1251.3 drag-out end row="a.txt" outcome=Cancelled ev=LeftMouseUp pressed=0 mode=kCFRunLoopDefaultMode
 /// satchel-drag t=1803.0 loop mode=kCFRunLoopDefaultMode
 /// satchel-drag t=2101.4 appkit KeyDown chars="j" mode=kCFRunLoopDefaultMode
-/// satchel-drag t=2101.6 key Command('j') cmd -> Jump
+/// satchel-drag t=2101.6 key "j" cmd=true shift=false alt=false -> Cmd.Jump
 /// ```
 ///
 /// - `drag-out ask`: a row was asked what to drag (the pointer crossed the threshold), with the
@@ -22,7 +22,8 @@
 /// - `appkit`: every key press and left-button press, drag and release AppKit dispatches to the
 ///   app (a local event monitor). A nested tracking loop takes its events without dispatching
 ///   them, so a key typed while a drag session is still running shows no `appkit` line.
-/// - `key`: a key that reached Satchel, and the command it ran (or `unhandled`).
+/// - `key`: a key that reached Satchel, and the command it ran (or `unhandled`; `passed on` when it
+///   wasn't Satchel's).
 /// - `drop-hover` and `drop`: a drag over a folder row or the list, and a drop on one.
 /// - `note`: the status bar told about a drag nothing took, for a drag-out that was refused.
 ///
@@ -46,13 +47,18 @@ pub shareable extern service MacInput {
     @objc("charactersIgnoringModifiers") fn chars(event: satchel.openwith.MacObj) -> Option<satchel.openwith.MacObj>;
 }
 
-/// The drag log. `Log {}` is one that's off.
+/// The drag log ([`Log.off`]: none).
 pub struct Log {
     /// When it started, if it's on.
     priv start: Option<u64> = .None
+    /// The row that was last asked what to drag.
+    priv row: str = ""
     /// The run loop mode last logged, so `loop` lines show only changes.
     priv mode: str = ""
 }
+
+/// None at all.
+pub fn Log.off() -> Log { Log {} }
 
 /// Reads `SATCHEL_DRAG_LOG`.
 pub fn Log.open() -> Log needs { satchel.Os } {
@@ -69,6 +75,29 @@ pub fn Log.log(l: Log, line: () -> str) needs { satchel.Os } { if l.start is .So
 priv fn say(start: u64, line: str) needs { satchel.Os } {
     let ms = (std.sys.Clock.now() - start).to_f64() / 1e6
     satchel.coldstart.err("satchel-drag t=${std.text.fmt_f64_fixed_ties_even(ms, 1)} $line")
+}
+
+/// Row `row` was asked what to drag out of the window.
+pub fn Log.asked(mut l: Log, row: str) needs { satchel.Os } {
+    let start = l.start ?? return
+    l.row = std.text.fmt_quoted(row)
+    say(start, "drag-out ask row=${l.row} ${appkit()} -> offered")
+}
+
+/// The system is about to be given the drag.
+pub fn Log.begins(l: Log) needs { satchel.Os } { l.log { => "drag-out row=${l.row}" } }
+
+/// The system's drag began, with these mouse buttons down where that's known. `released`: the button was up by
+/// then, and the drag was given its release again.
+pub fn Log.started(l: Log, pressed: Option<u64>, released: bool) needs { satchel.Os } {
+    l.log { => "drag-out started pressed=${if pressed is .Some(m) { "$m" } else { "-" }}${if released { " -> released (posted a left-mouse-up)" } else { "" }}" }
+}
+
+/// The drag is over.
+pub fn Log.ended(l: Log, how: Option<satchel.host.Act>) needs { satchel.Os } {
+    let start = l.start ?? return
+    let outcome = match how { .Some(.Copy) => "Copied", .Some(.Move) => "Moved", .Some(.Link) => "Linked", .None => "Cancelled" }
+    say(start, "drag-out end row=${l.row} outcome=$outcome ${appkit()}")
 }
 
 /// Each time round the main loop: the run loop's mode, when it changed.

@@ -168,7 +168,7 @@ priv fn State.row_dest(s: State, id: u64, os: std.path.OsPath) -> Option<satchel
 
 /// Files from another app (or Satchel's own, dragged out and back) are over `on`: what takes them lights up,
 /// and the system hears what letting go would do.
-fn State.hover_over(mut s: State, mut app: App, move on: Option<Spot>, h: satchel.host.Hover) {
+fn State.hover_over(mut s: State, mut app: App, move on: Option<Spot>, h: satchel.host.Hover) needs { satchel.Os } {
     // Over a search's list, only its folders take files; the Drives view takes none.
     let would: Option<satchel.host.Act> = match on {
         .None => .None
@@ -176,11 +176,18 @@ fn State.hover_over(mut s: State, mut app: App, move on: Option<Spot>, h: satche
         .Some(.List { pane }) => if s.pane_ix(pane) is .Some(ix) && !s.panes[ix].f.is_drives() { .Some(if h.act is .Copy { .Copy } else { .Move }) } else { .None }
         .Some(_) => .Some(if h.act is .Copy { .Copy } else { .Move })
     }
-    if s.drop_spot != on { s.drop_over(move on) }
+    if s.drop_spot != on { s.log_hover(app, on); s.drop_over(move on) }
     app.fx.push(.Hover(would))
 }
 
-fn State.hover_left(mut s: State) { if s.drop_spot is .Some(_) { s.drop_over(.None) } }
+fn State.hover_left(mut s: State, app: App) needs { satchel.Os } { if s.drop_spot is .Some(_) { s.log_hover(app, .None); s.drop_over(.None) } }
+
+/// Logs that files held over the window went from what they were over to `on`, where either is a folder's row.
+priv fn State.log_hover(s: State, app: App, on: Option<Spot>) needs { satchel.Os } {
+    if !app.drags.on() { return }
+    if s.drop_spot is .Some(.Row { os, .. }) { app.drags.log { => "drop-hover on=${std.text.fmt_quoted(satchel.fs.lossy(os))} over=false" } }
+    if on is .Some(.Row { os, .. }) { app.drags.log { => "drop-hover on=${std.text.fmt_quoted(satchel.fs.lossy(os))} over=true" } }
+}
 
 /// Files let go over `on`. Satchel's own carry what their listing knew of each, so they're checked as a drop
 /// inside the window is.
@@ -198,14 +205,21 @@ fn State.dropped_on(mut s: State, mut app: App, move on: Option<Spot>, d: satche
         .None => ()
         .Some(.Sidebar) => s.drop_on_sidebar(mut app, d.files)
         .Some(.List { pane }) => {
+            app.drags.log { => "drop on=list files=${d.files.len()}" }
             let .Some(ix) = s.pane_ix(pane) else { return }
             if s.panes[ix].f.is_drives() { return }
             // Results come from many folders: a drop needs a folder's row to land on.
             if s.panes[ix].f.searching() { s.note = .Some("Drop onto a folder in the results, or leave the search (Esc) to drop here"); return }
             s.drop_into(mut app, d.files, s.panes[ix].f.dest(), move expect, alt)
         }
-        .Some(.Row { pane, os }) => if s.row_dest(pane, os) is .Some(dest) { s.drop_into(mut app, d.files, dest, move expect, alt) }
-        .Some(.Column { dest, .. }) => s.drop_into(mut app, d.files, dest, move expect, alt)
+        .Some(.Row { pane, os }) => if s.row_dest(pane, os) is .Some(dest) {
+            app.drags.log { => "drop on=${std.text.fmt_quoted(satchel.fs.lossy(dest.path))} files=${d.files.len()}" }
+            s.drop_into(mut app, d.files, dest, move expect, alt)
+        }
+        .Some(.Column { dest, .. }) => {
+            app.drags.log { => "drop on=${std.text.fmt_quoted(satchel.fs.lossy(dest.path))} files=${d.files.len()}" }
+            s.drop_into(mut app, d.files, dest, move expect, alt)
+        }
     }
 }
 
@@ -216,10 +230,12 @@ pub struct Dragged { pub files: Vec<std.path.OsPath>, pub expect: satchel.ops.Ch
 /// it, else the row, as listed. Nothing is read from the disk here (a slow one would freeze the window). What
 /// another app does with a drop is that app's to check. Rows showing a label don't drag until the folder is
 /// read again. False when no drag starts.
-pub fn State.drag_out(mut s: State, mut app: App, id: u64, i: u64, version: u64) -> bool {
+pub fn State.drag_out(mut s: State, mut app: App, id: u64, i: u64, version: u64) -> bool needs { satchel.Os } {
     let .Some(ix) = s.pane_ix(id) else { return false }
     let f = s.panes[ix].f
-    if f.version != version || f.drag_updating(i) { return false }
+    if f.version != version { return false }
+    if app.drags.on() && f.entry(i) is .Some(e) { app.drags.asked(e.name) }
+    if f.drag_updating(i) { return false }
     let files = f.drag_paths(i)
     if files.is_empty() { return false }
     app.dragged = .Some(Dragged { files: files.clone(), expect: f.drag_checks(i) })
@@ -231,9 +247,13 @@ pub fn State.drag_out(mut s: State, mut app: App, id: u64, i: u64, version: u64)
 /// into a folder here.
 fn State.drag_out_ended(mut s: State, mut app: App, how: Option<satchel.host.Act>) needs { satchel.Os } {
     app.dragged = .None
+    app.drags.ended(how)
     match how {
         .Some(.Move) => s.reload(mut app)
-        .None => s.note = .Some(DRAG_NOT_TAKEN)
+        .None => {
+            s.note = .Some(DRAG_NOT_TAKEN)
+            app.drags.log { => "note ${std.text.fmt_quoted(DRAG_NOT_TAKEN)}" }
+        }
         _ => ()
     }
 }
