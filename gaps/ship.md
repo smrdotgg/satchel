@@ -23,6 +23,11 @@ Nobody using Satchel notices any of these, unless it says so.
   anything newer in the parts written in C and Objective-C. **Not tried** on a Mac older than CI's.
 - **No Blood for Intel Macs** either, so an Intel Mac can't build Satchel. The Intel slice is made on
   an Apple silicon one.
+- **`--target x86_64-apple-darwin` doesn't build.** What Blood hands Clang measures from one file to a
+  name in another, which can't be written for Intel Macs, so Clang stops with "unsupported relocation
+  with subtraction expression". `scripts/package.sh` gives Blood a compiler of its own that puts an
+  empty, weak name in each file; the linker then takes the real one. If Blood writes these names
+  another way, the build stops with the same error, or because the names aren't in the program.
 
 ## What `ui` asks for
 

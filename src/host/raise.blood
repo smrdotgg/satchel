@@ -61,9 +61,10 @@ fn token_time(token: str) -> u32 {
 /// Asks the window manager, which also takes it out of the taskbar.
 fn X11.raise(x: X11, win: u32, token: str) needs { satchel.Os } {
     if !(std.os.target() is .Linux) || x.c == 0 { return }
-    let time = token_time(token)
-    // From a program, at that time, with none of its windows active that it knows of.
-    let e: [u32; 8] = [E_MESSAGE | 32 << 8, win, x.at.active, 1, if time == 0 { x.now } else { time }, 0, 0, 0]
+    // From a program, with none of its windows active that it knows of, at the time the token names. Without
+    // one it's now (0): the last time heard of here may be before another window got the keys, and then a window
+    // manager doesn't give them away.
+    let e: [u32; 8] = [E_MESSAGE | 32 << 8, win, x.at.active, 1, token_time(token), 0, 0, 0]
     // `SubstructureNotify | SubstructureRedirect`.
     let _ = Xcb.send(x.c, 0u8, x.root, 0x18_0000, e)
     let _ = Xcb.flush(x.c)

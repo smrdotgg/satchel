@@ -183,6 +183,7 @@ fn State.on_batch(mut s: State, mut app: App, move m: satchel.batch.Msg) needs {
             set_field(mut b, field, text)
         }
         .Into(field) => b.field = field
+        .Tab { from, back } => { b.field = from.next(back); s.fx.push(.Focus(b.field.key())) }
         .Flip(.Regex) => b.regex = !b.regex
         .Flip(.MatchCase) => b.case_sensitive = !b.case_sensitive
         .Flip(.IncludeExt) => b.include_ext = !b.include_ext
@@ -238,10 +239,10 @@ pub fn State.batch_field_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui
 }
 
 /// The window's keys while the dialog is open and no field has them: the same keys as in a field, typing
-/// goes to the field that had them last (Find at first), Tab goes on to focus a field, and nothing else
+/// goes to the field that had them last (Find at first), Tab gives them back to it, and nothing else
 /// reaches the window.
 fn State.batch_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
-    if key is .Tab { return false }
+    if key is .Tab { if s.batch is .Some(b) { s.fx.push(.Focus(b.field.key())) }; return true }
     if s.batch_field_key(mut app, key, mods) { return true }
     if typed(key, mods) is .Some(text) && s.batch is .Some(b) {
         let field = b.field
