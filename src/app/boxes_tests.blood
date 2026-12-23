@@ -84,7 +84,7 @@ test "the palette runs what's chosen, or says why it can't" {
         assert rig.s.palette is .None
         // The shortcut that opened it closes it.
         rig.run(.Palette)
-        if rig.s.keymap.shortcut(.Palette) is .Some(c) { let _ = rig.key(satchel.commands.chord_spec(c)) }
+        let _ = rig.key("mod+k")
         assert rig.s.palette is .None
     }
 }
@@ -186,6 +186,53 @@ test "invert, and select every item of a kind" {
         rig.run(.Reload)
         rig.settle()
         assert picked(rig) == " a.jpg b.JPG" && rig.names().contains("0-new.txt")
+    }
+}
+
+/// Commands act on the selection, never on a cursor that was taken off it.
+test "opening the selected folder, and a pattern that takes out everything" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-pick-into")?
+        defer rig.close()
+        rig.fill(["d/", "d/a-dir/", "d/b-dir/", "d/c.txt"])?
+        rig.go(rig.path("d"))
+        rig.s.panes[0].f.select(0)
+        rig.s.panes[0].f.toggle_mark(1)
+        rig.s.panes[0].f.toggle_mark(1)
+        assert picked(rig) == " a-dir"
+        rig.run(.Into)
+        rig.settle()
+        assert rig.at() == rig.path("d/a-dir")
+        rig.run(.Parent)
+        rig.settle()
+        rig.run(.SelectAll)
+        rig.run(.SelectPattern)
+        rig.type("*")
+        let _ = rig.key("alt+enter")
+        assert rig.s.panes[0].f.targets().is_empty()
+    }
+}
+
+test "a pattern matches a renamed item once its folder is read" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-pick-renamed")?
+        defer rig.close()
+        rig.fill(["d/", "d/a", "d/b"])?
+        rig.go(rig.path("d"))
+        rig.run(.Split)
+        rig.settle()
+        rig.pick("a")
+        rig.relabel("zed")
+        rig.run(.SelectPattern)
+        rig.type("a")
+        let _ = rig.key("enter")
+        assert rig.s.unavailable(rig.app, .Copy) == .Some(UPDATING)
+        rig.settle()
+        let _ = rig.key("escape")
+        rig.run(.SelectPattern)
+        rig.type("z*")
+        let _ = rig.key("enter")
+        assert picked(rig) == " zed"
     }
 }
 

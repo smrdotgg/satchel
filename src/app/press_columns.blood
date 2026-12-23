@@ -1,0 +1,160 @@
+/// The pointer in the column view: a press in another column makes it the active one, then does there what
+/// it does in a list.
+namespace satchel.app
+
+fn State.on_cols(mut s: State, mut app: App, m: satchel.view.ColMsg) needs { satchel.Os } {
+    match m {
+        .Ev { pane, uid, version, ev } => s.column_event(mut app, pane, uid, version, ev)
+        .Width { pane, slide } => {
+            if slide is .Start && !s.activate_id(pane) { return }
+            s.on_size(mut app, .Divider { pull: pull_of(slide), dx: dx_of(slide) })
+        }
+        .Back(pane) => if s.activate_id(pane) {
+            let ix = s.active
+            s.panes[ix].f.columns_back()
+        }
+    }
+}
+
+/// Where column `uid` of pane `ix` is on screen, when it isn't the active one.
+priv fn State.column_rect(s: State, ix: u64, uid: u64) -> Option<ui.Rect> {
+    let f = s.panes[ix].f
+    let at = satchel.view.placed(s).pane(f.id)?
+    let .Some(cols) = f.cols else { return .None }
+    for c in satchel.view.columns_at(f, s.col_w, at.body) {
+        let is = if c.k < cols.active() { cols.left[c.k].uid == uid } else { c.k > cols.active() && cols.right is .Some(r) && r.uid == uid }
+        if is { return .Some(c.r) }
+    }
+    .None
+}
+
+/// What the pointer did in column `uid` of pane `id`, drawn when its rows were `version`'s.
+priv fn State.column_event(mut s: State, mut app: App, id: u64, uid: u64, version: u64, ev: satchel.view.ListEv) needs { satchel.Os } {
+    let .Some(ix) = s.pane_ix(id) else { return }
+    let .Some(r) = s.column_rect(ix, uid) else { return }
+    match ev {
+        .Down { at, button, .. } => if button is .Left | .Right { s.column_down(mut app, id, uid, version, at, r, button) }
+        // The press it began goes on in the active list.
+        .Move(p) => if s.held is .None { s.hover = if p.item is .Some(i) { .Some((satchel.view.hovered_col(uid), i)) } else { .None } } else { s.list_drag(mut app, id, r.x + p.x, r.y + p.y) }
+        .Up { at, button: .Left } => s.list_up(mut app, id, at, r.x + at.x, r.y + at.y)
+        .Up { .. } => ()
+        .Cancel => s.let_go(mut app)
+        .Leave => if s.hover is .Some((on, _)) && on == satchel.view.hovered_col(uid) { s.hover = .None }
+        .Wheel { at, dx, dy, precise } => {
+            s.pointer = .Some([r.x + at.x, r.y + at.y])
+            if !s.wheel_columns(ix, dx, dy, at.mods.shift && !precise) && s.panes[ix].f.cols is .Some(cols) && cols.by_uid(uid) is .Some(c) { s.scroll_column(ix, uid, c.scroll + dy) }
+        }
+    }
+}
+
+/// A wheel turned sideways over pane `ix`'s columns, or one with Shift held, scrolls them by whole columns.
+/// False when it's for the rows.
+fn State.wheel_columns(mut s: State, ix: u64, dx: f32, dy: f32, shift: bool) -> bool {
+    if !satchel.view.has_columns(s.panes[ix].f) || s.panes[ix].f.cols is .None { return false }
+    let by = if dx != 0.0 && std.f32.abs(dx) >= std.f32.abs(dy) { dx } else if shift { dy } else { return false }
+    let _ = s.panes[ix].f.columns_wheel(by)
+    s.look_under_pointer()
+    true
+}
+
+/// The button went down in column `uid`: it's the active one from here on, with the item pressed selected,
+/// and what's dragged is dragged in it. The other button has a menu there.
+priv fn State.column_down(mut s: State, mut app: App, id: u64, uid: u64, version: u64, p: satchel.view.Spot, r: ui.Rect, button: ui.Button) needs { satchel.Os } {
+    s.let_go(mut app)
+    let .Some(ix) = s.pane_ix(id) else { return }
+    let path: Option<std.path.OsPath> = .None
+    let name: Option<std.path.OsPath> = .None
+    if s.panes[ix].f.cols is .Some(cols) && cols.by_uid(uid) is .Some(c) {
+        if c.version != version { return }
+        path = .Some(c.path.clone())
+        if p.item is .Some(i) && c.entry(i) is .Some(e) { name = .Some(e.os.clone()) }
+    }
+    let .Some(path) = path else { return }
+    if !s.activate_column(mut app, id, path, name) { return }
+    let _ = s.look(mut app)
+    let ix = s.active
+    let row: Option<u64> = if name is .Some(n) { s.panes[ix].f.row_of(n) } else { .None }
+    let (x, y) = (r.x + p.x, r.y + p.y)
+    if button is .Right { s.context_menu(mut app, row, x, y); return }
+    let version = s.panes[ix].f.version
+    let .Some(name) = name else {
+        // From its blank space a rectangle can be dragged out, as in the active column.
+        let .Some(at) = satchel.view.placed(s).pane(id) else { return }
+        let body = satchel.view.list_at(s.panes[ix].f, s.col_w, at.body)
+        s.list_down(mut app, id, version, satchel.view.Spot { item: .None, ..p }, x, y, false, body)
+        return
+    }
+    // The press was the click; its release isn't another, and a second one opens it.
+    let _ = s.clicks.second_click(id, name, p.now, [x, y], satchel.click.double_click_interval())
+    let _ = s.clicks.click_down(true)
+    if row is .Some(i) { s.held = .Some(Held { on: .Item { pane: id, i, version }, x, y }) }
+}
+
+/// Makes the column of pane `id` that shows `path` the active one, with its item `name` selected. A press
+/// elsewhere ends an inline rename by committing it, as in the list, then goes on. False when it isn't one of
+/// the columns any more, or the rename can't go yet.
+pub fn State.activate_column(mut s: State, mut app: App, id: u64, path: std.path.OsPath, name: Option<std.path.OsPath>) -> bool needs { satchel.Os } {
+    if !s.activate_id(id) || !s.rename_let_go(mut app) { return false }
+    let ix = s.active
+    // Already the active column (a press queued behind the one that made it so): the item pressed is still the
+    // one to select, now or when its listing lands.
+    if s.panes[ix].f.cwd == path && !(s.panes[ix].f.pending is .Some(p) && p.path != path) {
+        if name is .Some(n) { s.panes[ix].f.press(n, mut s.fx) }
+        return true
+    }
+    let pick = name.clone()
+    if pick is .None && s.panes[ix].f.cols is .Some(cols) && cols.column(path) is .Some(c) { pick = c.pick.clone() }
+    let select: Vec<std.path.OsPath> = if pick is .Some(n) { [n.clone()] } else { [] }
+    let req = app.next_request()
+    s.adopt_column(mut app, req, path, .New, select)
+}
+
+/// Scrolls column `uid` of pane `ix` to `to` points from its top, or as near as it goes.
+fn State.scroll_column(mut s: State, ix: u64, uid: u64, to: f32) {
+    let .Some(r) = s.column_rect(ix, uid) else { return }
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.cols) else { return }
+    let cols = move took
+    cols.each({ _, mut c => if c.uid == uid { c.scroll = satchel.view.column_rows(c, r.h).to(to.to_f64()).at.to_f32() } })
+    s.panes[ix].f.cols = .Some(move cols)
+    s.look_under_pointer()
+}
+
+/// The pane and the number of the column, not an active one, whose list has this key.
+fn State.column_keyed(s: State, list: str) -> Option<(u64, u64)> {
+    for ix in 0..s.panes.len() {
+        let .Some(cols) = s.panes[ix].f.cols else { continue }
+        for c in cols.left { if c.key() == list { return .Some((ix, c.uid)) } }
+        if cols.right is .Some(c) && c.key() == list { return .Some((ix, c.uid)) }
+    }
+    .None
+}
+
+/// Column `uid` of pane `ix` scrolled as little as shows its row `row`.
+fn State.reveal_in_column(mut s: State, ix: u64, uid: u64, row: u64) {
+    let .Some(r) = s.column_rect(ix, uid) else { return }
+    if s.panes[ix].f.cols is .Some(cols) && cols.by_uid(uid) is .Some(c) { s.scroll_column(ix, uid, satchel.view.column_rows(c, r.h).reveal(row).at.to_f32()) }
+}
+
+/// Pane `ix`'s columns as they lie in `body`: how far each can be scrolled, and where a drag let go would
+/// land.
+fn State.lay_columns(mut s: State, ix: u64, body: ui.Rect) {
+    let at = satchel.view.columns_at(s.panes[ix].f, s.col_w, body)
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.cols) else { return }
+    let cols = move took
+    cols.hits.clear()
+    cols.each({ _, mut c => if c.listed() { c.scroll = satchel.view.column_rows(c, body.h).to(c.scroll.to_f64()).at.to_f32() } })
+    let active = cols.active()
+    for c in at {
+        let rect: [f32; 4] = [c.r.x, c.r.y, c.r.w, c.r.h]
+        if c.k == active {
+            if s.panes[ix].f.col_uid is .Some(uid) { cols.hits.push(satchel.columns.Hit { rect, uid, path: s.panes[ix].f.cwd.clone(), dir_id: s.panes[ix].f.dir_id }) }
+        } else if c.k < active {
+            cols.hits.push(satchel.columns.Hit { rect, uid: cols.left[c.k].uid, path: cols.left[c.k].path.clone(), dir_id: cols.left[c.k].dir_id })
+        } else if cols.right is .Some(right) { cols.hits.push(satchel.columns.Hit { rect, uid: right.uid, path: right.path.clone(), dir_id: right.dir_id }) }
+    }
+    s.panes[ix].f.cols = .Some(move cols)
+}
+
+/// How far a drag has got, as sizes hear it.
+fn pull_of(slide: satchel.view.Slide) -> Pull { match slide { .Start => .Start, .By { .. } => .Moved, .End => .End, .Cancel => .Cancel } }
+fn dx_of(slide: satchel.view.Slide) -> f32 { if slide is .By { dx, .. } { dx } else { 0.0 } }

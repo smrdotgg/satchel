@@ -27,10 +27,13 @@ pub enum Grip {
     Item { pane: u64, i: u64, version: u64 }
     /// The rest of a list: an item's empty part, or no item at all. A selection rectangle starts here.
     Room { pane: u64, i: Option<u64>, version: u64 }
+    /// A drive's card, and the room beside the cards.
+    Drive { pane: u64, i: u64 }
+    DriveRoom { pane: u64 }
 }
 
 /// How far the pointer is from where the button went down.
-priv fn Held.moved(h: Held, x: f32, y: f32) -> (f32, f32) { (x - h.x, y - h.y) }
+fn Held.moved(h: Held, x: f32, y: f32) -> (f32, f32) { (x - h.x, y - h.y) }
 
 priv fn far(d: (f32, f32)) -> bool { std.f32.hypot(d.0, d.1) > satchel.view.DRAG_START }
 
@@ -51,6 +54,7 @@ priv fn State.place_touched(mut s: State, mut app: App, i: u64, t: satchel.view.
             s.held = .Some(Held { on: .Place { i }, x, y })
             if s.clicks.click_down(s.settings.click_on_press) { s.go_place(mut app, i) }
         }
+        .Down { x, y, button: .Right, .. } => s.sidebar_menu(mut app, i, x, y)
         .Move { x, y } => {
             let .Some(h) = s.held else { return }
             if h.on != (Grip.Place { i }) { return }
@@ -143,25 +147,22 @@ fn State.on_list(mut s: State, mut app: App, move m: satchel.view.ListMsg) needs
     match move m {
         .Sort { pane, key } => if s.activate_id(pane) { s.set_sort(key); s.reveal() }
         .HeaderMenu { pane, x, y } => s.on_menu(mut app, .Open { on: .Header { pane }, x, y })
-        .Edge { pane, field, slack, slide } => s.drag_edge(mut app, pane, field, slack, slide)
+        .Edge { pane, field, slack, slide } => {
+            if slide is .Start && !s.activate_id(pane) { return }
+            s.on_size(mut app, .Head { field, slack, pull: pull_of(slide), dx: dx_of(slide) })
+        }
         .Ev { pane, version, grab, ev } => s.list_event(mut app, pane, version, grab, ev)
     }
-}
-
-/// A column header's left edge is dragged: `slack` is what the name could give when it was drawn.
-priv fn State.drag_edge(mut s: State, mut app: App, id: u64, field: satchel.listcols.Field, slack: f32, slide: satchel.view.Slide) {
-    if slide is .Start && !s.activate_id(id) { return }
-    let (pull, dx): (Pull, f32) = match slide { .Start => (.Start, 0.0), .By { dx, .. } => (.Moved, dx), .End => (.End, 0.0), .Cancel => (.Cancel, 0.0) }
-    s.on_size(mut app, .Head { field, slack, pull, dx })
 }
 
 /// What the pointer did in pane `id`'s list, drawn when it was at `version`. `grab`: on an item where it
 /// drags from.
 priv fn State.list_event(mut s: State, mut app: App, id: u64, version: u64, grab: bool, ev: satchel.view.ListEv) needs { satchel.Os } {
-    let .Some(at) = satchel.view.placed(s).pane(id) else { return }
-    let (ox, oy) = (at.body.x, at.body.y)
+    let (.Some(at), .Some(ix)) = (satchel.view.placed(s).pane(id), s.pane_ix(id)) else { return }
+    let body = satchel.view.list_at(s.panes[ix].f, s.col_w, at.body)
+    let (ox, oy) = (body.x, body.y)
     match ev {
-        .Down { at: p, button: .Left, .. } => s.list_down(mut app, id, version, p, ox + p.x, oy + p.y, grab, at.body)
+        .Down { at: p, button: .Left, .. } => s.list_down(mut app, id, version, p, ox + p.x, oy + p.y, grab, body)
         .Down { at: p, button: .Right, .. } => s.on_menu(mut app, .Open { on: if p.item is .Some(i) { .Row { pane: id, i, version } } else { .Space { pane: id } }, x: ox + p.x, y: oy + p.y })
         .Down { .. } => ()
         .Move(p) => if s.held is .None { s.point_at(id, p.item) } else { s.list_drag(mut app, id, ox + p.x, oy + p.y) }
@@ -169,10 +170,9 @@ priv fn State.list_event(mut s: State, mut app: App, id: u64, version: u64, grab
         .Up { .. } => ()
         .Cancel => s.let_go(mut app)
         .Leave => if s.hover is .Some((pane, _)) && pane == id { s.hover = .None }
-        .Wheel { at: p, dy, .. } => {
-            let .Some(ix) = s.pane_ix(id) else { return }
+        .Wheel { at: p, dx, dy, precise } => {
             s.pointer = .Some([ox + p.x, oy + p.y])
-            s.scroll_list(ix, s.panes[ix].f.scroll + dy)
+            if !s.wheel_columns(ix, dx, dy, p.mods.shift && !precise) { s.scroll_list(ix, s.panes[ix].f.scroll + dy) }
         }
     }
 }
@@ -180,7 +180,7 @@ priv fn State.list_event(mut s: State, mut app: App, id: u64, version: u64, grab
 /// The pointer is over item `i` of pane `id`'s list, with no button down.
 priv fn State.point_at(mut s: State, id: u64, i: Option<u64>) { s.hover = if i is .Some(i) { .Some((id, i)) } else { .None } }
 
-priv fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel.view.Spot, x: f32, y: f32, grab: bool, body: ui.Rect) needs { satchel.Os } {
+fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel.view.Spot, x: f32, y: f32, grab: bool, body: ui.Rect) needs { satchel.Os } {
     s.let_go(mut app)
     if !s.activate_id(id) { return }
     let ix = s.active
@@ -229,10 +229,7 @@ priv fn State.click_item(mut s: State, mut app: App, ix: u64, i: u64, second: bo
     }
     // A press on another item ends an inline rename by committing it, then does what it does. Only while
     // the rename can't go (another operation is running) does the press stop there, the field staying open.
-    if s.rename is .Some(r) && s.panes[ix].f.entries[s.panes[ix].f.visible.at(i)].os != r.os {
-        s.press_ends_rename(mut app)
-        if s.rename is .Some(_) { return }
-    }
+    if s.rename is .Some(r) && s.panes[ix].f.entries[s.panes[ix].f.visible.at(i)].os != r.os && !s.rename_let_go(mut app) { return }
     // The results take the keys from the search field.
     s.focus_results(ix)
     if mods.shift { s.panes[ix].f.extend_to(i) }
@@ -243,11 +240,14 @@ priv fn State.click_item(mut s: State, mut app: App, ix: u64, i: u64, second: bo
     } else { s.panes[ix].f.select(i) }
 }
 
-/// A press outside the rename's field.
-priv fn State.press_ends_rename(mut s: State, mut app: App) needs { satchel.Os } { s.commit_rename(mut app) }
+/// A press outside the rename's field commits it. False while it can't go.
+fn State.rename_let_go(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    if s.rename is .Some(_) { s.commit_rename(mut app) }
+    s.rename is .None
+}
 
 /// The pointer moved to window point (`x`, `y`) with the button that went down in pane `id`'s list held.
-priv fn State.list_drag(mut s: State, mut app: App, id: u64, x: f32, y: f32) needs { satchel.Os } {
+fn State.list_drag(mut s: State, mut app: App, id: u64, x: f32, y: f32) needs { satchel.Os } {
     let .Some(h) = s.held else { return }
     let d = h.moved(x, y)
     match h.on {
@@ -257,7 +257,13 @@ priv fn State.list_drag(mut s: State, mut app: App, id: u64, x: f32, y: f32) nee
         }
         .Item { pane, i, version } => if pane == id {
             s.clicks.click_dragged(d.0, d.1)
-            if far(d) { s.drag_item(mut app, pane, i, version, .Over(s.row_over(pane, x, y))) }
+            if !far(d) { return }
+            if s.goes_out(x, y) {
+                // It goes on as the system's own drag, which has the pointer from here.
+                s.held = .None
+                s.clicks.clicks_done()
+                s.drag_item(mut app, pane, i, version, .Out)
+            } else { s.drag_item(mut app, pane, i, version, .Over(s.row_over(pane, x, y))) }
         }
         _ => ()
     }
@@ -277,7 +283,7 @@ priv fn State.drag_band(mut s: State, id: u64, x: f32, y: f32, d: (f32, f32)) {
     s.band = .Some(move b)
 }
 
-priv fn State.list_up(mut s: State, mut app: App, id: u64, p: satchel.view.Spot, x: f32, y: f32) needs { satchel.Os } {
+fn State.list_up(mut s: State, mut app: App, id: u64, p: satchel.view.Spot, x: f32, y: f32) needs { satchel.Os } {
     let .Some(h) = std.mem.take(mut s.held) else { return }
     s.clicks.click_up(p.now)
     let d = h.moved(x, y)
@@ -310,12 +316,18 @@ priv fn State.drag_item(mut s: State, mut app: App, id: u64, i: u64, version: u6
     s.on(mut app, .Rows(RowDrag { pane: id, i, version, stage: move stage }))
 }
 
-/// What takes a row dragged from pane `id` to window point (`x`, `y`): the sidebar, or the other pane's
-/// folder. Nothing in its own list does.
+/// Whether a row dragged to window point (`x`, `y`) goes on as the system's drag, for other apps: once it's
+/// out of the window.
+priv fn State.goes_out(s: State, x: f32, y: f32) -> bool { x < 0.0 || y < 0.0 || x >= s.size[0] || y >= s.size[1] }
+
+/// What takes a row dragged from pane `id` to window point (`x`, `y`): the sidebar, the other pane's folder,
+/// or in the column view the folder's row or the column under it. Nothing else in its own pane does.
 priv fn State.row_over(s: State, id: u64, x: f32, y: f32) -> Option<Spot> {
     if x < satchel.view.SIDEBAR_W { return .Some(.Sidebar) }
     if satchel.view.placed(s).pane_over(x, y) is .Some(at) && at.id != id { return .Some(.List { pane: at.id }) }
-    .None
+    let ix = s.pane_ix(id)?
+    let (dest, name) = s.panes[ix].f.column_drop_at([x, y], satchel.view.ROW_H)?
+    .Some(.Column { pane: id, dest, name })
 }
 
 /// Whatever is dragged is let go of, undone: the pointer was taken away, or another press began.
@@ -326,6 +338,7 @@ fn State.let_go(mut s: State, mut app: App) needs { satchel.Os } {
         .Place { i } => s.move_place(mut app, i, .Cancelled, 0.0)
         .Tab { pane, j, step } => { let _ = s.drag_tab(mut app, pane, j, .Cancelled, 0.0, step, .None) }
         .Item { pane, i, version } => s.drag_item(mut app, pane, i, version, .Cancel)
+        .Drive { .. } | .DriveRoom { .. } => ()
         .Room { pane, .. } => if std.mem.take(mut s.band) is .Some(took) {
             let b = move took
             let .Some(ix) = s.pane_ix(pane) else { return }

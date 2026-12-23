@@ -1,9 +1,14 @@
 /// The icon view's thumbnails in the window: only the cells on screen, two at once, and gone with their grid.
 namespace satchel.app
 
-/// The panes' grid: 4 cells across, rows `a` to `b` on screen.
-priv fn see(mut r: Rig, a: u64, b: u64) needs { satchel.Os } {
-    r.on(.Cells { pane: r.s.panes[r.s.active].f.id, rows: satchel.band.Range { start: a, end: b }, cols: 4 })
+/// The active pane's grid is laid out: 4 cells across, rows `a` to `b` on screen.
+priv fn see(mut r: Rig, a: u64, b: u64) needs { satchel.Os } { see_in(mut r, r.s.active, a, b) }
+
+priv fn see_in(mut r: Rig, ix: u64, a: u64, b: u64) needs { satchel.Os } {
+    r.s.panes[ix].f.grid_cols = 4
+    r.s.panes[ix].f.grid_rows = .Some(satchel.band.Range { start: a, end: b })
+    let _ = r.s.sync_tiles(mut r.app)
+    r.carry()
 }
 
 /// How many thumbnails the active pane shows, and how many it waits for.
@@ -128,7 +133,7 @@ test "thumbnails go with their grid, whatever hides it" {
         rig.run(.Split)
         rig.settle()
         let grid = rig.s.panes[1 - rig.s.active].f.id
-        rig.on(.Cells { pane: grid, rows: satchel.band.Range { start: 0, end: 3 }, cols: 4 })
+        see_in(mut rig, 1 - rig.s.active, 0, 3)
         rig.settle()
         assert rig.s.thumbs.counts(grid) == (12, 0)
         rig.run(.TogglePreview)

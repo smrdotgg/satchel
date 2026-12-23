@@ -40,12 +40,14 @@ struct Win {
 }
 
 /// Draws what changed. `false` when nothing had.
-priv fn Win.draw(mut w: Win, app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
-    // Decoded pictures become the window's here, and those nobody shows any more leave it.
-    w.state.pictures.settle(mut w.sh)
+priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.WindowHost, satchel.Os } {
     w.begins()
     let vp = w.scene.vp()
     w.state.fit([vp.w, vp.h], w.sh.ui_scale())
+    // The cells on screen are known now: their thumbnails are asked for, and no others.
+    let _ = w.state.sync_tiles(mut app)
+    // Decoded pictures become the window's here, and those nobody shows any more leave it.
+    w.state.pictures.settle(mut w.sh)
     let kind = w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })
     if w.follow_focus(app) { kind = kind.join(w.scene.step_host_with(w.state, mut w.sh, { s, mut v => satchel.view.window_view(mut v, s, app) })) }
     let active = w.scene.wants_frame()
@@ -282,7 +284,7 @@ priv fn Shell.end(move s: Shell) needs { ui.WindowHost, satchel.Os } {
 
 /// Draws window `i` if anything changed.
 priv fn Shell.show(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
-    if !s.wins[i].draw(s.app) || s.wins[i].shown { return }
+    if !s.wins[i].draw(mut s.app) || s.wins[i].shown { return }
     s.wins[i].shown = true
     if s.watch is .None {
         let before = std.mem.replace(mut s.watch, .Some(satchel.volumes.watch(s.app.desk.bell, s.wins[i].native)))
