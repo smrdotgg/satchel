@@ -28,7 +28,7 @@ priv fn read_says(path: str) -> str needs { satchel.Os } {
 }
 
 test "the backup reads back what it wrote" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -149,7 +149,7 @@ test "the folder default is set and removed, leaving every other line" {
 }
 
 test "Linux: make and restore put back exactly what was there" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -172,7 +172,7 @@ test "Linux: make and restore put back exactly what was there" {
 }
 
 test "Linux: restore with nothing before removes what Satchel wrote" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -193,7 +193,7 @@ test "Linux: restore with nothing before removes what Satchel wrote" {
 }
 
 test "Linux: restore leaves settings changed since, and make needs the desktop file" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -210,7 +210,7 @@ test "Linux: restore leaves settings changed since, and make needs the desktop f
 }
 
 test "Linux: a desktop's own list that wins is said" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -223,7 +223,7 @@ test "Linux: a desktop's own list that wins is said" {
 // back as it was, and the backup made for it goes.
 test "Linux: make puts the folder default back when a write fails" {
     if std.os.target() is .Windows { return }
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -284,7 +284,7 @@ test "any mimeapps text takes the folder default and keeps the rest" {
 // changed the user's other lines (a comment in Latin-1, say). Such a file is refused, untouched;
 // and another file manager's activation file is kept and put back byte for byte, whatever it holds.
 test "Linux: a file that can't be read exactly is never rewritten" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -307,7 +307,7 @@ test "Linux: a file that can't be read exactly is never rewritten" {
 // A backup whose folder default holds a line break (damaged, or crafted) would write lines of its
 // own into mimeapps.list on Restore.
 test "Linux: restore refuses a folder default with a line break" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -329,7 +329,7 @@ test "Linux: restore refuses a folder default with a line break" {
 }
 
 test "a headless run never changes the default" {
-    provide { satchel.Live, std.sys.SystemEnv, std.Unsafe } {
+    provide { satchel.Live, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let tmp = dir.path()
@@ -349,13 +349,15 @@ test "a headless run never changes the default" {
 
 test "where the desktop keeps things comes from the environment" {
     let map = std.sys.EnvMap.from([("HOME", "/h"), ("XDG_CONFIG_HOME", "relative"), ("XDG_DATA_HOME", "/d"), ("XDG_DATA_DIRS", "/a:rel:/b"), ("XDG_CURRENT_DESKTOP", "KDE")])?
-    provide { satchel.Live, std.sys.Env.Fixed(map), std.Unsafe } {
-        let d = Dirs.from_env()?
-        assert d.config_home == p("/h/.config") && d.data_home == p("/d") && d.data_dirs == [p("/a"), p("/b")]
-        assert d.desktops == ["kde"] && d.exe is .Some(_)
-    }
-    provide { satchel.Live, std.sys.Env.Empty, std.Unsafe } {
-        assert (try { let _ = Dirs.from_env()?; "" } catch { satchel.Refused { say } => say }) == (if std.os.windows() { "" } else { "HOME isn't set" })
+    provide { satchel.Live, std.Unsafe } {
+        provide { std.sys.Env.Fixed(map) } {
+            let d = Dirs.from_env()?
+            assert d.config_home == p("/h/.config") && d.data_home == p("/d") && d.data_dirs == [p("/a"), p("/b")]
+            assert d.desktops == ["kde"] && d.exe is .Some(_)
+        }
+        provide { std.sys.Env.Empty } {
+            assert (try { let _ = Dirs.from_env()?; "" } catch { satchel.Refused { say } => say }) == (if std.os.windows() { "" } else { "HOME isn't set" })
+        }
     }
 }
 
@@ -381,7 +383,7 @@ priv fn mac(change: Change, bundle: Option<str>, backup: str) -> str needs { Han
 }
 
 test "macOS: make needs the bundle, and restore puts back the old viewer" {
-    provide { satchel.Live, std.sys.SystemEnv, FakeServices, std.Unsafe } {
+    provide { satchel.Live, FakeServices, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let backup = "${dir.path()}/$BACKUP_FILE"
@@ -417,7 +419,7 @@ test "macOS: make needs the bundle, and restore puts back the old viewer" {
 }
 
 test "macOS: restore refuses a viewer that isn't a bundle id" {
-    provide { satchel.Live, std.sys.SystemEnv, FakeServices, std.Unsafe } {
+    provide { satchel.Live, FakeServices, std.Unsafe } {
         let dir = std.r#test.TempDir.with_prefix("satchel-handler")?
         defer dir.close_quiet()
         let backup = "${dir.path()}/$BACKUP_FILE"
