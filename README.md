@@ -1398,7 +1398,7 @@ On the Mac, check:
       terminal) to log the drag's events: each drag-out asked, started (with the buttons down
       then, and "released" when Satchel gave the session its release) and ended, the run loop's
       mode as it changes, every key and click AppKit dispatches, and every key that reaches
-      Satchel (`src/draglog.rs`).
+      Satchel (`src/draglog.blood`).
 
 ### Test by hand on Windows
 

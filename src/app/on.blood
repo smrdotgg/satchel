@@ -86,7 +86,7 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         // An open card asked for it, for its field, or else a paste did.
         .Clip { id, clip } => if !s.card_pasted(app, id, if clip.text.is_empty() { .None } else { .Some(clip.text.clone()) }) { s.paste_reply(mut app, id, clip) }
         .Hover(h) => s.hover_over(mut app, s.spot_at(h.x, h.y), h)
-        .HoverLeft => s.hover_left()
+        .HoverLeft => s.hover_left(app)
         .Drop(d) => s.dropped_on(mut app, s.spot_at(d.x, d.y), d)
         .DragEnded(how) => s.drag_out_ended(mut app, how)
         .Close => s.fx.push(.Close)
@@ -111,8 +111,14 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
 
 /// A key that no field in the window took. False when it isn't Satchel's either.
 pub fn State.key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    let cmd: Option<satchel.commands.Cmd> = if app.drags.on() { s.keymap.pressed(key, mods) } else { .None }
     let took = s.on_key(mut app, key, mods)
     let _ = s.look(mut app)
+    app.drags.log { =>
+        let ran = if !took { "passed on" } else if cmd is .Some(c) { "$c" } else { "unhandled" }
+        let what = if key is .Char { ch } { std.text.fmt_quoted(std.text.from_scalar(ch)) } else { "$key" }
+        "key $what cmd=${mods.cmd} shift=${mods.shift} alt=${mods.opt} -> $ran"
+    }
     took
 }
 
