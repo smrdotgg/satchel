@@ -1,0 +1,73 @@
+/// What a window is told, what it wants done, and what windows tell each other.
+namespace satchel.app
+
+/// What happened in a window, as its views and the main loop say it ([`State.on`]). A view file with
+/// more to say has an enum of its own, wrapped by one variant here.
+pub enum Msg {
+    /// A command: from a button, a menu, the palette.
+    Run(satchel.commands.Cmd)
+    /// A key no field took.
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// The mouse's Back or Forward.
+    Knob(satchel.host.Knob)
+    /// The window took focus, or lost it.
+    Focus(bool)
+    /// Its first frame is on screen: what can wait for that starts.
+    Shown
+    /// What the clipboard holds, for the request `id` ([`AppFx.AskClip`]).
+    Clip { id: u64, clip: satchel.host.Clip }
+    /// Files are over the window, or went away again.
+    Hover(satchel.host.Hover)
+    HoverLeft
+    Drop(satchel.host.Drop)
+    /// Satchel's own drag is over: what the other program did with the files, if it took them.
+    DragEnded(Option<satchel.host.Act>)
+    /// Its close button.
+    Close
+}
+
+/// What the main loop is to do that's no single window's ([`App.fx`]).
+@derive(Eq, Show)
+pub enum AppFx {
+    /// Another window on `path`, beside window `from` and as it is.
+    OpenWindow { from: u64, path: std.path.OsPath }
+    /// Every window closes and Satchel ends.
+    Quit
+    /// Files or text for the clipboard.
+    PutClip(satchel.host.Clip)
+    /// What's on the clipboard, answered to window `win` as [`Msg.Clip`].
+    AskClip { win: u64, id: u64 }
+    /// Drags `files` out of window `win`.
+    StartDrag { win: u64, files: Vec<std.path.OsPath> }
+    /// What dropping what's over a window would do; `None` turns it away.
+    Hover(Option<satchel.host.Act>)
+    /// Satchel is the default for folders now, or isn't any more: whether it serves "Show in folder" is
+    /// looked at again.
+    DefaultChanged
+}
+
+/// What one window tells another, or the app tells a window, which reads it before it next draws.
+pub enum Mail {
+    /// Something every window shows has changed: draw again.
+    Redraw
+    /// The settings were read again or changed.
+    Settings(satchel.config.Config)
+    /// The favorites were changed in another window, or are written.
+    Favorites(satchel.sidebar.Favorites)
+    /// The volumes were read again.
+    Volumes(Vec<satchel.volumes.Volume>)
+    /// A volume came or went: read them.
+    VolumesChanged
+    /// A volume's free space, for whichever folder asked.
+    Space(satchel.volinfo.Answer)
+    /// The Jump history is loaded.
+    HistoryLanded
+    /// The running operation is further along, or done ([`App.finished_op`]), or this window's to show now.
+    Op
+    /// This outcome was undone: a note that still says it goes.
+    Undone(u64)
+    /// Another app asked for these.
+    Show(satchel.incoming.Ask)
+    /// To say in the status bar; `failed`: at once, as an alert.
+    Say { note: str, failed: bool }
+}

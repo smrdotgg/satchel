@@ -1,0 +1,268 @@
+/// The startup read: started by `main` before any window is made, it reads the settings, the sidebar's
+/// favorites and the first folder on a worker, so they overlap the making of the window. The first
+/// window waits at most [`FIRST_PAINT_WAIT`] for them; what isn't in by then lands like anything else.
+namespace satchel.app
+
+/// What the startup read is to do. The environment is read before it, on the main thread: another
+/// can't.
+pub struct Boot {
+    pub dirs: satchel.config.Dirs
+    pub user: str
+    /// What was on the command line, after the program's name.
+    pub args: Vec<std.path.OsPath> = []
+    /// The current folder, when there is one.
+    pub cwd: Option<std.path.OsPath> = .None
+    /// Reads the first folder this many milliseconds late, to check that a slow disk doesn't hold the
+    /// window up.
+    pub slow_ms: u64 = 0
+}
+
+/// The settings and the folder to open.
+pub struct Start {
+    pub config: satchel.config.Config
+    pub start: std.path.OsPath
+    pub places: Vec<(str, std.path.OsPath)>
+    /// A problem with the start folder, or with the sidebar's or the columns' file.
+    pub note: Option<str> = .None
+    /// `places` are the user's own list, from `sidebar.toml`.
+    pub custom: bool = false
+    /// What an operation cut short by quitting left.
+    pub leftovers: Option<satchel.leftovers.Seen> = .None
+    /// The list's columns (`columns.toml`, or the defaults).
+    pub cols: satchel.listcols.ListCols
+}
+
+/// What the startup read says: the settings, and then the folder.
+pub enum Booted {
+    Start(Start)
+    /// The first folder, sorted by this.
+    Listing(satchel.fs.Sort, satchel.fs.Listing)
+    /// The Drives / This PC view (the default on Windows, or `start_folder = "drives"`).
+    Drives(Vec<satchel.drives.Drive>)
+}
+
+/// Reads the environment for the startup read. On the main thread.
+pub fn Boot.read() -> Boot needs { satchel.Os } {
+    let dirs = satchel.config.Dirs.read()
+    let args = [std.path.OsPath.from_bytes(a) for a in std.os.args_bytes()]
+    Boot { user: satchel.volumes.user_name(std.sys.Env.var("USER"), dirs.home), dirs, args, cwd: current_folder() }
+}
+
+priv fn current_folder() -> Option<std.path.OsPath> needs { satchel.Os } {
+    if (try satchel.fs.canonicalize(std.path.OsPath.from_str("."))).ok() is .Some(p) { .Some(p) } else { .None }
+}
+
+/// Does the startup read: on a worker.
+pub fn run_boot(move ask: Boot, task: satchel.Task) -> Booted needs { satchel.Os } {
+    let start = read_start(ask)
+    let dir = start.start.clone()
+    let sort = start.config.settings.sort
+    task.tell(.Boot(.Start(move start)))
+    if ask.slow_ms > 0 { std.time.sleep(std.time.millis(ask.slow_ms.to_i64())) }
+    if satchel.drives.is_drives(dir) { return .Drives(satchel.drives.list(ask.user)) }
+    .Listing(sort, satchel.fs.list(dir, sort))
+}
+
+/// The settings, and which folder to open.
+pub fn read_start(ask: Boot) -> Start needs { satchel.Os } {
+    let config = satchel.config.Config.load(ask.dirs)
+    let (start, note) = start_dir(config.settings, ask)
+    let home = ask.dirs.home.clone()
+    // The user's favorites (sidebar.toml), or the defaults.
+    let file: Option<std.path.OsPath> = if satchel.config.path(ask.dirs) is .Some(p) { .Some(satchel.sidebar.file_path(p)) } else { .None }
+    let fav = satchel.sidebar.load(file, home)
+    let custom = fav.list is .Some(_)
+    let places = if fav.list is .Some(list) { satchel.sidebar.named(list, home) } else { places_for(config.settings, home) }
+    let cols = satchel.listcols.load(satchel.listcols.file_path(ask.dirs), home)
+    let said: Vec<str> = []
+    if note is .Some(n) { said.push(n) }
+    if fav.error is .Some(n) { said.push(n) }
+    if cols.error is .Some(n) { said.push(n) }
+    let leftovers: Option<satchel.leftovers.Seen> = if satchel.leftovers.file(ask.dirs) is .Some(p) { satchel.leftovers.look(p) } else { .None }
+    Start { config, start, places, custom, leftovers, cols: cols.cols, note: if said.is_empty() { .None } else { .Some(std.text.join(said, " · ")) } }
+}
+
+/// The sidebar: the settings file's places, or the ones found on this machine.
+pub fn places_for(s: satchel.config.Settings, home: std.path.OsPath) -> Vec<(str, std.path.OsPath)> needs { satchel.Os } {
+    if s.places is .Some(list) { satchel.sidebar.named(list, home) } else { satchel.fs.places_in(home) }
+}
+
+/// The folder named on the command line, else the settings' start folder, else This PC (drives) on
+/// Windows or the current folder (home when launched from `/`) on macOS and Linux. Also a note when
+/// the start folder isn't there.
+pub fn start_dir(s: satchel.config.Settings, ask: Boot) -> (std.path.OsPath, Option<str>) needs { satchel.Os } {
+    for p in ask.args { if satchel.fs.is_dir(p) { return (p.clone(), .None) } }
+    let note: Option<str> = .None
+    if s.start_folder is .Some(p) {
+        if satchel.drives.is_drives(p) || satchel.fs.is_dir(p) { return (p.clone(), .None) }
+        note = .Some("Settings: start_folder ${satchel.fs.pretty_in(p, ask.dirs.home)} isn't a folder")
+    }
+    (default_start_dir(std.os.target() is .Windows, ask.cwd, ask.dirs.home), note)
+}
+
+/// Where Satchel opens when neither the command line nor `start_folder` says: Drives ("This PC") on
+/// Windows, the current folder elsewhere (or home when launched from `/`).
+pub fn default_start_dir(windows: bool, cwd: Option<std.path.OsPath>, home: std.path.OsPath) -> std.path.OsPath {
+    if windows { return satchel.drives.path() }
+    if cwd is .Some(p) && !p.eq_bytes("/") { p.clone() } else { home.clone() }
+}
+
+// ---- the first window ---------------------------------------------------------------------------
+
+/// The first window, before it exists: its number, and the startup read already on its way.
+pub struct First { pub win: u64, pub lane: u64, pub req: u64 }
+
+/// Starts the startup read, for a window that's about to be made.
+pub fn App.first_window(mut app: App, move ask: Boot) -> First needs { satchel.Os } {
+    let win = app.next_window()
+    let lane = app.lane(win)
+    First { win, lane, req: app.ask(lane, .Boot(move ask)) }
+}
+
+/// The first window's state. Waits at most `ms` for the settings and first folder, then goes on
+/// regardless: whatever isn't in yet lands like any other listing.
+pub fn App.boot(mut app: App, first: First, ms: u64) -> State needs { satchel.Os } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    let start: Option<Start> = .None
+    let folder: Option<Booted> = .None
+    while folder is .None && app.wait_until(first.lane, first.req, deadline) is .Some(a) {
+        let .Boot(said) = move a else { continue }
+        let b = move said
+        if b is .Start(_) {
+            if move b is .Start(s) { start = .Some(move s) }
+        } else {
+            folder = .Some(move b)
+        }
+    }
+    // Without the settings yet: the defaults, in the default start location until they land.
+    let none: Vec<(str, std.path.OsPath)> = []
+    let silent: Option<str> = .None
+    let left: Option<satchel.leftovers.Seen> = .None
+    let (config, cwd, places, note, custom) = if std.mem.take(mut start) is .Some(took) {
+        let s = move took
+        app.cols = s.cols
+        left = s.leftovers.clone()
+        (s.config.clone(), s.start.clone(), s.places.clone(), s.note.clone(), s.custom)
+    } else {
+        (satchel.config.Config.defaults(), default_start_dir(std.os.target() is .Windows, current_folder(), app.dirs.home), move none, move silent, false)
+    }
+    let side = satchel.sidebar.Side.new()
+    side.custom = custom
+    side.look_due = true
+    let summary = config.summary()
+    app.keep_history_as(config.settings)
+    let s = State.assemble(mut app, first.win, config, cwd, places, move side)
+    s.trash_place = satchel.trash.place()
+    s.lanes.boot = first.lane
+    s.note = if summary is .Some(_) { summary } else { note }
+    // The folder is asked for already: its listing lands for this request, now or later, as if the
+    // window had asked for it.
+    s.panes[0].f.request(first.req, s.panes[0].f.cwd.clone(), .Reload, [], false)
+    s.panes[0].f.ask = .None
+    s.boot = .Some(first.req)
+    s.boot_req = .Some(first.req)
+    if std.mem.take(mut folder) is .Some(b) {
+        let said = std.mem.take(mut s.note)
+        let _ = s.land_boot(mut app, move b)
+        // What the settings had to say isn't lost to a folder that can't be read.
+        s.note = both(std.mem.take(mut s.note), move said)
+    }
+    s.take_leftovers(left)
+    // A window opening as columns has them from its first frame.
+    let _ = s.sync_columns(mut app)
+    s
+}
+
+priv fn both(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    if a is .Some(x) && b is .Some(y) { return .Some("$x · $y") }
+    if a is .Some(_) { a } else { b }
+}
+
+/// What the startup read said: the settings, then the first listing, which lands like any other but
+/// only for the request it answers. True when anything changed.
+fn State.land_boot(mut s: State, mut app: App, move b: Booted) -> bool needs { satchel.Os } {
+    match move b {
+        .Start(start) => { s.land_start(mut app, move start); true }
+        .Listing(sort, listing) => {
+            let .Some(req) = s.booted() else { return false }
+            s.land_read(mut app, NO_LANE, satchel.folder.Answer.new(req, sort, move listing))
+        }
+        .Drives(drives) => {
+            let .Some(req) = s.booted() else { return false }
+            s.land_read(mut app, NO_LANE, satchel.folder.Answer.of_drives(req, s.settings.sort, move drives))
+        }
+    }
+}
+
+/// The startup read is over. The request its listing is for: gone when the user navigated (or reloaded)
+/// first, and then it's stale.
+priv fn State.booted(mut s: State) -> Option<u64> {
+    s.boot = .None
+    std.mem.take(mut s.boot_req)
+}
+
+/// The settings, arriving after the window opened (a slow disk under the config folder). A folder only
+/// ever changes together with its listing: the provisional first folder is retargeted to the start
+/// folder only while its first read is still the one it waits for (nothing shown, nobody navigated). A
+/// preference applies only where the user hasn't set it since the window opened on the defaults (even
+/// back to the default: a flag says so, not a comparison).
+fn State.land_start(mut s: State, mut app: App, move start: Start) needs { satchel.Os } {
+    // The columns, unless the user changed them already.
+    if !app.cols_set { app.cols = start.cols }
+    if s.boot_req is .Some(req) {
+        for p in mut s.panes {
+            let first = p.f.pending is .Some(w) && w.req == req && p.f.entries.is_empty()
+            if !first { continue }
+            if std.mem.take(mut p.f.pending) is .Some(took) {
+                let w = move took
+                w.path = start.start.clone()
+                p.f.pending = .Some(move w)
+                p.f.cwd = start.start.clone()
+            }
+        }
+    }
+    let new = start.config.settings.clone()
+    let old = s.settings.clone()
+    if !s.hidden_set {
+        s.show_hidden = new.show_hidden
+        for p in mut s.panes { p.f.set_hidden(new.show_hidden) }
+    }
+    if !s.folders_set && new.sort.dirs_first != s.folders_first { s.set_folders_first(new.sort.dirs_first) }
+    // Folders First is the window's (above); the key and direction each tab's.
+    if (new.sort.key, new.sort.desc) != (old.sort.key, old.sort.desc) { s.sort_tabs(new.sort, true) }
+    // The view settings, where the user hasn't chosen since the window opened.
+    if !s.view_chosen {
+        for p in mut s.panes { p.f.view = new.view_default }
+        s.icon_size = new.icon_size
+    }
+    s.places = start.places.clone()
+    s.side.custom = start.custom
+    s.side.look_due = true
+    app.keep_history_as(new)
+    let summary = start.config.summary()
+    if summary is .Some(_) { s.note = summary } else if start.note is .Some(n) { s.note = .Some(n.clone()) }
+    s.take_leftovers(start.leftovers)
+    s.keymap = start.config.keymap.clone()
+    s.settings = move new
+}
+
+/// Sorts every tab by `sort`'s key and direction, but with `unset` not those the user has sorted.
+fn State.sort_tabs(mut s: State, sort: satchel.fs.Sort, unset: bool) {
+    let by = satchel.fs.Sort { key: sort.key, desc: sort.desc, dirs_first: s.folders_first }
+    for p in mut s.panes {
+        if !(unset && p.f.sort_set) { p.f.apply_sort(by) }
+        for t in mut p.tabs {
+            if std.mem.take(mut t) is .Some(took) {
+                let m = move took
+                if !(unset && m.sort_set) { m.sort = by }
+                t = .Some(move m)
+            }
+        }
+    }
+}
+
+/// `jump.enabled` and `jump.exclude`, as the settings say.
+fn App.keep_history_as(mut app: App, s: satchel.config.Settings) {
+    app.history.enabled = s.jump_enabled
+    app.history.exclude = satchel.jump.exclude_globs(s.jump_exclude, app.dirs.home)
+}
