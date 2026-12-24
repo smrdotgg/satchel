@@ -26,11 +26,13 @@ When the owner is away, don't block on questions: pick the recommended option, c
 record it in [`DECISIONS.md`](DECISIONS.md) so it can be reviewed and undone.
 
 **Every push to `main` is a release.** Once CI passes it tags the commit and publishes it to users
-(README, "Releasing"). Never make a `v*` tag or bump the version to release; only push to `main`
-what is ready to ship.
+(`docs/GUIDE.md`, "Releasing"). Never make a `v*` tag or bump the version to release; only push to
+`main` what is ready to ship.
 
 **Satchel has a dossier.** It lives in the `dossier` app under the name `satchel` and holds what
 earlier sessions learned — decisions, releases, naming, signing and launch history. Wake it before
 you start, and note anything lasting there before you finish.
 
-See `README.md` for build commands and keys, and `ARCHITECTURE.md` for the source layout.
+See [`docs/GUIDE.md`](docs/GUIDE.md) for how everything works, build commands and keys, and
+`ARCHITECTURE.md` for the source layout. `README.md` is for people who want to use Satchel: what it
+is and how to install it, kept short.

@@ -68,7 +68,8 @@ Everything here is worked around in `src/view/`; nothing in `pkg/` is touched.
 ### Input
 
 - **The pointer's shape** can be set for the window only, by whoever runs it. The parts don't say.
-- **Tooltips.** `ui` has none. `tip` draws one; the wait before it shows is the window's to time.
+- **Tooltips.** `ui.kit` has one, with a look and timing of its own. Satchel doesn't use it: `tip` draws one in
+  Satchel's look, and the wait before it shows is the window's to time.
 - **Hovering over a row** is `ui`'s only for controls. A list tells where the pointer is, and the state
   keeps it and lights the row.
 - **Modifiers with a click** don't come with it on Linux: see [The system's side of a window](#the-systems-side-of-a-window).
