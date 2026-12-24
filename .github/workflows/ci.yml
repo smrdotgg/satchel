@@ -10,6 +10,7 @@ name: CI
 #   mac-slice    the Mac package's two `dist` builds, one per architecture
 #   package-mac  joins the two slices into Satchel.app and checks it
 #   release      main only, once all of the above pass: the tag and the GitHub Release
+#   install      main only, after that: the README's install commands, with the new release
 # The `dist` build (one codegen unit, LTO) compiles everything a second time, which is why it
 # has jobs of its own: behind the tests it was half of every run.
 
@@ -90,13 +91,22 @@ jobs:
   # The installable package for the platform (scripts/package.sh), from the stripped `dist`
   # build: the tarball on Linux, the zip on Windows. Every run uploads it; the release job
   # publishes main's.
+  #
+  # Linux's is built on the oldest Ubuntu GitHub has, never on ubuntu-latest: a program needs the
+  # glibc it was linked with, or a later one. When ubuntu-latest became 26.04, v0.1.0-alpha.9 to
+  # alpha.13 needed glibc 2.43 and didn't start on Ubuntu 24.04 or Debian 13. Its cache has a name
+  # of its own, since build scripts compiled on a newer Ubuntu don't run on this one either.
   package:
     name: package (${{ matrix.os }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-22.04
+            cache: dist-ubuntu-22.04
+          - os: windows-latest
+            cache: dist
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out without converting line endings
@@ -106,7 +116,7 @@ jobs:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
         with:
-          cache: dist
+          cache: ${{ matrix.cache }}
 
       # On main, the version this commit is released as.
       - name: Version
@@ -129,6 +139,13 @@ jobs:
           env -i HOME="$t/home" PATH=/usr/bin:/bin "$t/home/.local/bin/satchel" --restore-folder-default
           env -i HOME="$t/home" PATH=/usr/bin:/bin sh "$t"/satchel-*/uninstall.sh
           test ! -e "$t/home/.local/bin/satchel"
+          # Starts on Ubuntu 22.04 and Debian 12, and anything newer.
+          glibc=$(objdump -T "$t"/satchel-*/satchel | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1)
+          echo "Needs $glibc"
+          if [ "$(printf '%s\nGLIBC_2.35\n' "$glibc" | sort -V | tail -n1)" != GLIBC_2.35 ]; then
+            echo "::error::The Linux package needs $glibc; Ubuntu 22.04 has 2.35"
+            exit 1
+          fi
 
       - name: Check the package (Windows)
         if: runner.os == 'Windows'
@@ -291,3 +308,9 @@ jobs:
           pre=(); [[ "$version" == *-* ]] && pre=(--prerelease)
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Satchel $version" --generate-notes "${pre[@]}"
           echo "Released [$tag]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
+
+  # What somebody following the README gets now.
+  install:
+    name: install
+    needs: release
+    uses: ./.github/workflows/install.yml

@@ -1,6 +1,6 @@
 //! Every user action, in one table: a stable id (`file.trash`), a title ("Move to Trash") and its
 //! default keys. Key dispatch (`app/dispatch.rs`), the command palette (`palette.rs`), the context menu
-//! (`actions.rs`), the settings file's keys (`config.rs`) and the README's key table all read it.
+//! (`actions.rs`), the settings file's keys (`config.rs`) and the guide's key table all read it.
 //! What each command does, and when it's available, is in `State::run` and
 //! `State::unavailable` (`app/dispatch.rs`), which match on [`Cmd`] exhaustively, so a new command can't
 //! be left without either.
@@ -377,7 +377,7 @@ pub fn closest_id(id: &str) -> Option<&'static str> {
     Cmd::ALL.iter().map(|c| (d(id, c.id()), c.id())).filter(|&(n, _)| n <= 3).min_by_key(|&(n, _)| n).map(|(_, id)| id)
 }
 
-/// The command table as Markdown, for the README (kept in sync by a test).
+/// The command table as Markdown, for `docs/GUIDE.md` (kept in sync by a test).
 #[cfg(test)]
 pub fn markdown_table() -> String {
     let mut s = String::from("| Command | macOS | Windows, Linux | Id |\n| --- | --- | --- | --- |\n");
@@ -572,21 +572,21 @@ mod tests {
         assert_eq!(closest_id("totally.wrong"), None);
     }
 
-    /// The README's key table is generated from the registry. To refresh it after changing a
-    /// command: `SATCHEL_WRITE_README=1 cargo test readme`.
+    /// The key table in `docs/GUIDE.md` is generated from the registry. To refresh it after
+    /// changing a command: `SATCHEL_WRITE_GUIDE=1 cargo test guide`.
     #[test]
-    fn readme_key_table_matches_registry() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
-        let readme = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    fn guide_key_table_matches_registry() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/GUIDE.md");
+        let guide = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let (start, end) = ("<!-- commands:start -->\n", "<!-- commands:end -->");
-        let a = readme.find(start).expect("README has the commands:start marker") + start.len();
-        let b = readme.find(end).expect("README has the commands:end marker");
+        let a = guide.find(start).expect("the guide has the commands:start marker") + start.len();
+        let b = guide.find(end).expect("the guide has the commands:end marker");
         let table = markdown_table();
-        if readme[a..b] != table {
-            if std::env::var_os("SATCHEL_WRITE_README").is_some() {
-                std::fs::write(path, format!("{}{table}{}", &readme[..a], &readme[b..])).unwrap();
+        if guide[a..b] != table {
+            if std::env::var_os("SATCHEL_WRITE_GUIDE").is_some() {
+                std::fs::write(path, format!("{}{table}{}", &guide[..a], &guide[b..])).unwrap();
             } else {
-                panic!("README's key table is out of date: run `SATCHEL_WRITE_README=1 cargo test readme`");
+                panic!("docs/GUIDE.md's key table is out of date: run `SATCHEL_WRITE_GUIDE=1 cargo test guide`");
             }
         }
     }
