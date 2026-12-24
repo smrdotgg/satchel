@@ -20,7 +20,7 @@
 #
 #   macOS    an Apple silicon Mac: there is no Blood for Intel ones. It builds the Intel slice too.
 #   Linux    wgpu-native (scripts/wgpu.sh) and libxcb-randr as static libraries, and the development
-#            files README.md lists. $LIBRARY_PATH and $CPATH say where, if not the usual places.
+#            files docs/GUIDE.md lists. $LIBRARY_PATH and $CPATH say where, if not the usual places.
 #   Windows  no `blood`: there is none for Windows yet. It finishes the program Linux wrote into
 #            build/windows-ir, in Git Bash, with LLVM and Visual Studio's libraries.
 #
@@ -125,7 +125,7 @@ library() {
 			return
 		fi
 	done
-	fail "no $1 (README.md says what a build needs)"
+	fail "no $1 (docs/GUIDE.md says what a build needs)"
 }
 
 # The Linux binary has wgpu-native and libxcb-randr inside it, so it's one file and doesn't need a
@@ -250,7 +250,7 @@ Darwin)
 	cp LICENSE "$app/Contents/Resources/LICENSE"
 	licenses "$app/Contents/Resources/licenses"
 	plutil -lint "$app/Contents/Info.plist"
-	# Ad-hoc: no Apple Developer ID, so no notarization (see the README's Install section).
+	# Ad-hoc: no Apple Developer ID, so no notarization (docs/GUIDE.md, "Install").
 	codesign --force --sign - --timestamp=none "$app"
 	codesign --verify --strict "$app"
 	ditto -c -k --sequesterRsrc --keepParent "$app" "$out/Satchel-$version-macos-$arch.zip"
