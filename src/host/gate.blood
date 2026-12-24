@@ -1,0 +1,40 @@
+/// A counter threads sleep on in the kernel, with no timer: each [`Gate.open_one`] lets one through.
+namespace satchel.host
+
+/// `EFD_CLOEXEC | EFD_SEMAPHORE`.
+priv const SEMAPHORE: i32 = 0x80001
+
+@derive(Copy)
+pub struct Gate { priv fd: i32 = -1, priv at: u64 = 0 }
+
+pub fn Gate.new() -> Gate needs { satchel.Os } {
+    if std.os.target() is .Linux { return Gate { fd: Posix.eventfd(0, SEMAPHORE) ?? -1 } }
+    if std.os.target() is .MacOs { return Gate { at: Dispatch.semaphore(0) } }
+    if std.os.target() is .Windows { return Gate { at: Win32.semaphore(0, 0i32, 0x7fff_ffffi32, 0) } }
+    Gate {}
+}
+
+pub fn Gate.open_one(g: Gate) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let _ = Posix.write(g.fd, one) ?? 0
+    }
+    if std.os.target() is .MacOs { let _ = Dispatch.signal(g.at) }
+    if std.os.target() is .Windows { let _ = Win32.count_up(g.at, 1i32, 0) }
+}
+
+pub fn Gate.wait(g: Gate) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let into: [u8; 8] = [0u8; 8]
+        let _ = Posix.read(g.fd, mut into) ?? 0
+    }
+    if std.os.target() is .MacOs { let _ = Dispatch.wait(g.at, EVER) }
+    if std.os.target() is .Windows { let _ = Win32.wait_one(g.at, FOREVER) }
+}
+
+/// Gives it back to the system: nobody may be waiting at it, or come to.
+pub fn Gate.close(g: Gate) needs { satchel.Os } {
+    if std.os.target() is .Linux { if g.fd >= 0 { let _ = Posix.close(g.fd) } }
+    if std.os.target() is .MacOs { if g.at != 0 { Dispatch.release(g.at) } }
+    if std.os.target() is .Windows { if g.at != 0 { let _ = Win32.close(g.at) } }
+}

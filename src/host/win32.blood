@@ -1,0 +1,94 @@
+/// The parts of Windows Satchel talks to itself. Handles and pointers are plain numbers here.
+namespace satchel.host
+
+@derive(Copy)
+@repr(C)
+pub struct Pixel { x: i32 = 0, y: i32 = 0 }
+
+@target(os: "windows")
+pub shareable extern service Win32 {
+    fn create_thread(attr: u64, stack: u64, start: std.ffi.CFn<u64>, arg: u64, flags: u32, mut id: u32) -> u64 = "CreateThread";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn semaphore(attr: u64, start: i32, most: i32, name: u64) -> u64 = "CreateSemaphoreW";
+    fn count_up(h: u64, by: i32, before: u64) -> i32 = "ReleaseSemaphore";
+    fn event(attr: u64, by_hand: i32, set: i32, name: u64) -> u64 = "CreateEventW";
+    fn set_event(h: u64) -> i32 = "SetEvent";
+    fn wait_one(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn wait_input(n: u32, @ptr handles: [u64], ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
+    fn thread_id() -> u32 = "GetCurrentThreadId";
+    fn this_thread() -> u64 = "GetCurrentThread";
+    fn set_priority(h: u64, level: i32) -> i32 = "SetThreadPriority";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn sleep(ms: u32) = "Sleep";
+
+    fn alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    fn lock(h: u64) -> u64 = "GlobalLock";
+    fn unlock(h: u64) -> i32 = "GlobalUnlock";
+    fn size(h: u64) -> u64 = "GlobalSize";
+    fn free(h: u64) -> u64 = "GlobalFree";
+
+    fn hook(kind: i32, f: std.ffi.CFn<u64>, module: u64, thread: u32) -> u64 = "SetWindowsHookExW";
+    fn hook_next(h: u64, code: i32, w: u64, l: u64) -> u64 = "CallNextHookEx";
+    fn unhook(h: u64) -> i32 = "UnhookWindowsHookEx";
+    fn find(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    fn owner(win: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId";
+    fn set_prop(win: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW";
+    fn prop(win: u64, @ptr name: [u16]) -> u64 = "GetPropW";
+    fn no_prop(win: u64, @ptr name: [u16]) -> u64 = "RemovePropW";
+    fn to_client(win: u64, mut at: Pixel) -> i32 = "ScreenToClient";
+    fn dpi(win: u64) -> u32 = "GetDpiForWindow";
+    fn key(code: i32) -> i16 = "GetKeyState";
+    fn capture(win: u64) -> u64 = "SetCapture";
+    fn captured() -> u64 = "GetCapture";
+    fn is_iconic(win: u64) -> i32 = "IsIconic";
+    fn show(win: u64, how: i32) -> i32 = "ShowWindow";
+    fn to_front(win: u64) -> i32 = "SetForegroundWindow";
+    fn key_changes(key: u64, below: i32, what: u32, event: u64, later: i32) -> i32 = "RegNotifyChangeKeyValue";
+    fn no_capture() -> i32 = "ReleaseCapture";
+
+    fn open_board(win: u64) -> i32 = "OpenClipboard";
+    fn close_board() -> i32 = "CloseClipboard";
+    fn empty_board() -> i32 = "EmptyClipboard";
+    fn set_board(kind: u32, h: u64) -> u64 = "SetClipboardData";
+    fn board(kind: u32) -> u64 = "GetClipboardData";
+    fn board_kind(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+
+    fn ole(reserved: u64) -> i32 = "OleInitialize";
+    fn take_drops(win: u64, target: u64) -> i32 = "RegisterDragDrop";
+    fn no_drops(win: u64) -> i32 = "RevokeDragDrop";
+    fn drag(data: u64, source: u64, allowed: u32, mut did: u32) -> i32 = "DoDragDrop";
+    fn end_medium(medium: u64) = "ReleaseStgMedium";
+    fn create(@ptr class: [u8], outer: u64, context: u32, @ptr iid: [u8], mut out: u64) -> i32 = "CoCreateInstance";
+    fn dropped(drop: u64, i: u32, into: u64, cap: u32) -> u32 = "DragQueryFileW";
+    fn dropped_into(drop: u64, i: u32, @ptr mut into: [u16], cap: u32) -> u32 = "DragQueryFileW";
+    fn data_object(folder: u64, n: u32, @ptr items: [u64], inner: u64, @ptr iid: [u8], mut out: u64) -> i32 = "SHCreateDataObject";
+    fn item(@ptr path: [u16]) -> u64 = "ILCreateFromPathW";
+    fn item_copy(item: u64) -> u64 = "ILClone";
+    fn item_parent(item: u64) -> i32 = "ILRemoveLastID";
+    fn item_last(item: u64) -> u64 = "ILFindLastID";
+    fn item_in(parent: u64, item: u64, directly: i32) -> i32 = "ILIsParent";
+    fn item_free(item: u64) = "ILFree";
+}
+
+const FOREVER: u32 = 0xffff_ffff
+
+/// `text` as Windows takes it, with the NUL at its end.
+fn wide(text: [u8]) -> Vec<u16> {
+    let out = try { std.utf16.wtf8_to_utf16(text)? } catch { std.Malformed { .. } => [] }
+    out.push(0)
+    move out
+}
+
+/// Memory that can be handed to another program, holding `bytes`. 0 when there's none.
+fn global(bytes: [u8]) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return 0 }
+    // `GMEM_MOVEABLE`, as the clipboard asks.
+    let h = Win32.alloc(2u32, std.num.max(bytes.len(), 1u64))
+    if h == 0 { return 0 }
+    let at = Win32.lock(h)
+    if at == 0 { let _ = Win32.free(h); return 0 }
+    let to = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..bytes.len() { to.write_at(i, bytes[i]) }
+    let _ = Win32.unlock(h)
+    h
+}

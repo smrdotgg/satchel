@@ -1,0 +1,165 @@
+/// macOS: Quick Look.
+///
+/// Objects, classes and selectors are plain addresses here. A message is a C call whose shape
+/// depends on the method, so `objc_msgSend` is declared once for each shape used. A record goes by
+/// `move`, or a pointer to it would.
+namespace satchel.thumb
+
+@derive(Copy)
+@repr(C)
+pub struct Size { w: f64, h: f64 }
+
+@derive(Copy)
+@repr(C)
+pub struct Area { x: f64 = 0.0, y: f64 = 0.0, w: f64, h: f64 }
+
+@target(os: "macos")
+pub shareable extern service QuickLook {
+    fn class_named(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn pool() -> u64 = "objc_autoreleasePoolPush";
+    fn drain(pool: u64) = "objc_autoreleasePoolPop";
+    fn release(of: u64) = "objc_release";
+    fn get(o: u64, s: u64) -> u64 = "objc_msgSend";
+    fn url(o: u64, s: u64, @ptr path: [u8], dir: u8, base: u64) -> u64 = "objc_msgSend";
+    fn request(o: u64, s: u64, url: u64, move size: Size, scale: f64, types: u64) -> u64 = "objc_msgSend";
+    fn best(o: u64, s: u64, request: u64, @ptr handler: [u64]) = "objc_msgSend";
+    fn cancel(o: u64, s: u64, request: u64) = "objc_msgSend";
+
+    fn words(n: u64, size: u64) -> u64 = "calloc";
+    fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    @c_symbol("_NSConcreteStackBlock") fn block_class() -> std.ffi.Ptr<u64>;
+    @c_symbol("satchel_quick_done") fn done() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_quick_shape") fn shape() -> std.ffi.Ptr<u64>;
+
+    fn keep(image: u64) -> u64 = "CGImageRetain";
+    fn let_go(image: u64) = "CGImageRelease";
+    fn width(image: u64) -> u64 = "CGImageGetWidth";
+    fn height(image: u64) -> u64 = "CGImageGetHeight";
+    @c_symbol("kCGColorSpaceSRGB") fn srgb() -> std.ffi.Ptr<u64>;
+    fn space(name: u64) -> u64 = "CGColorSpaceCreateWithName";
+    fn end_space(space: u64) = "CGColorSpaceRelease";
+    fn bitmap(at: u64, w: u64, h: u64, bits: u64, row: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate";
+    fn pixels(bitmap: u64) -> u64 = "CGBitmapContextGetData";
+    fn quality(bitmap: u64, how: i32) = "CGContextSetInterpolationQuality";
+    fn draw(bitmap: u64, move area: Area, image: u64) = "CGContextDrawImage";
+    fn end_bitmap(bitmap: u64) = "CGContextRelease";
+}
+
+/// `QLThumbnailGenerationRequestRepresentationTypes`: the thumbnail, or a quick low-quality one if
+/// that's all there is; never the file type's icon (the card says more than a generic icon).
+priv const TYPES: u64 = 2 | 4
+/// `kCGImageAlphaPremultipliedLast | kCGImageByteOrder32Big`.
+priv const RGBA_BYTES: u32 = 1 | (4 << 12)
+/// `kCGInterpolationHigh`.
+priv const HIGH: i32 = 3
+
+/// The words of the block handed to Quick Look: its class, flags, the function it calls, what
+/// describes it (`thumb/block.c`), and the one thing it holds, the place for the answer.
+priv const BLOCK_WORDS: u64 = 5
+
+fn quick_look(path: std.path.OsPath, fit: [u32; 2], stop: satchel.Stop, bell: Bell) -> Thumb needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        if path.has_nul() { return .Nothing }
+        let name: Vec<u8> = []
+        name.push_bytes(path.view_of())
+        name.push(0)
+        // The worker isn't a Cocoa thread: anything Quick Look autoreleases here goes when this
+        // request is done, not when the thread ends.
+        let pool = QuickLook.pool()
+        defer QuickLook.drain(pool)
+        let url = QuickLook.url(QuickLook.class_named(c"NSURL"), QuickLook.selector(c"fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:"), name.view_of(), 0u8, 0)
+        if url == 0 { return .Nothing }
+        let size = Size { w: std.num.max<u32>(fit[0], 1).to_f64(), h: std.num.max<u32>(fit[1], 1).to_f64() }
+        // The scale is 1: `fit` is in device pixels.
+        let blank = QuickLook.get(QuickLook.class_named(c"QLThumbnailGenerationRequest"), QuickLook.selector(c"alloc"))
+        let request = QuickLook.request(blank, QuickLook.selector(c"initWithFileAtURL:size:scale:representationTypes:"), url, move size, 1.0, TYPES)
+        if request == 0 { return .Nothing }
+        defer QuickLook.release(request)
+        let generator = QuickLook.get(QuickLook.class_named(c"QLThumbnailGenerator"), QuickLook.selector(c"sharedGenerator"))
+        if generator == 0 { return .Nothing }
+        match wait(stop, bell, OS_LIMIT, { move reply => ask(generator, request, move reply) }) {
+            .Answer(image) => {
+                defer let_go(image)
+                return if image == 0 { .Nothing } else { drawn(image, fit, stop) }
+            }
+            .Stopped(unused) => {
+                cancel(generator, request, unused)
+                return .Stopped
+            }
+            .Failed(unused) => {
+                cancel(generator, request, unused)
+                return .Nothing
+            }
+        }
+    }
+    .Nothing
+}
+
+/// Asks for the thumbnail. Quick Look copies the block, and calls the copy once, on its own thread.
+priv fn ask(generator: u64, request: u64, move reply: Reply) -> bool needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        let to = match move std.hot.try_box_new_shared<Reply>(move reply) {
+            .Ok(to) => to
+            .Err(reply) => { reply.drop(); return false }
+        }
+        let block: [u64; 5] = [QuickLook.block_class().raw(), 0, QuickLook.done().raw(), QuickLook.shape().raw(), to]
+        QuickLook.best(generator, QuickLook.selector(c"generateBestRepresentationForRequest:completionHandler:"), request, block)
+        return true
+    }
+    reply.drop()
+    false
+}
+
+/// Ends a request, and lets go of the image if it came anyway. Cancelling one that's over does nothing.
+priv fn cancel(generator: u64, request: u64, image: Option<u64>) needs { satchel.Os } {
+    if std.os.target() is .MacOs { QuickLook.cancel(generator, QuickLook.selector(c"cancelRequest:"), request) }
+    let_go(image ?? 0)
+}
+
+/// What Quick Look calls, with a representation or nil: hands over its image, kept so it's still
+/// there when the worker turns it into pixels. 0 is no image.
+@target(os: "macos")
+@c_fn("satchel_quick_done")
+pub fn quick_done(block: u64, rep: u64, _error: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        let mine = std.ffi.MutPtr.from_raw<u64>(block + (BLOCK_WORDS - 1) * 8)
+        let to = mine.read()
+        // Once is all it's called; a second call would find nothing.
+        if to == 0 { return }
+        mine.write(0)
+        let reply = std.hot.box_into_inner<Reply>(to)
+        let image = if rep == 0 { 0u64 } else { QuickLook.get(rep, QuickLook.selector(c"CGImage")) }
+        if image != 0 { let _ = QuickLook.keep(image) }
+        if !reply.give(image) { let_go(image) }
+    }
+}
+
+priv fn let_go(image: u64) needs { satchel.Os } { if std.os.target() is .MacOs { if image != 0 { QuickLook.let_go(image) } } }
+
+/// Draws `image` into an sRGB bitmap of its size fitted to `fit`, and reads it back as
+/// straight-alpha RGBA.
+priv fn drawn(image: u64, fit: [u32; 2], stop: satchel.Stop) -> Thumb needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        let (w, h) = (QuickLook.width(image), QuickLook.height(image))
+        if w == 0 || h == 0 || w > satchel.preview.MAX_SIDE || h > satchel.preview.MAX_SIDE { return .Nothing }
+        let (dw, dh) = satchel.preview.fit_size(w.to_u32(), h.to_u32(), fit)
+        let (cols, rows) = (dw.to_u64(), dh.to_u64())
+        let space = QuickLook.space(QuickLook.srgb().read())
+        // The bitmap's memory is its own (0), so nothing here moves under it.
+        let bitmap = QuickLook.bitmap(0, cols, rows, 8, cols * 4, space, RGBA_BYTES)
+        if space != 0 { QuickLook.end_space(space) }
+        if bitmap == 0 { return .Nothing }
+        defer QuickLook.end_bitmap(bitmap)
+        QuickLook.quality(bitmap, HIGH)
+        QuickLook.draw(bitmap, move Area { w: dw.to_f64(), h: dh.to_f64() }, image)
+        if stop.now() { return .Stopped }
+        let from = QuickLook.pixels(bitmap)
+        if from == 0 { return .Nothing }
+        let px = Vec.zeroed_u8(cols * rows * 4)
+        let _ = QuickLook.copy(mut px, from, cols * rows * 4)
+        unpremultiply(mut px)
+        return .Image(Rgba { w: dw, h: dh, px: move px })
+    }
+    .Nothing
+}

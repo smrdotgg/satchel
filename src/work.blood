@@ -1,0 +1,115 @@
+/// What can be asked of the [`Desk`], and what comes back: one variant for each module that has slow
+/// work to do, in that module's own types. This file only joins them.
+namespace satchel
+
+pub enum Work {
+    /// The startup read.
+    Boot(satchel.app.Boot)
+    /// A folder on screen, or one of its columns.
+    Folder(satchel.folder.Ask)
+    Search(satchel.search.Ask)
+    /// Get Info's details, and the total that streams in after them.
+    Info(satchel.info.Ask)
+    /// A file operation.
+    Op(satchel.app.OpAsk)
+    /// The record of what an operation cut short left.
+    Leftovers(satchel.leftovers.Ask)
+    /// Looks for a newer Satchel, or puts one in this one's place.
+    Update(satchel.update.Ask)
+    /// What the quick preview shows of one item.
+    Preview(satchel.app.PreviewAsk)
+    /// One item's thumbnail, for the icon view.
+    Thumb(satchel.app.ThumbAsk)
+    /// The names a Tab in the go-to field can complete to.
+    Complete(satchel.complete.Ask)
+    /// What's at a path somebody typed.
+    Path(satchel.app.PathAsk)
+    /// The settings file, read again.
+    Settings(satchel.app.SettingsAsk)
+    /// Satchel becomes the default for folders, or stops being it.
+    Default(satchel.app.DefaultAsk)
+    /// The columns or the settings, written.
+    Save(satchel.app.Save)
+    History(satchel.jump.Job)
+    Favorites(satchel.sidebar.Batch)
+    /// Whether a favorite is still there.
+    Look(satchel.sidebar.Look)
+    /// A volume's free space.
+    Space(satchel.volinfo.Query)
+    /// The volumes there are, for `user`.
+    Volumes { user: str }
+    /// What's in the Trash.
+    Count(satchel.trash.Trashes)
+    OpenWith(satchel.openwith.Ask)
+    Batch(satchel.batch.Ask)
+    Eject { volume: satchel.volumes.Volume, how: satchel.volumes.Ejecting }
+    /// What was dropped on the sidebar, each with the identity its listing read.
+    Dropped(Vec<(std.path.OsPath, Option<satchel.fs.Ident>)>)
+}
+
+pub enum Answer {
+    Boot(satchel.app.Booted)
+    Folder(satchel.folder.Answer)
+    Search(satchel.search.Got)
+    Info(satchel.info.Got)
+    Op(satchel.app.OpTold)
+    Leftovers(satchel.leftovers.Answer)
+    Update(satchel.update.Got)
+    /// `None`: it was stopped.
+    Preview(Option<satchel.preview.Loaded>)
+    /// `None`: there's none, or it was stopped.
+    Thumb(Option<satchel.thumb.Rgba>)
+    Complete(satchel.complete.Got)
+    Path(satchel.app.PathGot)
+    Settings(satchel.config.Config)
+    /// What to say about it.
+    Default(str)
+    Saved(satchel.app.Saved)
+    History(satchel.jump.Did)
+    Favorites(satchel.sidebar.Written)
+    Looked { slot: u64, gone: bool }
+    Space { slot: u64, space: Option<satchel.fs.DiskSpace> }
+    Volumes(Vec<satchel.volumes.Volume>)
+    /// The next of what the count found; `None`: that was all.
+    Counted(Option<satchel.trash.Counted>)
+    OpenWith(satchel.openwith.Got)
+    Batch(satchel.batch.Got)
+    Ejected { name: str, how: Result<(), satchel.volumes.EjectError> }
+    Dropped(satchel.sidebar.Dropped)
+}
+
+/// Whether `work` runs below the window's priority, for processor and disk alike: on a busy machine it slows,
+/// not the keys. Only for work the window never waits a frame for.
+fn behind(work: Work) -> bool { work is .Search(.Walk(_)) | .Space(_) | .Thumb(_) }
+
+fn run(move work: Work, task: Task) -> Answer needs { Os } {
+    match move work {
+        .Boot(ask) => .Boot(satchel.app.run_boot(move ask, task))
+        .Folder(ask) => .Folder(satchel.folder.run(move ask, task))
+        .Default(ask) => .Default(satchel.app.run_default(ask))
+        .Search(ask) => .Search(satchel.search.run(move ask, task))
+        .Info(ask) => .Info(satchel.info.run(move ask, task))
+        .Op(ask) => .Op(satchel.app.run_op(move ask, task))
+        .Leftovers(ask) => .Leftovers(satchel.leftovers.run(ask))
+        .Update(ask) => .Update(satchel.update.run(move ask, task))
+        .Preview(ask) => .Preview(satchel.app.run_preview(ask, task))
+        .Thumb(ask) => .Thumb(satchel.app.run_thumb(ask, task))
+        .Complete(ask) => .Complete(satchel.complete.run(ask))
+        .Path(ask) => .Path(satchel.app.run_path(ask))
+        .Settings(ask) => .Settings(satchel.app.run_settings(ask))
+        .Save(save) => .Saved(save.run())
+        .History(job) => .History(job.run())
+        .Favorites(batch) => .Favorites(batch.write())
+        .Look(look) => .Looked { slot: look.slot, gone: satchel.sidebar.is_gone(look.path) }
+        .Space(q) => .Space { slot: q.slot, space: satchel.fs.volume_space(q.path) }
+        .Volumes { user } => .Volumes(satchel.volumes.list(user))
+        .Count(which) => {
+            satchel.trash.count(which, task.stop) { move c => task.tell(.Counted(.Some(move c))) }
+            .Counted(.None)
+        }
+        .OpenWith(ask) => .OpenWith(satchel.openwith.run(ask))
+        .Batch(ask) => .Batch(satchel.batch.run(move ask, task))
+        .Eject { volume, how } => .Ejected { name: volume.name.clone(), how: match (try satchel.volumes.eject(volume, how)) { .Ok(_) => .Ok(()), .Err(e) => .Err(move e) } }
+        .Dropped(items) => .Dropped(satchel.sidebar.check_dropped(items))
+    }
+}

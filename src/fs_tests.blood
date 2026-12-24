@@ -1,0 +1,560 @@
+namespace satchel.fs
+
+/// Tests: a path in the temp folder `d`.
+pub fn at(d: str, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d).join_str(name) }
+
+priv fn plain() -> Sort { Sort.new(.Name, false) }
+
+/// Tests: the entries of the folder `d`, by name.
+pub fn listed(d: str) -> Vec<Entry> needs { satchel.Os } {
+    let l = list(std.path.OsPath.from_str(d), plain())
+    match move l.result { .Ok(v) => v, .Err(_) => [] }
+}
+
+/// Tests: the entry called `name`.
+pub fn found(v: Vec<Entry>, name: str) -> Entry {
+    for e in v { if e.name == name { return e.clone() } }
+    assert false
+    Entry.test(name, false)
+}
+
+/// Tests: the file at `p` removed and another made there holding `content`, one that got `p`'s
+/// inode back (ext4 hands a new file the lowest inode free), with its own birth time where the
+/// file system keeps one. Gives the identity of the item it replaced, which device, inode and type
+/// alone can't tell from the new one. `None` when `p` can't be read.
+///
+/// Tests running alongside free and take inodes too, so it's tried a few times, each newcomer
+/// becoming the item to replace next. If the inode never comes back (a busy machine), `p` still
+/// holds a newcomer, with another inode, and the identity of the item it replaced is given: a
+/// plain replacement.
+pub fn reuse_inode(p: std.path.OsPath, content: str) -> Option<Ident> needs { satchel.Os } {
+    let last: Option<Ident> = .None
+    for _ in 0..5 {
+        match reuse_inode_once(p, content) { .Some((id, true)) => return .Some(id), .Some((id, false)) => last = .Some(id), .None => return .None }
+    }
+    last
+}
+
+/// One try of [`reuse_inode`]: the identity replaced, and whether the newcomer got its inode.
+priv fn reuse_inode_once(p: std.path.OsPath, content: str) -> Option<(Ident, bool)> needs { satchel.Os } {
+    try {
+        let was = symlink_metadata(p)?
+        let .Some(before) = ident_of(p, was) else { return .None }
+        // More than a tick of the clock the file system stamps from (ext4: a few ms) after the
+        // original was made, so the newcomer's birth time is its own.
+        std.time.sleep(std.time.millis(20))
+        remove_file(p)?
+        // A lower inode freed by a test running alongside comes first: each newcomer that got one
+        // is kept aside, filling the gap, until the freed one comes back.
+        let aside: Vec<std.path.OsPath> = []
+        let reused = false
+        for i in 0..2000 {
+            write(p, content)?
+            let m = symlink_metadata(p)?
+            if m.ino == was.ino {
+                if was.created is .Some(_) { assert m.created != was.created }
+                reused = true
+                break
+            }
+            // The last newcomer stays at `p`.
+            if i < 1999 {
+                let name = std.path.OsPath.from_str("${p.to_str_lossy()}.filler-$i")
+                rename(p, name)?
+                aside.push(move name)
+            }
+        }
+        for f in aside { let _ = try remove_file(f) }
+        .Some((before, reused))
+    } catch { IoError { .. } => .None }
+}
+
+/// Tests: whether the temp folder's file system reuses a freed inode at once, so reuse can be
+/// shown (APFS and tmpfs don't).
+pub fn inode_reuse_shows(d: str) -> bool needs { satchel.Os } {
+    let p = at(d, "reuse-probe")
+    if (try write(p, "probe")) is .Err(_) { return false }
+    let shows = false
+    for _ in 0..5 { if reuse_inode_once(p, "again") is .Some((_, true)) { shows = true; break } }
+    let _ = try remove_file(p)
+    shows
+}
+
+test "natural order" {
+    assert natural("file2", "file10") == .Less
+    assert natural("a", "b") == .Less
+    assert natural("x007", "x7") == .Equal
+    assert natural("img12b", "img12a") == .Greater
+    assert natural("a", "a1") == .Less
+    assert natural("a100000000000000000000000000002", "a100000000000000000000000000010") == .Less
+}
+
+test "lower case as Unicode has it" {
+    assert lower("ABC.TXT") == "abc.txt"
+    assert lower("ŻÓŁW Éé") == "żółw éé"
+    assert lower("İstanbul") == "i\u{307}stanbul"
+    assert lower("ΟΔΟΣ ΣΑΣ TXT") == "οδος σας txt"
+    // A dot doesn't end a word.
+    assert lower("ΣΑΣ.TXT") == "σασ.txt"
+    assert lower("ΣΑΣ'Σ") == "σασ'ς"
+    assert lower("Σ") == "σ"
+    assert lower("日本語") == "日本語"
+}
+
+test "a name that isn't text is shown, and reached by what it is" {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .Linux) { return }
+        std.r#test.with_temp_dir("satchel-names") { d =>
+            let odd = std.path.OsPath.from_bytes(b"caf\xe9.txt")
+            write(std.path.OsPath.from_str(d).join_path(odd), "x")?
+            let v = listed(d)
+            assert v.len() == 1
+            assert v[0].name == "caf\u{fffd}.txt"
+            assert v[0].os == odd
+            assert is_file(std.path.OsPath.from_str(d).join_path(v[0].os))
+        }?
+    }
+}
+
+test "moments" {
+    assert Time.from_ms(1500).ms() == 1500
+    assert Time.from_ms(-1500) == Time { secs: -2, nanos: 500_000_000 }
+    assert Time.from_ms(-1500).ms() == 0
+    assert Time { secs: 1, nanos: 5 }.ns_text() == "1000000005"
+    assert Time { secs: 0, nanos: 5 }.ns_text() == "5"
+    assert Time { secs: -2, nanos: 500_000_000 }.ns_text() == "-1500000000"
+    assert Time { secs: -1, nanos: 999_999_999 }.ns_text() == "-1"
+    assert Time { secs: 0, nanos: 0 }.ns_text() == "0"
+    assert Time.from_filetime(116_444_736_000_000_000) == Time { secs: 0, nanos: 0 }
+    assert Time.from_filetime(116_444_736_000_000_015).to_filetime() == 116_444_736_000_000_015
+    assert Time { secs: 1, nanos: 0 } > Time { secs: 0, nanos: 999_999_999 }
+}
+
+test "lists a folder" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-list") { d =>
+            for n in ["src", "zeta"] { create_dir(at(d, n))? }
+            for n in ["file10.txt", "file2.txt", ".hid", "B.txt", "a.txt"] { write(at(d, n), "12345")? }
+            let v = listed(d)
+            let names: Vec<str> = [e.name.clone() for e in v]
+            assert names == ["src", "zeta", ".hid", "a.txt", "B.txt", "file2.txt", "file10.txt"]
+            assert found(v, "src").is_dir && found(v, "src").size == 0
+            let f = found(v, "file2.txt")
+            assert !f.is_dir && f.size == 5 && f.key == "f:file2.txt" && f.lower == "file2.txt" && !f.hidden
+            assert found(v, ".hid").hidden
+            assert f.mtime_ms > 1_500_000_000_000
+            let l = list(std.path.OsPath.from_str(d), plain())
+            assert l.dir_id is .Some(id) && id.volume() == metadata(std.path.OsPath.from_str(d))?.dev
+            let none = list(at(d, "not here"), plain())
+            assert none.missing && none.dir_id is .None
+            assert none.result is .Err(say) && (std.os.target() is .Windows || say == "No such file or directory (os error 2)")
+            let file = list(at(d, "a.txt"), plain())
+            assert file.missing && file.result is .Err(_)
+        }?
+    }
+}
+
+test "a stopped read gives nothing, and reads no further" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-stop") { d =>
+            for i in 0..50 { write(at(d, "f$i"), "")? }
+            let stop = satchel.Stop.new()
+            defer satchel.Stop.release(move stop)
+            let seen = 0u64
+            each(std.path.OsPath.from_str(d), { move e => { let _ = move e; seen += 1; if seen == 3 { stop.set() }; !stop.now() } })?
+            assert seen == 3
+            assert list_until(std.path.OsPath.from_str(d), plain(), stop) is .None
+        }?
+    }
+}
+
+priv fn mk(name: str, dir: bool, size: u64, t: i64) -> Entry {
+    let e = Entry.test(name, dir)
+    e.size = size
+    e.mtime_ms = t
+    e.id = .Some(Ident.of_parts(1, t.to_u64(), .File, .Some(Time.from_ms(t * 2)), .None))
+    e
+}
+
+/// Folders First keeps every folder above every file under each sort, either way round; off, they
+/// mix, each key ordering folders and files alike (a folder's kind is "folder").
+test "folders first under every sort" {
+    let all: Vec<Entry> = [mk("b dir", true, 0, 30), mk("a.txt", false, 500, 10), mk("z.zip", false, 100, 40), mk("c dir", true, 0, 5), mk("m.flac", false, 900, 20), mk("noext", false, 1, 50)]
+    for key in [SortKey.Name, SortKey.Kind, SortKey.Size, SortKey.Modified, SortKey.Created] {
+        for desc in [false, true] {
+            let v = all.clone()
+            sort_entries(mut v, Sort.new(key, desc))
+            for i in 0..v.len() { assert v[i].is_dir == (i < 2) }
+            let sort = Sort { key, desc, dirs_first: false }
+            let mixed = all.clone()
+            sort_entries(mut mixed, sort)
+            let names: Vec<str> = [e.name.clone() for e in mixed]
+            let perm: Vec<str> = [all[i.to_u64()].name.clone() for i in sort_perm(all.view_of(), sort)]
+            assert perm == names
+            let want: Vec<str> = match (key, desc) {
+                (.Name, false) => ["a.txt", "b dir", "c dir", "m.flac", "noext", "z.zip"],
+                (.Name, true) => ["z.zip", "noext", "m.flac", "c dir", "b dir", "a.txt"],
+                // No extension first, then flac, folder, txt, zip.
+                (.Kind, false) => ["noext", "m.flac", "b dir", "c dir", "a.txt", "z.zip"],
+                // Reversed whole, ties (by name) too.
+                (.Size, true) => ["m.flac", "a.txt", "z.zip", "noext", "c dir", "b dir"],
+                (.Modified, true) | (.Created, true) => ["noext", "z.zip", "b dir", "m.flac", "a.txt", "c dir"],
+                (.Modified, false) | (.Created, false) => ["c dir", "a.txt", "m.flac", "b dir", "z.zip", "noext"],
+                _ => names.clone(),
+            }
+            assert names == want
+        }
+    }
+}
+
+test "an entry is no bigger than it was" { assert std.mem.size_of<Entry>() <= 256 }
+
+/// The listing's Date Created and Permissions come from the metadata it reads anyway: an item's
+/// own mode (a link's is the link's) and its birth time where the disk keeps one.
+test "the listing reads creation time and permissions" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-extra") { d =>
+            create_dir(at(d, "sub"))?
+            write(at(d, "f.txt"), "x")?
+            let v = listed(d)
+            let f = found(v, "f.txt")
+            let m = symlink_metadata(at(d, "f.txt"))?
+            assert f.mode == mode_of(m) && f.mode != 0
+            assert f.born_ms() == (match m.created { .Some(t) => t.ms(), .None => 0 })
+            assert f.id == ident_at(at(d, "f.txt"))
+            if std.os.target() is .Windows { return }
+            set_mode(at(d, "f.txt"), 0o640)?
+            symlink(at(d, "sub"), at(d, "link"), true)?
+            symlink(at(d, "nowhere"), at(d, "lost"), false)?
+            let v = listed(d)
+            assert fmt_mode(found(v, "f.txt")) == "-rw-r-----"
+            assert fmt_mode(found(v, "sub")).starts_with("d")
+            assert fmt_mode(found(v, "link")).starts_with("l")
+            // And it still opens as a folder.
+            assert found(v, "link").is_dir && found(v, "link").is_link
+            assert !found(v, "lost").is_dir && found(v, "lost").is_link
+        }?
+    }
+}
+
+/// A newcomer at a path, even one that got the old item's inode, isn't the item that was there;
+/// the item edited is still itself.
+test "an item is told from another put in its place" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ident") { d =>
+            let p = at(d, "a")
+            write(p, "one")?
+            let before = ident_at(p)
+            assert before is .Some(_)
+            write(p, "edited, and longer")?
+            assert ident_at(p) == before
+            assert ident_at(at(d, "nothing")) is .None
+            if !inode_reuse_shows(d) { return }
+            assert ident_at(p) == before
+            let old = reuse_inode(p, "newcomer")
+            assert old == before && ident_at(p) is .Some(now) && Option.Some(now) != before
+        }?
+    }
+}
+
+/// The same without birth times: the file system's handle tells them apart, and an edit doesn't
+/// change it. With neither, the ctime does, so an edited item reads as another.
+test "without birth times a handle tells them apart, and without both the ctime" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ident-old") { d =>
+            if !(std.os.target() is .Linux) { return }
+            let p = at(d, "a")
+            write(p, "one")?
+            provide { Quirks.NoBirth } {
+                let .Some(before) = ident_at(p) else { assert false; return }
+                assert before.born is .None && before.changed is .Some(_)
+                if before.handle is .Some(_) {
+                    assert !before.by_ctime()
+                    std.time.sleep(std.time.millis(20))
+                    write(p, "edited")?
+                    assert ident_at(p) == .Some(before)
+                    let v = listed(d)
+                    assert v[0].id == .Some(before)
+                    let _ = reuse_inode(p, "newcomer")
+                    assert ident_at(p) != .Some(before)
+                }
+            }
+            provide { Quirks.Neither } {
+                let .Some(before) = ident_at(p) else { assert false; return }
+                assert before.by_ctime() && before.handle is .None
+                assert ident_at(p) == .Some(before)
+                std.time.sleep(std.time.millis(20))
+                write(p, "edited again")?
+                let .Some(now) = ident_at(p) else { assert false; return }
+                assert now != before && now.same_but_ctime(before)
+            }
+        }?
+    }
+}
+
+/// Two paths to one folder are the same folder; one made there since isn't.
+test "folders by any path" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-dirid") { d =>
+            if std.os.target() is .Windows { return }
+            create_dir(at(d, "real"))?
+            symlink(at(d, "real"), at(d, "link"), true)?
+            let id = satchel.noclobber.dir_id(at(d, "real"))
+            assert id is .Some(_) && id == satchel.noclobber.dir_id(at(d, "link"))
+            assert id != satchel.noclobber.dir_id(std.path.OsPath.from_str(d))
+            std.time.sleep(std.time.millis(20))
+            write(at(d, "real/inside"), "x")?
+            assert id == satchel.noclobber.dir_id(at(d, "real"))
+            provide { Quirks.NoBirth } {
+                let old = satchel.noclobber.dir_id(at(d, "real"))
+                remove_file(at(d, "real/inside"))?
+                assert old == satchel.noclobber.dir_id(at(d, "real"))
+            }
+            remove_dir(at(d, "real"))?
+            create_dir(at(d, "real"))?
+            assert id != satchel.noclobber.dir_id(at(d, "real"))
+            assert satchel.noclobber.dir_id(at(d, "gone")) is .None
+        }?
+    }
+}
+
+/// Making a new file at `p` is refused because something is there.
+priv fn taken(p: std.path.OsPath) -> bool needs { satchel.Os } {
+    try { File.create_new(p)?.close(); false } catch { e => e.kind == .AlreadyExists }
+}
+
+test "files, folders and links by path" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-paths") { d =>
+            create_dir_all(at(d, "a/b/c"))?
+            create_dir_all(at(d, "a/b/c"))?
+            assert is_dir(at(d, "a/b/c"))
+            let f = at(d, "a/f.bin")
+            let big: Vec<u8> = Vec.filled(200_000, 7)
+            write(f, big.view_of())?
+            assert read(f)?.view_of() == big.view_of()
+            assert (try create_dir_all(at(d, "a/f.bin/x"))) is .Err(_)
+            assert taken(f)
+            hard_link(f, at(d, "a/g.bin"))?
+            assert symlink_metadata(at(d, "a/g.bin"))?.nlink == 2
+            rename(at(d, "a/g.bin"), at(d, "h.bin"))?
+            assert (try read_to_string(f)) is .Ok(_)
+            write(f, b"\xff\xfe")?
+            assert (try read_to_string(f)) is .Err(e) && e.kind == .InvalidData
+            assert (try remove_dir(at(d, "a"))) is .Err(e) && e.kind == .DirectoryNotEmpty
+            assert (try remove_file(at(d, "nope"))) is .Err(e) && e.kind == .NotFound
+            set_times(f, .Some(Time { secs: 1_000_000_000, nanos: 5_000 }), .None)?
+            assert metadata(f)?.modified == .Some(Time { secs: 1_000_000_000, nanos: 5_000 })
+            if std.os.target() is .Windows { return }
+            symlink(at(d, "a/../a/b"), at(d, "l"), true)?
+            assert read_link(at(d, "l"))? == at(d, "a/../a/b")
+            assert canonicalize(at(d, "l/c"))? == at(d, "a/b/c")
+            assert (try canonicalize(at(d, "l/z"))) is .Err(e) && e.kind == .NotFound
+            assert (try read_link(f)) is .Err(e) && e.kind == .InvalidInput
+        }?
+    }
+}
+
+/// Reading and sorting a 10,000-entry folder, the part of "listing visible" that isn't drawing:
+/// 50 ms is the whole budget. Run it with `--release`, which is what ships. It holds the fastest of
+/// 15 to the budget: the others say how busy the machine was.
+@tag("bench")
+test "10,000 entries well inside the listing budget" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-10k") { d =>
+            for i in 0..10_000 { write(at(d, "file $i v${i % 7}.txt"), "x")? }
+            let p = std.path.OsPath.from_str(d)
+            let took = median(p, plain())
+            assert took.1 == 10_000
+            let v = listed(d)
+            let t = std.time.Timer.start()
+            sort_entries(mut v, Sort.new(.Modified, true))
+            let resort = t.elapsed_ns()
+            tell("read and sort 10,000: fastest ${took.2 / 1000} us, median ${took.0 / 1000} us; sort again by date ${resort / 1000} us")
+            provide { Quirks.NoBirth } {
+                let old = median(p, plain())
+                tell("without birth times (a file handle each): fastest ${old.2 / 1000} us, median ${old.0 / 1000} us")
+            }
+            assert took.2 < 50_000_000
+        }?
+    }
+}
+
+/// Tests: says `s` on stderr (`--show-output`), in a release build too.
+pub fn tell(s: str) needs { satchel.Os } { if std.os.target() is .Linux | .MacOs { let _ = try satchel.ffi.Unix.write(2, "$s\n") } }
+
+/// The middle time of 15 listings, how many entries the last had, and the fastest time.
+priv fn median(p: std.path.OsPath, sort: Sort) -> (u64, u64, u64) needs { satchel.Os } {
+    let times: Vec<u64> = []
+    let n = 0u64
+    for _ in 0..15 {
+        let t = std.time.Timer.start()
+        let l = list(p, sort)
+        times.push(t.elapsed_ns())
+        n = match l.result { .Ok(v) => v.len(), .Err(_) => 0 }
+    }
+    times.sort()
+    (times[7], n, times[0])
+}
+
+test "permissions and extensions read as ls and Explorer write them" {
+    assert fmt_unix_mode(0o100644) == "-rw-r--r--"
+    assert fmt_unix_mode(0o040755) == "drwxr-xr-x"
+    assert fmt_unix_mode(0o120777) == "lrwxrwxrwx"
+    assert fmt_unix_mode(0o104755) == "-rwsr-xr-x"
+    assert fmt_unix_mode(0o102644) == "-rw-r-Sr--"
+    assert fmt_unix_mode(0o041777) == "drwxrwxrwt"
+    assert fmt_unix_mode(0o041776) == "drwxrwxrwT"
+    assert fmt_unix_mode(0o010600) == "prw-------"
+    assert fmt_attrs(0x20) == "A"
+    assert fmt_attrs(0x1 | 0x2 | 0x4 | 0x20 | 0x10) == "RHSA"
+    // Normal: none of them.
+    assert fmt_attrs(0x80) == "—"
+    assert fmt_mode(Entry.test("x", false)) == "—"
+    assert shown_ext(Entry.test("IMG_1.JPG", false)) == "JPG"
+    assert shown_ext(Entry.test("a.tar.gz", false)) == "gz"
+    assert shown_ext(Entry.test(".bashrc", false)) == "—"
+    assert shown_ext(Entry.test("trailing.", false)) == "—"
+    assert shown_ext(Entry.test("noext", false)) == "—"
+    assert shown_ext(Entry.test("photos.v2", true)) == "—"
+    assert kind(Entry.test("a.PNG", false)) == "png" && kind(Entry.test("a", false)) == "File" && kind(Entry.test("a", true)) == "Folder"
+    assert kind_of("a.PNG") == "png" && kind_of(".x") == "File"
+}
+
+test "sizes" {
+    assert fmt_size(999) == "999 B"
+    assert fmt_size(1_500) == "1.5 KB"
+    assert fmt_size(25_000_000) == "25 MB"
+    assert fmt_size(9_960) == "10.0 KB"
+    assert fmt_size(std.u64.MAX) == "18447 PB"
+}
+
+test "dates" {
+    let now = LocalTime.at_offset(1_700_000_000_000, 0)
+    assert now == LocalTime { year: 2023, month: 11, day: 14, hour: 22, minute: 13, second: 20, offset: 0 }
+    assert fmt_local(now, now) == "Today 22:13"
+    assert fmt_local(LocalTime.at_offset(1_700_000_000_000 - 86_400_000, 0), now) == "Nov 13 22:13"
+    assert fmt_local(LocalTime.at_offset(0, 0), now) == "Jan 1 1970"
+    let before = LocalTime.at_offset(-1000, 3600)
+    assert before == LocalTime { year: 1970, month: 1, day: 1, hour: 0, minute: 59, second: 59, offset: 3600 }
+    assert LocalTime.at_offset(-1, 0).year == 1969
+    provide { satchel.Live, std.Unsafe } {
+        assert fmt_time(0, now) == "—"
+        let t = LocalTime.at(1_700_000_000_000)
+        assert t == LocalTime.at_offset(1_700_000_000_000, t.offset)
+        assert LocalTime.at(std.i64.MAX).month >= 1 && LocalTime.at(std.i64.MIN).month >= 1
+    }
+}
+
+test "volume space is read for the volume" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-space") { d =>
+            let .Some(s) = volume_space(std.path.OsPath.from_str(d)) else { assert false; return }
+            assert s.total > 0 && s.free > 0 && s.used() <= s.total && s.used_fraction() <= 1.0
+            assert volume_space(at(d, "no/such/folder")) is .None
+            assert DiskSpace { total: 10, free: 20 }.used() == 0 && DiskSpace { total: 0, free: 0 }.used_fraction() == 0.0
+        }?
+    }
+}
+
+priv fn path(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+test "home as a squiggle" {
+    if std.os.target() is .Windows { return }
+    let h = path("/home/ann")
+    assert pretty_in(path("/home/ann"), h) == "~" && pretty_in(path("/home/ann/a b"), h) == "~/a b"
+    assert pretty_in(path("/home/anna"), h) == "/home/anna" && pretty_in(path("/"), h) == "/"
+    assert pretty_in(path("/etc"), path("/")) == "~/etc"
+    assert pretty_in(path("\0satchel:drives"), h) == "Drives"
+    assert expand_in("~", h) == h && expand_in("~/x/y", h) == path("/home/ann/x/y")
+    assert expand_in("~bob", h) == path("~bob") && expand_in("/a", h) == path("/a") && expand_in("~\\x", h) == path("~\\x")
+    assert is_under(path("/a/b"), path("/a")) && is_under(path("/a"), path("/a/")) && !is_under(path("/ab"), path("/a")) && is_under(path("/x"), path("/"))
+}
+
+/// Windows takes `/` too, but a folder typed with it is the same one, so it's the same path.
+test "a path typed with / is written with \\ on Windows" {
+    if !std.os.windows() {
+        assert native(path("a/b\\c")) == path("a/b\\c")
+        return
+    }
+    let h = path(r"C:\Users\ann")
+    assert native(path("C:/a/b c")) == path(r"C:\a\b c") && native(path("//nas/share/x")) == path(r"\\nas\share\x")
+    for typed in ["~/Documents/Work", r"~\Documents\Work", "C:/Users/ann/Documents/Work", r"C:\Users/ann\Documents/Work"] {
+        assert expand_in(typed, h) == path(r"C:\Users\ann\Documents\Work")
+    }
+    assert expand_in("~", h) == h && expand_in("~/", h) == h && expand_in("~bob", h) == path("~bob")
+    assert pretty_in(path(r"C:\Users\ann\Documents\Work"), h) == r"~\Documents\Work" && pretty_in(path(r"D:\x"), h) == r"D:\x"
+}
+
+test "the places that are there" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-home") { d =>
+            for n in ["Downloads", "Music"] { create_dir(at(d, n))? }
+            write(at(d, "Desktop"), "a file")?
+            let names: Vec<str> = [p.0.clone() for p in places_in(path(d))]
+            if std.os.target() is .Linux { assert names == ["Home", "Downloads", "Music", "Root"] }
+        }?
+    }
+}
+
+/// An item renamed onto a name another left moments before is still the item it was. On Windows it
+/// takes that one's creation time (NTFS's name tunnelling); its volume and file id stay.
+test "an item renamed onto a freed name keeps its identity" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-tunnel-rename") { d =>
+            for n in ["a", "b"] {
+                write(at(d, n), n)?
+                std.time.sleep(std.time.millis(20))
+            }
+            let before = ident_at(at(d, "a"))
+            assert before is .Some(_)
+            remove_file(at(d, "b"))?
+            rename(at(d, "a"), at(d, "b"))?
+            assert ident_at(at(d, "b")) == before
+            // A newcomer under its old name isn't it.
+            write(at(d, "a"), "newcomer")?
+            assert ident_at(at(d, "a")) != before
+        }?
+    }
+}
+
+/// Windows reads folders with file ids ([`win_dir_each`]): each entry is what the older way gives,
+/// and its identity, file id and all, is what a check right before acting reads.
+test "Windows' listing with file ids agrees with the older one" {
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-win-dir") { d =>
+            create_dir(at(d, "folder"))?
+            write(at(d, "file.txt"), "12345")?
+            write(at(d, ".dot"), "")?
+            write(at(d, "hidden"), "")?
+            set_attributes(at(d, "hidden"), WIN_HIDDEN)?
+            for i in 0..3000 { write(at(d, "many $i"), "x")? }
+            let (ours, theirs): (Vec<Entry>, Vec<Entry>) = ([], [])
+            win_dir_each(path(d)) { move e => ours.push(move e); true }?
+            assert win_find_each(path(d), { move e => theirs.push(move e); true })? == .None
+            sort_entries(mut ours, plain())
+            sort_entries(mut theirs, plain())
+            assert ours.len() == 3004 && theirs.len() == 3004
+            for i in 0..ours.len() {
+                let (a, b) = (ours[i].clone(), theirs[i].clone())
+                assert a.os == b.os && a.is_dir == b.is_dir && a.is_link == b.is_link && a.hidden == b.hidden
+                assert a.size == b.size && a.mtime_ms == b.mtime_ms && a.born_ms() == b.born_ms() && a.mode == b.mode
+                assert a.id is .Some(id) && id.object_key() is .Some(_)
+                assert a.id == ident_at(at(d, a.name))
+            }
+        }?
+    }
+}
+
+/// The real path of the temporary folder `d`, which macOS reaches through a link. As it is on
+/// Windows, where the real one is in the long form (`\\?\C:\…`), as no path a user has is.
+pub fn real(d: str) -> std.path.OsPath needs { satchel.Os } {
+    let given = std.path.OsPath.from_str(d)
+    if std.os.windows() { given } else { (try canonicalize(given)).ok() ?? given }
+}
+
+/// `name` in the folder `d`, with the system's own separator for each `/` in it.
+pub fn inside(d: std.path.OsPath, name: str) -> std.path.OsPath { native(d.join_str(name)) }
+
+/// `p` as text, with `/` between its names on every system.
+pub fn slashed(p: std.path.OsPath) -> str { if std.os.windows() { lossy(p).replace("\\", "/") } else { lossy(p) } }

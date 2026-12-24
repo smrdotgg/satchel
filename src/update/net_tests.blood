@@ -1,0 +1,216 @@
+/// Fetching, from a server of the tests' own on 127.0.0.1 that has a certificate for GitHub's names
+/// signed by an authority made for the test: `curl` is the real one, told by a script around it to
+/// connect there and to trust that authority (or not). Nothing goes to the network.
+namespace satchel.update
+
+priv const SERVE: str = """
+    import http.server, os, ssl, sys, time
+    os.chdir(sys.argv[1])
+    class H(http.server.BaseHTTPRequestHandler):
+        def say(self, code, body=b"", **more):
+            self.send_response(code)
+            for k, v in more.items(): self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            host = self.headers["Host"]
+            if not self.headers["User-Agent"].startswith("satchel/"): self.say(400)
+            elif host == "api.github.com" and self.path.startswith("/repos/smrdotgg/satchel/releases?"):
+                self.say(200 if self.headers["Accept"] == "application/vnd.github+json" else 400, open("answer.json", "rb").read())
+            elif host == "github.com" and self.path == "/package": self.say(302, Location="https://objects.githubusercontent.com/package")
+            elif host == "objects.githubusercontent.com": self.say(200, open("package.tar.gz", "rb").read())
+            elif self.path == "/plain": self.say(302, Location="http://github.com/package")
+            elif self.path == "/round": self.say(302, Location="https://github.com/round")
+            elif self.path == "/slow":
+                self.send_response(200)
+                self.send_header("Content-Length", "1000000")
+                self.end_headers()
+                self.wfile.write(b"x" * 5000)
+                self.wfile.flush()
+                time.sleep(60)
+            else: self.say(404)
+        def log_message(self, *a): pass
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    s.daemon_threads = True
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    c.load_cert_chain("s.pem", "s.key")
+    s.socket = c.wrap_socket(s.socket, server_side=True)
+    print(s.server_address[1], flush=True)
+    s.serve_forever()
+    """
+
+/// The server, answering, and the port it's at.
+priv linear struct Server { child: std.sys.IoChild, port: str }
+
+priv fn Server.stop(move s: Server) needs { satchel.Os } {
+    let Server { child, port: _ } = move s
+    child.abort()
+}
+
+priv fn Server.start(d: str) -> Server needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError, std.sys.Nonzero } {
+    put(at(d, "serve.py"), SERVE)?
+    put(at(d, "ca.cnf"), "[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\nCN=Test CA\n[ca]\nbasicConstraints=critical,CA:TRUE\n")?
+    put(at(d, "names"), "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:objects.githubusercontent.com,DNS:localhost\n")?
+    let _ = satchel.archive.made.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", "$d/ca.cnf", "-keyout", "$d/ca.key", "-out", "$d/ca.pem", "-days", "2"])?
+    let _ = satchel.archive.made.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=github.com", "-keyout", "$d/s.key", "-out", "$d/s.csr"])?
+    let _ = satchel.archive.made.run(["openssl", "x509", "-req", "-in", "$d/s.csr", "-CA", "$d/ca.pem", "-CAkey", "$d/ca.key", "-CAcreateserial", "-days", "2", "-extfile", "$d/names", "-out", "$d/s.pem"])?
+    let cmd = std.sys.command("python3")
+    cmd.args = ["$d/serve.py", d.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let said = std.bytes.Bytes.new()
+    while std.bytes.find_byte(said.view_of(), 0, said.len(), '\n') == said.len() {
+        let n = child.read_stdout_within(mut said, 20_000_000_000) catch { e => { child.abort(); fail e } }
+        if n == 0 { break }
+    }
+    Server { child: move child, port: std.text.trim(said.into_str_lossy()) }
+}
+
+/// A program at `d/name` that runs `line` in a shell.
+priv fn script(d: str, name: str, line: str) -> str needs { satchel.Os } fails { satchel.fs.IoError } {
+    put(at(d, name), "#!/bin/sh\n$line\n")?
+    satchel.fs.set_mode(at(d, name), 0o755)?
+    "$d/$name"
+}
+
+/// `curl`, for which every host is the server at `port`, with `d` as its home; `trust` it or not.
+priv fn curl(d: str, port: str, trust: bool) -> Fetcher needs { satchel.Os } fails { satchel.fs.IoError } {
+    let ca = if trust { "--cacert '$d/ca.pem'" } else { "" }
+    Fetcher { curl: script(d, if trust { "curl" } else { "curl-wary" }, "HOME='$d' exec curl $ca --connect-to ::127.0.0.1:$port \"$@\"")?, wget: .None }
+}
+
+/// `wget`, the real one, with `d` as its home: a script around it puts the server at `port` in the
+/// place of the host it's to ask, and lets it ask nothing but HTTPS, so nothing leaves this machine.
+priv fn wget(d: str, port: str, trust: bool) -> Fetcher needs { satchel.Os } fails { satchel.fs.IoError } {
+    let ca = if trust { "--ca-certificate='$d/ca.pem'" } else { "" }
+    let lines: Vec<str> = [
+        "n=$$#; i=0",
+        "for a; do shift; i=$$((i+1)); [ $$i -lt $$n ] && set -- \"$$@\" \"$$a\"; done",
+        "case $$a in https://*) ;; *) echo \"asked for $$a\" >&2; exit 99 ;; esac",
+        "host=$$(echo \"$$a\" | cut -d/ -f3); path=$$(echo \"$$a\" | cut -d/ -f4-)",
+        "HOME='$d' exec wget $ca --no-hsts --no-proxy --header=\"Host: $$host\" \"$$@\" \"https://localhost:$port/$$path\"",
+    ]
+    Fetcher { curl: "$d/none", wget: .Some(script(d, if trust { "wget" } else { "wget-wary" }, std.text.join(lines, "\n"))?) }
+}
+
+priv fn tools() -> bool needs { satchel.Os, std.sys.Stdio } {
+    for t in ["curl", "openssl", "python3"] { if !satchel.archive.made.has(t) { return false } }
+    !(std.os.target() is .Windows)
+}
+
+priv fn got(r: Result<str, satchel.Refused>) -> str { match r { .Ok(s) => s.clone(), .Err(e) => "refused: ${e.say}" } }
+
+test "a server the system doesn't trust, and a way out of HTTPS, are refused" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if tools() { std.r#test.with_temp_dir("satchel_update_tls") { d =>
+        put(at(d, "answer.json"), "[]")?
+        let server = Server.start(d)?
+        defer server.stop()
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let (sure, wary) = (curl(d, server.port, true)?, curl(d, server.port, false)?)
+        assert got(try fetch_json(sure, RELEASES_API, stop)) == "[]"
+        assert got(try fetch_json(wary, RELEASES_API, stop)).contains("certificate")
+        // Not even with a setting of the user's own that turns the check off.
+        put(at(d, ".curlrc"), "insecure\n")?
+        assert got(try fetch_json(wary, RELEASES_API, stop)).contains("certificate")
+        assert failed(try download_file(wary, "https://github.com/package", "$d/x", stop, { _ => })).contains("certificate")
+        assert failed(try download_file(sure, "https://github.com/plain", "$d/x", stop, { _ => })).contains("rotocol")
+        assert failed(try download_file(sure, "https://example.com/package", "$d/x", stop, { _ => })) == "Refused download URL outside github.com"
+        assert failed(try download_file(sure, "https://github.com/missing", "$d/x", stop, { _ => })).contains("404")
+        assert held(at(d, "x")) == "(none)"
+    }? } }
+}
+
+test "wget checks certificates and stays in HTTPS as curl does" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if tools() && satchel.archive.made.has("wget") { std.r#test.with_temp_dir("satchel_update_wget_tls") { d =>
+        put(at(d, "answer.json"), "[]")?
+        put(at(d, "package.tar.gz"), "the package")?
+        let server = Server.start(d)?
+        defer server.stop()
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let (sure, wary) = (wget(d, server.port, true)?, wget(d, server.port, false)?)
+        assert got(try fetch_json(sure, RELEASES_API, stop)) == "[]"
+        assert got(try fetch_json(wary, RELEASES_API, stop)) == "refused: Request failed (exit status: 5)"
+        put(at(d, ".wgetrc"), "check_certificate = off\n")?
+        assert got(try fetch_json(wary, RELEASES_API, stop)) == "refused: Request failed (exit status: 5)"
+        // GitHub sends a download on to another of its hosts.
+        let come = 0u64
+        download_file(sure, "https://github.com/package", "$d/x", stop, { n => come = n })?
+        assert held(at(d, "x")) == "the package" && come == 11
+        assert failed(try download_file(sure, "https://github.com/plain", "$d/y", stop, { _ => })) == "Refused a redirect out of HTTPS"
+        assert failed(try download_file(sure, "https://github.com/round", "$d/y", stop, { _ => })) == "Download failed: too many redirects"
+        assert failed(try download_file(sure, "https://github.com/missing", "$d/y", stop, { _ => })) == "Download failed (exit status: 8)"
+        assert failed(try download_file(wary, "https://github.com/package", "$d/y", stop, { _ => })) == "Download failed (exit status: 5)"
+    }? } }
+}
+
+test "a download that's stopped ends at once" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if tools() { std.r#test.with_temp_dir("satchel_update_stop") { d =>
+        let server = Server.start(d)?
+        defer server.stop()
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let from = std.sys.Clock.now()
+        let come = 0u64
+        assert failed(try download_file(curl(d, server.port, true)?, "https://github.com/slow", "$d/x", stop, { n =>
+            come = n
+            stop.set()
+        })) == "Cancelled"
+        assert come > 0 && come <= 5000 && std.sys.Clock.now() - from < 20_000_000_000
+        // Stopped before it began: nothing runs.
+        assert got(try fetch_json(Fetcher { curl: "$d/none", wget: .None }, RELEASES_API, stop)) == "refused: Cancelled"
+    }? } }
+}
+
+test "checks, downloads, unpacks and swaps on Linux" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if std.os.target() is .Linux && tools() { std.r#test.with_temp_dir("satchel_update_whole") { d =>
+        let arch = Target.current().arch
+        put(at(d, "answer.json"), "[{\"tag_name\": \"v99.0.0\", \"prerelease\": true, \"html_url\": \"https://github.com/r\", \"assets\": [{\"name\": \"satchel-99.0.0-linux-$arch.tar.gz\", \"browser_download_url\": \"https://github.com/package\", \"size\": 1}]}]")?
+        package(at(d, "package.tar.gz"), [("satchel-99.0.0/satchel", NEW_BIN)])?
+        let server = Server.start(d)?
+        defer server.stop()
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let f = curl(d, server.port, true)?
+        assert check(f, false, stop)? is .UpToDate { .. }
+        let .Available(r) = check(f, true, stop)? else { fail refused("nothing offered") }
+        satchel.fs.create_dir(at(d, "app"))?
+        let exe = at(d, "app/satchel")
+        put(exe, "old")?
+        let told: str = ""
+        let (version, target) = install(f, r, exe, stop, { got => told.push(match got { .Downloaded(n) => "$n ", .Installing(v) => "installing $v", _ => "?" }) })?
+        assert version == "99.0.0" && target == exe
+        assert told == "${satchel.fs.metadata(at(d, "package.tar.gz"))?.len} installing 99.0.0"
+        assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
+        assert satchel.fs.metadata(exe)?.mode & 0o777 == 0o755
+        // A package that's damaged leaves the app as it was, and nothing beside it.
+        put(at(d, "package.tar.gz"), "not a package")?
+        assert (try install(f, r, exe, stop, { _ => })) is .Err(_)
+        assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
+        // What was downloaded is gone.
+        let mine = "satchel-update-${std.sys.Process.pid()}-"
+        for n in satchel.fs.names_in(std.path.OsPath.from_str(std.sys.temp_dir()))? { assert !satchel.fs.lossy(n).starts_with(mine) }
+    }? } }
+}
+
+test "wget stands in for curl, and is told to check certificates too" {
+    provide { satchel.Live, std.Unsafe } { if !(std.os.target() is .Windows) { std.r#test.with_temp_dir("satchel_update_wget") { d =>
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let f = Fetcher { curl: "$d/none", wget: .Some(script(d, "wget", "printf '%s\\n' \"$@\"")?) }
+        let args = fetch_json(f, RELEASES_API, stop)?
+        assert args.contains("--check-certificate\n") && args.contains("--https-only\n") && args.ends_with("$RELEASES_API\n")
+        let neither = Fetcher { curl: "$d/none", wget: .Some("$d/nor-this") }
+        assert got(try fetch_json(neither, RELEASES_API, stop)) == "refused: Couldn't start $d/none (it isn't there) or $d/nor-this to check for updates"
+        assert got(try fetch_json(Fetcher { curl: "$d/none", wget: .None }, RELEASES_API, stop)) == "refused: Couldn't start $d/none: it isn't there"
+        // One that fails without a word, and one that complains.
+        let quiet = Fetcher { curl: script(d, "quiet", "exit 7")?, wget: .None }
+        assert got(try fetch_json(quiet, RELEASES_API, stop)) == "refused: Request failed (exit status: 7)"
+        let loud = Fetcher { curl: script(d, "loud", "echo ' no network ' >&2; exit 6")?, wget: .None }
+        assert got(try fetch_json(loud, RELEASES_API, stop)) == "refused: no network"
+        // More than any answer is.
+        let endless = Fetcher { curl: script(d, "endless", "exec cat /dev/zero")?, wget: .None }
+        assert got(try fetch_json(endless, RELEASES_API, stop)) == "refused: GitHub's answer is too long"
+    }? } }
+}

@@ -1,0 +1,204 @@
+/// Dragging files out of Satchel on X11 (the XDND protocol, version 5).
+///
+/// The button that began the drag belongs to `ui`'s window until it's let go, and with it every
+/// move of the pointer, wherever it is. So `ui` goes on hearing them, and the loop passes on that
+/// something moved ([`X11.drag_moved`]), was let go, or was called off.
+namespace satchel.host
+
+struct Carry {
+    /// The window it began in, whose pointer says what a drop would do.
+    win: u32
+    /// The window under the pointer that takes drags, and the one it wants its messages sent to.
+    to: u32 = 0
+    via: u32 = 0
+    /// It was told where the pointer is and hasn't answered.
+    asked: bool = false
+    /// The pointer moved since.
+    moved: bool = false
+    /// What it would do with the files.
+    would: Option<Act> = .None
+    let_go: bool = false
+    dropped: bool = false
+    at: Pointer = Pointer {}
+    /// The pointer shown now: a glyph of the server's cursor font.
+    glyph: u16 = 0
+}
+
+/// Pointers of the server's own font: a plus, four arrows, a circle.
+const GLYPH_COPY: u16 = 90
+const GLYPH_MOVE: u16 = 52
+const GLYPH_NO: u16 = 24
+const GLYPH_HAND: u16 = 60
+const GLYPH_TEXT: u16 = 152
+const GLYPH_WIDER: u16 = 108
+
+/// Begins dragging `files` out of `win`, where the left button is down. Copying and moving are on
+/// offer; whoever takes the files does it.
+pub fn X11.drag(mut x: X11, win: u32, files: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if x.c == 0 || x.own == 0 || files.len() == 0 { return false }
+        x.drag_cancel()
+        x.offer = Held.of_files(files)
+        let _ = Xcb.own(x.c, x.own, x.at.xdnd, 0)
+        set_words(x.c, x.own, x.at.types, XA_ATOM, x.offer.kinds(x.at))
+        set_words(x.c, x.own, x.at.acts, XA_ATOM, [x.at.copy, x.at.mv])
+        x.carry = .Some(Carry { win })
+        x.drag_moved()
+        return x.carry is .Some(_)
+    }
+    false
+}
+
+pub fn X11.dragging(x: X11) -> bool { x.carry is .Some(c) && !c.let_go }
+
+/// The pointer moved, or a modifier key changed.
+pub fn X11.drag_moved(mut x: X11) needs { satchel.Os } {
+    if !x.dragging() { return }
+    let p = x.pointer()
+    let (to, via) = x.under(p)
+    if std.mem.take(mut x.carry) is .Some(c) {
+        c.at = p
+        if c.to != to {
+            x.say(c, x.at.leave, [x.own, 0, 0, 0, 0])
+            c.to = to
+            c.via = via
+            c.asked = false
+            c.would = .None
+            // The first three fit in the message; the property has them all.
+            x.say(c, x.at.enter, [x.own, XDND_VERSION << 24 | 1u32, x.at.uris, x.at.utf8, x.at.plain])
+        }
+        c.moved = true
+        x.show(mut c)
+        x.carry = .Some(move c)
+    }
+    x.tell_where()
+}
+
+/// Says where the pointer is, one message at a time: the next waits for the answer.
+priv fn X11.tell_where(mut x: X11) needs { satchel.Os } {
+    if std.mem.take(mut x.carry) is .Some(c) {
+        if c.to != 0 && c.moved && !c.asked && !c.dropped {
+            c.moved = false
+            c.asked = true
+            let place = (c.at.x.to_u32() & 0xffff) << 16 | (c.at.y.to_u32() & 0xffff)
+            x.say(c, x.at.position, [x.own, 0, place, x.now, act_atom(x.at, wanted(c.at.state))])
+        }
+        x.carry = .Some(move c)
+    }
+}
+
+/// What the keys held ask for: Shift moves, and anything else proposes a copy, which file managers
+/// take as leave to move within a disk.
+priv fn wanted(state: u32) -> Act { if mods_of(state) & (MOD_SHIFT | MOD_MAIN) == MOD_SHIFT { .Move } else { .Copy } }
+
+priv fn X11.say(x: X11, c: Carry, kind: u32, data: [u32; 5]) needs { satchel.Os } {
+    if c.to != 0 { send_message(x.c, c.via, c.to, kind, data) }
+}
+
+/// The window at `p` that takes drags, and where to send its messages: the first on the way down
+/// from the screen, since a window manager wraps each in a frame of its own.
+priv fn X11.under(x: X11, p: Pointer) -> (u32, u32) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return (0, 0) }
+    let win = x.root
+    for _ in 0..16 {
+        let r = Xcb.translate_reply(x.c, Xcb.translate(x.c, x.root, win, p.x.to_i16(), p.y.to_i16()), 0)
+        if r == 0 { break }
+        let child = word(r, 8)
+        Xcb.free(r)
+        if child == 0 { break }
+        win = child
+        let via = x.takes_drags(win)
+        if via != 0 { return (win, via) }
+    }
+    // A desktop may take what lands on none of its windows.
+    let via = x.takes_drags(x.root)
+    if via != 0 { (x.root, via) } else { (0, 0) }
+}
+
+/// Where to send `win`'s messages; 0 when it takes no drags.
+priv fn X11.takes_drags(x: X11, win: u32) -> u32 needs { satchel.Os } {
+    let proxy = read_word(x.c, win, x.at.proxy)
+    // One left behind by a program that's gone doesn't name itself.
+    let via = if proxy != 0 && read_word(x.c, proxy, x.at.proxy) == proxy { proxy } else { win }
+    if read_word(x.c, via, x.at.aware) >= 3 { via } else { 0u32 }
+}
+
+/// The button was let go: drops the files, once the window under them has said it takes them.
+pub fn X11.drag_let_go(mut x: X11) needs { satchel.Os } {
+    if !x.dragging() { return }
+    x.drag_moved()
+    if std.mem.take(mut x.carry) is .Some(c) {
+        c.let_go = true
+        x.carry = .Some(move c)
+    }
+    x.drop_when_told()
+}
+
+priv fn X11.drop_when_told(mut x: X11) needs { satchel.Os } {
+    if !(x.carry is .Some(c) && c.let_go && !c.asked && !c.moved && !c.dropped || x.carry is .Some(c) && c.let_go && c.to == 0) { return }
+    if std.mem.take(mut x.carry) is .Some(c) {
+        let taken = c.to != 0 && c.would is .Some(_)
+        if taken {
+            c.dropped = true
+            x.say(c, x.at.drop, [x.own, 0, x.now, 0, 0])
+        }
+        x.carry = .Some(move c)
+        if !taken { x.drag_over(.None) }
+    }
+}
+
+/// Calls the drag off.
+pub fn X11.drag_cancel(mut x: X11) needs { satchel.Os } { if x.carry is .Some(_) { x.drag_over(.None) } }
+
+priv fn X11.drag_over(mut x: X11, act: Option<Act>) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if std.mem.take(mut x.carry) is .Some(c) {
+            if !c.dropped { x.say(c, x.at.leave, [x.own, 0, 0, 0, 0]) }
+            let _ = Xcb.change_window(x.c, c.win, 0x4000, [0u32])
+            let _ = Xcb.flush(x.c)
+            x.inbox.push_back(.Ended(act))
+        }
+    }
+}
+
+/// The pointer that says what letting go here would do.
+priv fn X11.show(x: X11, mut c: Carry) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let glyph = match c.would { .Some(.Move) => GLYPH_MOVE, .Some(_) => GLYPH_COPY, .None => GLYPH_NO }
+    if glyph == c.glyph { return }
+    c.glyph = glyph
+    x.shape(c.win, .Some(glyph))
+}
+
+/// Gives the pointer over `win` the shape `glyph` of the server's own; the desktop's arrow for none.
+fn X11.shape(x: X11, win: u32, glyph: Option<u16>) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || x.c == 0 { return }
+    if glyph is .Some(glyph) {
+        let font = Xcb.new_id(x.c)
+        let _ = Xcb.open_font(x.c, font, 6u16, "cursor")
+        let id = Xcb.new_id(x.c)
+        let _ = Xcb.glyph_cursor(x.c, id, font, font, glyph, glyph + 1u16, 0u16, 0u16, 0u16, 0xffffu16, 0xffffu16, 0xffffu16)
+        let _ = Xcb.change_window(x.c, win, 0x4000, [id])
+        // The window keeps it.
+        let _ = Xcb.free_cursor(x.c, id)
+        let _ = Xcb.close_font(x.c, font)
+    } else { let _ = Xcb.change_window(x.c, win, 0x4000, [0u32]) }
+    let _ = Xcb.flush(x.c)
+}
+
+/// Takes `e` if it answers Satchel's own drag.
+fn X11.hear_carry(mut x: X11, e: XEvent) needs { satchel.Os } {
+    if !(x.carry is .Some(c) && c.to == e.w[3] && c.to != 0) { return }
+    if e.w[2] == x.at.status {
+        if std.mem.take(mut x.carry) is .Some(c) {
+            c.asked = false
+            c.would = if e.w[4] & 1 != 0 { .Some(act_of(x.at, e.w[7])) } else { .None }
+            x.show(mut c)
+            x.carry = .Some(move c)
+        }
+        x.tell_where()
+        x.drop_when_told()
+    } else if e.w[2] == x.at.finished && x.carry is .Some(c) && c.dropped {
+        x.drag_over(if e.w[4] & 1 != 0 { .Some(act_of(x.at, e.w[5])) } else { .None })
+    }
+}

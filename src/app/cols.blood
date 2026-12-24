@@ -1,0 +1,65 @@
+/// The column view, from the window's side: sending its columns' reads, landing them, and going to a
+/// folder that's one of them. What the columns are is in `src/folder/columns.blood`.
+namespace satchel.app
+
+/// Keeps every pane's columns to its folder and selection ([`satchel.folder.Folder.sync_columns`]), after
+/// everything that can change either. Every column it has read is waited for within the one
+/// [`State.column_wait`]; the rest land like any other. True when anything changed.
+fn State.sync_columns(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    if !s.panes.any({ p => p.f.view is .Columns || p.f.cols is .Some(_) }) { return false }
+    let places = [p.1.clone() for p in s.places]
+    for v in s.volumes { places.push(v.path.clone()) }
+    let changed = false
+    let sent: Vec<(u64, u64, u64)> = []
+    for ix in 0..s.panes.len() {
+        let at = satchel.folder.Place { preview: s.column_preview_wanted(ix), col_w: s.col_w, covered: s.covered(ix) }
+        if s.panes[ix].f.sync_columns(at, places, mut s.fx) { changed = true }
+        while s.panes[ix].f.unsent_column() {
+            let (lane, req) = (app.lane(s.win), app.next_request())
+            let .Some(ask) = s.panes[ix].f.ask_column(lane, req) else { break }
+            app.ask_as(lane, req, .Folder(move ask))
+            s.col_reads += 1
+            sent.push((ix, lane, req))
+        }
+        s.return_lanes(mut app, ix)
+    }
+    if sent.is_empty() { return changed }
+    let deadline = std.sys.Clock.now() + s.column_wait * 1_000_000
+    for (ix, lane, req) in sent {
+        if app.wait_until(lane, req, deadline) is .Some(.Folder(a)) {
+            if s.panes[ix].f.land_column(move a, mut s.fx) { s.col_lands += 1 }
+            s.return_lanes(mut app, ix)
+        }
+    }
+    true
+}
+
+/// The lanes pane `ix`'s columns are done with.
+fn State.return_lanes(mut s: State, mut app: App, ix: u64) {
+    for lane in s.panes[ix].f.done_lanes() { app.give_back(lane) }
+}
+
+/// Going to `path` in the active pane, when it's one of its columns: the column becomes the active folder
+/// now, landing in this same frame when its listing is on screen. False when it isn't one, and the folder
+/// is read as usual.
+fn State.adopt_column(mut s: State, mut app: App, req: u64, path: std.path.OsPath, nav: satchel.folder.Nav, select: Vec<std.path.OsPath>) -> bool needs { satchel.Os } {
+    let ix = s.active
+    match move s.panes[ix].f.adopt_column(req, path, nav, select.clone()) {
+        .No => false
+        .Unread => {
+            app.history.record(path)
+            s.note = .None
+            s.col_reads += 1
+            s.return_lanes(mut app, ix)
+            s.send(mut app, ix)
+            true
+        }
+        .Ready(a) => {
+            // What the folder was reading isn't wanted any more.
+            app.cancel(s.panes[ix].f.lane)
+            s.return_lanes(mut app, ix)
+            let _ = s.land_folder(mut app, ix, move a)
+            true
+        }
+    }
+}

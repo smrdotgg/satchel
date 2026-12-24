@@ -1,0 +1,33 @@
+/// The pointer on something that's both clicked and dragged, or that has a menu: what it does there, as
+/// the state hears it.
+namespace satchel.view
+
+/// Places are in points from the window's top left corner, so that what a drag passes over can be found.
+@derive(Copy, Eq, Show)
+pub enum Touch {
+    /// `now` is the event's own time, in nanoseconds.
+    Down { x: f32, y: f32, button: ui.Button, mods: ui.Mods, now: u64 }
+    /// It moved with the button held. Only what holds the pointer hears of it.
+    Move { x: f32, y: f32 }
+    /// `inside`: it came up on what it went down on.
+    Up { x: f32, y: f32, button: ui.Button, inside: bool, mods: ui.Mods, now: u64 }
+    /// The pointer was taken away: what the press began is off.
+    Cancel
+}
+
+/// `e` as a [`Touch`]. `held`: a press that began here is still on, so moves are worth telling.
+pub fn touched(e: ui.InputEvent, held: bool) -> Option<Touch> {
+    let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+    match e.kind {
+        .Down { button, .. } => .Some(Touch.Down { x, y, button, mods: e.mods, now: e.time_ns })
+        .Move => if held { .Some(Touch.Move { x, y }) } else { .None }
+        .Up { button } => .Some(Touch.Up { x, y, button, inside: holds(e.rect, x, y), mods: e.mods, now: e.time_ns })
+        .Cancel => .Some(Touch.Cancel)
+        _ => .None
+    }
+}
+
+/// Has what was just drawn say what the pointer does on it.
+pub fn on_touch<Msg>(mut v: ui.View<Msg>, held: bool, send: |Touch| -> Msg) {
+    v.on_input({ move e => match touched(e, held) { .Some(t) => .Send(send(t)), .None => .Pass } })
+}

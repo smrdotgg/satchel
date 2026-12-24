@@ -1,0 +1,181 @@
+/// What a screen reader is told as it happens: a note, the row the keys moved to, a dialog's question.
+///
+/// `ui` tells a reader what everything on screen is and what has its focus, but nothing changes by
+/// itself there: it knows no alerts, no status lines, and no list whose rows the keys go along while the
+/// focus stays in a field. So those are said, one after the other, when they change. The window keeps a
+/// [`Heard`] and asks it after each frame it draws; a frame that changed nothing says nothing.
+namespace satchel.view
+
+/// Something to say: when the reader is idle (`polite`), or at once.
+@derive(Eq, Show)
+pub struct Said { pub text: str, pub polite: bool = true }
+
+/// What was said last.
+pub struct Heard {
+    priv begun: bool = false
+    priv note: str = ""
+    /// The card that's open, by its name, and what it says of how it's going.
+    priv card: str = ""
+    priv status: str = ""
+    /// The row the keys act on there, by its number, and what's typed above it.
+    priv row: Option<(u64, str)> = .None
+    /// Where the palette was then ([`satchel.palette.Palette.place`]): its rows are found again only once it's
+    /// somewhere else.
+    priv palette: Option<(str, Option<u64>)> = .None
+    /// The item under the cursor of the active pane, and what was said of it, in which folder.
+    priv item: Option<Item> = .None
+    priv said: str = ""
+    priv cwd: Option<std.path.OsPath> = .None
+    priv total: str = ""
+}
+
+pub fn Heard.new() -> Heard { Heard {} }
+
+/// An item under the cursor: where it is, and in which state of its folder.
+@derive(Copy, Eq)
+priv struct Item { pane: u64, version: u64, sel: u64, none: bool, marked: u64, on: bool }
+
+/// What there is to say of `s` that wasn't there when this was last asked.
+pub fn Heard.next(mut h: Heard, s: satchel.app.State, app: satchel.app.App) -> Vec<Said> {
+    let out: Vec<Said> = []
+    h.of_card(s, app, mut out)
+    h.of_list(s, mut out)
+    if s.note is .Some(n) { if n != h.note { out.push(Said { text: n.clone(), polite: s.alert != s.note }) } }
+    h.note = s.note.clone() ?? ""
+    let total: str = if s.info is .Some(i) && i.total is .Some(t) && t.done { t.line() } else { "" }
+    if total.len > 0 && total != h.total { out.push(Said { text: "Size: $total" }) }
+    h.total = move total
+    if !h.begun {
+        // What's there as the window opens is read by whoever looks around in it.
+        h.begun = true
+        return []
+    }
+    out
+}
+
+/// Says it, in the window `sh`. Nothing is heard where there's no reader, or no support for one (Linux).
+pub fn Heard.tell(mut h: Heard, sh: ui.Window, s: satchel.app.State, app: satchel.app.App) needs { ui.WindowHost } {
+    if std.os.target() is .Linux { return }
+    for t in h.next(s, app) { let _ = sh.a11y_announce(t.text, t.polite) }
+}
+
+priv fn Heard.of_card(mut h: Heard, s: satchel.app.State, app: satchel.app.App, mut out: Vec<Said>) {
+    let (card, polite) = card_name(s)
+    if card != h.card && card.len > 0 { out.push(Said { text: card.clone(), polite }) }
+    h.card = move card
+    let status = card_status(s, app)
+    if status != h.status && status.len > 0 { out.push(Said { text: status.clone() }) }
+    h.status = move status
+    if s.palette is .Some(p) && s.asking is .None {
+        let now: Option<(str, Option<u64>)> = .Some(p.place())
+        if h.palette == now { return }
+        let hits = s.palette_hits(app)
+        let row: Option<(u64, str)> = .Some((p.row(hits), p.edit.value.clone()))
+        if row != h.row { out.push(Said { text: palette_says(hits, p.row(hits)) }) }
+        h.row = move row
+        h.palette = move now
+        return
+    }
+    h.palette = .None
+    let row = card_row(s)
+    if row != h.row && row is .Some(r) { if row_says(s, r.0) is .Some(text) { out.push(Said { text: move text }) } }
+    h.row = move row
+}
+
+priv fn palette_says(hits: Vec<satchel.palette.Hit>, at: u64) -> str {
+    if at >= hits.len() { return "No matching commands" }
+    let says = hits[at].title.clone()
+    if hits[at].keys.len > 0 { says.push(", "); says.push(hits[at].keys) }
+    if !hits[at].enabled { says.push(", can't run now") }
+    placed_in(says, at, hits.len())
+}
+
+/// What the open card is called, and whether that can wait. A question can't.
+priv fn card_name(s: satchel.app.State) -> (str, bool) {
+    if s.asking is .Some(a) { return ("${a.title} ${a.body}", false) }
+    let name = if s.menu is .Some(_) { "Actions, menu" }
+        else if s.palette is .Some(_) { "Command Palette, dialog" }
+        else if s.jump is .Some(_) { "Jump to Folder, dialog" }
+        else if s.pick is .Some(_) { "Select by Pattern, dialog" }
+        else if s.batch is .Some(_) { "Batch Rename, dialog" }
+        else if s.open_with is .Some(_) { "Open With, dialog" }
+        else if s.updates is .Some(_) { "Satchel Updates, dialog" }
+        else if s.prefs is .Some(_) { "Settings, dialog" }
+        else if s.panel_docked() { if s.info is .Some(_) { "Get Info" } else { "Preview" } }
+        else { "" }
+    (name, true)
+}
+
+/// The line on the open card that says how it's going.
+priv fn card_status(s: satchel.app.State, app: satchel.app.App) -> str {
+    if s.palette is .Some(p) { return p.why() ?? "" }
+    if s.jump is .Some(j) {
+        if !j.hits.is_empty() { return "" }
+        return jump_none(j, if app.history.agg is .Some(a) { a.is_empty() } else { true })
+    }
+    if s.pick is .Some(p) { return pick_count(p).0 }
+    if s.batch is .Some(b) { return batch_says(b) }
+    if s.open_with is .Some(o) { return match o.apps { .None => "Looking for apps…", .Some(.Err(why)) => why.clone(), .Some(.Ok(_)) => "" } }
+    if s.updates is .Some(u) { return update_news(u.phase) }
+    ""
+}
+
+/// The row the keys act on in a card whose field keeps the keyboard, and what's typed there: the same row
+/// under another query is another one.
+priv fn card_row(s: satchel.app.State) -> Option<(u64, str)> {
+    if s.asking is .Some(_) || s.menu is .Some(_) { return .None }
+    if s.jump is .Some(j) { return if j.hits.is_empty() { .None } else { .Some((j.sel(), j.edit.value.clone())) } }
+    if s.completion() is .Some(c) && c.at is .Some(i) { return .Some((i, s.panes[s.active].f.filter.clone())) }
+    .None
+}
+
+/// A row in words, with its place among the others.
+priv fn row_says(s: satchel.app.State, i: u64) -> Option<str> {
+    if s.jump is .Some(j) {
+        if i >= j.hits.len() { return .None }
+        let to = if j.path_mode() && i == 0 { "Go to ${j.hits[i].shown}" } else { j.hits[i].shown.clone() }
+        return .Some(placed_in(to, i, j.hits.len()))
+    }
+    let c = s.completion()?
+    if i < c.cands.len() { .Some(placed_in(c.cands[i], i, c.cands.len())) } else { .None }
+}
+
+priv fn placed_in(what: str, i: u64, n: u64) -> str { "$what, ${i + 1} of $n" }
+
+/// The item the cursor is on, while the keys are the list's.
+priv fn Heard.of_list(mut h: Heard, s: satchel.app.State, mut out: Vec<Said>) {
+    let f = s.panes[s.active].f
+    let on = !s.carded() && s.rename is .None && !(f.search is .Some(q) && q.focused) && !f.is_drives() && !f.is_loading()
+    let now = Item { pane: f.id, version: f.version, sel: f.selection.sel, none: f.selection.none, marked: f.selection.marked.len(), on }
+    let was = h.item
+    if !on || was == .Some(now) { return }
+    h.item = .Some(now)
+    // Back from a card to the item that was there: `ui` moved nothing, and nothing has changed.
+    if f.visible.is_empty() {
+        if was is .Some(w) && w.version == now.version && w.pane == now.pane { return }
+        h.item_says("${satchel.folder.tab_label(f.cwd)}, ${empty_says(f)}", now, was, f.cwd, mut out)
+        return
+    }
+    if now.none {
+        if was is .Some(w) && !w.none { out.push(Said { text: "Nothing selected" }); h.said = "" }
+        return
+    }
+    if now.sel >= f.visible.len() { return }
+    let e = f.entries[f.visible.at(now.sel)]
+    let says = e.name.clone()
+    if e.is_dir { says.push(", folder") }
+    if e.is_link { says.push(", link") }
+    if now.marked > 0 { says.push(if f.is_selected(now.sel) { ", selected" } else { ", not selected" }) }
+    let text = placed_in(says, now.sel, f.visible.len())
+    if now.marked > 1 { text.push(", ${now.marked} selected") }
+    h.item_says(move text, now, was, f.cwd, mut out)
+}
+
+/// Says `text` of the item, unless it's what was said last: another view of the folder, or a new read of it,
+/// moved nothing.
+priv fn Heard.item_says(mut h: Heard, move text: str, now: Item, was: Option<Item>, cwd: std.path.OsPath, mut out: Vec<Said>) {
+    if text == h.said && was is .Some(w) && w.pane == now.pane && h.cwd is .Some(d) && d == cwd { return }
+    h.said = text.clone()
+    h.cwd = .Some(cwd.clone())
+    out.push(Said { text: move text })
+}

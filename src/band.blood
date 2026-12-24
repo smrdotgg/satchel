@@ -1,0 +1,403 @@
+/// Drag-select: a rectangle dragged out from empty space selects every item it touches, live.
+///
+/// **Where it starts.** A press on an item acts on the item: a click selects it and a drag drags it
+/// (files out to other apps, onto the other pane or the sidebar). An item is a list row's name (the
+/// text itself, not the room after it), any part of a row that's already selected (so a selection
+/// can be dragged from wherever it's grabbed), or a grid cell's icon and name. A press anywhere else
+/// in the list starts a rectangle once it moves 6 pt: the empty part of an unselected row (its ▸,
+/// the room after its name, its Kind, Size and Date cells), the empty space below the rows, and the
+/// gutters between grid cells. A click there that doesn't move still selects the row (as the button
+/// goes down, unless `mouse.click_on_press` is off: a rectangle then starts from the selection as it
+/// was before); one below the rows (or in a grid's gutter) clears a multiple selection, as Finder's
+/// and Explorer's do.
+///
+/// **What it selects.** Every item whose row (list view: a row spans the width) or icon cell (grid
+/// view) the rectangle touches, worked out from the layout's geometry and the scroll offset, never
+/// from the rows that happen to be built (they're virtual). Alone it replaces the selection; with ⇧
+/// it adds to the selection the press started with; with ⌘ (Ctrl elsewhere) it toggles each item it
+/// touches against that selection. Esc or losing the pointer puts the selection back.
+///
+/// **Past an edge.** Dragged above or below the list, it scrolls, a step on each pointer move,
+/// further the further out the pointer is. A pointer that holds still sends no events, and Satchel
+/// never runs a timer (NORTHSTAR: no polling), so a still pointer doesn't scroll. The wheel scrolling
+/// the list under a held rectangle moves it with the content too, selecting what scrolls in.
+///
+/// **What a move costs.** Only what entered or left the rectangle since the last one is looked at,
+/// however much is selected, and nothing is allocated for each row.
+namespace satchel.band
+
+/// How far the pointer travels before a press in empty space becomes a rectangle, in points.
+pub const START: f32 = 6.0
+
+/// What the rectangle does to the selection it started with.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Selects exactly what it touches.
+    Replace
+    /// ⇧: adds what it touches.
+    Add
+    /// ⌘ (Ctrl elsewhere): flips what it touches.
+    Toggle
+}
+
+/// ⌘ wins over ⇧, as with clicks.
+pub fn Mode.of(cmd: bool, shift: bool) -> Mode { if cmd { .Toggle } else if shift { .Add } else { .Replace } }
+
+/// How the items are laid out, for finding what a rectangle touches.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// One item per row, each `row_h` tall, spanning the width.
+    List { row_h: f32 }
+    Grid(satchel.grid.Geom)
+}
+
+/// The numbers from `start` up to `end`, without it.
+@derive(Copy, Eq, Show, Default)
+pub struct Range { pub start: u64, pub end: u64 }
+
+pub fn Range.is_empty(r: Range) -> bool { r.start >= r.end }
+
+pub fn Range.contains(r: Range, i: u64) -> bool { i >= r.start && i < r.end }
+
+/// The items a rectangle touches: whole rows of a list, or a block of rows and columns of a grid
+/// (an item `r * cols + c` for each, when there is one).
+@derive(Copy, Eq, Show, Default)
+pub struct Hits { pub rows: Range, pub cols: Range }
+
+pub fn Hits.is_empty(h: Hits) -> bool { h.rows.is_empty() || h.cols.is_empty() }
+
+/// What the rectangle `[x0, y0, x1, y1]` (content points, any corner order) touches, of `n` items.
+pub fn Layout.hits(l: Layout, r: [f32; 4], n: u64) -> Hits {
+    let (x0, x1) = (std.f32.min(r[0], r[2]), std.f32.max(r[0], r[2]))
+    let (y0, y1) = (std.f32.min(r[1], r[3]), std.f32.max(r[1], r[3]))
+    match l {
+        .List { row_h } => {
+            if y1 < 0.0 || n == 0 { return Hits.default() }
+            let a = std.f32.floor(std.f32.max(y0, 0.0) / row_h).to_u64()
+            let b = after(std.f32.floor(y1 / row_h).to_u64())
+            Hits { rows: Range { start: std.num.min(a, n), end: std.num.min(b, n) }, cols: Range { start: 0, end: 1 } }
+        }
+        .Grid(g) => Hits {
+            rows: cells(y0, y1, 0.0, g.cell[1], g.rows(n))
+            cols: cells(x0, x1, satchel.grid.PAD, g.cell[0], g.cols)
+        }
+    }
+}
+
+/// Which of `count` cells, each `size` long after `pad`, the stretch `lo..=hi` touches. An item is
+/// its cell less the inset: the first and last whose edges the stretch reaches.
+priv fn cells(lo: f32, hi: f32, pad: f32, size: f32, count: u64) -> Range {
+    let inner = size - 2.0 * satchel.grid.INSET
+    let a = std.f32.max(std.f32.floor((lo - pad) / size), 0.0).to_u64()
+    if a < count && pad + a.to_f32() * size + satchel.grid.INSET + inner < lo { a += 1 }
+    let b = std.f32.max(std.f32.floor((hi - pad) / size), -1.0)
+    if b >= 0.0 && pad + b * size + satchel.grid.INSET > hi { b -= 1.0 }
+    let end: u64 = if b < 0.0 { 0 } else { after(b.to_u64()) }
+    let start = std.num.min(a, count)
+    Range { start: start, end: std.num.max(std.num.min(end, count), start) }
+}
+
+/// The number after `i`, for a coordinate as far out as can be.
+priv fn after(i: u64) -> u64 { if i == std.u64.MAX { i } else { i + 1 } }
+
+/// Items per row.
+pub fn Layout.cols(l: Layout) -> u64 {
+    match l {
+        .List { .. } => 1
+        .Grid(g) => std.num.max(g.cols, 1)
+    }
+}
+
+/// How tall `n` items are.
+pub fn Layout.height(l: Layout, n: u64) -> f32 {
+    match l {
+        .List { row_h } => n.to_f32() * row_h
+        .Grid(g) => g.height(n)
+    }
+}
+
+/// A rectangle being dragged out in one pane's list.
+pub struct Band {
+    pub pane: u64
+    /// The folder's version when it started: a listing that lands meanwhile ends it.
+    pub version: u64
+    /// Where it started and where the pointer is, in content points (scrolling included).
+    pub start: [f32; 2]
+    pub end: [f32; 2]
+    pub mode: Mode
+    pub layout: Layout
+    /// The list's viewport in window points (x, y, w, h), as laid out when it started.
+    pub view: [f32; 4]
+    /// Where the list was scrolled, as far as the band knows (its own scrolling included).
+    pub scroll: f32
+    /// The pointer in window points, last seen: where the far corner stays when the list scrolls
+    /// under a still pointer (the wheel).
+    pub pointer: [f32; 2]
+    /// It has travelled far enough to be a rectangle.
+    pub moved: bool
+    /// What it touched when last applied.
+    pub hits: Hits
+    /// It has applied its first selection ([`Band.apply`]).
+    pub started: bool
+    /// The rows it touches now (`hits`) that were selected before the rectangle reached them: what
+    /// a row that leaves the rectangle goes back to, and what ⌘ flips. Only what it touches: a move
+    /// costs what it changes, never the whole selection. (A listing landing ends the rectangle, so
+    /// rows stay put while it's dragged.)
+    pub orig: satchel.marked.Bits
+    /// Alone (no ⇧ or ⌘): the selection it started with (and its totals), moved aside (not
+    /// copied), for Esc.
+    pub cleared: Option<satchel.marked.Marked>
+    /// ⇧ or ⌘ with only the cursor selected: the cursor's row, put in the selection first (it was
+    /// selected, as the cursor), and taken out again on Esc.
+    pub seeded: Option<u64>
+    /// The cursor and the anchor as they were, and whether nothing was selected, for Esc.
+    pub before: (u64, u64)
+    pub none_before: bool
+    /// The selection as it was, when the press itself changed it (`mouse.click_on_press`): the
+    /// rectangle starts from there, as if the press hadn't acted.
+    pub pressed: Option<satchel.marked.Marked>
+    /// It started below the rows or in a gutter: a click there (no rectangle) clears the
+    /// selection.
+    pub on_empty: bool
+}
+
+/// A press at window point `at` that may become a rectangle, in pane `pane`'s list, before the press
+/// itself does anything to the selection `s`. `view` is the list's viewport (window points) and
+/// `layout` how its items lie, both as last laid out; `on_empty` says the press wasn't on a row, and
+/// `on_press` that clicks act as the button goes down.
+pub fn Band.press(
+    pane: u64,
+    version: u64,
+    at: [f32; 2],
+    mode: Mode,
+    layout: Layout,
+    view: [f32; 4],
+    scroll: f32,
+    on_empty: bool,
+    on_press: bool,
+    s: satchel.select.Selection,
+) -> Band {
+    let from = [at[0] - view[0], at[1] - view[1] + scroll]
+    Band {
+        pane: pane
+        version: version
+        start: from
+        end: from
+        mode: mode
+        layout: layout
+        view: view
+        scroll: scroll
+        pointer: at
+        moved: false
+        hits: Hits.default()
+        started: false
+        orig: satchel.marked.Bits.new()
+        cleared: .None
+        seeded: .None
+        before: (s.sel, s.anchor)
+        none_before: s.none
+        pressed: if on_press { .Some(s.marked.clone()) } else { .None }
+        on_empty: on_empty
+    }
+}
+
+/// The rectangle in content points: x, y, width, height.
+pub fn Band.rect(b: Band) -> [f32; 4] {
+    let (x0, x1) = (std.f32.min(b.start[0], b.end[0]), std.f32.max(b.start[0], b.end[0]))
+    let (y0, y1) = (std.f32.min(b.start[1], b.end[1]), std.f32.max(b.start[1], b.end[1]))
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// The pointer at window point `p` with the list scrolled to `scroll`, in content points.
+pub fn Band.content(b: Band, p: [f32; 2], scroll: f32) -> [f32; 2] { [p[0] - b.view[0], p[1] - b.view[1] + scroll] }
+
+/// How far to scroll on a move to window point `p` (negative: up), when it's above or below the
+/// viewport: further the further out it is, at least 2 pt and at most two rows' worth.
+pub fn Band.edge_step(b: Band, p: [f32; 2]) -> f32 {
+    let (top, bottom) = (b.view[1], b.view[1] + b.view[3])
+    let out = if p[1] < top { p[1] - top } else if p[1] > bottom { p[1] - bottom } else { return 0.0 }
+    std.f32.copysign(std.f32.clamp(std.f32.abs(out * 0.5), 2.0, 48.0), out)
+}
+
+/// What a move did.
+@derive(Copy, Eq, Show)
+pub enum Moved {
+    /// Not far enough from the press to be a rectangle yet: nothing changed.
+    Waiting
+    /// The folder changed under it (a listing landed): it's over, and the selection stays as it is.
+    Over
+    /// The rectangle moved; the list scrolls to `scroll` when there is one.
+    To { scroll: Option<f32> }
+}
+
+/// The pointer moved to window point `p`, `dx` and `dy` from the press, with the folder at `version`
+/// and its list scrolled to `scroll`.
+pub fn Band.drag(
+    mut b: Band,
+    p: [f32; 2],
+    dx: f32,
+    dy: f32,
+    version: u64,
+    scroll: f32,
+    mut s: satchel.select.Selection,
+    rows: satchel.marked.Rows,
+) -> Moved {
+    if version != b.version { return .Over }
+    if !b.moved {
+        if std.f32.hypot(dx, dy) < START { return .Waiting }
+        b.moved = true
+        if std.mem.take(mut b.pressed) is .Some(m) {
+            s.marked = m
+            s.sel = b.before.0
+            s.anchor = b.before.1
+            s.none = b.none_before
+            s.picks += 1
+        }
+    }
+    let at = scroll
+    let by = b.edge_step(p)
+    if by != 0.0 {
+        let most = std.f32.max(b.layout.height(rows.len()) - b.view[3], 0.0)
+        at = std.f32.clamp(scroll + by, 0.0, most)
+    }
+    b.scroll = at
+    b.pointer = p
+    b.end = b.content(p, at)
+    let _ = b.apply(mut s, rows)
+    .To { scroll: if at != scroll { .Some(at) } else { .None } }
+}
+
+/// The button came up (`cancelled`: the pointer was lost, or Esc), with the folder at `version`.
+/// True when it was a rectangle: the row under it doesn't take this as a click.
+pub fn Band.release(mut b: Band, cancelled: bool, version: u64, mut s: satchel.select.Selection, rows: satchel.marked.Rows) -> bool {
+    if version != b.version { return false }
+    if cancelled {
+        if b.started { b.cancel(mut s, rows) }
+        return false
+    }
+    if !b.moved && b.on_empty { b.click_empty(mut s) }
+    b.moved
+}
+
+/// A click in empty space clears a multiple selection, unless ⇧ or ⌘ is held: as the button goes
+/// down when clicks act then, else at the release of a rectangle that never moved.
+pub fn Band.click_empty(b: Band, mut s: satchel.select.Selection) { if b.mode is .Replace { s.clear() } }
+
+/// The list's rows are laid out at window y `top` (which changes on every frame a scroll moves
+/// them): the rectangle follows the scroll (the wheel under a still pointer), its far corner staying
+/// under the pointer in the content, and selects what scrolled into it. False when there's nothing to
+/// follow, so nothing changed.
+pub fn Band.scrolled(mut b: Band, top: f32, version: u64, mut s: satchel.select.Selection, rows: satchel.marked.Rows) -> bool {
+    if !b.moved { return false }
+    let scroll = std.f32.max(b.view[1] - top, 0.0)
+    if std.f32.abs(scroll - b.scroll) < 0.5 || version != b.version { return false }
+    b.scroll = scroll
+    b.end = b.content(b.pointer, scroll)
+    let _ = b.apply(mut s, rows)
+    true
+}
+
+/// The selection it gives for what it touches now, changing only the items that entered or left the
+/// rectangle since the last time. False when nothing changed.
+pub fn Band.apply(mut b: Band, mut s: satchel.select.Selection, rows: satchel.marked.Rows) -> bool {
+    let n = rows.len()
+    let hits = b.layout.hits([b.start[0], b.start[1], b.end[0], b.end[1]], n)
+    if b.started && hits == b.hits { return false }
+    if !b.started {
+        b.started = true
+        if b.mode is .Replace {
+            b.cleared = .Some(std.mem.take(mut s.marked))
+        } else if s.marked.is_empty() && !s.none {
+            // The cursor alone counts as selected: ⇧ adds to it, ⌘ toggles against it.
+            let _ = s.marked.set(s.sel, true, rows)
+            b.seeded = .Some(s.sel)
+        }
+    }
+    let old = b.hits
+    b.hits = hits
+    let cols = b.layout.cols()
+    // Rows it left go back to what they were.
+    minus(cols, old, hits, n) { i =>
+        let _ = s.marked.set(i, b.orig.get(i), rows)
+        b.orig.put(i, false)
+    }
+    minus(cols, hits, old, n) { i =>
+        let was = s.marked.contains(i)
+        b.orig.put(i, was)
+        let _ = s.marked.set(i, b.mode != .Toggle || !was, rows)
+    }
+    // The cursor follows the pointer's end of the rectangle, the anchor stays at its start, so
+    // ⇧-arrows afterwards carry on from there.
+    if ends(cols, hits, n) is .Some((first, last)) {
+        let down = b.end[1] >= b.start[1]
+        s.anchor = if down { first } else { last }
+        s.sel = if down { last } else { first }
+    }
+    s.picks += 1
+    // A rectangle over nothing selects nothing (not the cursor's row).
+    s.none = s.marked.is_empty()
+    true
+}
+
+/// Esc: the selection, cursor and anchor as they were before it.
+pub fn Band.cancel(mut b: Band, mut s: satchel.select.Selection, rows: satchel.marked.Rows) {
+    if std.mem.take(mut b.cleared) is .Some(m) {
+        s.marked = m
+    } else {
+        minus(b.layout.cols(), b.hits, Hits.default(), rows.len()) { i => { let _ = s.marked.set(i, b.orig.get(i), rows) } }
+        if std.mem.take(mut b.seeded) is .Some(c) { let _ = s.marked.set(c, false, rows) }
+    }
+    b.orig.clear()
+    b.hits = Hits.default()
+    s.sel = b.before.0
+    s.anchor = b.before.1
+    s.none = b.none_before
+    s.picks += 1
+}
+
+/// `x` less `y`, as at most two ranges.
+priv fn less(x: Range, y: Range) -> (Range, Range) {
+    let before = Range { start: x.start, end: std.num.max(std.num.min(x.end, y.start), x.start) }
+    let past = Range { start: std.num.min(std.num.max(x.start, y.end), x.end), end: x.end }
+    (before, past)
+}
+
+/// Calls `f` for the items (below `n`) in `a` and not in `b`, a grid of `cols` columns: whole rows
+/// of `a` outside `b`'s rows, and in the rows both share, `a`'s columns outside `b`'s. Work in
+/// proportion to what differs, however large `a` and `b` are.
+priv fn minus(cols: u64, a: Hits, b: Hits, n: u64, f: (u64) -> ()) {
+    if a.is_empty() { return }
+    if b.is_empty() {
+        block(cols, a.rows, a.cols, n, f)
+        return
+    }
+    let (above, below) = less(a.rows, b.rows)
+    block(cols, above, a.cols, n, f)
+    block(cols, below, a.cols, n, f)
+    let (before, past) = less(a.cols, b.cols)
+    if before.is_empty() && past.is_empty() { return }
+    for r in std.num.max(a.rows.start, b.rows.start)..std.num.min(a.rows.end, b.rows.end) {
+        let row = Range { start: r, end: r + 1 }
+        block(cols, row, before, n, f)
+        block(cols, row, past, n, f)
+    }
+}
+
+/// Calls `f` for the items (below `n`) in rows `rs` and columns `cs`, in order.
+priv fn block(cols: u64, rs: Range, cs: Range, n: u64, f: (u64) -> ()) {
+    for r in rs.start..rs.end { for c in cs.start..cs.end { if r * cols + c < n { f(r * cols + c) } } }
+}
+
+/// The first and last items (below `n`) of `h`, in display order.
+priv fn ends(cols: u64, h: Hits, n: u64) -> Option<(u64, u64)> {
+    if h.is_empty() { return .None }
+    let first = h.rows.start * cols + h.cols.start
+    if first >= n { return .None }
+    let r = h.rows.end - 1
+    let last = r * cols + h.cols.end - 1
+    if last >= n {
+        // The last row is short: its last item, if it reaches the columns, else the row above's.
+        last = if n > r * cols + h.cols.start { n - 1 } else { (r - 1) * cols + h.cols.end - 1 }
+    }
+    .Some((first, last))
+}

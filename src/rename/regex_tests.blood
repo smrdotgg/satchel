@@ -1,0 +1,47 @@
+namespace satchel.rename
+
+/// Why `pattern` is refused ("" when it isn't).
+priv fn reason(pattern: str, fold: bool) -> str {
+    try {
+        check_regex(pattern, fold)?
+        let _ = engine(if fold { "(?i)$pattern" } else { pattern.clone() })?
+        ""
+    } catch { satchel.Refused { say } => say }
+}
+
+test "what a regex may say" {
+    for p in ["^IMG_(\\d+) (.*)$$", "(?<y>\\d{4})-(?P<m>\\d\\d)", "[^a-z]+?x{2,5}", "\\bRome\\b|\\bParis\\b", "(?x) a b # c", "é+", "[]a]", "a{2}{3}", "\\x{e9}", ""] {
+        assert reason(p, true) == "" && reason(p, false) == ""
+    }
+    for (p, why) in [
+        ("(a", "found open group without closing ')'")
+        ("a)", "found closing ')' without matching '('")
+        ("*a", "uncounted repetition operator must be applied to a sub-expression")
+        ("a{3,2}", "found counted repetition with a min bigger than its max")
+        ("[z-a]", "invalid range in character class")
+        ("a\\", "saw start of escape sequence, but saw end of pattern before it finished")
+        ("(?<n>a)(?<n>b)", "duplicate capture group name")
+        // What's left out, by name.
+        ("\\p{L}", "Unicode character classes are not supported")
+        ("[a&&b]", "character class intersection is not supported")
+        ("a(?!b)", "look-around is not supported")
+        ("(a)\\1", "backreferences are not supported")
+    ] { assert reason(p, true) == "Regex: $why" && reason(p, false) == "Regex: $why" }
+}
+
+/// Small to type, big to run: refused before it's built. Deep nesting is refused, never a crash.
+test "a regex has a size limit" {
+    for p in ["(a{100}){100}", "((a{30}){30}){30}", "(?:\\w{200}){200}", "a{1000}{1000}", "(((a{1000}){1000}){1000}){1000}"] {
+        assert reason(p, false) == "Regex: too big (it would take too long on each name)"
+    }
+    assert reason("a{1000}", false) == "" && reason("a{2100}", false) != ""
+    // Two ranges where capitals don't count: `[a]` is `[Aa]`.
+    assert reason("[a]{1600}", false) == "" && reason("[a]{1600}", true) != ""
+    // Repeats that can match nothing, one after another: few enough to stay quick.
+    assert reason("(?:a*){256}", false) == "" && reason("(?:a*b*){128}", false) == "" && reason("(?:a+){700}", false) == ""
+    for p in ["(?:a*){257}", "(?:a*b*){129}", "(?:(?:a*)+){129}", "(?:(?:a?){2,}){257}", "(?:(?:a*){16}){17}", "a*".repeat(257)] {
+        assert reason(p, false) == "Regex: too big (it would take too long on each name)"
+    }
+    assert reason("${"(".repeat(5000)}a${")".repeat(5000)}", false) == "Regex: pattern has too much nesting"
+    assert reason("a${"+".repeat(5000)}", false).starts_with("Regex: ")
+}

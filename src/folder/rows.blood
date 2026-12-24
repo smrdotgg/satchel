@@ -1,0 +1,261 @@
+/// Which entries are shown, and in what order: the filter, hidden files and the sort. The selection
+/// stays on the items it was on through all of them.
+namespace satchel.folder
+
+/// Recomputes `visible`. Keeps `select` (by name) as the cursor when it's still shown; otherwise the
+/// first name starting with the filter, else the first row. The selection stays on the items it was
+/// on, those still shown.
+pub fn Folder.refilter(mut f: Folder, select: Option<std.path.OsPath>) {
+    if f.drives is .Some(_) {
+        let q = if f.path_mode() { "" } else { f.filter.clone() }
+        let keep: Option<std.path.OsPath> = if select is .Some(_) { select.clone() } else if f.selected_drive() is .Some(d) { .Some(d.path.clone()) } else { .None }
+        f.refilter_drives(q, keep)
+        return
+    }
+    let at: Option<u64> = if select is .Some(n) { f.entries.find_index({ e => e.os == n }) } else { .None }
+    f.carry_marks()
+    let _ = f.refilter_carried(at)
+}
+
+/// [`Folder.refilter`] with the cursor staying on its item.
+pub fn Folder.refilter_here(mut f: Folder) {
+    if f.drives is .Some(_) { return f.refilter(.None) }
+    let at = f.cursor_entry()
+    f.carry_marks()
+    let _ = f.refilter_carried(at)
+}
+
+priv fn Folder.refilter_drives(mut f: Folder, q: str, keep: Option<std.path.OsPath>) {
+    if std.mem.take(mut f.drives) is .Some(took) {
+        let d = move took
+        d.refilter(q, keep)
+        f.drives = .Some(move d)
+    }
+    f.bump()
+}
+
+/// The cursor's item, as a place in `entries`.
+pub fn Folder.cursor_entry(f: Folder) -> Option<u64> { if f.selection.sel < f.visible.len() { .Some(f.visible.at(f.selection.sel)) } else { .None } }
+
+/// Puts the selection on its entries ([`Folder.carry`]) for the rows to be made again:
+/// [`Folder.refilter_carried`] (also after a sort, which moves entries) takes it back. The cursor
+/// alone selected rides the same way: it's as much a selection.
+pub fn Folder.carry_marks(mut f: Folder) {
+    let carry = std.mem.take(mut f.carry)
+    f.selection.each(f.visible) { r => carry.set(f.visible.at(r)) }
+    f.carry = move carry
+    f.selection.marked.clear()
+}
+
+/// Takes the carried selection back onto the same rows ([`Folder.carry_marks`] with the rows
+/// unchanged).
+pub fn Folder.restore_marks(mut f: Folder) {
+    let any = f.carry.last() is .Some(_)
+    if any { for r in 0..f.visible.len() { if f.carry.get(f.visible.at(r)) { let _ = f.selection.marked.set(r, true, f.visible) } } }
+    f.carry.clear()
+}
+
+/// The filter as rows are matched with it: nothing while it's a path to go to.
+pub fn Folder.query(f: Folder) -> str { if f.path_mode() { "" } else { satchel.fs.lower(f.filter) } }
+
+/// Whether `e` is shown: hidden files only when they are, and only names with `q` in them.
+priv fn passes(e: satchel.fs.Entry, q: str, hidden: bool) -> bool { (hidden || !e.hidden) && (q.is_empty() || e.lower.contains(q)) }
+
+/// [`Folder.refilter`] with the selection already on the entries ([`Folder.carry_marks`], or a listing
+/// marked on its worker): the rows shown, selected as their entries say, the cursor on entry `at`.
+/// What isn't shown any more (hidden, filtered out) isn't selected any more: the selection is what's
+/// on screen, as what an action acts on is. Whether anything of it is left.
+pub fn Folder.refilter_carried(mut f: Folder, at: Option<u64>) -> bool {
+    let q = f.query()
+    let hidden = f.show_hidden
+    // A search's list holds only the results it has taken in so far.
+    let n = if f.search is .Some(s) { std.num.min(s.upto, f.entries.len()) } else { f.entries.len() }
+    if f.search is .Some(_) { f.index = .None; f.order = [] }
+    f.visible = rows_of(f.entries, f.index, f.order, n, q, hidden)
+    f.selection.marked.clear()
+    let carried = f.carry.count()
+    f.restore_marks()
+    // Items deselected because they aren't shown any more: the selection changed, so a reload asked for
+    // before (with the old selection) doesn't bring them back.
+    if f.selection.marked.len() < carried { f.selection.picks += 1 }
+    let here: Option<u64> = if at is .Some(i) { row_at(f.visible, i, f.order.is_empty()) } else { .None }
+    let by_prefix: Option<u64> = .None
+    if here is .None && !q.is_empty() { by_prefix = if f.index is .Some(ix) { ix.first_named(f.visible, q) } else { first_named(f.entries, f.visible, q) } }
+    f.selection.sel = here ?? by_prefix ?? 0
+    // The cursor's item alone is the cursor alone selected; what was selected and is all gone leaves
+    // nothing selected (never a row put in its place); with nothing carried the caller says (a listing
+    // landing).
+    let survived = !f.selection.marked.is_empty()
+    if f.selection.marked.len() == 1 && f.selection.marked.contains(f.selection.sel) {
+        f.selection.marked.clear()
+        f.selection.none = false
+    } else if survived {
+        f.selection.none = false
+    } else if carried > 0 {
+        f.selection.none = true
+    }
+    f.bump()
+    survived
+}
+
+/// The rows for the first `n` of `entries` that have `q` in their names (hidden ones only when `hidden`), in
+/// `order` when they aren't in it themselves.
+pub fn rows_of(entries: [satchel.fs.Entry], index: Option<Index>, order: [u32], n: u64, q: str, hidden: bool) -> satchel.marked.Rows {
+    if index is .Some(ix) { return ix.rows(q, hidden, order) }
+    let rows = satchel.marked.Rows.new()
+    for p in 0..n {
+        let i = if order.len == 0 { p } else { order[p].to_u64() }
+        if passes(entries[i], q, hidden) { rows.push(i, satchel.marked.Weight { size: entries[i].size, is_dir: entries[i].is_dir }) }
+    }
+    rows
+}
+
+/// Sorts a listing by `sort`, everything that goes by its entries' places (`bits`, a selection, and `at`) with it:
+/// with an index only their order changes, else the entries move.
+pub fn sort_listed(mut entries: Vec<satchel.fs.Entry>, index: Option<Index>, mut order: Vec<u32>, mut bits: satchel.marked.Bits, at: Option<u64>, sort: satchel.fs.Sort) -> Option<u64> {
+    if index is .Some(ix) {
+        order = ix.order(entries, sort)
+        return at
+    }
+    order = []
+    let perm = satchel.fs.sort_perm(entries, sort)
+    if bits.last() is .Some(_) { bits = bits.permuted(perm) }
+    let to: Option<u64> = if at is .Some(i) { std.slice.find_index(perm, { p => p.to_u64() == i }) } else { .None }
+    arrange(mut entries, move perm)
+    to
+}
+
+/// The row showing entry `at`; `ordered` when the rows are in the entries' own order.
+pub fn row_at(rows: satchel.marked.Rows, at: u64, ordered: bool) -> Option<u64> {
+    let all = rows.entries()
+    if !ordered { return std.slice.find_index(all, { i => i.to_u64() == at }) }
+    let r = std.slice.partition_point(all, { i => i.to_u64() < at })
+    if r < all.len && all[r].to_u64() == at { .Some(r) } else { .None }
+}
+
+/// The first row whose name starts with `q`.
+priv fn first_named(entries: [satchel.fs.Entry], rows: satchel.marked.Rows, q: str) -> Option<u64> {
+    for r in 0..rows.len() { if entries[rows.at(r)].lower.starts_with(q) { return .Some(r) } }
+    .None
+}
+
+/// Sorts by `key`; by the same key again, the other way.
+pub fn Folder.set_sort(mut f: Folder, key: satchel.fs.SortKey) {
+    f.sort_set = true
+    // Search results are in the order found until a header is clicked: the first click sorts by it, the
+    // way a new column does.
+    let first = false
+    if std.mem.take(mut f.search) is .Some(took) {
+        let s = move took
+        first = !s.sorted
+        s.sorted = true
+        f.search = .Some(move s)
+    }
+    let dirs_first = f.sort.dirs_first
+    f.sort = if f.sort.key == key && !first {
+        satchel.fs.Sort { key, desc: !f.sort.desc, dirs_first }
+    } else {
+        // Newest and largest first feel right; names and kinds read A→Z.
+        satchel.fs.Sort { key, desc: key is .Size | .Modified | .Created, dirs_first }
+    }
+    f.resort()
+}
+
+/// Folders First turned on or off: the listing (or a search's sorted results) sorted again, keeping the
+/// cursor; results still in the order found keep it, and take it when sorted.
+pub fn Folder.set_dirs_first(mut f: Folder, on: bool) {
+    if std.mem.take(mut f.plain) is .Some(took) {
+        let m = move took
+        m.sort.dirs_first = on
+        f.plain = .Some(move m)
+    }
+    if f.search is .Some(s) && !s.sorted {
+        f.sort.dirs_first = on
+        return
+    }
+    if f.sort.dirs_first != on {
+        f.sort.dirs_first = on
+        f.resort()
+    }
+}
+
+/// A new sort from the settings: a search's results keep their order (the listing behind it gets the
+/// sort when the search ends).
+pub fn Folder.apply_sort(mut f: Folder, sort: satchel.fs.Sort) {
+    if f.searching() {
+        if std.mem.take(mut f.plain) is .Some(took) {
+            let m = move took
+            m.sort = sort
+            f.plain = .Some(move m)
+        }
+        return
+    }
+    f.sort = sort
+    f.resort()
+}
+
+/// Sorts the listing by `sort` again, keeping the cursor.
+pub fn Folder.resort(mut f: Folder) {
+    let at = f.cursor_entry()
+    // The selection moves with its entries through the sort.
+    f.carry_marks()
+    if f.search is .Some(_) { f.index = .None }
+    let to = sort_listed(mut f.entries, f.index, mut f.order, mut f.carry, at, f.sort)
+    // A search shows only the results it has taken in so far: whatever is selected (and the cursor's
+    // item) is taken in too, wherever the sort put it, so nothing selected is lost past the end and no
+    // other row takes its place.
+    if std.mem.take(mut f.search) is .Some(took) {
+        let s = move took
+        let last = f.carry.last()
+        if last is .Some(l) { s.upto = std.num.max(s.upto, l + 1) }
+        if to is .Some(l) { s.upto = std.num.max(s.upto, l + 1) }
+        s.upto = std.num.min(s.upto, f.entries.len())
+        f.search = .Some(move s)
+    }
+    let _ = f.refilter_carried(to)
+}
+
+pub fn Folder.set_hidden(mut f: Folder, on: bool) {
+    if f.show_hidden == on { return }
+    f.show_hidden = on
+    f.refilter_here()
+}
+
+/// What's typed goes on the filter, which selects the first row it finds; a path opens the go-to field
+/// instead (and anything else closes it).
+pub fn Folder.type_filter(mut f: Folder, text: str) {
+    let at = f.cursor_entry()
+    f.filter.push(text)
+    f.goto = f.path_mode()
+    if f.drives is .Some(_) {
+        let q = if f.goto { "" } else { f.filter.clone() }
+        let keep: Option<std.path.OsPath> = if f.goto && f.selected_drive() is .Some(d) { .Some(d.path.clone()) } else { .None }
+        f.refilter_drives(q, keep)
+        return
+    }
+    // Typing chooses again: nothing of the old selection is carried (a filter selects the row it finds;
+    // go-to keeps the cursor where it was). A choice like a click: a reload asked for before brings back
+    // nothing of what was selected then.
+    f.selection.picks += 1
+    f.selection.marked.clear()
+    f.selection.none = true
+    let _ = f.refilter_carried(if f.goto { at } else { .None })
+    // Nothing matches: nothing selected (backspacing doesn't then select a row of its own).
+    f.selection.none = f.visible.is_empty()
+}
+
+/// Backspace: the last character of what's typed goes, the cursor staying on its item.
+pub fn Folder.erase(mut f: Folder) {
+    let n: u64 = f.filter.len()
+    let b: [u8] = f.filter
+    while n > 0 && b[n - 1] & 0xC0 == 0x80 { n -= 1 }
+    f.filter = if n > 0 { f.filter[0..n - 1].clone() } else { "" }
+    f.refilter_here()
+}
+
+/// Nothing is typed any more: every row again, the cursor staying on its item.
+pub fn Folder.clear_filter(mut f: Folder) {
+    f.filter = ""
+    f.goto = false
+    f.refilter_here()
+}

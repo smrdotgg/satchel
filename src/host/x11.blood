@@ -1,0 +1,185 @@
+/// What `ui` leaves out on X11, over Satchel's own connection to the same server.
+///
+/// `ui`'s window only reports the left button and the vertical wheel. A passive grab from a second
+/// client may sit on any window and any button, so the others are grabbed here, and each press is
+/// handed back for the loop to give to `ui` as the event its own host would have sent.
+///
+/// Drags and the clipboard are in `x11_drag.blood`, `x11_visit.blood` and `x11_paste.blood`.
+namespace satchel.host
+
+pub linear struct X11 {
+    c: u64 = 0
+    root: u32 = 0
+    at: Atoms = Atoms {}
+    /// `ui`'s windows.
+    wins: Vec<u32> = []
+    /// Never seen: stands in for all of `ui`'s windows when files are dragged over them, and is
+    /// where Satchel's own drags come from.
+    own: u32 = 0
+    /// The server's clock, as last heard.
+    now: u32 = 0
+    board: Board
+    /// What Satchel put on the clipboard.
+    mine: Clip = Clip {}
+    visit: Option<Visit> = .None
+    carry: Option<Carry> = .None
+    /// What the current drag, or the last, offers.
+    offer: Held = Held.nothing()
+    sends: Vec<Send> = []
+    paste: Option<Paste> = .None
+    inbox: std.VecDeque<Happening> = std.VecDeque.new()
+}
+
+const ANY_MODIFIER: u16 = 0x8000
+/// Middle, right, wheel left and right, back and forward.
+const BUTTONS: [u8; 6] = [2u8, 3u8, 6u8, 7u8, 8u8, 9u8]
+
+/// Opens the second connection, or answers one that does nothing when there's no X server.
+pub fn X11.open() -> X11 needs { satchel.Os } {
+    let x = X11 { board: Board.new() }
+    if std.os.target() is .Linux {
+        let c = Xcb.connect(0, 0)
+        if c != 0 && Xcb.has_error(c) == 0 {
+            x.c = c
+            x.root = word(Xcb.roots(Xcb.setup(c)), 0)
+            x.at = Atoms.read(c)
+        } else if c != 0 {
+            Xcb.disconnect(c)
+        }
+    }
+    move x
+}
+
+pub fn X11.is_open(x: X11) -> bool { x.c != 0 }
+
+/// The descriptor that turns readable when there's something to hear.
+pub fn X11.fd(x: X11) -> i32 needs { satchel.Os } {
+    if std.os.target() is .Linux { if x.c != 0 { return Xcb.fd(x.c) } }
+    -1
+}
+
+priv fn collect(c: u64, win: u32, prop: u32, pid: u32, depth: u32, mut out: Vec<u32>) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    if read_word(c, win, prop) == pid { out.push(win); return }
+    if depth == 0u32 { return }
+    let r = Xcb.tree_reply(c, Xcb.tree(c, win), 0)
+    if r == 0 { return }
+    let kids: Vec<u32> = [word(r, 32 + i * 4) for i in 0..half(r, 16).to_u64()]
+    Xcb.free(r)
+    for k in kids { collect(c, k, prop, pid, depth - 1u32, mut out) }
+}
+
+/// This process's windows. A window manager may have put each inside a frame of its own.
+pub fn X11.windows(x: X11) -> Vec<u32> needs { satchel.Os } {
+    let out: Vec<u32> = []
+    if std.os.target() is .Linux {
+        if x.c != 0 { collect(x.c, x.root, x.at.pid, Posix.getpid().to_u32(), 3u32, mut out) }
+    }
+    move out
+}
+
+/// Takes on the window `ui` opened last: the buttons `ui` drops on it, and files dragged over it.
+/// 0 when there's none it hasn't met.
+pub fn X11.adopt(mut x: X11) -> u32 needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if x.c == 0 { return 0 }
+        let there = x.windows()
+        x.wins.retain { w => there.contains(w) }
+        for win in there {
+            if x.wins.contains(win) { continue }
+            x.wins.push(win)
+            // Press and release, delivered as they happen, from any modifier.
+            for b in BUTTONS { let _ = Xcb.grab(x.c, 0u8, win, 0x000cu16, 1u8, 1u8, 0, 0, b, ANY_MODIFIER) }
+            // When the pointer goes out of it (`LeaveWindow`): `ui` asks for no such thing.
+            let _ = Xcb.change_window(x.c, win, 0x800, [0x20u32])
+            x.welcome(win)
+            let _ = Xcb.flush(x.c)
+            return win
+        }
+    }
+    0
+}
+
+/// The modifier keys held in an X event or answer, in `ui`'s bits.
+fn mods_of(state: u32) -> u32 {
+    (if state & 4 != 0 { MOD_MAIN } else { 0u32 }) | (if state & 1 != 0 { MOD_SHIFT } else { 0u32 })
+        | (if state & 8 != 0 { MOD_ALT } else { 0u32 }) | (if state & 64 != 0 { MOD_OTHER } else { 0u32 })
+}
+
+/// Where the pointer is on the screen, and the keys and buttons held.
+@derive(Copy)
+struct Pointer { x: i32 = 0, y: i32 = 0, state: u32 = 0 }
+
+fn X11.pointer(x: X11) -> Pointer needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return Pointer {} }
+    if x.c == 0 { return Pointer {} }
+    let r = Xcb.pointer_reply(x.c, Xcb.pointer(x.c, x.root), 0)
+    if r == 0 { return Pointer {} }
+    let p = Pointer { x: low(word(r, 16)), y: high(word(r, 16)), state: half(r, 24).to_u32() }
+    Xcb.free(r)
+    p
+}
+
+/// The modifier keys held now.
+pub fn X11.mods(x: X11) -> u32 needs { satchel.Os } { mods_of(x.pointer().state) }
+
+/// The next thing that happened, if any. Never blocks.
+pub fn X11.next(mut x: X11) -> Option<Happening> needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if x.c == 0 { return x.inbox.pop_front() }
+        x.answer_owed()
+        loop {
+            if x.inbox.pop_front() is .Some(h) { return .Some(h) }
+            let p = Xcb.event(x.c)
+            if p == 0 { return .None }
+            x.hear(XEvent.take(p))
+        }
+    }
+    .None
+}
+
+/// Whether [`X11.next`] has something: checked before waiting, since asking the server anything
+/// also takes in what it had to say, and the connection then has nothing left to wake for.
+pub fn X11.pending(mut x: X11) -> bool needs { satchel.Os } {
+    if x.next() is .Some(h) { x.inbox.push_front(h); return true }
+    false
+}
+
+priv fn X11.hear(mut x: X11, e: XEvent) needs { satchel.Os } {
+    match e.kind() {
+        E_PRESS | E_RELEASE => x.pressed(e)
+        // Not into a part of the window, nor while a button or the window manager holds the pointer.
+        E_LEAVE => if e.detail() != 2 && e.w[7] & 0xff_1f00 == 0 { x.inbox.push_back(.Away(e.w[3].to_u64())) }
+        E_MESSAGE => if !x.hear_visit(e) { x.hear_carry(e) }
+        E_REQUEST => if e.w[4] == x.at.xdnd { serve(x.c, x.at, x.offer, mut x.sends, e) }
+        E_ANSWER => x.hear_fetches(e)
+        E_PROPERTY => {
+            if e.w[1] == x.own { x.now = e.w[3] }
+            send_on(x.c, mut x.sends, e)
+            x.hear_fetches(e)
+        }
+        E_DESTROYED => { send_no_more(mut x.sends, e.w[2]); if x.visit is .Some(v) && v.from == e.w[2] { x.end_visit() } }
+        _ => ()
+    }
+}
+
+priv fn X11.pressed(mut x: X11, e: XEvent) {
+    let knob: Knob = match e.detail() {
+        2 => .Middle
+        3 => .Right
+        6 => .WheelLeft
+        7 => .WheelRight
+        8 => .Back
+        9 => .Forward
+        _ => return
+    }
+    x.now = e.w[1]
+    x.inbox.push_back(.Press(Press { win: e.w[3].to_u64(), knob, down: e.kind() == E_PRESS, x: low(e.w[6]).to_f32(), y: high(e.w[6]).to_f32(), mods: mods_of(e.w[7]) }))
+}
+
+/// Ends the connection. A clipboard manager gets a moment to keep what Satchel copied.
+pub fn X11.close(move x: X11) needs { satchel.Os } {
+    let X11 { c, root: _, at, wins: _, own: _, now: _, board, mine: _, visit: _, carry: _, offer: _, sends: _, paste: _, inbox: _ } = move x
+    (move board).close(at, 250)
+    if std.os.target() is .Linux { if c != 0 { Xcb.disconnect(c) } }
+}

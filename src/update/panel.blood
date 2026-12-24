@@ -1,0 +1,85 @@
+/// What the Updates panel shows, and what its keys and a worker's answers do to it.
+namespace satchel.update
+
+@derive(Eq, Show)
+pub enum Phase {
+    Checking
+    UpToDate { latest: Option<str>, url: str }
+    Available(AvailableRelease)
+    Downloading { release: AvailableRelease, done: u64, total: u64 }
+    Installing { version: str }
+    ReadyToRestart { version: str, launch_target: std.path.OsPath }
+    Error { message: str, url: str }
+}
+
+/// Why nothing was downloaded for a release that has no package for this platform.
+pub const NO_PACKAGE: str = "No prebuilt package for this platform was found in that release."
+
+/// Said when Restart is asked for while a file operation runs.
+pub const BUSY: str = "Wait for the file operation to finish (or cancel it with Esc), then restart"
+
+/// The Updates panel while it's open. Whoever closes it cancels the lane its work runs in.
+@derive(Eq, Show)
+pub struct UpdateBox { pub phase: Phase }
+
+/// Just opened, or asked to check again: it goes with [`Ask`]'s `Check`.
+pub fn UpdateBox.new() -> UpdateBox { UpdateBox { phase: .Checking } }
+
+/// Starts the update it offers: what to ask a worker, if it offers one with a package.
+pub fn UpdateBox.install(mut u: UpdateBox) -> Option<Ask> {
+    let .Available(release) = u.phase else { return .None }
+    let release = release.clone()
+    let .Some(asset) = release.asset else {
+        u.phase = .Error { message: NO_PACKAGE, url: release.html_url.clone() }
+        return .None
+    }
+    u.phase = .Downloading { release: release.clone(), done: 0, total: asset.size }
+    .Some(.Install { release })
+}
+
+/// A worker's answer; whether anything changed.
+pub fn UpdateBox.land(mut u: UpdateBox, move got: Got) -> bool {
+    let next: Phase = match move got {
+        .Downloaded(n) => {
+            let .Downloading { release, done, total } = u.phase else { return false }
+            if done == n { return false }
+            .Downloading { release: release.clone(), done: n, total }
+        }
+        .Checked(.Ok(.UpToDate { latest, url })) => .UpToDate { latest, url }
+        .Checked(.Ok(.Available(r))) => .Available(r)
+        .Checked(.Err(e)) => .Error { message: e.say, url: RELEASES_PAGE }
+        .Installing(version) => .Installing { version }
+        .Installed(.Ok((version, launch_target))) => .ReadyToRestart { version, launch_target }
+        .Installed(.Err(e)) => .Error { message: e.say, url: if u.phase is .Downloading { release, .. } { release.html_url.clone() } else { RELEASES_PAGE } }
+    }
+    u.phase = next
+    true
+}
+
+/// What Enter does in the panel.
+@derive(Eq, Show)
+pub enum Act { Nothing, Install, OpenPage(str), Restart(std.path.OsPath), Close, CheckAgain }
+
+pub fn UpdateBox.enter(u: UpdateBox) -> Act {
+    match u.phase {
+        .Available(r) => if r.asset is .Some(_) { .Install } else { .OpenPage(r.html_url.clone()) }
+        .ReadyToRestart { launch_target, .. } => .Restart(launch_target.clone())
+        .UpToDate { .. } => .Close
+        .Error { .. } => .CheckAgain
+        .Checking | .Downloading { .. } | .Installing { .. } => .Nothing
+    }
+}
+
+/// The new Satchel is in place but didn't start (`why`).
+pub fn UpdateBox.not_restarted(mut u: UpdateBox, why: str) {
+    u.phase = .Error { message: "Update installed, but couldn't relaunch automatically ($why). Close and reopen Satchel.", url: RELEASES_PAGE }
+}
+
+/// Opens a release's page in the browser: the process to wait for ([`satchel.fs.open`]). Only a page of
+/// GitHub's: the address comes from what it answered, and goes to a program of the system's.
+pub fn open_page(url: str) -> i32 needs { satchel.Os } fails { satchel.Refused } {
+    let plain = url.starts_with("https://github.com/")
+    for i in 0..url.len() { if url.byte(i) <= ' ' || url.byte(i) >= 127 || url.byte(i) == '"' || url.byte(i) == '\\' { plain = false } }
+    if !plain { fail refused("that isn't a page on GitHub") }
+    satchel.fs.open(std.path.OsPath.from_str(url))?
+}

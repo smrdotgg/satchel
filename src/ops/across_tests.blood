@@ -1,0 +1,345 @@
+/// Moves across disks (copy, then delete), and cleaning up a copy that failed or was cancelled.
+namespace satchel.ops
+
+const ACROSS: bool = true
+
+test "a move across disks, and back" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-x-mv") { d =>
+            mkdir(d, "f/sub")?
+            put(d, "f/sub/x", "x")?
+            mkdir(d, "into")?
+            let u = take(go_with(.Move { sources: paths(d, ["f"]), dest: at(d, "into") }, Rig { cross_device: ACROSS }, { _, _ => .Go }))
+            assert !there(d, "f")
+            assert text(d, "into/f/sub/x") == "x"
+            let o = go_with(.Undo(u), Rig { cross_device: ACROSS }, { _, _ => .Go })
+            assert o.errors == []
+            assert o.undo is .None
+            assert !there(d, "into/f")
+            assert text(d, "f/sub/x") == "x"
+        }?
+    }
+}
+
+/// Moves `f` (holding `x` and `y`) into `into`, then undoes it across disks with removing
+/// `into/f/y` failing: everything is back in `f`, `y` is left in `into/f`, and the record it
+/// returns says so.
+fn split_undo(d: str) -> Undo needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "f")?
+    put(d, "f/x", "x")?
+    put(d, "f/y", "y")?
+    mkdir(d, "into")?
+    let u = take(go(.Move { sources: paths(d, ["f"]), dest: at(d, "into") }))
+    let stuck = at(d, "into/f/y")
+    let o = go_with(.Undo(u), Rig { cross_device: ACROSS }, { t, _ => if t is .Removing(p) && p == stuck { .Refuse } else { .Go } })
+    assert o.refused == .None
+    let into = satchel.fs.lossy(at(d, "into"))
+    assert o.errors == ["“f” is back in “$d”, but part of the original couldn't be removed from “$into” (“${satchel.fs.lossy(stuck)}”: permission denied). Undo again to remove the rest once that's fixed"]
+    // Nothing lost: all of it is back, and the rest is where it was.
+    assert text(d, "f/x") == "x"
+    assert text(d, "f/y") == "y"
+    assert text(d, "into/f/y") == "y"
+    assert !there(d, "into/f/x")
+    let left = the(o.undo)
+    assert left.steps[0].split is .Some(_)
+    left
+}
+
+test "an undo split across disks finishes when it's tried again" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-x-split-ok") { d =>
+            undo_ok(split_undo(d)?)
+            assert !there(d, "into/f")
+            assert text(d, "f/x") == "x"
+            assert text(d, "f/y") == "y"
+        }?
+    }
+}
+
+test "a split undo refuses when the rest changed" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-x-split-rest") { d =>
+            let u = split_undo(d)?
+            edit(d, "into/f/y")?
+            let why = undo_refused(u)
+            assert why.contains("“f” is back in “") && why.contains("what's left of the original in “")
+            assert text(d, "into/f/y") == "z"
+            assert text(d, "f/y") == "y"
+        }?
+    }
+}
+
+test "a split undo refuses when the copy changed" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-x-split-copy") { d =>
+            let u = split_undo(d)?
+            put(d, "f/new", "mine")?
+            let why = undo_refused(u)
+            assert why.contains("was copied back to “") && why.contains("that copy changed since")
+            assert there(d, "into/f/y") && there(d, "f/new")
+        }?
+    }
+}
+
+/// The rest removed by hand since: trying again has nothing left to do, and finishes.
+test "a split undo finishes when the rest is gone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-x-split-gone") { d =>
+            let u = split_undo(d)?
+            gone(at(d, "into/f/y"))
+            satchel.fs.remove_dir(at(d, "into/f"))?
+            undo_ok(u)
+            assert text(d, "f/y") == "y"
+        }?
+    }
+}
+
+test "a move across disks that can't remove the original says where the copy is" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-x-mv-split") { d =>
+            mkdir(d, "f")?
+            put(d, "f/x", "x")?
+            mkdir(d, "into")?
+            let stuck = at(d, "f/x")
+            let o = go_with(.Move { sources: paths(d, ["f"]), dest: at(d, "into") }, Rig { cross_device: ACROSS }, { t, _ => if t is .Removing(p) && p == stuck { .Refuse } else { .Go } })
+            assert o.errors == ["f: copied to “${satchel.fs.lossy(at(d, "into/f"))}”, but part of the original couldn't be removed (“${satchel.fs.lossy(stuck)}”: permission denied)"]
+            assert text(d, "into/f/x") == "x"
+            assert text(d, "f/x") == "x"
+        }?
+    }
+}
+
+/// Root reads through any permissions, and Windows has none of these.
+fn permissions_hold() -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux | .MacOs { return satchel.ffi.Unix.geteuid() != 0 }
+    false
+}
+
+/// The rest of a split step can't be read when the undo is tried again (its folder lost its
+/// permissions): that isn't "gone". It refuses, keeps the record naming both places, and finishes
+/// once the folder can be read again.
+test "a split undo keeps its record while the rest can't be read" {
+    provide { satchel.Live, std.Unsafe } {
+        if !permissions_hold() { return }
+        std.r#test.with_temp_dir("satchel-ops-x-split-locked") { d =>
+            let u = split_undo(d)?
+            satchel.fs.set_mode(at(d, "into"), 0)?
+            let o = go(.Undo(u))
+            satchel.fs.set_mode(at(d, "into"), 0o755)?
+            let why = o.refused ?? ""
+            assert why.contains("what's left of the original in “${satchel.fs.lossy(at(d, "into"))}” can't be checked")
+            assert why.contains("back in “$d”")
+            let left = the(o.undo)
+            assert left.steps[0].split is .Some(_)
+            assert text(d, "into/f/y") == "y"
+            undo_ok(left)
+            assert !there(d, "into/f")
+        }?
+    }
+}
+
+/// The same, with the folder locked after the check, right before the rest is removed: the removal
+/// can't see the rest, so it doesn't count it as removed.
+test "a split undo that can't reach the rest keeps its record" {
+    provide { satchel.Live, std.Unsafe } {
+        if !permissions_hold() { return }
+        std.r#test.with_temp_dir("satchel-ops-x-split-late") { d =>
+            let u = split_undo(d)?
+            let o = go_with(.Undo(u), Rig {}) { t, _ =>
+                if t is .BeforeAct(_) { let _ = try satchel.fs.set_mode(at(d, "into"), 0) }
+                .Go
+            }
+            satchel.fs.set_mode(at(d, "into"), 0o755)?
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("part of the original couldn't be removed from “")
+            assert the(o.undo).steps[0].split is .Some(_)
+            assert text(d, "into/f/y") == "y"
+        }?
+    }
+}
+
+/// `src` holding a file by each name in `files`, each with its name in it, and an empty `into`.
+fn three(d: str, files: [str]) needs { satchel.Os } fails { satchel.fs.IoError } {
+    mkdir(d, "src")?
+    for n in files { put(d, "src/$n", n)? }
+    mkdir(d, "into")?
+}
+
+fn copy_or_move(d: str, moves: bool) -> Op {
+    if moves { .Move { sources: paths(d, ["src"]), dest: at(d, "into") } } else { .Copy { sources: paths(d, ["src"]), dest: at(d, "into") } }
+}
+
+/// A copy (and a move across disks, which copies first) is cancelled after another app
+/// replaced the second file it made. Cleanup removes the first file, which is still Satchel's,
+/// keeps the replacement and the folder holding it, says so, and leaves the source alone.
+test "cleaning up a cancelled copy keeps what another app replaced" {
+    provide { satchel.Live, std.Unsafe } {
+        for moves in [false, true] {
+            std.r#test.with_temp_dir("satchel-ops-unmake") { d =>
+                three(d, ["a", "b", "c"])?
+                let made = 0u64
+                let o = go_with(copy_or_move(d, moves), Rig { cross_device: moves }) { t, stop =>
+                    if t is .AfterMade(p) && !satchel.fs.is_dir(p) {
+                        made += 1
+                        if made == 2 {
+                            assert (try satchel.fs.rename(p, at(d, "saved"))) is .Ok(_)
+                            assert (try satchel.fs.write(p, "OTHER APP DATA")) is .Ok(_)
+                            stop.set()
+                        }
+                    }
+                    .Go
+                }
+                assert o.cancelled
+                assert o.undo is .None
+                assert o.results.is_empty()
+                let left = names(d, "into/src")
+                assert left.len() == 1
+                assert text(d, "into/src/${left[0]}") == "OTHER APP DATA"
+                assert o.errors == ["src: cancelled; kept “${left[0]}” in “${satchel.fs.lossy(at(d, "into/src"))}”: it changed after Satchel made it"]
+                for n in ["a", "b", "c"] { assert text(d, "src/$n") == n }
+            }?
+        }
+    }
+}
+
+/// Another app moves a file aside and puts its own at the name while Satchel is still
+/// writing it (a copy stalls as long as its source does), then the copy is cancelled. The
+/// file Satchel made is known by the handle that wrote it, so cleanup leaves the other app's
+/// file alone and says so. With a move across disks, which copies first, the same. Stepping in
+/// before its first byte, before its last, and once it's written. Windows lets nobody move a file
+/// aside while it's written, so there the first of these is refused and nothing of the copy stays.
+test "a file replaced while it was copied is never taken for Satchel's" {
+    provide { satchel.Live, std.Unsafe } {
+        for moves in [false, true] {
+            for late in [false, true] {
+                std.r#test.with_temp_dir("satchel-ops-mid-copy") { d =>
+                    three(d, ["a", "b"])?
+                    let done = false
+                    let held = std.os.windows() && !late
+                    let o = go_with(copy_or_move(d, moves), Rig { cross_device: moves }) { t, stop =>
+                        let p: Option<std.path.OsPath> = match t { .Copied(q) => if late { .Some(q.clone()) } else { .None }, .Created(q, _) => if late || satchel.fs.is_dir(q) { .None } else { .Some(q.clone()) }, _ => .None }
+                        if p is .Some(q) && !done {
+                            done = true
+                            assert (try satchel.fs.rename(q, at(d, "aside"))) is .Ok(_) != held
+                            if !held { assert (try satchel.fs.write(q, "OTHER APP DATA")) is .Ok(_) }
+                            stop.set()
+                        }
+                        .Go
+                    }
+                    assert done && o.cancelled
+                    assert o.results.is_empty()
+                    if held { assert names(d, "into").is_empty() } else {
+                        let left = names(d, "into/src")
+                        assert left.len() == 1
+                        assert text(d, "into/src/${left[0]}") == "OTHER APP DATA"
+                        assert o.errors.len() == 1
+                        assert o.errors[0].contains("it changed after Satchel made it")
+                    }
+                    for n in ["a", "b"] { assert text(d, "src/$n") == n }
+                }?
+            }
+        }
+    }
+}
+
+/// The same with the copy going on to its end: its record is of the file Satchel wrote, so undo
+/// refuses instead of sending the other app's file to the Trash. On Windows the name stays Satchel's
+/// until the file is written, so it's the copy's all along.
+test "a file replaced during a copy that finished is never trashed by its undo" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-stalled") { d =>
+            put(d, "gate", "gate")?
+            mkdir(d, "into")?
+            let held = std.os.windows()
+            let o = go_with(.Copy { sources: paths(d, ["gate"]), dest: at(d, "into") }, Rig {}) { t, _ =>
+                if t is .Created(p, _) {
+                    assert (try satchel.fs.rename(p, at(d, "aside"))) is .Ok(_) != held
+                    if !held { assert (try satchel.fs.write(p, "OTHER APP DATA")) is .Ok(_) }
+                }
+                .Go
+            }
+            assert rel(d, o.results) == ["into/gate"]
+            if held {
+                assert text(d, "into/gate") == "gate"
+                undo_ok(the(o.undo))
+                assert !there(d, "into/gate") && text(d, "gate") == "gate"
+                return
+            }
+            // What Satchel wrote went where the other app put it.
+            assert text(d, "aside") == "gate"
+            let _ = undo_refused(the(o.undo))
+            assert text(d, "into/gate") == "OTHER APP DATA"
+        }?
+    }
+}
+
+test "a folder replaced during its copy isn't recorded as the copy" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-replaced-folder") { d =>
+            three(d, ["a"])?
+            let o = go_with(copy_or_move(d, false), Rig {}) { t, _ =>
+                if t is .Copied(_) {
+                    // The folder's only file is in: swap the folder for another.
+                    assert (try satchel.fs.rename(at(d, "into/src"), at(d, "aside"))) is .Ok(_)
+                    assert (try mkdir(d, "into/src")) is .Ok(_)
+                    assert (try put(d, "into/src/a", "theirs")) is .Ok(_)
+                }
+                .Go
+            }
+            assert o.undo is .None
+            assert o.results.is_empty()
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("something else took the place of “src”")
+            // The other folder stays, with what's in it.
+            assert text(d, "into/src/a") == "theirs"
+        }?
+    }
+}
+
+/// A cross-disk move removes the originals it copied, but never those on a disk mounted
+/// inside the moved folder: they stay (the move is split and says why).
+test "a move across disks leaves the originals on a disk mounted inside" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-mount") { d =>
+            mkdir(d, "src/mnt")?
+            put(d, "src/mnt/precious", "keep")?
+            put(d, "src/plain", "x")?
+            mkdir(d, "into")?
+            let mnt = satchel.fs.canonicalize(at(d, ""))?.join_str("src/mnt")
+            let o = go_with(copy_or_move(d, true), Rig { cross_device: ACROSS, mounts: .Some(satchel.mounts.Mounts.of([mnt])) }, { _, _ => .Go })
+            assert text(d, "src/mnt/precious") == "keep"
+            assert !there(d, "src/plain")
+            assert there(d, "into/src/mnt/precious") && there(d, "into/src/plain")
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("another disk is mounted there")
+        }?
+    }
+}
+
+/// The original goes only while it's still what was copied: a file edited since its copy was made, and
+/// one put in its folder meanwhile, stay where they are, and it says so.
+test "a move across disks never deletes what changed since it was copied" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-mv-edited") { d =>
+            three(d, ["a", "b", "c"])?
+            let done = false
+            let o = go_with(copy_or_move(d, true), Rig { cross_device: true }) { t, _ =>
+                // The last of them copied: nothing has been deleted yet.
+                if t is .Copied(_) && !done && names(d, "into/src").len() == 3 {
+                    done = true
+                    put(d, "src/b", "edited since it was copied") catch { _ => assert false }
+                    put(d, "src/new", "new") catch { _ => assert false }
+                }
+                .Go
+            }
+            assert done
+            assert o.errors.len() == 1
+            assert o.errors[0].contains("it changed during the move")
+            assert text(d, "src/b") == "edited since it was copied"
+            assert text(d, "src/new") == "new"
+            assert names(d, "src") == ["b", "new"]
+            // The copy is whole all the same.
+            for n in ["a", "b", "c"] { assert text(d, "into/src/$n") == n }
+        }?
+    }
+}

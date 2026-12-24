@@ -4,15 +4,19 @@ name: CI
 # passes also publishes its packages: every push to main, a merged pull request included, is a
 # release, with a version and tag nobody makes by hand (scripts/version.sh).
 #
-# The jobs run side by side, so a run takes as long as its slowest job, not their sum:
-#   test         fmt (Linux), the tests and clippy, per platform
-#   package      the `dist` build and the installable package, Linux and Windows
-#   mac-slice    the Mac package's two `dist` builds, one per architecture
-#   package-mac  joins the two slices into Satchel.app and checks it
-#   release      main only, once all of the above pass: the tag and the GitHub Release
-#   install      main only, after that: the README's install commands, with the new release
-# The `dist` build (one codegen unit, LTO) compiles everything a second time, which is why it
-# has jobs of its own: behind the tests it was half of every run.
+# The jobs run side by side, so a run takes as long as its slowest chain, not their sum:
+#   test             the tests, on Linux and on a Mac
+#   package-linux    the release build and the installable package
+#   windows-ir       Satchel and its tests, written out for Windows (Blood itself has no release
+#                    for Windows, so they're compiled in two halves: scripts/windows-exe.sh)
+#   test-windows     finishes the tests on Windows and runs them there
+#   package-windows  finishes Satchel on Windows and makes the package
+#   mac-slice        the Mac package's two release builds, one per architecture
+#   package-mac      joins the two slices into Satchel.app and checks it
+#   release          main only, once all of the above pass: the tag and the GitHub Release
+#   install          main only, after that: the README's install commands, with the new release
+#
+# What no job checks: that a window opens and draws. The runners have no real screen or GPU.
 
 on:
   push:
@@ -30,93 +34,69 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 defaults:
   run:
     shell: bash
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.name }})
     # A pull request from a branch of this repository already has that branch's push run.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+          - name: macOS
+            os: macos-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
-      # Files exactly as committed, LF line endings on Windows too. Rune's precompiled DXBC uber
-      # shader once needed it (a CRLF checkout made every launch compile it with FXC, BENCH.md
-      # 2026-11-12); Rune now reads its WGSL's CRLF as LF and has a .gitattributes, and this
-      # keeps both checkouts byte-identical to their commits anyway.
-      - name: Check out without converting line endings
-        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-        with:
-          cache: test
 
-      # What the runner's registry says about its Recycle Bins (src/trash/win.rs reads it before a trash).
-      - name: Recycle Bin settings
-        if: runner.os == 'Windows'
-        run: reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket' //s || true
-
-      - name: Format
-        if: runner.os == 'Linux'
-        run: cargo fmt --check
-
-      # No `cargo build --release` first: its binary was never used, and the same code is
-      # compiled without `cfg(test)` by clippy here and by the `dist` build in the package jobs.
       - name: Test
-        run: cargo test --release --locked
+        run: blood test src --skip-tag bench --timeout 60
 
-      # The selection's model tests, 5,000 cases each from the same fixed seeds (`prop.rs`
-      # derives them from the test's name), beyond the few dozen every run has.
+      # The selection's model test, 5,000 cases from the same fixed seed beyond the few dozen
+      # every run has.
       - name: Selection model, 5,000 cases
         if: runner.os == 'Linux'
-        run: SATCHEL_PROP_CASES=5000 cargo test --release --locked -- selection_matches_a_model
+        run: blood test src/folder/model_tests.blood --tag bench -k 'in 5,000 runs' --timeout 1200
 
       # The cold-start scripts put back the caller's timing variables (scripts/coldstart-ab.ps1,
       # scripts/coldstart-probe-2.ps1), checked with stand-in exes.
       - name: Cold-start scripts keep the caller's environment
+        if: runner.os == 'Linux'
         shell: pwsh
         run: ./scripts/test-coldstart-env.ps1
 
-      - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+      # Satchel is for macOS 11 and later, its UI library is tested on 15: a call to something newer
+      # than 11 has to ask first whether it's there, or Satchel would stop on an older Mac.
+      - name: Nothing newer than macOS 11 without asking
+        if: runner.os == 'macOS'
+        run: |
+          for f in pkg/ui/mac/*_mac.m; do
+            echo "$f"
+            xcrun clang -fsyntax-only -std=c23 -fobjc-arc -Ipkg/ui -Ipkg/ui/mac \
+              --target=arm64-apple-macosx11.0 -Werror=unguarded-availability "$f"
+          done
 
-  # The installable package for the platform (scripts/package.sh), from the stripped `dist`
-  # build: the tarball on Linux, the zip on Windows. Every run uploads it; the release job
-  # publishes main's.
-  #
-  # Linux's is built on the oldest Ubuntu GitHub has, never on ubuntu-latest: a program needs the
-  # glibc it was linked with, or a later one. When ubuntu-latest became 26.04, v0.1.0-alpha.9 to
-  # alpha.13 needed glibc 2.43 and didn't start on Ubuntu 24.04 or Debian 13. Its cache has a name
-  # of its own, since build scripts compiled on a newer Ubuntu don't run on this one either.
-  package:
-    name: package (${{ matrix.os }})
+  # The installable package for Linux (scripts/package.sh), whose binary has wgpu-native inside it.
+  # The script checks that it needs no library, and no newer glibc, than an installed Satchel can
+  # count on. Every run uploads its packages; the release job publishes main's.
+  package-linux:
+    name: package (Linux)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            cache: dist-ubuntu-22.04
-          - os: windows-latest
-            cache: dist
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - name: Check out without converting line endings
-        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
-        with:
-          cache: ${{ matrix.cache }}
 
       # On main, the version this commit is released as.
       - name: Version
@@ -126,8 +106,7 @@ jobs:
       - name: Package
         run: scripts/package.sh
 
-      - name: Check the package (Linux)
-        if: runner.os == 'Linux'
+      - name: Check the package
         run: |
           t=$(mktemp -d) && tar -C "$t" -xzf dist/satchel-*-linux-*.tar.gz
           env -i HOME="$t/home" PATH=/usr/bin:/bin sh "$t"/satchel-*/install.sh
@@ -135,62 +114,141 @@ jobs:
           grep -q "^Exec=$t/home/.local/bin/satchel %F$" "$t/home/.local/share/applications/satchel.desktop"
           grep -q "^MimeType=inode/directory;$" "$t/home/.local/share/applications/satchel.desktop"
           test -f "$t/home/.local/share/icons/hicolor/256x256/apps/satchel.png"
-          # Runs, without a window: nothing to restore in a fresh home.
+          # Runs, without a window: says its version, and has nothing to restore in a fresh home.
+          test "$(env -i HOME="$t/home" PATH=/usr/bin:/bin "$t/home/.local/bin/satchel" --version)" = "satchel $(scripts/version.sh --built)"
           env -i HOME="$t/home" PATH=/usr/bin:/bin "$t/home/.local/bin/satchel" --restore-folder-default
           env -i HOME="$t/home" PATH=/usr/bin:/bin sh "$t"/satchel-*/uninstall.sh
           test ! -e "$t/home/.local/bin/satchel"
-          # Starts on Ubuntu 22.04 and Debian 12, and anything newer.
-          glibc=$(objdump -T "$t"/satchel-*/satchel | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1)
-          echo "Needs $glibc"
-          if [ "$(printf '%s\nGLIBC_2.35\n' "$glibc" | sort -V | tail -n1)" != GLIBC_2.35 ]; then
-            echo "::error::The Linux package needs $glibc; Ubuntu 22.04 has 2.35"
-            exit 1
-          fi
-
-      - name: Check the package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $v = (Get-Item target/dist/satchel.exe).VersionInfo
-          $v | Format-List ProductName, FileDescription, FileVersion, ProductVersion, OriginalFilename
-          if ($v.ProductName -ne 'Satchel' -or -not $v.FileVersion) { throw 'satchel.exe has no version information' }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: satchel-${{ runner.os }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          name: satchel-Linux
+          path: dist/*.tar.gz
           if-no-files-found: error
 
-  # The Mac package is universal: an Apple silicon slice and an Intel one, each a whole `dist`
-  # build. One job each, at the same time on two Apple silicon runners (`native` is the
-  # runner's own architecture, `other` is built with --target), handed to package-mac.
+  # The first half of both Windows programs: LLVM IR and the C files, which need no Windows.
+  windows-ir:
+    name: windows, first half
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/version.sh counts commits
+      - uses: ./.github/actions/setup
+
+      # On main, the version this commit is released as: it's compiled in here.
+      - name: Version
+        if: github.ref == 'refs/heads/main'
+        run: scripts/version.sh --stamp
+
+      - name: Satchel
+        run: scripts/package.sh --windows-ir
+
+      - name: The tests
+        run: |
+          python3 scripts/tests-exe.py write build/tests
+          cd build/tests
+          PROFILE=--dev ../../scripts/windows-exe.sh export satchel.all.main ../windows-tests-ir
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-ir
+          path: |
+            build/windows-ir
+            build/windows-tests-ir
+          if-no-files-found: error
+          retention-days: 1
+
+  test-windows:
+    name: test (Windows)
+    needs: windows-ir
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # Files exactly as committed, LF line endings on Windows too.
+      - name: Check out without converting line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-ir
+          path: build
+
+      # What the runner's registry says about its Recycle Bins (src/trash/win.blood reads it before a
+      # trash).
+      - name: Recycle Bin settings
+        run: reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket' //s || true
+
+      - name: Build
+        run: scripts/windows-exe.sh link build/windows-tests-ir build/satchel-tests.exe
+
+      - name: Test
+        run: python scripts/tests-exe.py run build/satchel-tests.exe
+
+  package-windows:
+    name: package (Windows)
+    needs: windows-ir
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out without converting line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scripts/version.sh counts commits
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-ir
+          path: build
+
+      # On main, the version this commit is released as.
+      - name: Version
+        if: github.ref == 'refs/heads/main'
+        run: scripts/version.sh --stamp
+
+      - name: Package
+        run: |
+          scripts/package.sh
+          echo "BUILT=$(scripts/version.sh --built)" >> "$GITHUB_ENV"
+
+      - name: Check the package
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item dist/satchel-*-windows-x86_64.zip) unpacked
+          $exe = (Get-ChildItem unpacked -Recurse -Filter satchel.exe).FullName
+          $v = (Get-Item $exe).VersionInfo
+          $v | Format-List ProductName, FileDescription, FileVersion, ProductVersion, OriginalFilename
+          if ($v.ProductName -ne 'Satchel' -or $v.FileVersion -ne $env:BUILT) { throw "satchel.exe's version information isn't $($env:BUILT)'s" }
+          # Runs, without a window.
+          $p = Start-Process $exe -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput said.txt
+          $said = "$(Get-Content said.txt)".Trim()
+          if ($p.ExitCode -ne 0 -or $said -ne "satchel $($env:BUILT)") { throw "satchel.exe --version said '$said' ($($p.ExitCode))" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: satchel-Windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # The Mac package is universal: an Apple silicon slice and an Intel one, each a whole release
+  # build. One job each, at the same time, both on Apple silicon runners (there's no Blood for Intel
+  # Macs, but it builds for them), handed to package-mac.
   mac-slice:
     name: mac slice (${{ matrix.arch }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            slice: native
-            cache: dist
-            bin: target/dist/satchel
-          - arch: x86_64
-            slice: other
-            cache: dist-x86_64
-            target: x86_64-apple-darwin
-            bin: target/x86_64-apple-darwin/dist/satchel
+        arch: [arm64, x86_64]
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
-        with:
-          cache: ${{ matrix.cache }}
-          target: ${{ matrix.target }}
 
       # On main, the version this commit is released as.
       - name: Version
@@ -198,33 +256,34 @@ jobs:
         run: scripts/version.sh --stamp
 
       - name: Build the slice
-        run: SLICE=${{ matrix.slice }} scripts/package.sh
+        run: SLICE=${{ matrix.arch }} scripts/package.sh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mac-slice-${{ matrix.slice }}
-          path: ${{ matrix.bin }}
+          name: mac-slice-${{ matrix.arch }}
+          path: build/mac-${{ matrix.arch }}/satchel
           if-no-files-found: error
           retention-days: 1
 
   # Satchel.app and its zip from the two slices, each put back where its build left it. No
   # toolchain here: nothing is compiled.
   package-mac:
-    name: package (macos-latest)
+    name: package (macOS)
     needs: mac-slice
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: actions/download-artifact@v4
         with:
-          name: mac-slice-native
-          path: target/dist
+          name: mac-slice-arm64
+          path: build/mac-arm64
       - uses: actions/download-artifact@v4
         with:
-          name: mac-slice-other
-          path: target/x86_64-apple-darwin/dist
+          name: mac-slice-x86_64
+          path: build/mac-x86_64
 
       # On main, the version this commit is released as.
       - name: Version
@@ -234,14 +293,15 @@ jobs:
       # Artifacts don't keep the executable bit.
       - name: Package
         run: |
-          chmod +x target/dist/satchel target/x86_64-apple-darwin/dist/satchel
+          chmod +x build/mac-arm64/satchel build/mac-x86_64/satchel
           NO_BUILD=1 scripts/package.sh
 
-      - name: Check the package (macOS)
+      - name: Check the package
         run: |
           plutil -p dist/Satchel.app/Contents/Info.plist
           codesign -dv dist/Satchel.app 2>&1 | grep -E "Identifier|Signature"
           sips -g pixelWidth -g pixelHeight dist/Satchel.app/Contents/Resources/Satchel.icns
+          ls dist/Satchel.app/Contents/Resources/fonts/Inter-{Regular,Medium,SemiBold,Tabular}.ttf
           bin=dist/Satchel.app/Contents/MacOS/satchel
           # Both slices, each built for the Info.plist's LSMinimumSystemVersion.
           lipo -archs "$bin" && lipo "$bin" -verify_arch arm64 x86_64
@@ -249,7 +309,9 @@ jobs:
           for a in arm64 x86_64; do
             vtool -arch "$a" -show-build "$bin" | tee /dev/stderr | grep -Eq "minos $min$"
           done
-          test "$("$bin" --version)" = "satchel $(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          # Nothing from the build machine: only the system's own libraries.
+          if otool -L "$bin" | grep -E '^\s' | grep -vE '^\s+/(usr/lib|System/Library)/'; then exit 1; fi
+          test "$("$bin" --version)" = "satchel $(scripts/version.sh --built)"
           # The Intel slice, run under Rosetta (installed first if the runner lacks it).
           arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license || true
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
@@ -267,10 +329,11 @@ jobs:
 
   # Publishes the packages above as a GitHub Release, tagged v<version> on this commit. A failed
   # test or build means no release: "Re-run failed jobs" on the run publishes it once they pass.
+  # Every job above has to be in `needs` (or in the `needs` of one that is).
   release:
     name: release
     if: github.ref == 'refs/heads/main'
-    needs: [test, package, package-mac]
+    needs: [test, test-windows, package-linux, package-windows, package-mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -296,7 +359,7 @@ jobs:
           # A run repeated after it published has nothing left to do.
           if at=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
             if [ "$at" != "$GITHUB_SHA" ]; then
-              echo "::error::$tag is already another commit ($at): set a version not released yet in Cargo.toml"
+              echo "::error::$tag is already another commit ($at): set a version not released yet in src/update/version.blood"
               exit 1
             fi
             if gh release view "$tag" >/dev/null 2>&1; then

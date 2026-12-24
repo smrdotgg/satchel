@@ -5,17 +5,18 @@ whoever works on it: [`README.md`](../README.md) says what it is and how to inst
 
 _The project was called Arbor until 14 November 2026._
 
-It's built on [Rune](https://github.com/anomalyco/rune) (native GPU UI in Rust).
+It's written in [Blood](https://github.com/anomalyco/blood) with its `ui` package (native windows, drawn
+on the GPU).
 
 ## Design rules
 
 - **No caching.** Every navigation reads the folder fresh. There's no index, thumbnail store or
   prefetch. It's fast because it does very little work.
 - **One read per navigation.** It runs `read_dir` plus one `lstat` per entry on a worker
-  (`rune::Latest`), so a slow or network disk never freezes the window. The newest request wins,
+  (`src/desk.blood`), so a slow or network disk never freezes the window. The newest request wins,
   and the old listing stays on screen until the new one arrives, so there's no blank flash.
-- **Build only what's visible.** Rows are `virtual_rows`: a 50k-file folder lays out about 30 rows.
-- **No animation.** Every change lands with `tx.instant()`.
+- **Build only what's visible.** A 50k-file folder builds only the rows on screen, about 30.
+- **No animation.** Every change is on screen whole in the next frame.
 - **Idle means idle.** No timers and no polling. Nothing redraws until you do something.
 
 - **File operations never block and never overwrite.** Copies and moves run on a worker with
@@ -24,7 +25,7 @@ It's built on [Rune](https://github.com/anomalyco/rune) (native GPU UI in Rust).
   "rename unless the name is taken" (`renameat2(RENAME_NOREPLACE)` on Linux,
   `renamex_np(RENAME_EXCL)` on macOS, `MoveFileExW` without replace on Windows), and copies
   create each file and folder exclusively, so a name another app takes at the same instant is
-  never replaced (`src/noclobber.rs`). A case-only rename (`a.txt` to `A.txt` on a
+  never replaced (`src/noclobber.blood`). A case-only rename (`a.txt` to `A.txt` on a
   case-insensitive disk) that the no-replace rename refuses takes two such steps through a
   temporary name. On a disk without a no-replace rename, files move by hard link and folders
   can't be moved or renamed at all, since every way to do it there could replace an empty folder. On APFS, copies are clones (instant). A move to another
@@ -58,7 +59,7 @@ It's built on [Rune](https://github.com/anomalyco/rune) (native GPU UI in Rust).
   the disk's timestamp granularity (2 s on FAT, 1 s on HFS+ and ext3; ext4 and NTFS stamp from
   a clock that ticks every few milliseconds).
 
-About 36,000 lines of Rust in `src/`, over a third of it tests. [`ARCHITECTURE.md`](../ARCHITECTURE.md)
+About 87,000 lines of Blood in `src/`, over a third of it tests. [`ARCHITECTURE.md`](../ARCHITECTURE.md)
 maps the modules, the threads, the patterns they share and where platform code lives.
 
 ## Install
@@ -69,12 +70,13 @@ the highest version (skipping tags that aren't versions, like previews) and puts
 run again, it updates. Nothing they download is marked as coming from the internet, so neither
 Gatekeeper nor SmartScreen asks about it. On Windows it goes into `%LOCALAPPDATA%\Programs\Satchel`
 with a Start menu shortcut; a running `satchel.exe` is renamed to `satchel.exe.old`, as the in-app
-updater does. CI runs both after every release (`.github/workflows/install.yml`).
+updater does. On Linux the new version has to start (`--version`) before it replaces the old one.
+CI runs both after every release (`.github/workflows/install.yml`).
 
-`scripts/package.sh` builds the package for the platform it runs on into `dist/`, and CI builds
-all three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
-`satchel-Windows`). Every push to `main`, merged pull requests included, is released once CI
-passes ([Releasing](#releasing)).
+`scripts/package.sh` builds the package for the platform it runs on into `dist/`, and CI builds all
+three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linux`,
+`satchel-Windows`). Each has the licences of what's inside the program in `licenses/`. Every push to
+`main`, merged pull requests included, is released once CI passes ([Releasing](#releasing)).
 
 - **macOS** (Apple silicon and Intel, macOS 11 or later): unzip
   `Satchel-<version>-macos-universal.zip` and move `Satchel.app` to Applications. One binary holds
@@ -94,21 +96,22 @@ passes ([Releasing](#releasing)).
   back the D-Bus activation file and folder default the backup recorded itself (or removing
   Satchel's when there was none) and saying what it did; a damaged backup stops it before
   anything changes, and the backup stays until everything is back. It needs glibc 2.35 (Ubuntu
-  22.04, Debian 12) or later: CI builds it on Ubuntu 22.04 and checks. Running under X11 needs
-  `libxkbcommon-x11` (see [Platform notes](#platform-notes)).
+  22.04, Debian 12) or later and libraries every desktop has, though a minimal one may not (see
+  [Platform notes](#platform-notes)).
 
 Installing never makes Satchel the default for anything. That's a command:
 
 ### In-app updates
 
 Click the version footer at the bottom of the sidebar (`v0.1.0 · Updates`), or run **"Check for
-Updates…"** from the command palette, to check GitHub Releases for a newer build. Nothing checks
-in the background or at startup (no polling, no startup network calls). When a newer release is
+Updates…"** from the command palette, to check GitHub Releases for a newer build. Nothing checks in
+the background or at startup (no polling, no startup network calls). When a newer release is
 available, **"Download & Install"** downloads the platform package over HTTPS with progress,
 verifies and extracts it with Satchel's archive reader (or `ditto` on macOS for `.app` bundles),
-atomically replaces the binary or app bundle with rollback on failure (Windows renames the
-running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch), and offers
-**"Restart Satchel"**. `updates.include_prereleases` in the settings controls whether
+atomically replaces the binary or app bundle with rollback on failure (on Linux and Windows the
+binary is all there is to replace: the font and everything else it brings is inside it; Windows
+renames the running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch), and
+offers **"Restart Satchel"**. `updates.include_prereleases` in the settings controls whether
 alpha/beta releases are offered (on by default while Satchel is in `0.1.x`).
 
 ### Make Satchel the default for folders
@@ -173,41 +176,60 @@ opens its own window.
 ## Run
 
 ```sh
-cargo run --release                 # opens the current dir (or ~ when launched from /)
-cargo run --release -- ~/Downloads  # open a folder
-cargo build --profile dist          # stripped, LTO build: target/dist/satchel
+scripts/vendor.sh                        # once: Blood's packages, into pkg/
+blood run satchel.main                   # opens the current dir (or ~ when launched from /)
+blood run satchel.main -- ~/Downloads    # open a folder
+blood test src --skip-tag bench          # the tests
+scripts/package.sh                       # a release build and its package, into dist/
 ```
 
-Builds are fully offline. Dependencies are vendored in `vendor/` (see `.cargo/config.toml`).
-`vendor/` is gitignored because it's about 550 MB, so a fresh clone runs `scripts/vendor.sh` first.
-`scripts/package.sh` makes the package (see [Install](#install)); on a Mac it builds a
-universal `Satchel.app`: this Mac's slice as usual and the other with `--target` (once:
-`rustup target add x86_64-apple-darwin` on Apple silicon), joined with `lipo`, both built for
-macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, matching the Info.plist's `LSMinimumSystemVersion`);
-`ARCH=native` builds this Mac's slice alone, and `SLICE=native` or `SLICE=other` builds one slice
-and stops, which is how CI builds the two at the same time on separate runners before a third
-joins them (`NO_BUILD=1`). `satchel --version` prints the version without a
-window. CI checks both slices and their minimum version, and, best effort when its runner has
-(or can install) Rosetta, runs the Intel slice's `--version` under it; without Rosetta it
-warns and the slice is only checked, not run. The icon is drawn by
-`scripts/icon.py` (an original satchel glyph; pure Python) into `assets/icon/`, and
-`scripts/package.sh --icns` turns it into `Satchel.icns` on a Mac. On Windows, `build.rs` writes
-the icon and version information into a resource file the linker takes (no resource compiler,
-no extra crate). Release builds on Windows are windowed programs, so no console opens with them.
-`scripts/vendor.sh` refreshes them through a fast remote machine (default `smr@tabot-dev`) and
-syncs them back. When it runs on that machine itself (or with `HOST=local`) it skips ssh. Rune's
-commit is pinned in `RUNE_REV`; `REV=origin/dev scripts/vendor.sh` moves the pin. Rune builds
-a few crates with patches of its own (`vendor/rune/vendor/`: winit, wgpu-hal, parley_engine,
-accesskit_windows), and `Cargo.toml` patches crates.io with the same copies.
+A build needs [Blood](https://github.com/anomalyco/blood/releases) 0.0.19, which there is for Linux
+and Apple silicon Macs, and:
+
+- **macOS**: Xcode's command line tools.
+- **Linux**: Clang 19 or later and lld (`BLOOD_CC` says which Clang), wgpu-native
+  (`sudo scripts/wgpu.sh`, which downloads the pinned version and checks it), and
+  `libxcb1-dev libxcb-randr0-dev libwayland-dev libxkbcommon-dev libharfbuzz-dev libfreetype-dev
+  libfontconfig-dev`.
+- **Windows**: there's no Blood for it, so Satchel is built in two halves. Linux writes the program
+  out as LLVM IR (`scripts/package.sh --windows-ir`, into `build/windows-ir`); Windows, with LLVM and
+  Visual Studio's libraries, compiles and links it in Git Bash (`scripts/package.sh`).
+  `scripts/windows-exe.sh` is what both use.
+
+`pkg/` holds Blood's own packages (the UI library and what it needs), as they are at the commit in
+`BLOOD_REV`; it's gitignored, and `scripts/vendor.sh` gets them. With them there, builds are offline.
+
+`scripts/package.sh` makes the package (see [Install](#install)) from a release build in `build/`:
+
+- On a Mac it builds a universal `Satchel.app`: an Apple silicon and an Intel slice, joined with
+  `lipo`, both for macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, matching the Info.plist's
+  `LSMinimumSystemVersion`). `ARCH=native` builds this Mac's slice alone, and `SLICE=arm64` or
+  `SLICE=x86_64` builds one slice and stops, which is how CI builds the two at the same time before
+  another job joins them (`NO_BUILD=1`).
+- On Linux it links wgpu-native and libxcb-randr into the program, so the program is one file, and
+  refuses one that needs a library or a glibc that people who have Satchel may not have: an update
+  brings nothing but the program.
+- Programs run on any 64-bit PC, not only those from 2013 on that Blood builds for by itself.
+
+`satchel --version` prints the version without a window. The icon is drawn by `scripts/icon.py` (an
+original satchel glyph; pure Python) into `assets/icon/`, and `scripts/package.sh --icns` turns it
+into `Satchel.icns` on a Mac. On Windows the icon and version information are in
+`packaging/windows/satchel.rc`. Release builds there are windowed programs, so no console opens with
+them.
 
 CI (`.github/workflows/ci.yml`) runs on every push to a branch and on pull requests from forks, as
-jobs side by side: `test` runs `cargo test --release --locked` and `cargo clippy -D warnings` on
-macOS, Linux and Windows, plus `cargo fmt --check` on Linux; `package` builds, checks and uploads
-the Linux and Windows packages; `mac slice` builds the Mac's two slices on two runners and
-`package (macos-latest)` joins and checks them. A new push to a branch stops that branch's run in
-progress (never on `main`). It clones Rune at `RUNE_REV` and gets crates from crates.io instead of
-`vendor/`; only `main` saves the build caches, and a branch that moves Rune. On top of a full
-dependency cache, Rune's crates come from sccache, so Satchel's own build starts within seconds.
+jobs side by side. A new push to a branch stops that branch's run in progress (never on `main`), and
+nothing is cached between runs. What it checks:
+
+- **Linux and macOS**: the tests; that the package builds, holds what it should, and its program
+  prints its version; on a Mac also both slices' minimum version, and the Intel slice's `--version`
+  under Rosetta when the runner has (or can install) it. Without Rosetta it warns, and that slice is
+  only checked, not run.
+- **Windows**: `blood test` can't run there, so `scripts/tests-exe.py` makes one program of all the
+  tests, which is built in two halves like Satchel and run on Windows. The package is made and its
+  program prints its version.
+- **Nowhere**: that a window opens and draws. The runners have no real screen or GPU.
+
 The OS thumbnail timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.
 
 ## Releasing
@@ -216,60 +238,57 @@ Push to `main`, or merge a pull request into it. When that commit's CI run passe
 job tags the commit and publishes the three packages as a GitHub Release (a pre-release while the
 version has a suffix like `-alpha.11`). Nobody makes a tag or bumps a version for it.
 
-- **The version** is the one in `Cargo.toml` plus the number of commits on `main` since it was set
-  there (a merge is one): `0.1.0-alpha.10`, `0.1.0-alpha.11`, and so on. `scripts/version.sh`
-  prints it, and CI writes it into the packages it builds. A push of several commits is one
-  release, so numbers can skip.
-- **To start another series** (`0.1.0-beta.1`, `0.1.0`, `0.2.0`), set `version` in `Cargo.toml` and
-  `Cargo.lock` in the change you push: that commit is released as exactly that version.
+- **The version** is the one in `src/update/version.blood` plus the number of commits on `main`
+  since it was set there (a merge is one): `0.1.0-alpha.10`, `0.1.0-alpha.11`, and so on.
+  `scripts/version.sh` prints it, and CI writes it into the packages it builds. A push of several
+  commits is one release, so numbers can skip.
+- **To start another series** (`0.1.0-beta.1`, `0.1.0`, `0.2.0`), set `VERSION` in
+  `src/update/version.blood` in the change you push: that commit is released as exactly that
+  version.
 - **If CI fails**, nothing is released. Re-run the failed jobs, or push a fix.
 - `[skip ci]` in the commit message pushes without a release.
 
-A build made anywhere else has `Cargo.toml`'s version as it is.
+A build made anywhere else has that file's version as it is.
 
 ## Measuring speed
 
 `SATCHEL_TIMING=1 satchel` logs to stderr how long the first frame took from `main`, each key press
-to its frame, and each navigation to the frame showing the new listing (`src/timing.rs`). The
-window waits at most 8 ms for the first folder; when it's slower, the listing's own frame is
-logged as `first-listing`, and `SATCHEL_SLOW_FIRST_READ_MS=N` (timing only) slows that read to try
-it. All times end at frame submission, a proxy: pixels reach the screen at least a refresh later. Off,
-it costs nothing: `main` reads the variable once and Rune gets the plain callbacks and no frame
-hook. `SATCHEL_TIMING_FILE=<path>` appends the same lines to a file (Windows release builds have
-no console), plus `satchel <ms>`, from the process's creation to the first frame on Windows;
+to its frame, and each navigation to the frame showing the new listing (`src/timing.blood`). The
+window waits at most 8 ms for the first folder; when it's slower, the listing's own frame is logged
+as `first-listing`, and `SATCHEL_SLOW_FIRST_READ_MS=N` (timing only) slows that read to try it. All
+times end at frame submission, a proxy: pixels reach the screen at least a refresh later. Off, it
+costs nothing: the main loop reads the variable once, and then asks for nothing it would measure.
+`SATCHEL_TIMING_FILE=<path>` appends the same lines to a file (Windows release builds have no
+console), plus `satchel <ms>`, from the process's creation to the first frame on Windows;
 `SATCHEL_EXIT_AFTER_FIRST_FRAME=1` quits right after that frame (`SATCHEL_EXIT_AFTER_MS=N`: N ms
-after it), and the first-frame line says which renderer drew it (`drawn_by=cpu` on Windows,
-where Rune shows a CPU-drawn first frame before the GPU exists); on quitting, `launch-marks`
-lists Rune's launch steps (`rune::marks`). On Windows, the "Cold start (Windows)" workflow
-builds the probes (`coldstart-probes-3-windows`): `scripts/coldstart-ab.ps1` compares builds
-(main's against this one), a bare Rune window (`examples/rune_hello.rs`) and the bare Win32
-floor (`examples/win32_hello.rs`), and `examples/gpu_probe.rs` times Rune's GPU setup phase by
-phase. Showing a hidden tab is logged as `tab`, with `same_frame=1` when its fresh read landed
-in time for the key's own frame. `scripts/bench.sh` cold-starts Satchel on a 10,000-entry folder
-several times and reports median and p95 against each budget (`--tabs N` adds N runs timing a
-tab switch to that folder, and `--preview N` adds N runs timing the quick preview of a 256 KB
-text file and a 12 MP JPEG from Space to the frame showing it, and keys while it's open, and
-`--search N` adds N runs searching a 120,000-file tree: the key to the first results and to the
-end of the walk, and keys pressed while results stream in, and `--rename N` adds N runs typing
-in Batch Rename over 10,000 items: each key to the frame showing its preview, and `--grid N` adds
-N runs paging the icon view of the 10k folder and N in a folder of 1,000 photos: each key, and
-the time to the first thumbnail and to a screenful, and `--tiles N` the same paging in the
-tiles view, and `--columns N` adds N runs moving out of and back into the 10k folder in the
-column view (← and →), each key to its frame (`column_cost` times the same without a GPU),
-and `--window N` adds N runs opening a new window on the 10k folder: ⌘N to the new window's
-first frame showing it, and `--all-columns` shows every list column in every run, and every bench ends with `--idle N` (default 1, 0
-skips it): N starts left idle in each view (list, icons, tiles, columns), after switching to it,
-and N in the list with a second window open, each
-failing the bench if it uses more than 0.05 s of CPU in 5 s; `--pace MS` spaces
-the steps as a person types and `--gap MS` idles between cold starts, since a cooled CPU is
-several times slower than a busy one: report both). It opens and closes windows, so leave the machine alone
-while it runs. `cargo test --release -- --ignored --nocapture list_10k` times reading and
-sorting alone. Results are in [`BENCH.md`](../BENCH.md).
+after it), and on quitting, `launch-marks` lists the launch's steps. On Windows, the "Cold start
+(Windows)" workflow makes a zip to take to a real PC (`coldstart-probes-4-windows`), in which
+`coldstart-ab.ps1` compares main's program with this commit's. Showing a hidden tab is logged as
+`tab`, with `same_frame=1` when its fresh read landed in time for the key's own frame.
+`scripts/bench.sh` cold-starts Satchel on a 10,000-entry folder several times and reports median and
+p95 against each budget (`--tabs N` adds N runs timing a tab switch to that folder, and `--preview
+N` adds N runs timing the quick preview of a 256 KB text file and a 12 MP JPEG from Space to the
+frame showing it, and keys while it's open, and `--search N` adds N runs searching a 120,000-file
+tree: the key to the first results and to the end of the walk, and keys pressed while results stream
+in, and `--rename N` adds N runs typing in Batch Rename over 10,000 items: each key to the frame
+showing its preview, and `--grid N` adds N runs paging the icon view of the 10k folder and N in a
+folder of 1,000 photos: each key, and the time to the first thumbnail and to a screenful, and
+`--tiles N` the same paging in the tiles view, and `--columns N` adds N runs moving out of and back
+into the 10k folder in the column view (← and →), each key to its frame, and `--window N` adds N
+runs opening a new window on the 10k folder: ⌘N to the new window's first frame showing it, and
+`--all-columns` shows every list column in every run, and every bench ends with `--idle N` (default
+1, 0 skips it): N starts left idle in each view (list, icons, tiles, columns), after switching to
+it, and N in the list with a second window open, each failing the bench if it uses more than 0.05 s
+of CPU in 5 s; `--pace MS` spaces the steps as a person types and `--gap MS` idles between cold
+starts, since a cooled CPU is several times slower than a busy one: report both). It opens and
+closes windows, so leave the machine alone while it runs. `scripts/bench.py` does the measuring, and
+says how. `blood test src/fs_tests.blood --release --tag bench -k '10,000 entries'` times reading
+and sorting alone. Results are in [`BENCH.md`](../BENCH.md).
 
 ## Keys and the command palette
 
 Every action is a command with an id, a title and default keys, in one table
-(`src/commands.rs`). Keys, the palette, the context menu and the settings file all read it.
+(`src/commands/table.blood`). Keys, the palette, the context menu and the settings file all read it.
 
 **⌘K** (or **⇧⌘P**) opens the command palette: type part of a command's name, see its keys,
 press Enter (or click) to run it. ↑↓ and Page Up/Down move, Esc or a click outside closes it.
@@ -298,17 +317,15 @@ Typing, outside the palette:
 
 Off macOS, ⌘ is Ctrl. **Clicks act as the button goes down**, not when you let go; "Click on mouse
 down" in the [settings](#settings) turns that off. (What still waits for the release: the buttons of a
-dialog that asks before something that can't be undone, ⌘-click on a selected item, the Back and
-Forward buttons, and on macOS, in a single pane, a file's name or icon and a selected row, because they
-drag out to other apps: `RUNE-GAPS.md`.) Mouse: click to select, ⇧-click and ⌘-click to select several,
+dialog that asks before something that can't be undone, and ⌘-click on a selected item, which may be the
+start of a drag.) Mouse: click to select, ⇧-click and ⌘-click to select several,
 double-click to open, click a breadcrumb or place to jump there (in a narrow pane the
 leading folders fold into “…”, which opens the deepest hidden one), click a column header to sort
 (click again to reverse). The mouse's **Back** and **Forward** side buttons go back and forward
 in the active pane's history, exactly as Go Back and Go Forward do (including returning to This PC
-from a drive root opened from it). Right-click opens a context menu: native on macOS and Windows, and on
-Linux, where Rune has none, Satchel's own in the window with the same items (↑↓, Home, End or a
-letter move, Enter or Space runs, Esc or a click outside closes; see `RUNE-GAPS.md`). Drag rows
-out to Finder or other apps (macOS). A row let go where nothing takes it (a folder row in the same
+from a drive root opened from it). Right-click opens a context menu, Satchel's own in the window on
+every system (↑↓, Home, End or a letter move, Enter or Space runs, Esc or a click outside closes; the
+system's own menus are out of reach: `BLOOD-GAPS.md`). Drag rows out of the window to other apps. A row let go where nothing takes it (a folder row in the same
 window, one pane) says how to move it instead: ⌘X, ⌘V, or split view. Drop files on a folder row
 or on the list: same disk moves, another disk copies, and ⌥ forces a copy.
 
@@ -417,8 +434,7 @@ strip it goes where you let go, anywhere else in the pane at the end. **Move Tab
 Other Pane** (⇧⌘\\) the second. A moved tab keeps its folder, history, selection, scroll,
 filter and sort (the same lightweight state a hidden tab keeps); moved into the other pane it's
 shown there, read fresh, and that pane becomes active. Moving a pane's only tab closes that
-pane. The drag is Satchel's own inside the window, so it works the same on every platform (see
-`RUNE-GAPS.md`).
+pane. The drag is Satchel's own inside the window, so it works the same on every platform.
 When they don't all fit, the bar shows the tabs around the active one, with "‹ 3" and "5 ›"
 for how many are hidden on each side (click one to show the nearest).
 
@@ -483,9 +499,7 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   Music, Movies or Videos, Applications on macOS, and the root outside Windows), or the
   settings file's `places`. **"Add to Sidebar"** (palette, or a right-click on a folder or on
   empty space) adds the selected folders, or the folder on screen; dropping folders on the
-  sidebar from another app, or dragging rows there from the list, adds them too (on macOS,
-  rows dragged from the list go out to other apps unless the window is split; see
-  `RUNE-GAPS.md`). Right-click a favorite for **Open**, **Open in New Tab**, **Remove from
+  sidebar from another app, or dragging rows there from the list, adds them too. Right-click a favorite for **Open**, **Open in New Tab**, **Remove from
   Sidebar** (the folder itself stays), **Move Up** and **Move Down**; or drag it up or down
   the list. "Remove from Sidebar" in the palette removes the folder on screen.
 - The list is yours (user data, not a cache), kept in `sidebar.toml` beside the settings file
@@ -577,7 +591,7 @@ wheel, Shift + the wheel, or ← → once it has focus), lines over 1,000 charac
   decoding.
 - **PDF, video, audio, office and iWork documents, fonts, HEIC, TIFF, RAW, and any other file
   that isn't text or one of the images above**: the OS's own thumbnail, sized to the panel in
-  device pixels, shown like an image under the same header (`src/thumb.rs`). Video shows a still
+  device pixels, shown like an image under the same header (`src/thumb.blood`). Video shows a still
   frame and audio its artwork, whatever the OS's thumbnailer gives; nothing plays. Satchel stores
   nothing; the OS may keep what it makes in its own thumbnail cache, the one Finder and Explorer
   fill. When the OS has nothing (a broken file, nothing that reads it), the card says "Can't
@@ -589,7 +603,7 @@ wheel, Shift + the wheel, or ← → once it has focus), lines over 1,000 charac
   - **Windows:** the shell's thumbnails (`IShellItemImageFactory`), **only those the shell has
     already cached** (what Explorer made when it showed the folder), which come back at once.
     Making a new one can't be cancelled once it starts, so it's off until the owner decides on a
-    NORTHSTAR exception: `UNCANCELLABLE_WINDOWS_THUMBNAILS` in `src/thumb.rs` (a build-time
+    NORTHSTAR exception: `UNCANCELLABLE_WINDOWS_THUMBNAILS` in `src/thumb.blood` (a build-time
     flag, `false`) turns it on, after the cache is asked.
   - **Linux:** none. Its thumbnailers keep a thumbnail cache, and Satchel keeps no caches, so the
     card says there's no preview for these formats.
@@ -653,9 +667,8 @@ runs off the window's thread too.
 
 - **macOS:** Launch Services' list (`URLsForApplicationsToOpenURL:`, or
   `LSCopyApplicationURLsForURL` before macOS 12), the default from
-  `URLForApplicationToOpenURL:`; the context menu has an **Open With** submenu when the list is
-  read within a frame of the right-click (a native menu can't change once open), and "Open
-  With…" otherwise. Opening runs `open -a`. There's no "Other…" to pick any app yet (see
+  `URLForApplicationToOpenURL:`; "Open With…" in the context menu opens the same list as the
+  command. Opening runs `open -a`. There's no "Other…" to pick any app yet (see
   `DECISIONS.md`).
 - **Linux:** the file's MIME type from `xdg-mime query filetype` when it's installed, otherwise
   from its name through the shared MIME database's `globs2` (and a look at its first bytes for
@@ -757,7 +770,7 @@ Renaming is one file operation on the worker, with progress, and Esc cancels it:
 - Swaps and chains (a → b and b → a; a → b and b → c) work: an item whose new name is another
   item's old one (or its own in another case) first steps aside to a temporary `.satchel-…` name
   in its folder, the others take their new names, then it takes its own. Every step is a
-  no-replace rename (`src/noclobber.rs`).
+  no-replace rename (`src/noclobber.blood`).
 - Each item is checked against that fingerprint again right before each of its own steps: one
   replaced or edited by another app while the batch runs (a big batch takes a while) is never
   renamed, and the batch is put back, saying which item changed.
@@ -984,9 +997,7 @@ search walks again, and nothing is kept once it ends.
   click a header to sort them (results found after that join the order when the walk ends).
   The status bar says "Searching… 1,234 found in 18,000 items", then "1,234 found in 52,113
   items · 1.8 s". While the walk goes on, the list holds the first 1,000 results, and the rest
-  join when it ends or Esc stops it: Rune reads every row's key again whenever a list grows, so
-  a list growing every frame would slow the window in proportion to the results (see
-  `RUNE-GAPS.md`).
+  join when it ends or Esc stops it, so what a frame costs doesn't grow with the results.
 - **Keys:** typing edits the query; ↑↓ and Page Up/Down move through the results while you
   type; Enter or Tab hands the keys to the results, so Space previews, ⌫ goes back to the query
   and everything else works as in a folder: open, Show in Finder, copy, cut, Move to Trash,
@@ -1034,8 +1045,8 @@ search walks again, and nothing is kept once it ends.
   folder as soon as the cap is reached in it. Closing the window stops walks and rechecks
   before the Jump history's last write.
 
-Every command, with its default keys (generated from `src/commands.rs`; a test keeps it in sync,
-`SATCHEL_WRITE_GUIDE=1 cargo test guide` rewrites it):
+Every command, with its default keys (generated from `src/commands/table.blood`; a test keeps it in
+sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 
 <!-- commands:start -->
 | Command | macOS | Windows, Linux | Id |
@@ -1157,48 +1168,32 @@ a running copy or move.
 
 ## Accessibility
 
-Rune exposes Satchel's window to each platform's accessibility API through AccessKit
-(VoiceOver and Voice Control on macOS, Narrator, NVDA and JAWS on Windows, Orca on Linux), and
-Satchel gives every part a role and a name (`src/view/`; `src/a11y_tests.rs` checks the tree):
+**Blood's `ui` can say less than Satchel would need, and nothing at all on Linux.** What's missing, and what
+Satchel does about it, is in [`BLOOD-GAPS.md`](../BLOOD-GAPS.md). No screen reader has been run against this
+version on any system: what follows is what the tests check in the tree `ui` hands over
+(`src/a11y_*tests.blood`) and what its adapters' source says they pass on.
 
-- **The file list** is a list box named for its folder ("Files in Downloads"). Each row is an
-  option named from its cells in reading order (name, kind, size, modified: "notes.txt, txt,
-  5 KB, Today 10:30"; a folder says "Folder" when the Kind column is hidden), selected when it
-  is, with its place in the whole folder ("2 of 120", not of the rows built). The list's active
-  descendant is the cursor's row, so a reader follows ↑↓, typing and every other key. The
-  extra columns (Extension, Date Created, Permissions) join a row's name when they're shown; a
-  "—" (no extension, no creation time) is left out. In a
-  split window both lists point at the active pane's cursor row. In the icon and tiles views
-  each cell is an option the same way (a tile named from its name, kind and size). **The
-  column view** is a group ("Columns, 3 folders") of list boxes, one per column, each named for
-  its folder; in the columns to the left the folder on the way is the selected option, the
-  active column is the focusable list with the cursor as its active descendant, and the
-  preview is its complementary region.
-- **The sidebar** is a list box of places, favorites then volumes (the folder on screen
-  selected, ⌘1–9 as each one's shortcut, a volume's ⏏ a button named "Eject …"); **the path bar** a toolbar of named buttons (Go Back, Go Forward, Go to Parent
-  Folder, dimmed when they can't) and the breadcrumbs as links; **the tab strip** a tab list
-  with the shown tab selected; the column headers say which one sorts and which way, and the
-  edge before each is a splitter named "Size column width" whose value is its width. The
-  header's menu (Satchel's own on Linux) has its columns and Folders First as checkbox items,
-  checked when on; native menus on macOS and Windows show the same checks.
-- **The status bar's note is a live region**: results ("Moved 3 items to the Trash", "Restored
-  1 item", "Redid 2 items") are announced when the user is idle, and failures (a refused undo,
-  an operation's errors, a folder that can't be read) at once, as alerts. Progress isn't
-  announced (it changes many times a second).
-- **Overlays** are modal dialogs that keep focus while open and give it back when they close
-  (Esc or a click outside): the palette (field "Command"; its options carry their shortcuts,
-  unavailable ones are dimmed, the highlighted one is the field's active descendant), Jump,
-  Select by Pattern (its count is a status), Batch Rename (named fields, switches for
-  regular expressions and capitals, a radio group for case, a checkbox for the extension, the
-  summary a status), the in-window context menu on Linux (a menu of items with shortcuts) and
-  go-to's completion card. **The confirm dialog** is an alert dialog named by its title and
-  described by what it says; the button with the focus (Cancel when it opens) is its active
-  descendant.
-- **Get Info** is a complementary region named Get Info, the item's name a heading and its
-  running total a status; **Open With** a modal list box of apps.
-- **The preview** is a complementary region named Preview, the item's name a heading, an image
-  named for its file, and a text file's contents a document that Tab reaches; while it has
-  focus ↑↓ ←→ scroll three lines, Page Up/Down a page, Home and End to the ends.
+- **Linux:** a screen reader hears nothing. `ui`'s Linux adapter is switched off.
+- **Windows:** files, folders, lists and panels have no name of their own there, so each carries its words as
+  text inside it. Whether an item is selected is only among those words.
+- **macOS:** nearly every part has its words, with plainer roles than before. VoiceOver's press does nothing
+  on a file; the arrow keys and Enter do.
+
+On macOS and Windows:
+
+- **The file list** is a list named for its folder ("Files in Downloads"). Each row is an item named from its
+  cells in reading order (name, kind, size, modified: "notes.txt, txt, 5 KB, Today 10:30"; a folder says
+  "Folder" when the Kind column is hidden), with its place in the whole folder. The keys act on the list
+  whenever no field has them, and each item they go to is announced; the reader's own cursor doesn't follow.
+  The columns of the column view are lists the same way.
+- **The sidebar's places, the tabs, the path bar, the column headers and the menus' rows** are buttons. The one
+  that's on says "selected", the header that sorts says which way, and a shortcut is read as the button's value.
+- **What Satchel says by itself:** results ("Moved 3 items to the Trash") when the user is idle, failures at
+  once, a question's title and text as it opens, the command or folder the arrows are on in the palette and
+  Jump, how many items a pattern matches, and Get Info's total once it's counted. Progress isn't announced
+  (it changes many times a second).
+- **Cards and dialogs** take what's behind them out of reach, take the keys as they open and give them back when
+  they close.
 
 **Keyboard only.** Every command is in the palette (⌘K), including those with no key (Sort by
 Name, Kind, Size or Date, Batch Rename, Select All of This Kind, Open With, Add to Sidebar…),
@@ -1206,27 +1201,15 @@ and every column's Show/Hide and Folders First; "Column Options…" opens the he
 itself, under the header, for the arrows and Enter. Widths
 can't be changed from the keyboard yet (Reset Columns puts them back).
 Sidebar places are ⌘1–9 and "Go to …" in the palette, ⌘I is Get Info and ⌘E ejects; the breadcrumbs are ⌘↑ (parent) and ⌘L (type a path, Tab completes).
-Tab moves focus to the list, the search field and the preview's contents (and switches panes
+Tab walks the window's buttons and fields and the preview's contents (and switches panes
 when the window is split). Focus shows as the selection (the accent colour in the active pane,
 grey in the other, with an accent line along the active pane's top), the caret in a field, a
-ring on the dialog's focused button, the menu's highlight, and Rune's focus ring on the
-preview's contents.
+ring on the dialog's focused button, the menu's highlight, and a ring on the preview's contents.
 
-**The tree is built only when a screen reader asks.** Rune builds it only when an assistive
-client asks for it (`AccessibilityLink`; until then a frame builds no tree), and Satchel adds no
-per-row work for it: rows are named from the text they already draw. What does cost everyone a
-little is the roles and labels on the window's chrome, which Rune can't build lazily
-(`RUNE-GAPS.md`): about 0.05 ms per key, measured (BENCH.md, milestone 11). The test
-`nothing_is_built_until_a_client_asks` checks that nothing is sent before activation and
-nothing on an idle frame after it.
+**The tree is built with every frame**, reader or not: `ui` has no way to build it only when one asks.
 
-**OS settings.** Satchel never animates, so reduce motion changes nothing. Rune doesn't report
-increased contrast or a larger text size, so those settings don't change Satchel yet
-(`RUNE-GAPS.md`). **Limits** (`RUNE-GAPS.md`): Rune can't move keyboard focus from a handler, so
-at launch focus is on the window until the first Tab or click puts it in the list (in a split
-window, a click: Tab switches panes); readers aren't told the list allows several selected; a
-note identical to the last one isn't announced again. Checked only through the tree Rune
-builds (unit tests); no screen reader has been run against it yet.
+**OS settings.** Satchel never animates, so reduce motion changes nothing. `ui` doesn't report
+increased contrast or a larger text size, so those settings don't change Satchel.
 
 ## Settings
 
@@ -1318,24 +1301,27 @@ All three build, pass tests and pass clippy in CI. How much has been run for rea
 
 - **macOS** (main target, used daily): content sits under a transparent titlebar, with the
   traffic lights in the sidebar. The sidebar's Locations are what's mounted in `/Volumes`.
-- **Linux**: building needs `libxkbcommon-dev libwayland-dev`. Running under X11 also needs
-  `libxkbcommon-x11-0` (desktops have it; minimal installs may not). Opens files (and Show in folder, the settings file) with `xdg-open`, or `gio open` where there's no `xdg-open`;
-  with neither, it says so.
-  The sidebar's Locations are the mounts under `/media`, `/run/media` and `/mnt`. Checked at runtime only under Xvfb with Mesa's
-  software Vulkan (Ubuntu 24.04): the window opens and lists a folder, and synthetic X key
-  presses (XTest) filter, move the selection and drive the command palette and settings reload.
-  Under Xvfb too: the in-window context menu, Delete Permanently, and a trash on a disk with no
-  usable trash (a folder on `/`, which this user can't write, with the home trash on another
-  disk) asking before it deletes. Also under Xvfb, from the tarball installed into a fresh home:
-  the desktop file's `Exec` opens the folder, "Make Satchel the Default for Folders…" through the
-  palette and its dialog, a ShowItems call starting Satchel through D-Bus activation with the item
-  selected, a second call opening a tab in it, and `--restore-folder-default`. Milestone 12 under
-  Xvfb: the sidebar with a custom favorite, a missing one dimmed and a Locations entry
-  (`/mnt/local`), its context menus, dragging a favorite to reorder (and the file rewritten),
-  Open With's list for a text file (Mousepad, Vim), and Get Info for a file and for `/usr`,
-  whose total streamed in and matched `find /usr -xdev | wc -l` and `du -sb` exactly. Not
-  ejected (nothing removable there). Not yet checked: Wayland, a real GPU, a real keyboard and
-  input methods, drag and drop, clipboard, undoing a trash, `xdg-open`.
+- **Linux**: needs glibc 2.35 or later, a Vulkan driver (a software one will do), and `libxcb`,
+  `libwayland-client`, `libxkbcommon`, `libfontconfig`, `libfreetype` and `libharfbuzz`, on X11 and
+  Wayland both: every desktop has them, a minimal install may not (`apt install libxcb1
+  libwayland-client0 libxkbcommon0 libfontconfig1 libfreetype6 libharfbuzz0b mesa-vulkan-drivers`).
+  Without one of them it doesn't start, and only a terminal says why. Opens files (and Show in
+  folder, the settings file) with `xdg-open`, or `gio open` where there's no `xdg-open`; with
+  neither, it says so. The sidebar's Locations are the mounts under `/media`, `/run/media` and
+  `/mnt`. Checked at runtime only under Xvfb with Mesa's software Vulkan (Ubuntu 24.04): the window
+  opens and lists a folder, and synthetic X key presses (XTest) filter, move the selection and drive
+  the command palette and settings reload. Under Xvfb too: the in-window context menu, Delete
+  Permanently, and a trash on a disk with no usable trash (a folder on `/`, which this user can't
+  write, with the home trash on another disk) asking before it deletes. Also under Xvfb, from the
+  tarball installed into a fresh home: the desktop file's `Exec` opens the folder, "Make Satchel the
+  Default for Folders…" through the palette and its dialog, a ShowItems call starting Satchel
+  through D-Bus activation with the item selected, a second call opening a tab in it, and
+  `--restore-folder-default`. Milestone 12 under Xvfb: the sidebar with a custom favorite, a missing
+  one dimmed and a Locations entry (`/mnt/local`), its context menus, dragging a favorite to reorder
+  (and the file rewritten), Open With's list for a text file (Mousepad, Vim), and Get Info for a
+  file and for `/usr`, whose total streamed in and matched `find /usr -xdev | wc -l` and `du -sb`
+  exactly. Not ejected (nothing removable there). Not yet checked: Wayland, a real GPU, a real
+  keyboard and input methods, drag and drop, clipboard, undoing a trash, `xdg-open`.
 - **Windows**: drive letters, hidden attribute, Recycle Bin, `explorer /select,`. Compiles and
   passes tests in CI but **has never been run**: everything at runtime is unchecked.
 - **Milestone 14, not run for real:** emptying a real Trash on any platform (tests use fixture
@@ -1366,9 +1352,9 @@ On the Mac, check:
       another app (Preview), Eject says it's in use and nothing is ejected. A disk image
       (`.dmg`) and a network share eject too.
 - [ ] With a pane inside the stick, ⌘E ejects it and the pane goes to Home first.
-- [ ] Right-click a `.txt` file: the Open With submenu lists TextEdit (default) first and the
-      other editors; picking one opens the file in it. "Open With…" from the palette lists the
-      same apps.
+- [ ] Right-click a `.txt` file, Open With…: TextEdit (default) comes first, then the other
+      editors; picking one opens the file in it. "Open With…" from the palette lists the same
+      apps.
 - [ ] Get Info (⌘I) on `~/Library`: the total streams in, and moving the selection stops it.
       Created and accessed dates show; permissions and owner look like `ls -l`.
 - [ ] Add a folder to the sidebar, quit, reopen: it's still there. Drag a favorite up and down.
@@ -1386,7 +1372,7 @@ On the Mac, check:
       terminal) to log the drag's events: each drag-out asked, started (with the buttons down
       then, and "released" when Satchel gave the session its release) and ended, the run loop's
       mode as it changes, every key and click AppKit dispatches, and every key that reaches
-      Satchel (`src/draglog.rs`).
+      Satchel (`src/draglog.blood`).
 
 ### Test by hand on Windows
 
@@ -1403,7 +1389,7 @@ one through `\\localhost\C$`), but nobody has run Satchel there. On a real machi
       size"): the question, and the file is still there after Cancel.
 - [ ] Shift+Delete asks, names the items, and deletes; a read-only file and a folder with a
       junction inside (the junction's target stays) go too.
-- [ ] Right-click opens the native menu with the same items as on macOS.
+- [ ] Right-click opens Satchel's menu with the same items as on macOS.
 - [ ] With Satchel running, `satchel.exe C:\Users` from a terminal (and a folder opened from
       Explorer once Satchel is the default) opens a tab in the running window, which comes to
       the front, and no second window opens.
@@ -1434,5 +1420,5 @@ in Get Info, rich previews and icon-view thumbnails
 new (uncached) thumbnails on Windows (see Quick preview), syntax highlighting in the text
 preview, regular expressions in Select by Pattern, more than one operation
 at a time, dragging a tab out into a window of its own, windows remembered across launches,
-notarized and signed packages, and dragging rows out to Finder while the window is split or in
-the column view on macOS (see `RUNE-GAPS.md`).
+and notarized and signed packages. What Blood's `ui` holds back is in
+[`BLOOD-GAPS.md`](../BLOOD-GAPS.md).

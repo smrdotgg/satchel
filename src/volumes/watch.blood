@@ -1,0 +1,51 @@
+/// Hearing of volumes that come and go, where the OS says so without being asked again and again:
+/// macOS's NSWorkspace notifications (`mac.blood`) and Windows' `WM_DEVICECHANGE` (`win.blood`).
+/// Linux says nothing short of watching the mount table, so there the list is read again only when
+/// asked: by the sidebar's menu, a refresh, or an eject.
+namespace satchel.volumes
+
+/// What the window's side asks, and the OS's side fills in. One window reads the list and tells the
+/// others, so there is one of these for the whole app.
+pub linear struct Watch { priv seen: Seen }
+
+/// The half the OS's callback holds.
+linear struct Seen { state: Shared<Mutex<SeenState>> }
+@derive(Copy)
+struct SeenState { came: bool = false, host: u64, bell: satchel.host.Bell }
+
+/// Starts listening: `bell` rings, in the window `host`, once a volume has come or gone. Call it
+/// once, on the UI thread.
+pub fn watch(bell: satchel.host.Bell, host: u64) -> Watch needs { satchel.Os } {
+    let seen = Seen { state: Shared.new_mutex(SeenState { host, bell }) }
+    match std.os.target() {
+        .MacOs => mac_watch(seen.share())
+        .Windows => win_watch(seen.share())
+        _ => {}
+    }
+    Watch { seen: move seen }
+}
+
+/// The window to wake from now on: the one focused last, or another when it closes.
+pub fn Watch.aim(w: Watch, host: u64) { Shared.with_mutex(w.seen.state) { mut s => s.host = host } }
+
+/// Whether a volume came or went since this was last asked: then the list is to be read again
+/// ([`list`], on a worker).
+pub fn Watch.take(w: Watch) -> bool { Shared.with_mutex(w.seen.state) { mut s => std.mem.replace(mut s.came, false) } }
+
+pub fn Watch.release(move w: Watch) {
+    let Watch { seen } = move w
+    seen.release()
+}
+
+fn Seen.share(s: Seen) -> Seen { Seen { state: s.state.share() } }
+
+fn Seen.release(move s: Seen) {
+    let Seen { state } = move s
+    Shared.release_mutex(move state)
+}
+
+/// A volume came or went. Called by the OS, on whichever thread it likes.
+fn Seen.tell(s: Seen) needs { satchel.Os } {
+    let (bell, host) = Shared.with_mutex(s.state) { mut s => s.came = true; (s.bell, s.host) }
+    bell.ring(host)
+}

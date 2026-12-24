@@ -1,0 +1,145 @@
+/// Bringing a window in front of the others, as far as each system lets a program do that by itself: the
+/// app the user is in hands over a token or a time that says it was their doing.
+namespace satchel.host
+
+/// Shows `win` in front, out of the Dock or the taskbar if it was put there, and gives it the keys. `token` is
+/// what the app that asked passed along; "" when it had none.
+pub fn Host.raise(mut h: Host, win: u64, token: str) needs { satchel.Os } {
+    if std.os.target() is .MacOs { mac_raise(win); return }
+    if std.os.target() is .Windows { win_raise(win); return }
+    if h.wl.has(win) { if token.len > 0 { wl_activate(win, token) }; return }
+    h.x.raise(win.to_u32(), token)
+    if token.len > 0 { h.x.started(token) }
+}
+
+/// The first window is on the screen, and Satchel was started with `token`: the desktop stops showing that
+/// something is on its way, and the window has the keys.
+pub fn Host.arrived(mut h: Host, win: u64, token: str) needs { satchel.Os } {
+    if token.len == 0 || !(std.os.target() is .Linux) { return }
+    if h.wl.has(win) { wl_activate(win, token) } else { h.x.started(token) }
+}
+
+/// The token Satchel was started with, "" for none. It's taken out of the environment: it's good for one
+/// window, and not for the apps Satchel starts. Call it before there are other threads.
+pub fn startup_token() -> str needs { std.sys.Env, satchel.Os } {
+    if !(std.os.target() is .Linux) { return "" }
+    let mine = std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? ""
+    if mine == "" { mine = std.sys.Env.var("DESKTOP_STARTUP_ID") ?? "" }
+    let _ = Posix.unset(c"XDG_ACTIVATION_TOKEN")
+    let _ = Posix.unset(c"DESKTOP_STARTUP_ID")
+    mine
+}
+
+priv fn mac_raise(win: u64) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    let pool = pool()
+    defer drain(pool)
+    if Cocoa.yes(win, sel(c"isMiniaturized")) != 0 { let _ = Cocoa.get1(win, sel(c"deminiaturize:"), 0) }
+    let _ = Cocoa.get1(app(), sel(c"activateIgnoringOtherApps:"), 1)
+    let _ = Cocoa.get1(win, sel(c"makeKeyAndOrderFront:"), 0)
+}
+
+priv fn win_raise(win: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    // `SW_RESTORE`.
+    if Win32.is_iconic(win) != 0 { let _ = Win32.show(win, 9) }
+    let _ = Win32.to_front(win)
+}
+
+/// When the user did what `token` stands for, by the server's clock; 0 when it doesn't say.
+fn token_time(token: str) -> u32 {
+    let b: [u8] = token
+    let .Some(at) = std.bytes.rfind(b, "_TIME") else { return 0 }
+    let n: u64 = 0
+    for c in b[at + 5..] {
+        if c < '0' || c > '9' || n > 0xffff_ffff { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > 0xffff_ffff { 0u32 } else { n.to_u32() }
+}
+
+/// Asks the window manager, which also takes it out of the taskbar.
+fn X11.raise(x: X11, win: u32, token: str) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || x.c == 0 { return }
+    // From a program, with none of its windows active that it knows of, at the time the token names. Without
+    // one it's now (0): the last time heard of here may be before another window got the keys, and then a window
+    // manager doesn't give them away.
+    let e: [u32; 8] = [E_MESSAGE | 32 << 8, win, x.at.active, 1, token_time(token), 0, 0, 0]
+    // `SubstructureNotify | SubstructureRedirect`.
+    let _ = Xcb.send(x.c, 0u8, x.root, 0x18_0000, e)
+    let _ = Xcb.flush(x.c)
+}
+
+/// Tells the desktop that what `token` stands for has come up.
+fn X11.started(x: X11, token: str) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || x.c == 0 || x.own == 0 { return }
+    let kind = x.at.starts
+    for part in startup_parts(token) {
+        let e: [u32; 8] = [E_MESSAGE | 8 << 8, x.own, kind, part[0], part[1], part[2], part[3], part[4]]
+        // `PropertyChange`.
+        let _ = Xcb.send(x.c, 0u8, x.root, 0x40_0000, e)
+        kind = x.at.starting
+    }
+    let _ = Xcb.flush(x.c)
+}
+
+/// What's said of `token` when it's done with, 20 bytes at a time, with a NUL at the end.
+fn startup_parts(token: str) -> Vec<[u32; 5]> {
+    let says = std.bytes.Bytes.new()
+    says.push_str("remove: ID=\"")
+    let id: [u8] = token
+    for c in id { if c == '"' || c == '\\' { says.push_byte('\\') }; says.push_byte(c) }
+    says.push_str("\"")
+    says.push_byte(0u8)
+    let out: Vec<[u32; 5]> = []
+    let b = says.view_of()
+    let at: u64 = 0
+    while at < b.len() {
+        let words: [u32; 5] = [0u32; 5]
+        for i in 0..20 { if at + i < b.len() { words[i / 4] = words[i / 4] | b[at + i].to_u32() << (i % 4 * 8).to_u32() } }
+        out.push(words)
+        at += 20
+    }
+    out
+}
+
+/// `xdg_activation_v1` as libwayland wants an interface described: its name, version and requests (`destroy`,
+/// `get_activation_token`, `activate`), in memory that's kept. 0 when there's none.
+priv fn activation_kind() -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
+    // The interface, its three requests of three words each, and what their arguments are: nothing said of
+    // either of the last one's.
+    let at = Wl.memory(5 + 9 + 2, 8)
+    if at == 0 { return 0 }
+    let to = std.ffi.MutPtr.from_raw<u64>(at)
+    let (requests, kinds) = (at + 5 * 8, at + 14 * 8)
+    let words: [u64; 14] = [
+        c"xdg_activation_v1".as_ptr(), 1 | 3 << 32, requests, 0, 0
+        c"destroy".as_ptr(), c"".as_ptr(), kinds
+        c"get_activation_token".as_ptr(), c"n".as_ptr(), kinds
+        c"activate".as_ptr(), c"so".as_ptr(), kinds
+    ]
+    for i in 0..14 { to.write_at(i, words[i]) }
+    at
+}
+
+/// Has the compositor bring the window of `line` in front, for `token`.
+priv fn wl_activate(line: u64, token: str) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let (registry, name, surface) = std.hot.with_box<Line, (u64, u32, u64)>(line) { l => (l.registry, l.activation_name, if l.main != 0 { l.main } else { l.surface }) }
+    if registry == 0 || name == 0 || surface == 0 { return }
+    let kind = activation_kind()
+    if kind == 0 { return }
+    let it = Wl.call(registry, 0, kind, 1, 0, [name.to_u64(), c"xdg_activation_v1".as_ptr(), 1, 0])
+    if it != 0 {
+        let b: [u8] = token
+        let text = Wl.memory(b.len() + 1, 1)
+        if text != 0 {
+            let to = std.ffi.MutPtr.from_raw<u8>(text)
+            for i in 0..b.len() { to.write_at(i, b[i]) }
+            let _ = Wl.call(it, 2, 0, 1, 0, [text, surface])
+            Wl.free(text)
+        }
+        let _ = Wl.call(it, 0, 0, 1, AND_END, [0u64])
+    }
+}

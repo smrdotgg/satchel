@@ -1,0 +1,300 @@
+/// Listing a folder. No caching: every navigation reads it fresh.
+namespace satchel.fs
+
+pub struct Entry {
+    /// The exact on-disk name, for joining paths.
+    pub os: std.path.OsPath
+    /// Display name (lossy UTF-8).
+    pub name: str
+    /// Lowercased name, for filtering and case-insensitive sorting.
+    pub lower: str
+    /// Virtual-row key: `f:` + name.
+    pub key: str
+    pub is_dir: bool
+    pub is_link: bool
+    pub hidden: bool
+    pub size: u64
+    /// Milliseconds since the Unix epoch; 0 when unknown.
+    pub mtime_ms: i64
+    /// Unix: `st_mode` (type and permission bits) from the same `lstat`; Windows: the file
+    /// attributes from the directory record. 0 when unknown.
+    pub mode: u32
+    /// What tells this item from another put at its path since it was read ([`ident`]).
+    pub id: Option<Ident>
+    /// It was given its name in the listing itself, by a rename, since it was read: the disk hasn't said yet
+    /// what's under that name.
+    pub renamed: bool = false
+}
+
+/// When it was made, ms since the Unix epoch (the Date Created column): the birth time its
+/// identity holds, the item's own, not a link's target's; 0 where the file system keeps none. Read
+/// from its identity, so a listing keeps nothing more for it.
+pub fn Entry.born_ms(e: Entry) -> i64 { match e.id { .Some(i) => i.born_ms(), .None => 0 } }
+
+/// An entry as a listing would have it, without a disk, for tests.
+pub fn Entry.test(name: str, is_dir: bool) -> Entry {
+    let os = std.path.OsPath.from_str(name)
+    Entry {
+        os: move os, name: name.clone(), lower: lower(name), key: "f:$name", is_dir, is_link: false,
+        hidden: name.starts_with("."), size: 0, mtime_ms: 0, mode: 0, id: .None,
+    }
+}
+
+pub struct Listing {
+    pub path: std.path.OsPath
+    pub result: Result<Vec<Entry>, str>
+    /// The folder's own identity (links followed), so two panes showing one folder by different
+    /// paths (a symlink, a junction) are known to be the same. `None` when it can't be had.
+    pub dir_id: Option<satchel.noclobber.DirId>
+    /// It couldn't be read because there's no folder there (checked only after a failed read):
+    /// Jump drops such a folder from its history.
+    pub missing: bool
+}
+
+/// Reads `path` and sorts it. For a worker thread.
+pub fn list(path: std.path.OsPath, sort: Sort) -> Listing needs { satchel.Os } {
+    let stop = satchel.Stop.new()
+    defer satchel.Stop.release(move stop)
+    // Nobody else has this stop, so it's never set.
+    match list_until(path, sort, stop) { .Some(l) => l, .None => Listing { path: path.clone(), result: .Err("stopped"), dir_id: .None, missing: false } }
+}
+
+/// [`list`], stopping as soon as it sees `stop` set (checked at each entry and before sorting):
+/// `None`, and the rest of the folder isn't read. A tab hidden or closed while its folder is read
+/// stops the read this way (NORTHSTAR: leaving a view cancels its work).
+pub fn list_until(path: std.path.OsPath, sort: Sort, stop: satchel.Stop) -> Option<Listing> needs { satchel.Os } {
+    let out: Vec<Entry> = Vec.with_capacity(64)
+    let stopped = false
+    let why: Option<str> = try {
+        each(path, { move e => {
+            if stop.now() { stopped = true; return false }
+            out.push(move e)
+            true
+        } })?
+        .None
+    } catch { e => .Some(e.say) }
+    if stopped || stop.now() { return .None }
+    if move why is .Some(say) { return .Some(Listing { path: path.clone(), result: .Err(move say), dir_id: .None, missing: !is_dir(path) }) }
+    sort_entries(mut out, sort)
+    .Some(Listing { path: path.clone(), result: .Ok(move out), dir_id: satchel.noclobber.dir_id(path), missing: false })
+}
+
+/// Hands the entries of folder `path` to `f` as they're read, in the order the disk keeps them;
+/// `false` from `f` ends the read there.
+pub fn each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows { win_each(path, f)? } else { unix_each(path, f)? }
+}
+
+/// Linux's and macOS's kinds of directory record.
+priv const DT_DIR: u8 = 4
+priv const DT_LNK: u8 = 10
+
+priv fn unix_each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+    let c = satchel.ffi.cstr(path)?
+    let dir = File.open_at(std.os.AT_FDCWD, c.view_of(), std.os.O_RDONLY | std.os.o_directory(), 0)?
+    defer File.close(move dir)
+    let names = satchel.dirfd.Names.new()
+    let any = false
+    loop {
+        let more = try { names.step(dir.fd())? } catch { e => {
+            // Cut short: what was read is shown. A folder none of which can be read says why.
+            if !any { fail e }
+            false
+        } }
+        if !more { return }
+        any = true
+        // Each item is asked about by its name where it was read, inside the open folder.
+        if !f(unix_entry(dir.fd(), names.raw(), names.kind())) { return }
+    }
+}
+
+/// `name` without the NUL that ends it (and what the record is padded with).
+priv fn bare(name: [u8]) -> [u8] from { name } {
+    let n = 0u64
+    while n < name.len && name[n] != 0 { n += 1 }
+    name[0..n]
+}
+
+/// The entry for `name` in the open folder `dir`: one `lstat` (Linux: `statx`) for each.
+priv fn unix_entry(dir: i32, name: [u8], dt: u8) -> Entry needs { satchel.Os } {
+    let os = std.path.OsPath.from_bytes(bare(name))
+    let .Ok(m) = (try unix_meta(dir, name, std.os.AT_SYMLINK_NOFOLLOW)) else {
+        // Gone meanwhile, or kept from us: what the record says of it.
+        return entry_of(move os, dt == DT_DIR, dt == DT_LNK, .None, .None)
+    }
+    let link = m.is_symlink()
+    // Follow links once so a link to a folder behaves as a folder.
+    let target: Option<Meta> = if link { (try unix_meta(dir, name, 0)).ok() } else { .None }
+    let id = ident(m)
+    // Where there's no birth time (Linux), with the file system's handle: a call more per entry,
+    // only on those systems.
+    if id is .Some(i) && i.wants_handle() { id = .Some(i.with_handle(satchel.dirfd.handle_key(dir, name, 0))) }
+    let e = entry_of(move os, m.is_dir(), link, .Some(move m), move target)
+    e.id = id
+    e
+}
+
+/// An entry from its own metadata and, for a link, its target's.
+pub fn entry_of(move os: std.path.OsPath, own_dir: bool, is_link: bool, move meta: Option<Meta>, move target: Option<Meta>) -> Entry {
+    let name = lossy(os)
+    let is_dir = own_dir
+    let (size, mtime_ms, mode, id) = match meta { .Some(m) => (m.len, mtime(m), m.mode, ident(m)), .None => (0u64, 0i64, 0u32, Option<Ident>.None) }
+    if target is .Some(t) {
+        is_dir = t.is_dir()
+        size = t.len
+        mtime_ms = mtime(t)
+    }
+    let hidden = is_hidden(name, meta)
+    Entry { os: move os, lower: lower(name), key: "f:$name", name: move name, is_dir, is_link, hidden, size: if is_dir { 0 } else { size }, mtime_ms, mode, id }
+}
+
+/// When it was last changed, ms since the Unix epoch; 0 when unknown or before it.
+pub fn mtime(m: Meta) -> i64 { match m.modified { .Some(t) => t.ms(), .None => 0 } }
+
+/// [`Entry.mode`] from an item's own metadata: Unix's `st_mode`, Windows' attributes.
+pub fn mode_of(m: Meta) -> u32 { m.mode }
+
+/// macOS's `UF_HIDDEN`.
+priv const UF_HIDDEN: u32 = 0x8000
+
+pub fn is_hidden(name: str, meta: Option<Meta>) -> bool {
+    if name.starts_with(".") { return true }
+    let .Some(m) = meta else { return false }
+    match std.os.target() { .MacOs => m.flags & UF_HIDDEN != 0, .Windows => m.mode & WIN_HIDDEN != 0, _ => false }
+}
+
+/// How much of a folder's records is read at once.
+priv const DENTS: u64 = 64 * 1024
+
+/// Windows: the folder's entries with their file ids, at no cost per entry ([`win_dir_each`]);
+/// where the file system can't give them that way (some network and FUSE ones), without.
+priv fn win_each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+    match (try win_dir_each(path, f)) {
+        .Ok(()) => (),
+        // Cut short, it shows what was read.
+        .Err(e) => if e.kind == .Unsupported { let _ = win_find_each(path, f)? } else { fail e },
+    }
+}
+
+/// The names in the folder `path` (reached following links), all of them or an error: nothing is
+/// left out quietly, for whoever acts on what a folder holds.
+pub fn names_in(path: std.path.OsPath) -> Vec<std.path.OsPath> needs { satchel.Os } fails { IoError } {
+    if !(std.os.target() is .Windows) {
+        let dir = satchel.dirfd.open_dir(satchel.dirfd.CWD, path, true)?
+        defer File.close(move dir)
+        return satchel.dirfd.names(dir)?
+    }
+    let out: Vec<std.path.OsPath> = []
+    match (try win_dir_each(path, { move e => out.push(e.os.clone()); true })) {
+        .Ok(()) => return out,
+        .Err(e) => if e.kind != .Unsupported { fail e },
+    }
+    if win_find_each(path, { move e => out.push(e.os.clone()); true })? is .Some(e) { fail e }
+    out
+}
+
+/// Windows' listing with file ids: `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` on the
+/// folder fills a buffer with entries (name, times, size, attributes, reparse tag and the file
+/// system's file id), without the 8.3 short names NTFS would have to look up; the volume's serial
+/// number comes once per folder. `Unsupported` when the folder can't be read this way, before any
+/// entry (FAT, some network file systems: then the older way says why); another error when it
+/// failed part way.
+pub fn win_dir_each(path: std.path.OsPath, f: (move Entry) -> bool) needs { satchel.Os } fails { IoError } {
+    let cant = IoError.of(.Unsupported, "no file ids here")
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(path)?
+        // FILE_LIST_DIRECTORY
+        let h = satchel.ffi.Win.create_file(w.view_of(), 1, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+        if h == satchel.ffi.NO_HANDLE { fail cant }
+        defer { let _ = satchel.ffi.Win.close(h) }
+        let .Ok(dir) = (try win_handle_meta(h)) else { fail cant }
+        if dir.mode & WIN_FOLDER == 0 { fail cant }
+        let buf: Vec<u8> = Vec.filled(DENTS, 0)
+        let handed = false
+        loop {
+            // FileIdExtdDirectoryInfo
+            if satchel.ffi.Win.by_handle_ex(h, 19, mut buf, DENTS.to_u32()) == 0 {
+                let e = IoError.last_win()
+                // ERROR_NO_MORE_FILES
+                if e.code == 18 { return }
+                fail if handed { e } else { cant }
+            }
+            let at = 0u64
+            loop {
+                let .Some((r, next)) = win_record(buf.view_of(), at) else { fail if handed { IoError.of(.InvalidData, "the folder's records make no sense") } else { cant } }
+                if !r.dots {
+                    handed = true
+                    if !f(win_entry(path, r, dir.dev)) { return }
+                }
+                if next == 0 { break }
+                at += next
+            }
+        }
+    }
+    fail cant
+}
+
+/// One `FILE_ID_EXTD_DIR_INFO`.
+priv struct WinRecord { os: std.path.OsPath, dots: bool, created: u64, written: u64, accessed: u64, size: u64, attrs: u32, tag: u32, file: Option<u64> }
+
+/// The record at `at` in `b`, and how far on the next is (0: it's the last). `None` when it
+/// doesn't fit in the buffer.
+priv fn win_record(b: [u8], at: u64) -> Option<(WinRecord, u64)> {
+    let fixed = 88u64
+    if at + fixed > b.len { return .None }
+    let n = std.bytes.load_u32_le(b, at + 60).to_u64()
+    if at + fixed + n > b.len { return .None }
+    let units: Vec<u16> = [std.bytes.load_u16_le(b, at + fixed + i * 2) for i in 0..n / 2]
+    let dots = (n == 2 && units[0] == '.') || (n == 4 && units[0] == '.' && units[1] == '.')
+    // A 128-bit id: NTFS's 64-bit file reference in its low half (what a handle's file index is);
+    // one that needs the high half too (ReFS) isn't used.
+    let file: Option<u64> = if std.bytes.load_u64_le(b, at + 80) == 0 { .Some(std.bytes.load_u64_le(b, at + 72)) } else { .None }
+    .Some((WinRecord {
+        os: satchel.ffi.from_wide(units.view_of()), dots, created: std.bytes.load_u64_le(b, at + 8), accessed: std.bytes.load_u64_le(b, at + 16),
+        written: std.bytes.load_u64_le(b, at + 24), size: std.bytes.load_u64_le(b, at + 40), attrs: std.bytes.load_u32_le(b, at + 56), tag: std.bytes.load_u32_le(b, at + 68), file,
+    }, std.bytes.load_u32_le(b, at).to_u64()))
+}
+
+priv fn win_entry(dir: std.path.OsPath, r: WinRecord, volume: u64) -> Entry needs { satchel.Os } {
+    let tag = if r.attrs & WIN_REPARSE != 0 { r.tag } else { 0 }
+    let m = Meta {
+        file_type: win_type(r.attrs, tag), len: r.size, mode: r.attrs, dev: volume, ino: match r.file { .Some(f) => f, .None => 0 }, nlink: 1, uid: 0, gid: 0, rdev: 0, blocks: 0,
+        modified: .Some(Time.from_filetime(r.written)), accessed: .Some(Time.from_filetime(r.accessed)), changed: .None, created: .Some(Time.from_filetime(r.created)), flags: 0, tag,
+    }
+    win_entry_of(dir, r.os.clone(), move m)
+}
+
+priv fn win_entry_of(dir: std.path.OsPath, move os: std.path.OsPath, move m: Meta) -> Entry needs { satchel.Os } {
+    let link = m.is_symlink()
+    // Follow links once so a link to a folder behaves as a folder.
+    let target: Option<Meta> = if link { (try metadata(dir.join_path(os))).ok() } else { .None }
+    entry_of(move os, m.is_dir(), link, .Some(move m), move target)
+}
+
+/// Windows: a folder's entries as `FindFirstFileExW` gives them, without file ids. What cut it
+/// short, if anything did.
+priv fn win_find_each(path: std.path.OsPath, f: (move Entry) -> bool) -> Option<IoError> needs { satchel.Os } fails { IoError } {
+    if std.os.target() is .Windows {
+        let w = satchel.ffi.wide_path(path.join_str("*"))?
+        let d = empty_find()
+        // FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH
+        let h = satchel.ffi.Win.find_first(w.view_of(), 1, mut d, 0, .None, 2)
+        if h == satchel.ffi.NO_HANDLE {
+            let e = IoError.last_win()
+            // An empty drive's root has no `.` either: nothing found is an empty folder.
+            if e.code == 2 && is_dir(path) { return .None }
+            fail e
+        }
+        defer { let _ = satchel.ffi.Win.find_close(h) }
+        loop {
+            let os = satchel.ffi.from_wide(d.name)
+            if !(os.eq_bytes(".") || os.eq_bytes("..")) && !f(win_entry_of(path, move os, of_find(d))) { return .None }
+            if satchel.ffi.Win.find_next(h, mut d) == 0 {
+                let e = IoError.last_win()
+                // ERROR_NO_MORE_FILES
+                return if e.code == 18 { .None } else { .Some(e) }
+            }
+        }
+    }
+    .None
+}

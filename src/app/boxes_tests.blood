@@ -1,0 +1,291 @@
+/// The cards over the panes: the palette, Select by Pattern and Settings, and what each does to the window.
+namespace satchel.app
+
+/// The names selected, sorted, a space before each.
+fn picked(r: Rig) -> str {
+    let f = r.s.panes[r.s.active].f
+    let v = [f.entries[i].name.clone() for i in f.targets()]
+    v.sort()
+    let out = ""
+    for n in v { out.push(" "); out.push(n) }
+    out
+}
+
+/// What's typed in the open card's field, all of it.
+priv fn say(mut r: Rig, field: satchel.view.CardField, text: str) needs { satchel.Os } { r.on(.Box(.Typed { field, change: says(text) })) }
+
+test "one card is open at a time, and it has every key" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-cards-one")?
+        defer rig.close()
+        rig.fill(["a", "b"])?
+        rig.run(.Reload)
+        rig.settle()
+        rig.can(.Palette)
+        assert rig.s.palette is .Some(_) && rig.s.card_open()
+        rig.can(.SelectPattern)
+        assert rig.s.palette is .None && rig.s.pick is .Some(_)
+        rig.can(.Settings)
+        assert rig.s.pick is .None && rig.s.prefs is .Some(_)
+        let was = rig.cursor()
+        for k in ["down", "delete", "x", "mod+t", "backspace", "f5"] { let _ = rig.key(k) }
+        assert rig.cursor() == was && rig.s.panes[0].f.filter == "" && rig.s.panes[0].tabs.len() == 1
+        assert rig.s.prefs is .Some(_)
+        // What a card that has closed still says is nothing.
+        rig.on(.Box(.Close(.Settings)))
+        assert !rig.s.card_open()
+        say(mut rig, .Palette, "late")
+        rig.on(.Box(.Command(.NewTab)))
+        rig.on(.Box(.Set(satchel.settings.Pref.ALL[0], .On(true))))
+        assert !rig.s.card_open() && rig.s.panes[0].tabs.len() == 1
+    }
+}
+
+/// After paging down, another query starts the cursor over at the best match, and its row shows.
+test "a new query shows the cursor's row" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-palette-query")?
+        defer rig.close()
+        rig.run(.Palette)
+        for _ in 0..3 { let _ = rig.key("pagedown") }
+        rig.fx.clear()
+        rig.type("s")
+        assert rig.fx.any({ f => f is .Reveal { list, .. } && list == PALETTE_LIST })
+        assert rig.s.palette is .Some(p) && p.edit.value == "s"
+        // The same again shows nothing.
+        rig.fx.clear()
+        say(mut rig, .Palette, "s")
+        assert !rig.fx.any({ f => f is .Reveal { .. } })
+        rig.type("o")
+        assert rig.fx.any({ f => f is .Reveal { .. } })
+    }
+}
+
+test "the palette runs what's chosen, or says why it can't" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-palette-run")?
+        defer rig.close()
+        rig.run(.Palette)
+        say(mut rig, .Palette, "new tab")
+        assert rig.s.palette_hits(rig.app)[0].cmd == .NewTab
+        let _ = rig.key("enter")
+        rig.settle()
+        assert rig.s.palette is .None && rig.s.panes[0].tabs.len() == 2
+        // Nothing to go back to: it stays open, and says so.
+        rig.run(.Palette)
+        let why = rig.s.unavailable(rig.app, .Back)
+        assert why is .Some(_)
+        rig.on(.Box(.Command(.Back)))
+        assert rig.s.palette is .Some(_)
+        // It has the titles as they are now.
+        say(mut rig, .Palette, "show hidden")
+        assert rig.s.palette_hits(rig.app).any({ h => h.cmd == .Hidden && h.title == "Show Hidden Files" })
+        let _ = rig.key("escape")
+        assert rig.s.palette is .None
+        // The shortcut that opened it closes it.
+        rig.run(.Palette)
+        let _ = rig.key("mod+k")
+        assert rig.s.palette is .None
+    }
+}
+
+priv const FILES: [str; 9] = ["d/", "d/a.jpg", "d/b.JPG", "d/c.png", "d/d.txt", "d/IMG_1.heic", "d/IMG_2.heic", "d/.hidden.jpg", "d/photos/"]
+
+/// A window on a folder of [`FILES`], matching without regard to case.
+priv fn pictures(name: str) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    let made = try rig.fill(FILES)
+    rig.go(rig.path("d"))
+    rig.s.settings.case_sensitive = .Some(false)
+    if made is .Err(e) { rig.close(); fail e }
+    rig
+}
+
+priv fn count(r: Rig) -> (u64, u64) { if r.s.pick is .Some(p) && p.count is .Ok(n) { n } else { (99, 99) } }
+
+test "counting matches never touches the selection" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pictures("satchel-pick-count")?
+        defer rig.close()
+        rig.pick("b.JPG")
+        rig.can(.SelectPattern)
+        rig.type("*.{png,txt}")
+        assert count(rig) == (2, 7) && picked(rig) == " b.JPG"
+        say(mut rig, .Pattern, "*.jpg")
+        assert count(rig) == (2, 7)
+        // Hidden files count only while shown.
+        rig.s.toggle_hidden()
+        rig.on(.HoverLeft)
+        rig.settle()
+        assert rig.s.pick is .Some(_) && count(rig) == (3, 8) && picked(rig) == " b.JPG"
+        // The case the settings say.
+        rig.s.settings.case_sensitive = .Some(true)
+        rig.on(.HoverLeft)
+        assert count(rig) == (2, 8)
+    }
+}
+
+test "Enter replaces, ⇧Enter adds and ⌥Enter takes out" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pictures("satchel-pick-apply")?
+        defer rig.close()
+        rig.run(.SelectPattern)
+        rig.type("IMG_*")
+        let _ = rig.key("enter")
+        assert rig.s.pick is .None && picked(rig) == " IMG_1.heic IMG_2.heic" && rig.cursor().starts_with("IMG_")
+        assert rig.s.note == .Some("Selected 2 items matching IMG_*")
+        rig.run(.SelectPattern)
+        rig.type("*.jpg")
+        let _ = rig.key("shift+enter")
+        assert picked(rig) == " IMG_1.heic IMG_2.heic a.jpg b.JPG"
+        rig.run(.SelectPattern)
+        rig.type("img_2*")
+        let _ = rig.key("alt+enter")
+        assert picked(rig) == " IMG_1.heic a.jpg b.JPG"
+        // Nothing matches: Enter does nothing and the box stays.
+        rig.run(.SelectPattern)
+        rig.type("*.zip")
+        let _ = rig.key("enter")
+        assert rig.s.pick is .Some(_) && picked(rig) == " IMG_1.heic a.jpg b.JPG"
+        let _ = rig.key("escape")
+        assert rig.s.pick is .None
+        // Taking out everything leaves nothing selected, the cursor on something else.
+        rig.run(.SelectPattern)
+        rig.type("*")
+        let _ = rig.key("alt+enter")
+        assert picked(rig) == ""
+    }
+}
+
+test "the filter limits what a pattern matches" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pictures("satchel-pick-filter")?
+        defer rig.close()
+        rig.type("a")
+        let shown = rig.s.panes[0].f.visible.len()
+        rig.run(.SelectPattern)
+        rig.type("*")
+        assert shown < 7 && count(rig) == (shown, shown)
+    }
+}
+
+test "invert, and select every item of a kind" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = pictures("satchel-pick-kind")?
+        defer rig.close()
+        rig.pick("photos")
+        rig.can(.InvertSelection)
+        assert picked(rig) == " IMG_1.heic IMG_2.heic a.jpg b.JPG c.png d.txt"
+        rig.can(.InvertSelection)
+        assert picked(rig) == " photos"
+        rig.pick("a.jpg")
+        rig.can(.SelectKind)
+        assert picked(rig) == " a.jpg b.JPG" && rig.s.note == .Some("Selected 2 .jpg files")
+        // Selected by name: a new read of the folder keeps it.
+        rig.write("d/0-new.txt", "x")?
+        rig.run(.Reload)
+        rig.settle()
+        assert picked(rig) == " a.jpg b.JPG" && rig.names().contains("0-new.txt")
+    }
+}
+
+/// Commands act on the selection, never on a cursor that was taken off it.
+test "opening the selected folder, and a pattern that takes out everything" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-pick-into")?
+        defer rig.close()
+        rig.fill(["d/", "d/a-dir/", "d/b-dir/", "d/c.txt"])?
+        rig.go(rig.path("d"))
+        rig.s.panes[0].f.select(0)
+        rig.s.panes[0].f.toggle_mark(1)
+        rig.s.panes[0].f.toggle_mark(1)
+        assert picked(rig) == " a-dir"
+        rig.run(.Into)
+        rig.settle()
+        assert rig.at() == rig.path("d/a-dir")
+        rig.run(.Parent)
+        rig.settle()
+        rig.run(.SelectAll)
+        rig.run(.SelectPattern)
+        rig.type("*")
+        let _ = rig.key("alt+enter")
+        assert rig.s.panes[0].f.targets().is_empty()
+    }
+}
+
+test "a pattern matches a renamed item once its folder is read" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-pick-renamed")?
+        defer rig.close()
+        rig.fill(["d/", "d/a", "d/b"])?
+        rig.go(rig.path("d"))
+        rig.run(.Split)
+        rig.settle()
+        rig.pick("a")
+        rig.relabel("zed")
+        rig.run(.SelectPattern)
+        rig.type("a")
+        let _ = rig.key("enter")
+        assert rig.s.unavailable(rig.app, .Copy) == .Some(UPDATING)
+        rig.settle()
+        let _ = rig.key("escape")
+        rig.run(.SelectPattern)
+        rig.type("z*")
+        let _ = rig.key("enter")
+        assert picked(rig) == " zed"
+    }
+}
+
+/// The listing refreshes while the box is open: the count follows the rows Enter will act on.
+test "the count follows a listing that refreshes while open" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-pick-refresh")?
+        defer rig.close()
+        rig.fill(["d/", "d/a.jpg", "d/notes.txt"])?
+        rig.go(rig.path("d"))
+        rig.run(.SelectPattern)
+        rig.type("*.jpg")
+        assert count(rig) == (1, 2)
+        rig.write("d/b.jpg", "x")?
+        rig.s.reload(mut rig.app)
+        rig.settle()
+        assert count(rig) == (2, 3)
+        let _ = rig.key("enter")
+        assert picked(rig) == " a.jpg b.jpg" && rig.s.note == .Some("Selected 2 items matching *.jpg")
+    }
+}
+
+/// A setting changed on the page is changed now, in every window, and in the file.
+test "the Settings page changes every window and the file" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-prefs")?
+        defer rig.close()
+        rig.fill(["d/", "d/.hidden", "d/a"])?
+        rig.set("{\n  // mine\n  \"general\": {\"show_hidden\": false}\n}\n")?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        rig.run(.NewWindow)
+        rig.settle()
+        assert rig.more.len() == 1 && rig.names() == " a"
+        rig.can(.Settings)
+        for p in satchel.settings.Pref.ALL {
+            if p.get(rig.s.settings) is .On(on) {
+                rig.on(.Box(.Set(p, .On(!on))))
+                assert p.get(rig.s.settings) == .On(!on) && rig.more[0].settings == rig.s.settings
+            }
+        }
+        rig.settle()
+        // The page's own keys work on the row it's on, which a click moves.
+        assert rig.s.prefs is .Some(_) && rig.names() == " .hidden a" && listed(rig.more[0]) == " .hidden a"
+        let text = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        assert text.contains("// mine")
+        let read = satchel.config.Config.parse(text, satchel.commands.KeyPlatform.current(), rig.home)
+        assert read.errors.is_empty() && read.settings == rig.s.settings
+        // The same again changes nothing and writes nothing.
+        let p = satchel.settings.Pref.ALL[0]
+        rig.on(.Box(.Set(p, p.get(rig.s.settings))))
+        assert rig.app.settings_saver.idle()
+        let _ = rig.key("escape")
+        assert rig.s.prefs is .None
+    }
+}

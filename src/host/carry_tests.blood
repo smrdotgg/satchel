@@ -1,0 +1,221 @@
+namespace satchel.host
+
+priv fn atoms() -> Atoms { Atoms { targets: 100, multiple: 101, uris: 102, copied: 103, kde_cut: 104, utf8: 105, plain: 106 } }
+priv fn said(b: Option<std.bytes.Bytes>) -> str { if b is .Some(x) { x.to_str() ?? "not text" } else { "refused" } }
+
+test "files are offered as files, as a cut or a copy, and as text" {
+    let at = atoms()
+    let cut = Held.of_clip(Clip { files: [os("/a b"), os("/c")], cut: true })
+    let kinds = cut.kinds(at)
+    for k in [at.uris, at.copied, at.kde_cut, at.utf8, at.plain, XA_STRING] { assert kinds.contains(k) }
+    assert said(cut.form(at, at.uris)) == "file:///a%20b\r\nfile:///c\r\n"
+    assert said(cut.form(at, at.copied)) == "cut\nfile:///a%20b\nfile:///c"
+    assert said(cut.form(at, at.kde_cut)) == "1"
+    assert said(cut.form(at, at.utf8)) == "/a b\n/c"
+    let copy = Held.of_clip(Clip { files: [os("/c")] })
+    assert said(copy.form(at, at.copied)) == "copy\nfile:///c"
+    assert said(copy.form(at, at.kde_cut)) == "0"
+}
+
+test "a drag says nothing of cutting, and text nothing of files" {
+    let at = atoms()
+    let drag = Held.of_files([os("/c")])
+    assert !drag.kinds(at).contains(at.copied) && said(drag.form(at, at.copied)) == "refused"
+    assert said(drag.form(at, at.uris)) == "file:///c\r\n"
+    let text = Held.of_clip(Clip { text: "hello" })
+    assert !text.kinds(at).contains(at.uris) && said(text.form(at, at.uris)) == "refused"
+    assert said(text.form(at, at.utf8)) == "hello"
+    assert said(text.form(at, 999)) == "refused"
+}
+
+test "an emptied clipboard offers nothing" {
+    let at = atoms()
+    let none = Held.of_clip(Clip {})
+    assert none.kinds(at).len() == 0 && said(none.form(at, at.utf8)) == "refused"
+}
+
+/// What a paste asks an owner of `kinds` for, in order, given what each asked for brings.
+priv fn pasted(kinds: Vec<u32>, copied: str, kde: str, uris: str, text: str) -> (Vec<u32>, Clip) {
+    let at = atoms()
+    let p = Paste { ids: [1u64], fetch: Fetch { win: 0, selection: 0, target: 0, time: 0 }, kinds: kinds.clone() }
+    let asked: Vec<u32> = []
+    while p.turn(at) is .Some(target) {
+        asked.push(target)
+        let said = if target == at.copied { copied } else if target == at.kde_cut { kde } else if target == at.uris { uris } else { text }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(said)
+        if p.take(at, Property { ty: target, bits: 8u8, bytes: move bytes }, "") is .Some(clip) { return (move asked, move clip) }
+    }
+    (move asked, Clip {})
+}
+
+test "a paste takes the best form there is" {
+    let at = atoms()
+    let (asked, clip) = pasted([at.uris, at.copied, at.utf8], "cut\nfile:///a", "", "file:///a\r\n", "/a")
+    assert asked == [at.copied] && clip.cut && clip.files == [os("/a")]
+    let (asked, clip) = pasted([at.uris, at.kde_cut, at.utf8], "", "1", "file:///a\r\n", "/a")
+    assert asked == [at.kde_cut, at.uris] && clip.cut && clip.files == [os("/a")]
+    let (asked, clip) = pasted([at.uris, at.utf8], "", "", "file:///a\r\n", "/a")
+    assert asked == [at.uris] && !clip.cut && clip.files == [os("/a")]
+}
+
+test "text is what's left when there are no files to be had" {
+    let at = atoms()
+    let (_, clip) = pasted([at.utf8], "", "", "", "/a\n/b")
+    assert clip.files.len() == 0 && clip.text == "/a\n/b"
+    // A link from a browser is no file, but it's still text.
+    let (asked, clip) = pasted([at.uris, at.utf8], "", "", "https://a.example/\r\n", "https://a.example/")
+    assert asked == [at.uris, at.utf8] && clip.files.len() == 0 && clip.text == "https://a.example/"
+    let (asked, _) = pasted([XA_STRING], "", "", "", "x")
+    assert asked == [XA_STRING]
+    // One that couldn't say what it has.
+    let (asked, _) = pasted([], "", "", "", "x")
+    assert asked == [at.utf8]
+}
+
+test "a drag is left behind only with the left button up" {
+    assert drag_left_behind(0)
+    // Only the right button down.
+    assert drag_left_behind(2)
+    assert !drag_left_behind(1)
+    assert !drag_left_behind(3)
+}
+
+test "operations map to what became of the files" {
+    let done: Vec<Option<Act>> = [act_done(op) for op in [OP_COPY, OP_MOVE, OP_DELETE, OP_GENERIC, OP_LINK, 0]]
+    assert done == [.Some(.Copy), .Some(.Move), .Some(.Move), .Some(.Move), .Some(.Link), .None]
+}
+
+test "a drag is answered with something it offers" {
+    let all = OP_COPY | OP_LINK | OP_GENERIC | OP_MOVE
+    assert op_for(.Some(.Copy), all) == OP_COPY
+    assert op_for(.Some(.Move), all) == OP_GENERIC
+    assert op_for(.Some(.Move), OP_COPY | OP_MOVE) == OP_MOVE
+    assert op_for(.Some(.Move), OP_COPY) == OP_COPY
+    assert op_for(.Some(.Copy), OP_MOVE) == OP_MOVE
+    assert op_for(.None, all) == 0
+    assert op_for(.Some(.Copy), 0) == 0
+}
+
+test "the keys held narrow what a drag proposes" {
+    assert act_offered(OP_COPY | OP_GENERIC | OP_MOVE) == .Copy
+    assert act_offered(OP_GENERIC) == .Move
+    assert act_offered(OP_LINK) == .Link
+}
+
+test "the Mac's modifiers in ui's bits" {
+    assert mac_mods(0x10_0000) == MOD_MAIN
+    assert mac_mods(0x2_0000 | 0x8_0000) == MOD_SHIFT | MOD_ALT
+    assert mac_mods(0x4_0000) == MOD_OTHER
+    // Which side the key is on, and Caps Lock, say nothing.
+    assert mac_mods(0x1_0108) == 0
+}
+
+/// What `bytes` say as UTF-16.
+fn wide_said(bytes: [u8]) -> str {
+    let units: Vec<u16> = [bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8) for i in 0..bytes.len() / 2]
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// The start of a list: where the names begin, no point, not the frame, and wide.
+fn starts_well(list: [u8]) -> bool { list[0..20] == [20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8] }
+
+test "a list of files the way Windows passes one" {
+    let list = drop_files([os("C:/a b"), os(""), os("C:\\\u{e9}\u{1f600}")])
+    assert starts_well(list)
+    assert wide_said(list) == "\u{14}\0\0\0\0\0\0\0\u{1}\0C:\\a b\0C:\\\u{e9}\u{1f600}\0\0"
+}
+
+test "text with the line ends Windows programs use" {
+    assert wide_said(wide_text("a\nb\r\nc")) == "a\r\nb\r\nc\0"
+    assert wide_said(wide_lines([os("C:/a"), os("D:/b")])) == "C:\\a\r\nD:\\b\0"
+    assert wide_said(wide_text("")) == "\0"
+}
+
+test "a cut is told from a copy on Windows" {
+    assert is_cut(EFFECT_MOVE)
+    assert !is_cut(EFFECT_COPY | EFFECT_LINK)
+    assert !is_cut(EFFECT_COPY | EFFECT_MOVE)
+    // No word of either.
+    assert !is_cut(0)
+}
+
+test "the keys ask Windows' drags for something they offer" {
+    let all = EFFECT_COPY | EFFECT_MOVE | EFFECT_LINK
+    assert act_asked(KEY_LEFT, all) == .Copy
+    assert act_asked(KEY_LEFT | KEY_SHIFT, all) == .Move
+    assert act_asked(KEY_LEFT | KEY_CTRL, all) == .Copy
+    assert act_asked(KEY_LEFT | KEY_CTRL | KEY_SHIFT, all) == .Link
+    assert act_asked(KEY_SHIFT, EFFECT_COPY) == .Copy
+    assert act_asked(0, EFFECT_MOVE) == .Move
+    assert act_asked(0, EFFECT_LINK) == .Link
+}
+
+test "a drop never tells the program it came from that the files moved" {
+    let all = EFFECT_COPY | EFFECT_MOVE
+    assert effect_for(.Some(.Move), all) == EFFECT_MOVE
+    assert effect_for(.Some(.Move), EFFECT_COPY) == EFFECT_COPY
+    assert effect_for(.Some(.Copy), EFFECT_MOVE) == 0
+    assert effect_for(.None, all) == 0
+    assert effect_taken(all) == EFFECT_COPY
+    assert effect_taken(EFFECT_MOVE) == 0
+}
+
+test "what became of files dragged out on Windows" {
+    let done: Vec<Option<Act>> = [effect_done(e) for e in [EFFECT_COPY, EFFECT_MOVE, EFFECT_LINK, 0, 0x8000_0000]]
+    assert done == [.Some(.Copy), .Some(.Move), .Some(.Link), .None, .None]
+}
+
+test "a mouse message's button" {
+    assert knob_of(0x204, 2) == .Some((.Right, true))
+    assert knob_of(0x205, 0) == .Some((.Right, false))
+    assert knob_of(0x207, 0x10) == .Some((.Middle, true))
+    assert knob_of(0x20b, 0x1_0020) == .Some((.Back, true))
+    assert knob_of(0x20c, 0x2_0000) == .Some((.Forward, false))
+    // The second click of a double one is a press too.
+    assert knob_of(0x206, 2) == .Some((.Right, true))
+    // The left button is `ui`'s, and moves are nobody's.
+    assert knob_of(0x201, 1) is .None
+    assert knob_of(0x200, 2) is .None
+}
+
+test "a Wayland mouse's buttons by the kernel's numbers" {
+    let knobs: Vec<Option<Knob>> = [knob_by_code(c) for c in [0x111u32, 0x112u32, 0x113u32, 0x116u32, 0x114u32, 0x115u32]]
+    assert knobs == [.Some(.Right), .Some(.Middle), .Some(.Back), .Some(.Back), .Some(.Forward), .Some(.Forward)]
+    // The left button is `ui`'s.
+    assert knob_by_code(0x110) is .None
+}
+
+test "a sideways wheel turns in whole steps" {
+    assert steps_in(NOTCH, NOTCH) == (1, 0)
+    assert steps_in(0 - NOTCH * 2 - 5, NOTCH) == (-2, -5)
+    assert steps_in(FINGER - 1, FINGER) == (0, FINGER - 1)
+}
+
+@target(os: "linux")
+test "a finger says how far it scrolls, and a wheel only that it turned" {
+    provide { satchel.Live, std.Unsafe } {
+        let line = std.hot.box_new<Line>(Line {})
+        let w = Wayland { post: 0, lines: [line] }
+        assert !w.smooth(line)
+        // Finger, wheel, and something that goes on and on, by the protocol's numbers.
+        heard_axis_source(line, 0, 1)
+        assert w.smooth(line) && !w.smooth(line + 1)
+        heard_axis_source(line, 0, 0)
+        assert !w.smooth(line)
+        heard_axis_source(line, 0, 2)
+        assert w.smooth(line)
+        let Wayland { .. } = move w
+        let _ = std.hot.box_into_inner<Line>(line)
+    }
+}
+
+test "a held key's next repeat" {
+    assert repeat_in(0, 25, 400) == 401
+    assert repeat_in(399, 25, 400) == 2
+    assert repeat_in(400, 25, 400) == 41
+    assert repeat_in(90_000, 25, 400) == 41
+    assert repeat_in(500, 5000, 400) == 2
+    // The compositor says keys don't repeat.
+    assert repeat_in(500, 0, 400) == -1
+}

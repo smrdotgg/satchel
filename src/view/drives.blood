@@ -1,0 +1,115 @@
+/// The Drives view ("This PC" on Windows): a card for each drive, with its icon, its name, how full it is
+/// (blue normally, red once nearly full), and the space left.
+namespace satchel.view
+
+pub enum DriveMsg {
+    /// The pointer on card `i` of the ones shown.
+    Card { pane: u64, i: u64, t: Touch }
+    /// Beside the cards.
+    Room { pane: u64, t: Touch }
+    /// Card `i`'s ⏏.
+    Eject { pane: u64, i: u64 }
+}
+
+priv const DRIVES_PAD: f32 = 16.0
+priv const CARD_GAP: f32 = 10.0
+priv const CARD_MIN_W: f32 = 256.0
+priv const CARD_MAX_W: f32 = 340.0
+priv const CARD_H: f32 = 84.0
+/// Where a card's text starts: past its padding, its icon and the gap after it.
+priv const INFO_X: f32 = 12.0 + DRIVE_ICON + 12.0
+
+/// How many cards go in a row `width` points wide, and how wide each is.
+pub fn drive_cols(width: f32) -> (u64, f32) {
+    let w = if width > 0.0 && width < 100_000.0 { width } else { 800.0 }
+    let room = std.f32.max(w - 2.0 * DRIVES_PAD, CARD_MIN_W)
+    let cols = std.num.max(std.f32.floor((room + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).to_u64(), 1)
+    let each = std.f32.floor((room - CARD_GAP * (cols - 1).to_f32()) / cols.to_f32())
+    (cols, std.f32.clamp(each, CARD_MIN_W, CARD_MAX_W))
+}
+
+/// `f`'s drives in `body`. It scrolls when they don't all fit.
+fn drives_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel.folder.Folder, body: ui.Rect, focused: bool, l: Look) {
+    let id = f.id
+    let g = v.open_stack(f.list_key(), ui.Box { w: .Fill, h: .Fill, style: v.style(still(ui.Style { clip_children: true, ..ui.Style {} })) })
+    v.describe(0, satchel.drives.TITLE)
+    let shown = if f.drives is .Some(d) { d.visible.len() } else { 0 }
+    if shown == 0 {
+        let says = if f.is_loading() { "" } else if f.drives is .Some(d) && !d.items.is_empty() { "No matching drives" } else { "No drives found" }
+        empty_note(mut v, says, BODY, l)
+    } else if f.drives is .Some(d) {
+        let (cols, w) = drive_cols(body.w)
+        let all = v.open_scroll("cards", ui.Box { w: .Fill, h: .Fill, gap: CARD_GAP, pad: pad(DRIVES_PAD, DRIVES_PAD) })
+        let head = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 + l.sit(SMALL).bottom }, ..inked(l, SMALL, l.t.text_secondary) })
+        v.text_box("heading", "Devices and drives ($shown)", .Fill, .Fixed(l.px(SMALL.line() + 2.0)), head)
+        for r in 0..(shown + cols - 1) / cols {
+            let row = v.open_row_ix(r, ui.Box { w: .Fill, h: .Fixed(CARD_H), gap: CARD_GAP })
+            for i in r * cols..std.num.min((r + 1) * cols, shown) {
+                let drive = d.items[d.visible[i]]
+                drive_card(mut v, s, id, i, drive, !d.none && d.sel == i, focused, w, l)
+            }
+            v.end(move row)
+        }
+        v.end(move all)
+    }
+    v.end(move g)
+    let held = s.held is .Some(h) && h.on == (satchel.app.Grip.DriveRoom { pane: id })
+    on_touch(mut v, held, { t => .Drives(.Room { pane: id, t }) })
+}
+
+priv fn drive_card(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, id: u64, i: u64, d: satchel.drives.Drive, selected: bool, focused: bool, w: f32, l: Look) {
+    let (fill, edge_w, edge) = if selected && focused { (l.accent.with_alpha(if l.dark { 0.16 } else { 0.10 }), 1.5f32, l.accent) }
+        else if selected { (l.t.control_off, 1.5f32, l.t.separator) }
+        else { (l.t.card, 1.0f32, l.t.card_border) }
+    let base = ui.Style { radius: 8.0, border_w: l.edge(edge_w), border: .Some(l.flat(edge)), ..ui.Style {} }
+    let look = v.style(if selected { filled(base, l, fill) } else { hovers(base, l, fill) })
+    let card = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(CARD_H), style: look })
+    let (space, sub) = (d.space_text(), d.subtitle() ?? "")
+    let l = l.over(fill)
+    let says = drive_says(d.name, space, sub)
+    v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }), says)
+    worded(mut v, selected, says, l)
+    let (used, low) = (d.used_fraction(), d.is_low_space())
+    let marks = open_marks(mut v)
+    paint_drive_icon(mut v, d.kind, low, 12.0, (CARD_H - DRIVE_ICON) / 2.0, l)
+    let room = w - INFO_X - 12.0
+    let top = if d.eject { std.f32.max(CRUMB.line(), EJECT_W) } else { CRUMB.line() }
+    let y = (CARD_H - (top + 6.0 + 10.0 + 6.0 + NUM.line())) / 2.0
+    let right = w - 12.0 - if d.eject { EJECT_W + 6.0 } else { 0.0 }
+    let name_w = right - INFO_X
+    if used is .Some(u) {
+        let pct = "${std.f32.round(u * 100.0).to_u64()}%"
+        let pw = std.f32.ceil(v.measure_text(pct, l.font(NUM, .Left)))
+        print(mut v, l, pct, ui.PaintText { at: ui.Rect.new(right - pw, y + (top - NUM.line()) / 2.0, pw + 1.0, NUM.line()), color: if low { bar_red(l.dark) } else { l.t.text_secondary }, font: l.font(NUM, .Left) })
+        name_w -= pw + 6.0
+    }
+    print(mut v, l, d.name, ui.PaintText { at: ui.Rect.new(INFO_X, y + (top - CRUMB.line()) / 2.0, name_w, CRUMB.line()), color: l.t.text, font: l.font(CRUMB, .Left) })
+    let foot = y + top + 6.0 + 10.0 + 6.0
+    let sub_w: f32 = 0.0
+    if sub.len > 0 {
+        sub_w = std.f32.min(std.f32.ceil(v.measure_text(sub, l.font(SMALL, .Left))) + 1.0, room / 2.0)
+        print(mut v, l, sub, ui.PaintText { at: ui.Rect.new(w - 12.0 - sub_w, foot + (NUM.line() - SMALL.line()) / 2.0, sub_w, SMALL.line()), color: l.t.text_secondary.with_alpha(0.7), font: l.font(SMALL, .Left) })
+        sub_w += 6.0
+    }
+    print(mut v, l, space, ui.PaintText { at: ui.Rect.new(INFO_X, foot, room - sub_w, NUM.line()), color: l.t.text_secondary, font: l.font(NUM, .Left) })
+    let at = v.open_col("bar", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: INFO_X, top: y + top + 6.0, right: 0.0, bottom: 0.0 } })
+    usage_bar(mut v, "used", used, low, room, l)
+    v.end(move at)
+    v.end(move marks)
+    if d.eject {
+        let at = v.open_col("out", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: y + (top - EJECT_W) / 2.0, right: 12.0, bottom: 0.0 } })
+        glyph_over(mut v, "eject", "⏏", "Eject “${d.name}”", Glyph { w: EJECT_W, h: EJECT_W, t: SMALL, color: l.t.text_secondary, radius: 4.0 }, l, .Drives(.Eject { pane: id, i }), { x, y => .Drives(.Card { pane: id, i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } }) })
+        v.end(move at)
+    }
+    v.end(move card)
+    let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Drive { pane: id, i })
+    on_touch(mut v, held, { t => .Drives(.Card { pane: id, i, t }) })
+}
+
+/// What a reader hears of a drive.
+priv fn drive_says(name: str, space: str, sub: str) -> str {
+    let says = name.clone()
+    if space.len > 0 { says.push(", $space") }
+    if sub.len > 0 { says.push(", $sub") }
+    says
+}

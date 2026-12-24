@@ -1,0 +1,423 @@
+/// Deflate, a piece at a time: a PNG's rows come out as they are needed, through a window of 96 KB,
+/// so a picture is never unpacked whole before anyone can stop it.
+namespace satchel.preview
+
+/// How far back a repeat can reach.
+priv const REACH: u64 = 32_768
+/// The window: what a repeat can reach, and room for new bytes after it.
+priv const WINDOW: u64 = 98_304
+/// The longest repeat, and what copying it eight bytes at a time can write past its end.
+priv const LONGEST: u64 = 266
+
+/// A set of prefix codes. Codes of up to `LUT_BITS` bits are looked up at once; longer ones, which
+/// are rare, are walked.
+priv struct Codes {
+    lut: Vec<u32>
+    /// How many codes there are of each length, and the symbols in code order.
+    count: [u16; 16]
+    sorted: Vec<u16>
+}
+
+priv const LUT_BITS: u32 = 10
+priv const LUT_SIZE: u64 = 1024
+
+/// What a symbol means, in one number: the code's length in bits 0 to 3 (0: no such code), how many
+/// more bits follow it in bits 4 to 7, its kind in bits 8 and 9, and its value from bit 16.
+priv const LITERAL: u32 = 0
+priv const REPEAT: u32 = 256
+priv const END: u32 = 512
+priv const NOTHING: u32 = 768
+priv const KIND: u32 = 768
+
+priv const LEN_BASE: [u16; 32] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0, 0]
+priv const LEN_MORE: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]
+priv const DIST_BASE: [u16; 32] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289,
+    16385, 24577, 0, 0,
+]
+priv const DIST_MORE: [u8; 32] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]
+
+@derive(Copy, Eq)
+priv enum Alphabet { Lengths, Literals, Distances }
+
+/// Symbol `sym`'s meaning, without its code's length.
+priv fn meaning(of: Alphabet, sym: u32) -> u32 {
+    match of {
+        .Lengths => sym << 16
+        .Literals => {
+            if sym < 256 { return LITERAL | (sym << 16) }
+            if sym == 256 { return END }
+            if sym > 285 { return NOTHING }
+            let i = (sym - 257) & 31
+            REPEAT | (LEN_BASE[i].to_u32() << 16) | (LEN_MORE[i].to_u32() << 4)
+        }
+        .Distances => {
+            if sym > 29 { return NOTHING }
+            REPEAT | (DIST_BASE[sym & 31].to_u32() << 16) | (DIST_MORE[sym & 31].to_u32() << 4)
+        }
+    }
+}
+
+fn Codes.none() -> Codes { Codes { lut: [], count: [0; 16], sorted: [] } }
+
+/// The codes for symbols of these lengths (0: not used), or none if they can't all exist.
+priv fn Codes.new(lengths: [u8], of: Alphabet) -> Option<Codes> {
+    let count: [u16; 16] = [0; 16]
+    for n in lengths { count[n & 15] += 1 }
+    count[0] = 0
+    let (left, next, at): (i32, [u32; 16], [u32; 16]) = (1, [0; 16], [0; 16])
+    let (code, sum) = (0u32, 0u32)
+    for n in 1..16 {
+        left = left * 2 - count[n].to_i32()
+        if left < 0 { return .None }
+        code = code * 2
+        next[n] = code
+        at[n] = sum
+        code += count[n].to_u32()
+        sum += count[n].to_u32()
+    }
+    let sorted: Vec<u16> = Vec.filled(sum.to_u64(), 0u16)
+    let lut: Vec<u32> = Vec.filled(LUT_SIZE, 0u32)
+    for sym in 0..lengths.len() {
+        let n = (lengths[sym] & 15).to_u32()
+        if n == 0 { continue }
+        sorted[at[n]] = sym.to_u16()
+        at[n] += 1
+        let c = next[n]
+        next[n] += 1
+        if n > LUT_BITS { continue }
+        // Codes arrive with their first bit lowest: fill every entry that ends in this one.
+        let i = turned(c, n)
+        while i < LUT_SIZE {
+            lut[i] = meaning(of, sym.to_u32()) | n
+            i += 1u64 << n
+        }
+    }
+    .Some(Codes { lut, count, sorted })
+}
+
+/// The lowest `n` bits of `c`, first to last.
+priv fn turned(c: u32, n: u32) -> u64 {
+    let out = 0u64
+    for i in 0..n { if c & (1u32 << i) != 0 { out |= 1u64 << (n - 1 - i) } }
+    out
+}
+
+/// The symbol at the start of `acc`, with its code's length (0: there is no such code).
+@inline
+priv fn look(lut: [u32], c: Codes, of: Alphabet, acc: u64) -> u32 {
+    let e = lut[acc & (LUT_SIZE - 1)]
+    if e & 15 != 0 { e } else { walk(c, of, acc) }
+}
+
+@cold
+priv fn walk(c: Codes, of: Alphabet, acc: u64) -> u32 {
+    let (code, first, index) = (0u32, 0u32, 0u32)
+    for n in 1..16u32 {
+        code = (code << 1) | ((acc >> (n - 1)) & 1).to_u32()
+        let k = c.count[n].to_u32()
+        if code >= first && code - first < k {
+            let at = index + (code - first)
+            return if at.to_u64() < c.sorted.len() { meaning(of, c.sorted[at].to_u32()) | n } else { 0 }
+        }
+        index += k
+        first = (first + k) << 1
+    }
+    0
+}
+
+@derive(Copy, Eq)
+priv enum Block { Next, Stored(u64), Coded, Over }
+
+struct Inflate {
+    priv acc: u64
+    priv have: u32
+    priv out: Vec<u8>
+    /// How much of `out` is filled, and how much of that has been given out.
+    priv len: u64
+    priv given: u64
+    priv block: Block
+    priv last: bool
+    priv lit: Codes
+    priv dist: Codes
+}
+
+fn Inflate.new() -> Inflate {
+    Inflate { acc: 0, have: 0, out: Vec.zeroed_u8(WINDOW), len: 0, given: 0, block: .Next, last: false, lit: Codes.none(), dist: Codes.none() }
+}
+
+/// Fills `row` with the next bytes; false if the data ends first.
+fn Inflate.read(mut z: Inflate, mut d: Idat, mut s: Source, mut row: Vec<u8>, count: u64) -> bool needs { std.sys.Fs } fails { Halt } {
+    let at = 0u64
+    let count = std.num.min<u64>(count, row.len())
+    while at < count {
+        if z.given == z.len {
+            if z.block is .Over { return false }
+            z.run(mut d, mut s)?
+            if z.given == z.len { continue }
+        }
+        let n = std.num.min<u64>(count - at, z.len - z.given)
+        row.copy_from_slice(at, z.out, z.given, n)
+        z.given += n
+        at += n
+    }
+    true
+}
+
+/// Bits enough for the next symbol and what follows it (48 at most), or all that are left.
+priv fn Inflate.gather(mut z: Inflate, mut d: Idat, mut s: Source, want: u32) needs { std.sys.Fs } fails { Halt } {
+    while z.have < want {
+        let .Some(b) = d.next(mut s)? else { return }
+        z.acc |= b.to_u64() << z.have
+        z.have += 8
+    }
+}
+
+/// The next `n` bits (16 at most).
+priv fn Inflate.bits(mut z: Inflate, mut d: Idat, mut s: Source, n: u32) -> u32 needs { std.sys.Fs } fails { Halt } {
+    z.gather(mut d, mut s, n)?
+    if z.have < n { fail Halt.Bad(ENDS_EARLY) }
+    let v = (z.acc & ((1u64 << n) - 1)).to_u32()
+    z.acc >>= n
+    z.have -= n
+    v
+}
+
+/// Unpacks until the window is full or the data is over.
+priv fn Inflate.run(mut z: Inflate, mut d: Idat, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    // Everything was given out: only what a repeat can reach is still needed.
+    if z.len > REACH {
+        z.out.copy_within(0, z.len - REACH, REACH)
+        z.len = REACH
+        z.given = REACH
+    }
+    while z.len + LONGEST <= WINDOW {
+        match z.block {
+            .Over => return
+            .Next => {
+                if z.last {
+                    z.block = .Over
+                    return
+                }
+                z.start(mut d, mut s)?
+            }
+            .Stored(left) => {
+                if left == 0 {
+                    z.block = .Next
+                    continue
+                }
+                let n = d.read(mut s, mut z.out, z.len, z.len + std.num.min<u64>(left, WINDOW - z.len))?
+                if n == 0 { fail Halt.Bad(ENDS_EARLY) }
+                z.len += n
+                z.block = .Stored(left - n)
+                if z.len == WINDOW { return }
+            }
+            .Coded => {
+                let (acc, have, at, len) = (z.acc, z.have, d.at, z.len)
+                let how = quick(d.inp, d.end, mut at, mut acc, mut have, mut z.out, mut len, z.lit, z.dist)
+                z.acc = acc
+                z.have = have
+                z.len = len
+                d.at = at
+                match how {
+                    .Ended => z.block = .Next
+                    .Broken => fail Halt.Bad("corrupt deflate stream")
+                    .Wait => if z.len + LONGEST <= WINDOW { z.one(mut d, mut s)? }
+                }
+            }
+        }
+    }
+}
+
+/// A block's header.
+priv fn Inflate.start(mut z: Inflate, mut d: Idat, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    z.last = z.bits(mut d, mut s, 1)? == 1
+    match z.bits(mut d, mut s, 2)? {
+        0 => {
+            // From the next whole byte: the bytes gathered beyond it go back first.
+            let odd = z.have % 8
+            let _ = z.bits(mut d, mut s, odd)?
+            let len = z.bits(mut d, mut s, 16)?
+            let not = z.bits(mut d, mut s, 16)?
+            if len != (not ^ 0xFFFF) { fail Halt.Bad("corrupt deflate stream") }
+            let left = len.to_u64()
+            while z.have >= 8 && left > 0 && z.len < WINDOW {
+                z.out[z.len] = (z.acc & 255).to_u8()
+                z.len += 1
+                left -= 1
+                z.acc >>= 8
+                z.have -= 8
+            }
+            // What is left of the gathered bits is only a look ahead at bytes read directly now.
+            if left > 0 { z.acc = 0 }
+            z.block = .Stored(left)
+        }
+        1 => {
+            let lengths: Vec<u8> = Vec.filled(288, 8u8)
+            for i in 144..256u64 { lengths[i] = 9 }
+            for i in 256..280u64 { lengths[i] = 7 }
+            let fives: [u8; 30] = [5; 30]
+            z.use_codes(lengths, fives)?
+        }
+        2 => z.tables(mut d, mut s)?
+        _ => fail Halt.Bad("corrupt deflate stream")
+    }
+}
+
+priv fn Inflate.use_codes(mut z: Inflate, lit: [u8], dist: [u8]) fails { Halt } {
+    let (Some(l), Some(d)) = (Codes.new(lit, .Literals), Codes.new(dist, .Distances)) else { fail Halt.Bad("corrupt deflate stream") }
+    z.lit = l
+    z.dist = d
+    z.block = .Coded
+}
+
+/// The order the code lengths' own lengths come in.
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The codes of a block that brings its own.
+priv fn Inflate.tables(mut z: Inflate, mut d: Idat, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    let lits = z.bits(mut d, mut s, 5)?.to_u64() + 257
+    let dists = z.bits(mut d, mut s, 5)?.to_u64() + 1
+    let given = z.bits(mut d, mut s, 4)?.to_u64() + 4
+    let short: [u8; 19] = [0; 19]
+    for i in 0..given { short[ORDER[i]] = z.bits(mut d, mut s, 3)?.to_u8() }
+    let .Some(codes) = Codes.new(short, .Lengths) else { fail Halt.Bad("corrupt deflate stream") }
+    let lengths: Vec<u8> = Vec.zeroed_u8(lits + dists)
+    let i = 0u64
+    while i < lengths.len() {
+        z.gather(mut d, mut s, 14)?
+        let e = look(codes.lut, codes, .Lengths, z.acc)
+        let n = e & 15
+        if n == 0 || n > z.have { fail Halt.Bad("corrupt deflate stream") }
+        z.acc >>= n
+        z.have -= n
+        let sym = e >> 16
+        if sym < 16 {
+            lengths[i] = sym.to_u8()
+            i += 1
+            continue
+        }
+        let (what, times): (u8, u64) = if sym == 16 {
+            if i == 0 { fail Halt.Bad("corrupt deflate stream") }
+            (lengths[i - 1], 3 + z.bits(mut d, mut s, 2)?.to_u64())
+        } else if sym == 17 { (0, 3 + z.bits(mut d, mut s, 3)?.to_u64()) } else { (0, 11 + z.bits(mut d, mut s, 7)?.to_u64()) }
+        if times > lengths.len() - i { fail Halt.Bad("corrupt deflate stream") }
+        for _ in 0..times {
+            lengths[i] = what
+            i += 1
+        }
+    }
+    let all = lengths.view_of()
+    z.use_codes(all[0..lits], all[lits..])?
+}
+
+/// Why [`quick`] stopped.
+@derive(Copy, Eq)
+priv enum Way { Ended, Broken, Wait }
+
+/// Unpacks as long as there are eight bytes of input and room for the longest repeat: nearly all of
+/// a stream goes through here. Every index is bounded by those two checks, a table's mask, or the
+/// check of a repeat's distance, so the arithmetic may wrap without leaving `out`.
+@overflow(wrap)
+priv fn quick(inp: [u8], end: u64, mut at: u64, mut acc: u64, mut have: u32, mut out: [u8], mut len: u64, lit: Codes, dist: Codes) -> Way {
+    let (litlut, distlut) = (lit.lut.view_of(), dist.lut.view_of())
+    let room = out.len()
+    loop {
+        if have < 48 {
+            if at + 8 > end { return .Wait }
+            acc |= std.bytes.load_u64_le(inp, at) << have
+            let took = (63 - have) >> 3
+            at += took.to_u64()
+            have += took << 3
+        }
+        if len + LONGEST > room { return .Wait }
+        let e = look(litlut, lit, .Literals, acc)
+        let n = e & 15
+        acc >>= n
+        have -= n
+        if e & KIND == LITERAL {
+            if n == 0 { return .Broken }
+            out[len] = ((e >> 16) & 255).to_u8()
+            len += 1
+            continue
+        }
+        if e & KIND == END { return .Ended }
+        if e & KIND == NOTHING { return .Broken }
+        let more = (e >> 4) & 15
+        let count = (e >> 16).to_u64() + (acc & ((1u64 << more) - 1))
+        acc >>= more
+        have -= more
+        let f = look(distlut, dist, .Distances, acc)
+        let m = f & 15
+        if m == 0 || f & KIND == NOTHING { return .Broken }
+        acc >>= m
+        have -= m
+        let far = (f >> 4) & 15
+        let back = (f >> 16).to_u64() + (acc & ((1u64 << far) - 1))
+        acc >>= far
+        have -= far
+        if back > len { return .Broken }
+        repeat(mut out, len, back, count)
+        len += count
+    }
+}
+
+/// Copies `count` (258 at most) bytes from `back` before `len` to `len`. The two may overlap: the
+/// bytes written are read again. There is room for eight more past the end.
+@overflow(wrap)
+@inline
+priv fn repeat(mut out: [u8], len: u64, back: u64, count: u64) {
+    let i = 0u64
+    if back >= 8 {
+        while i < count {
+            std.bytes.store_u64_le_slice(mut out, len + i, std.bytes.load_u64_le(out, len - back + i))
+            i += 8
+        }
+        return
+    }
+    while i < count {
+        out[len + i] = out[len - back + i]
+        i += 1
+    }
+}
+
+/// One symbol near the end of a piece of input, where there may be fewer bits left than one can take.
+priv fn Inflate.one(mut z: Inflate, mut d: Idat, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    z.gather(mut d, mut s, 48)?
+    let e = look(z.lit.lut, z.lit, .Literals, z.acc)
+    z.drop_bits(e & 15)?
+    if e & KIND == LITERAL {
+        z.out[z.len] = ((e >> 16) & 255).to_u8()
+        z.len += 1
+        return
+    }
+    if e & KIND == END {
+        z.block = .Next
+        return
+    }
+    if e & KIND == NOTHING { fail Halt.Bad("corrupt deflate stream") }
+    let count = (e >> 16).to_u64() + z.extra((e >> 4) & 15)?
+    let f = look(z.dist.lut, z.dist, .Distances, z.acc)
+    if f & KIND == NOTHING { fail Halt.Bad("corrupt deflate stream") }
+    z.drop_bits(f & 15)?
+    let back = (f >> 16).to_u64() + z.extra((f >> 4) & 15)?
+    if back > z.len { fail Halt.Bad("corrupt deflate stream") }
+    repeat(mut z.out, z.len, back, count)
+    z.len += count
+}
+
+/// Takes a code of `n` bits off the front (0: there was no such code).
+priv fn Inflate.drop_bits(mut z: Inflate, n: u32) fails { Halt } {
+    if n == 0 { fail Halt.Bad("corrupt deflate stream") }
+    if n > z.have { fail Halt.Bad(ENDS_EARLY) }
+    z.acc >>= n
+    z.have -= n
+}
+
+priv fn Inflate.extra(mut z: Inflate, n: u32) -> u64 fails { Halt } {
+    if n > z.have { fail Halt.Bad(ENDS_EARLY) }
+    let v = z.acc & ((1u64 << n) - 1)
+    z.acc >>= n
+    z.have -= n
+    v
+}

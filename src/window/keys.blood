@@ -1,0 +1,120 @@
+/// Which field has the keys, and where a key goes.
+///
+/// The state says which field of the window's own should have them (a rename's, a search's), a card
+/// that opens asks for its own, and `ui` is told here. A key goes to that field, or else to Satchel,
+/// whose keys are the same wherever `ui` last put its focus: only a button the user walked to with Tab
+/// keeps the keys that press it.
+namespace satchel.window
+
+/// The field that should have the keys: none while a card over the panes has its own.
+priv fn wanted(s: satchel.app.State) -> Option<str> {
+    if s.carded() { return .None }
+    if s.rename is .Some(_) { return .Some(satchel.view.RENAME) }
+    let f = s.panes[s.active].f
+    if f.search is .Some(q) && q.focused { return .Some(satchel.view.search_key(f.id)) }
+    .None
+}
+
+/// The control called `key`, of what was last drawn.
+fn control(scene: ui.Scene<satchel.app.Msg>, key: str) -> Option<ui.Id> {
+    for i in 0..scene.node_count() {
+        let parent = scene.slab.v.decl.parent[i]
+        let above = if parent == ui.NO_NODE { ui.Id.root() } else { scene.slab.v.decl.id[parent.to_u64()] }
+        if above.child(key) == scene.slab.v.decl.id[i] { return .Some(scene.slab.v.decl.id[i]) }
+    }
+    .None
+}
+
+/// Whether what has the keys is a text field.
+priv fn typing(scene: ui.Scene<satchel.app.Msg>) -> bool {
+    let id = scene.focused()
+    if id.is_none() { return false }
+    for i in 0..scene.node_count() { if scene.slab.v.decl.id[i] == id { return ui.engine.field_flags(scene.slab.v.decl, i).1 } }
+    false
+}
+
+/// Puts `ui`'s focus where the state says, once what it's on has been drawn. True when it moved, which
+/// takes another frame to show.
+///
+/// On a card without a field it goes to what the card's own keys act on, so that a reader says it. The card
+/// has every key either way, and draws its own ring.
+fn Win.follow_focus(mut w: Win, app: satchel.app.App) -> bool needs { ui.WindowHost } {
+    let want = wanted(w.state)
+    let had = std.mem.replace(mut w.typing_in, want.clone())
+    let asked = std.mem.take(mut w.focus)
+    if asked is .None && w.state.carded() && !typing(w.scene) {
+        let .Some(to) = satchel.view.card_control(w.scene, w.state) else { return false }
+        if to == w.scene.focused() { return false }
+        focus(mut w.scene, w.state, app, to)
+        w.scene.eph.pointer_focus = true
+        return true
+    }
+    let to = if asked is .Some(.Some(key)) { control(w.scene, key) ?? ui.Id.none() }
+        else if asked is .Some(_) { ui.Id.none() }
+        // A button pressed with the pointer gives the keys back; one walked to with Tab keeps them.
+        else if want is .Some(key) { if w.walked() { return false } else { control(w.scene, key) ?? ui.Id.none() } }
+        else if had is .Some(_) && !w.state.carded() { ui.Id.none() }
+        else { return false }
+    if to == w.scene.focused() { return false }
+    focus(mut w.scene, w.state, app, to)
+    true
+}
+
+priv fn focus(mut scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, to: ui.Id) {
+    let said: Vec<satchel.app.Msg> = []
+    scene.input_with(mut said, .Focus { id: to }, { _, mut v => satchel.view.window_view(mut v, s, app) }, { mut a, move m, move c => a.push(move m); c })
+}
+
+/// Whether the keys are on a control the user walked to with Tab.
+priv fn Win.walked(w: Win) -> bool { !w.scene.focused().is_none() && w.scene.focus_visible() && !typing(w.scene) }
+
+/// The pane whose search's field the user has just clicked into.
+fn Win.into_search(w: Win) -> Option<u64> {
+    if w.state.carded() || w.scene.focused().is_none() { return .None }
+    for ix in 0..w.state.panes.len() {
+        let f = w.state.panes[ix].f
+        let .Some(q) = f.search else { continue }
+        if q.focused && ix == w.state.active { continue }
+        if control(w.scene, satchel.view.search_key(f.id)) == .Some(w.scene.focused()) { return .Some(f.id) }
+    }
+    .None
+}
+
+/// A key pressed in window `i`. True when Satchel used it; one it has no use for, or that's for the field
+/// with the keys, is `ui`'s.
+fn Shell.key(mut s: Shell, i: u64, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost, satchel.Os } {
+    if !(ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT) { return false }
+    if typing(s.wins[i].scene) {
+        // Where the last key sent the keys comes first: a letter right after Tab is the next field's.
+        let _ = s.window_asks(i)
+        s.wins[i].catch_up(mut s.app)
+    }
+    let took = false
+    match s.wins[i].sh.event_input(ev, 0.0, 0.0) {
+        .Some(.Key { key, mods }) => took = s.pressed(i, key, mods)
+        .Some(.Commit { text, .. }) => {
+            if typing(s.wins[i].scene) { return false }
+            for ch in text.chars() { if s.wins[i].state.key(mut s.app, if ch == ' ' { .Space } else { .Char { ch } }, ui.Mods {}) { took = true } }
+        }
+        _ => ()
+    }
+    if took { s.wins[i].scene.invalidate() }
+    took
+}
+
+priv fn Shell.pressed(mut s: Shell, i: u64, key: ui.KeyIn, mods: ui.Mods) -> bool needs { ui.WindowHost, satchel.Os } {
+    let plain = !(mods.cmd || mods.ctrl || mods.opt)
+    if typing(s.wins[i].scene) {
+        return match s.wins[i].typing_in {
+            .Some(field) => s.wins[i].state.field_key(mut s.app, field, key, mods)
+            // A card's field: the card's own keys come back from it as messages.
+            .None => false
+        }
+    }
+    let carded = s.wins[i].state.carded()
+    // The start of a text file, beside the list, is scrolled by the keys that scroll once it has them.
+    if !carded && satchel.view.text_key(key, mods) && control(s.wins[i].scene, "contents") == .Some(s.wins[i].scene.focused()) { return false }
+    // A button walked to with Tab is pressed by the keys that press buttons.
+    if !carded && s.wins[i].walked() && plain && key is .Enter | .Space | .Tab { return false }
+    s.wins[i].state.key(mut s.app, key, mods)
+}

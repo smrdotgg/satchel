@@ -1,0 +1,112 @@
+/// Text fields. The state keeps each one's text, cursor, selection and undo, in a `ui.TextField`, and `ui` turns
+/// keys and the pointer into changes to it. The clipboard and what an input method is composing are `ui`'s.
+///
+/// The state's, because a field `ui` keeps by itself is built once more with the text from before each key: its
+/// cursor would go to the end and its undo would be gone.
+namespace satchel.view
+
+/// How a field looks. The focus is `ui`'s to know: it colours the border itself.
+@derive(Copy)
+pub struct Field {
+    pub t: TextStyle = BODY
+    pub w: ui.Sizing = .Fill
+    pub h: f32 = 28.0
+    /// The room at each side of the text.
+    pub x: f32 = 8.0
+    pub radius: f32 = 5.0
+    pub look: FieldLook = .Boxed
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldLook {
+    /// A box of its own, its edge the accent colour with the focus.
+    Boxed
+    /// Over a file's name while it's renamed: small, and always edged with the accent colour.
+    Inline
+    /// Just the text, on a card that is a field's own (the palette).
+    Bare
+}
+
+/// A palette's field, across its card.
+pub const PROMPT_FIELD: Field = Field { t: PROMPT, h: 44.0, x: 14.0, radius: 0.0, look: .Bare }
+/// A search's, over what it found.
+pub const SEARCH_FIELD: Field = Field { h: BODY.line() + 4.0, x: 0.0, radius: 0.0, look: .Bare }
+/// The one a file's name turns into in a list.
+pub const RENAME_FIELD: Field = Field { h: 20.0, x: 4.0, radius: 3.0, look: .Inline }
+/// And under an icon, or beside a tile's.
+pub const RENAME_CELL: Field = Field { t: SMALL, h: SMALL.line() + 2.0, x: 3.0, radius: 3.0, look: .Inline }
+
+priv fn field_style(how: Field, empty: bool, l: Look) -> ui.Style {
+    let edge = if how.look is .Inline { l.accent } else { l.t.card_border }
+    // A click between lines of a tall field still lands on the text: only the caret is this high.
+    let y = std.f32.max((how.h - how.t.line()) / 2.0, 0.0)
+    let bare = how.look is .Bare
+    let base = ui.Style {
+        font: l.font(how.t, .Left), color: .Some(if empty { l.t.text_secondary.with_alpha(0.65) } else { l.t.text }), caret_ink: .Some(l.accent)
+        pad: pad(how.x, y), radius: how.radius, border_w: if bare { 0.0 } else { 1.0 }
+        border: .Some(edge), hover_border: .Some(edge), pressed_border: .Some(l.accent), ..ui.Style {}
+    }
+    filled(base, l, if bare { CLEAR } else { l.t.bg })
+}
+
+/// What a field is called now. `ui` shows an empty field's name in it, so an empty one goes by its
+/// `hint`.
+priv fn field_name(label: str, hint: str, empty: bool) -> view str { if empty { hint } else { label } }
+
+/// A field over the `ui.TextField` the state keeps for it. `label` says what it's for to who can't see what's
+/// around it, and `hint` shows while it's empty. `send` gets each change to its text and its cursor, which the
+/// state does to its own ([`ui.TextField.apply_change`]).
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, label: str, hint: str, text: ui.TextField, how: Field, l: Look, send: |move ui.FieldChange| -> Msg) {
+    let empty = text.value.len == 0
+    let style = v.style(field_style(how, empty, l))
+    v.text_field(key, field_name(label, hint, empty), text, ui.FieldSpec { w: how.w, h: .Fixed(how.h), style }, send)
+}
+
+/// Measures what's in the fields that are open, those whose text changed since: without it `ui` takes every
+/// letter to be as wide as the next, and draws the cursor through them. Before each frame.
+pub fn measure_fields(mut s: satchel.app.State, sh: ui.Window) needs { ui.WindowHost } {
+    let (host, faces) = (sh.host_handle(), s.faces)
+    if std.mem.take(mut s.rename) is .Some(took) {
+        let r = move took
+        measure(mut r.edit, if s.panes[s.active].f.view.is_grid() { RENAME_CELL } else { RENAME_FIELD }, host, faces)
+        s.rename = .Some(move r)
+    }
+    for p in mut s.panes {
+        if std.mem.take(mut p.f.search) is .Some(took) {
+            let q = move took
+            measure(mut q.edit, SEARCH_FIELD, host, faces)
+            p.f.search = .Some(move q)
+        }
+    }
+    if std.mem.take(mut s.palette) is .Some(took) {
+        let p = move took
+        measure(mut p.edit, PROMPT_FIELD, host, faces)
+        s.palette = .Some(move p)
+    }
+    if std.mem.take(mut s.jump) is .Some(took) {
+        let j = move took
+        measure(mut j.edit, PROMPT_FIELD, host, faces)
+        s.jump = .Some(move j)
+    }
+    if std.mem.take(mut s.pick) is .Some(took) {
+        let p = move took
+        measure(mut p.edit, PROMPT_FIELD, host, faces)
+        s.pick = .Some(move p)
+    }
+    if std.mem.take(mut s.batch) is .Some(took) {
+        let b = move took
+        measure(mut b.find, Field {}, host, faces)
+        measure(mut b.replace, Field {}, host, faces)
+        measure(mut b.start, Field {}, host, faces)
+        measure(mut b.step, Field {}, host, faces)
+        s.batch = .Some(move b)
+    }
+}
+
+/// As wide as it gets: `ui` scrolls it.
+priv fn measure(mut f: ui.TextField, how: Field, host: u64, faces: Faces) needs { ui.WindowHost } {
+    f.layout(host, ui.FieldFont { size: how.t.size, face: faces.slot(how.t.face) }, std.f32.MAX)
+}
+
+/// The width of the names before the fields of Batch Rename ("Find", "Replace", "Number").
+pub const BATCH_LABEL_W: f32 = 58.0

@@ -1,0 +1,244 @@
+/// TOML, as `columns.toml` is written and as the settings were up to v0.1.0-alpha.11
+/// (`config.toml`). Those files are people's own, edited by hand over years, so this reads all of
+/// TOML 1.1, and says what's wrong and where the way it always did: `config.blood` finds the bad
+/// line by that place and reads the file without it.
+///
+/// - The text is read in two passes, and the first thing wrong is the only one told. How the text
+///   is put together comes first, for the whole file (`toml/shape.blood`); what its keys and
+///   values say, and whether a key is there twice, comes after (`toml/plain.blood`, and here).
+/// - Nothing here writes TOML. `columns.toml` is written whole by `listcols.blood`.
+namespace satchel.toml
+
+pub enum Value {
+    Str(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    /// A date, a time or both, written one way: `1979-05-27T07:32:00Z`.
+    Date(str)
+    List(Vec<Value>)
+    /// `{ a = 1 }`
+    Inline(Vec<Field>)
+    /// `[a]`, or what a dotted key or a longer header made on the way.
+    Table(Vec<Field>)
+    /// `[[a]]`, one for each.
+    Tables(Vec<Vec<Field>>)
+}
+
+/// In the order written, each name once.
+pub struct Field {
+    pub name: str
+    /// Where the name starts.
+    pub at: u64
+    pub value: Value
+}
+
+/// What's wrong, and the byte it's at.
+@derive(Eq, Show)
+pub struct Problem { pub at: u64, pub say: str }
+
+/// Nesting deeper than this is refused: keys in a dotted key, lists in lists.
+priv const DEEPEST: u64 = 80
+
+/// The top table of `text`.
+pub fn parse(text: str) -> Vec<Field> fails { Problem } {
+    let lines = shape(text)?
+    let tree = Tree { tables: [Grown {}], inline: false }
+    // The table the lines go into now, and where its header puts it.
+    let now: u64 = 0
+    let header: Option<Path> = .None
+    let many = false
+    for line in lines {
+        match line {
+            .Header { tables, key } => {
+                tree.close(header, many, now)?
+                let to = path(text, key)?
+                now = if tables { tree.grow(false, false) } else { tree.open(to)? }
+                header = .Some(move to)
+                many = tables
+            }
+            .Pair(p) => {
+                let to = path(text, p.key)?
+                let v = value(text, p.value)?
+                tree.set(now, to, move v)?
+            }
+        }
+    }
+    tree.close(header, many, now)?
+    tree.take(0)
+}
+
+/// A key's name and where it is.
+priv struct Name { name: str, at: u64 }
+
+/// `a.b.c`: the way there, and the name at its end.
+priv struct Path { way: Vec<Name>, last: Name }
+
+priv fn path(text: str, key: Vec<Piece>) -> Path fails { Problem } {
+    let names: Vec<Name> = []
+    for p in key { names.push(Name { name: key_text(text, p)?, at: p.from }) }
+    let .Some(last) = names.try_pop() else { fail Problem { at: 0, say: "a key with no name" } }
+    // Said without a place, so at the start.
+    if names.len() >= DEEPEST { fail Problem { at: 0, say: "recursion limit" } }
+    Path { way: move names, last: move last }
+}
+
+priv fn value(text: str, raw: Raw) -> Value fails { Problem } {
+    match raw {
+        .Plain(p) => plain(text, p)?
+        .List(items) => {
+            let out: Vec<Value> = []
+            for item in items { out.push(value(text, item)?) }
+            .List(move out)
+        }
+        .Inline(pairs) => {
+            let tree = Tree { tables: [Grown {}], inline: true }
+            for p in pairs {
+                let to = path(text, p.key)?
+                let v = value(text, p.value)?
+                tree.set(0, to, move v)?
+            }
+            .Inline(tree.take(0))
+        }
+    }
+}
+
+/// The tables as they're put together, by number: a later header or dotted key adds to one that's
+/// already there.
+priv struct Tree {
+    tables: Vec<Grown>
+    /// Inside `{ … }`, where a table that was written out can't be added to.
+    inline: bool
+}
+
+priv struct Grown {
+    slots: Vec<Slot> = []
+    /// Where each name is in `slots`.
+    names: Map<str, u64> = Map.new()
+    /// Made on the way to another; its own header may still come.
+    implicit: bool = false
+    /// Made by a dotted key.
+    dotted: bool = false
+}
+
+priv struct Slot { name: str, at: u64, cell: Cell }
+
+priv enum Cell {
+    Plain(Value)
+    Table(u64)
+    Tables(Vec<u64>)
+    /// Taken out, to go in again further down.
+    Gone
+}
+
+priv fn twice(at: u64) -> Problem { Problem { at, say: "duplicate key" } }
+
+priv fn Tree.grow(mut t: Tree, implicit: bool, dotted: bool) -> u64 {
+    t.tables.push(Grown { implicit, dotted })
+    t.tables.len() - 1
+}
+
+priv fn Tree.find(t: Tree, table: u64, name: str) -> Option<u64> { t.tables[table].names.lookup_str(name) }
+
+priv fn Tree.put(mut t: Tree, table: u64, name: Name, move cell: Cell) {
+    let i = t.tables[table].slots.len()
+    t.tables[table].slots.push(Slot { name: name.name.clone(), at: name.at, cell: move cell })
+    t.tables[table].names.insert(name.name.clone(), i)
+}
+
+/// The table at the end of `way` from `from`, making those that aren't there. `dotted`: for a key,
+/// not a header.
+priv fn Tree.reach(mut t: Tree, from: u64, way: Vec<Name>, dotted: bool) -> u64 fails { Problem } {
+    let at = from
+    for n in way {
+        let .Some(i) = t.find(at, n.name) else {
+            let new = t.grow(true, dotted)
+            t.put(at, n, .Table(new))
+            at = new
+            continue
+        }
+        at = match t.tables[at].slots[i].cell {
+            .Tables(all) => all[all.len() - 1]
+            .Table(old) => {
+                // A key can't add to a table that has a header or braces of its own.
+                if dotted && !t.tables[old].implicit { fail twice(n.at) }
+                if dotted { t.tables[old].dotted = true }
+                old
+            }
+            .Plain(v) => {
+                if t.inline && v is .Inline(_) { fail twice(n.at) }
+                fail Problem { at: n.at, say: "cannot extend value of type ${kind(v)} with a dotted key" }
+            }
+            .Gone => fail twice(n.at)
+        }
+    }
+    at
+}
+
+priv fn kind(v: Value) -> str {
+    match v {
+        .Str(_) => "string"
+        .Int(_) => "integer"
+        .Float(_) => "float"
+        .Bool(_) => "boolean"
+        .Date(_) => "datetime"
+        .List(_) => "array"
+        .Inline(_) | .Table(_) | .Tables(_) => "inline table"
+    }
+}
+
+/// Sets `to` in `table`.
+priv fn Tree.set(mut t: Tree, table: u64, to: Path, move v: Value) fails { Problem } {
+    let dotted = !to.way.is_empty()
+    let at = t.reach(table, to.way, dotted)?
+    if dotted && !t.tables[at].implicit { fail twice(to.last.at) }
+    if t.find(at, to.last.name) is .Some(_) { fail twice(to.last.at) }
+    t.put(at, to.last, .Plain(move v))
+}
+
+/// The table for a `[header]`: a new one, or the one already made on the way to another.
+priv fn Tree.open(mut t: Tree, to: Path) -> u64 fails { Problem } {
+    let at = t.reach(0, to.way, false)?
+    let .Some(i) = t.find(at, to.last.name) else { return t.grow(false, false) }
+    let old = match t.tables[at].slots[i].cell { .Table(old) => old, _ => fail twice(to.last.at) }
+    if !t.tables[old].implicit || t.tables[old].dotted { fail twice(to.last.at) }
+    t.tables[at].slots[i].cell = .Gone
+    let _ = t.tables[at].names.remove(to.last.name)
+    t.tables[old].implicit = false
+    old
+}
+
+/// Puts the finished `table` where its header says. The top one is there already.
+priv fn Tree.close(mut t: Tree, header: Option<Path>, many: bool, table: u64) fails { Problem } {
+    let .Some(to) = header else { return }
+    let at = t.reach(0, to.way, false)?
+    if !many {
+        t.put(at, to.last, .Table(table))
+        return
+    }
+    let .Some(i) = t.find(at, to.last.name) else {
+        t.put(at, to.last, .Tables([table]))
+        return
+    }
+    let .Tables(all) = t.tables[at].slots[i].cell else { fail twice(to.last.at) }
+    let more = all.clone()
+    more.push(table)
+    t.tables[at].slots[i].cell = .Tables(move more)
+}
+
+/// `table` and all in it, moved out.
+priv fn Tree.take(mut t: Tree, table: u64) -> Vec<Field> {
+    let slots = std.mem.take(mut t.tables[table].slots)
+    let out: Vec<Field> = []
+    for s in move slots {
+        let Slot { name, at, cell } = move s
+        let value: Value = match move cell {
+            .Plain(v) => v
+            .Table(id) => .Table(t.take(id))
+            .Tables(ids) => .Tables([t.take(id) for id in ids])
+            .Gone => continue
+        }
+        out.push(Field { name: move name, at, value: move value })
+    }
+    out
+}

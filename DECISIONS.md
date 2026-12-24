@@ -11,6 +11,29 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-23 · Satchel is written in Blood (Review).** The owner asked for the whole project to be
+  rewritten in [Blood](https://github.com/anomalyco/blood), with Blood's `ui` as the UI library. It's one
+  pull request, and merging it publishes it to users, so it's a draft until the points below are settled.
+  Entries further down name files of the Rust version (`src/foo.rs` is `src/foo.blood` now, or a file in
+  `src/foo/`) and `RUNE-GAPS.md`, which is in git's history up to e7d3add. The judgment calls:
+  - **The same app, not a new one.** Same commands, keys, words, files on disk and safety rules, and the
+    Rust tests came along. What `ui` can't do is worked around in Satchel and listed in `BLOOD-GAPS.md`.
+  - **Blood is pinned** (`BLOOD_REV`, 0.0.19). It's young, and each release may change the language.
+  - **No NORTHSTAR exception was added.** Where the port falls short of a rule or a budget, the pull request
+    says so, for the owner to decide.
+  - **Accessibility is worse than it was, and gone on Linux**, because `ui` has little of it. The owner
+    decides whether that can ship.
+  - **On macOS and Windows the right-click menu is Satchel's own**, as it was on Linux: `ui` has no native
+    menus.
+  - **The Linux program needs system libraries it didn't need before** (libxcb, libwayland-client,
+    libxkbcommon, libfontconfig, libfreetype, libharfbuzz) and glibc 2.35. Without them it doesn't start, and
+    the updater in the version before can't check.
+  - **Updates are downloaded by the system's `curl`, or `wget`**, since Blood's own TLS says it's unaudited.
+    Every step is HTTPS with the certificate checked, whatever the user's own `curl` or `wget` settings say.
+  - **Known bugs weren't copied:** a copy keeps the file's modified time, permissions and extended attributes,
+    shows its progress inside a big file and stops there, and refuses a pipe instead of waiting on it.
+  - Undo: don't merge. After a merge, revert it; settings, favorites, history and columns are the same files.
+
 - **2026-12-22 · Clicks act as the button goes down (Review).** The owner asked for it everywhere, on
   by default, with a setting to go back ("Click on mouse down", `mouse.click_on_press`). How it's
   built is in `src/click.rs`. The judgment calls:

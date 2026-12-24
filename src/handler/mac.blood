@@ -1,0 +1,138 @@
+/// LaunchServices' viewer for folders. The logic is tested on every platform with a fake.
+namespace satchel.handler
+
+pub const BUNDLE_ID: str = "gg.smr.satchel"
+pub const FINDER: str = "com.apple.finder"
+pub const FOLDER_TYPE: str = "public.folder"
+priv const BEFORE: str = "public.folder viewer"
+
+/// The default viewer for `public.folder`, as far as this needs it.
+pub service Handlers {
+    /// What LaunchServices answers now. Without a choice of the user's, that's a guess
+    /// among the apps that declare folders (Archive Utility, an editor), never Finder,
+    /// which handles folders without declaring them.
+    fn current() -> Option<str>;
+    /// The viewer the user (or an app) chose explicitly, if any: the one worth putting back.
+    fn chosen() -> Option<str>;
+    fn choose(bundle_id: str) fails { satchel.Refused };
+}
+
+/// `bundle` is the running app's bundle id, if it runs from a bundle.
+pub fn run_mac(change: Change, bundle: Option<str>, backup: std.path.OsPath) -> str needs { Handlers, satchel.Os } fails { satchel.Refused } {
+    match change { .Make => make_mac(bundle, backup)?, .Restore => restore_mac(backup)? }
+}
+
+/// LaunchServices ignores case in bundle ids.
+priv fn is_satchel(id: str) -> bool { id.lower() == BUNDLE_ID }
+
+priv fn make_mac(bundle: Option<str>, backup: std.path.OsPath) -> str needs { Handlers, satchel.Os } fails { satchel.Refused } {
+    if bundle != .Some(BUNDLE_ID) {
+        fail satchel.Refused { say: "Only Satchel.app can be the default for folders: macOS asks the app bundle (this Satchel runs as a bare program). Open Satchel.app and run it there" }
+    }
+    // The backup is on the disk before LaunchServices is changed.
+    if saved_backup(backup, [BEFORE])? is .None {
+        let b = Backup {}
+        let theirs = Handlers.chosen()
+        if theirs is .Some(id) && is_satchel(id) { theirs = .None }
+        b.put_text(BEFORE, theirs)
+        b.write(backup)?
+    }
+    Handlers.choose(BUNDLE_ID)?
+    "Satchel is now the default for folders that apps open. Finder still opens the desktop, the Dock's folders and \"Show in Finder\" from other apps. Restore the System Default for Folders undoes it."
+}
+
+priv fn restore_mac(backup: std.path.OsPath) -> str needs { Handlers, satchel.Os } fails { satchel.Refused } {
+    let b = saved_backup(backup, [BEFORE])? ?? Backup {}
+    let to = saved_viewer(b, backup)?
+    if Handlers.current() is .Some(now) && !is_satchel(now) {
+        remove_backup(backup)?
+        return "Satchel isn't the default for folders ($now is, set since), so nothing was changed"
+    }
+    Handlers.choose(to)?
+    remove_backup(backup)?
+    "Folders open in ${if to == FINDER { "Finder" } else { to.clone() }} again"
+}
+
+/// The viewer to put back: Finder when none was chosen. A bundle id is one word of text: anything
+/// else is damage, never handed to LaunchServices as a guess.
+priv fn saved_viewer(b: Backup, backup: std.path.OsPath) -> str needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(v) = b.value(BEFORE) else { return FINDER }
+    let text = (try std.bytes.to_str(v.view_of())).ok()
+    if text is .Some(t) && !t.is_empty() && !has_control(t) && !has_space(t) { return t.clone() }
+    fail satchel.Refused { say: "${satchel.fs.pretty(backup)} is damaged (the viewer it recorded isn't a bundle id), so nothing was changed" }
+}
+
+priv fn has_space(t: str) -> bool {
+    for c in std.text.chars(t) { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+// ---- the real LaunchServices --------------------------------------------------------------------
+
+/// `kLSRolesViewer`.
+priv const VIEWER: u32 = 2
+
+/// `home` is the user's, where the choices are kept.
+pub layer Handlers.LaunchServices(home: view std.path.OsPath): Handlers needs { satchel.Os } {
+    fn chosen() -> Option<str> { chosen_viewer(home) }
+
+    fn current() -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let pool = satchel.openwith.Mac.pool()
+        defer satchel.openwith.Mac.end_pool(pool)
+        let got = satchel.openwith.Mac.handler_for(satchel.openwith.mac_string(FOLDER_TYPE)?, VIEWER)?
+        let id = satchel.openwith.mac_text(.Some(got))
+        // This one is a copy, so ours to release.
+        satchel.openwith.Mac.release(got)
+        id
+    }
+
+    fn choose(bundle_id: str) fails { satchel.Refused } {
+        if !(std.os.target() is .MacOs) { return }
+        let pool = satchel.openwith.Mac.pool()
+        defer satchel.openwith.Mac.end_pool(pool)
+        let code = match (satchel.openwith.mac_string(FOLDER_TYPE), satchel.openwith.mac_string(bundle_id)) {
+            (.Some(kind), .Some(id)) => satchel.openwith.Mac.set_handler(kind, VIEWER, id)
+            _ => -1
+        }
+        if code != 0 { fail satchel.Refused { say: "macOS refused to change the default for folders (error $code)" } }
+    }
+}
+
+/// The running app's bundle id, when it runs from an `.app` bundle.
+pub fn bundle_id() -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let bundle = satchel.openwith.Mac.main_bundle(satchel.openwith.Mac.class(b"NSBundle\0")?)?
+    if !satchel.openwith.mac_text(satchel.openwith.Mac.bundle_path(bundle))?.ends_with(".app") { return .None }
+    satchel.openwith.mac_text(satchel.openwith.Mac.bundle_id(bundle))
+}
+
+/// The `public.folder` viewer in LaunchServices' own record of explicit choices
+/// (`LSHandlers` in `com.apple.launchservices.secure.plist`). Read only.
+priv fn chosen_viewer(home: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let pool = satchel.openwith.Mac.pool()
+    defer satchel.openwith.Mac.end_pool(pool)
+    let file = home.join_str("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist")
+    let all = satchel.openwith.Mac.plist(satchel.openwith.Mac.class(b"NSDictionary\0")?, satchel.openwith.mac_string(file.to_str_lossy())?)?
+    let list = satchel.openwith.Mac.value(all, satchel.openwith.mac_string("LSHandlers")?)?
+    if !satchel.openwith.Mac.is_a(list, satchel.openwith.Mac.class(b"NSArray\0")?) { return .None }
+    let dictionary = satchel.openwith.Mac.class(b"NSDictionary\0")?
+    for i in 0..satchel.openwith.Mac.count(list) {
+        let .Some(h) = satchel.openwith.Mac.at(list, i) else { continue }
+        if !satchel.openwith.Mac.is_a(h, dictionary) || word(h, "LSHandlerContentType") != .Some(FOLDER_TYPE) { continue }
+        let viewer = word(h, "LSHandlerRoleViewer")
+        if viewer is .None { viewer = word(h, "LSHandlerRoleAll") }
+        return if viewer == .Some("-") { .None } else { viewer }
+    }
+    .None
+}
+
+/// The text under `key`, if it's text.
+priv fn word(of: satchel.openwith.MacObj, key: str) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let v = satchel.openwith.Mac.value(of, satchel.openwith.mac_string(key)?)?
+    if satchel.openwith.Mac.is_a(v, satchel.openwith.Mac.class(b"NSString\0")?) { satchel.openwith.mac_text(.Some(v)) } else { .None }
+}

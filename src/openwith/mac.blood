@@ -1,0 +1,58 @@
+/// Which apps open a file on macOS, from NSWorkspace, which any thread may ask.
+namespace satchel.openwith
+
+/// `kLSRolesAll`.
+priv const ALL_ROLES: u32 = 0xffff_ffff
+
+pub fn list_mac(file: std.path.OsPath) -> Vec<Handler> needs { satchel.Os } fails { satchel.Refused } {
+    if !(std.os.target() is .MacOs) { fail satchel.Refused { say: "NSWorkspace isn't available" } }
+    let pool = Mac.pool()
+    defer Mac.end_pool(pool)
+    let .Some(workspace) = shared_workspace() else { fail satchel.Refused { say: "NSWorkspace isn't available" } }
+    let .Some(url) = file_url(file) else { fail satchel.Refused { say: "not a file URL" } }
+    let default = path_of(Mac.app_for(workspace, url))
+    let paths: Vec<str> = []
+    if default is .Some(d) { paths.push(d.clone()) }
+    // Since macOS 12; before that, Launch Services' own copy of the list, which is ours to release.
+    if Mac.knows(workspace, Mac.selector(b"URLsForApplicationsToOpenURL:\0")) {
+        if Mac.apps_for(workspace, url) is .Some(apps) { add_paths(mut paths, apps) }
+    } else if Mac.apps_for_url(url, ALL_ROLES) is .Some(apps) {
+        add_paths(mut paths, apps)
+        Mac.release(apps)
+    }
+    if paths.is_empty() { fail satchel.Refused { say: "No apps can open this file" } }
+    [Handler { name: app_name(p), id: p.clone(), default: default == .Some(p.clone()) } for p in paths]
+}
+
+priv fn shared_workspace() -> Option<MacObj> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    Mac.workspace(Mac.class(b"NSWorkspace\0")?)
+}
+
+priv fn file_url(file: std.path.OsPath) -> Option<MacObj> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    Mac.file_url(Mac.class(b"NSURL\0")?, mac_string(file.to_str_lossy())?)
+}
+
+priv fn path_of(url: Option<MacObj>) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    mac_text(Mac.path(url?))
+}
+
+priv fn add_paths(mut paths: Vec<str>, urls: MacObj) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    for i in 0..Mac.count(urls) {
+        if path_of(Mac.at(urls, i)) is .Some(p) && !paths.contains(p) { paths.push(p.clone()) }
+    }
+}
+
+/// The app's name as Finder shows it, in the user's language.
+priv fn app_name(path: str) -> str needs { satchel.Os } {
+    let name = shown_name(path) ?? path.clone()
+    name.strip_suffix(".app") ?? name
+}
+
+priv fn shown_name(path: str) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    mac_text(Mac.shown_name(Mac.files(Mac.class(b"NSFileManager\0")?)?, mac_string(path)?))
+}

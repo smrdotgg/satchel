@@ -1,0 +1,132 @@
+/// The sidebar: the favorites and the Trash, then the volumes, each a place to go; Settings and the
+/// version at its foot.
+namespace satchel.view
+
+pub enum SideMsg {
+    Go(u64)
+    /// The pointer on place `i`: a favorite is clicked and dragged, and every place has a menu.
+    Place { i: u64, t: Touch }
+    Drives
+    Trash
+    /// A right press on the Trash, at a point of the window.
+    TrashMenu { x: f32, y: f32 }
+}
+
+/// The room over the first heading.
+priv const STRIP_H: f32 = 10.0
+priv const FOOT_H: f32 = 28.0
+const EJECT_W: f32 = 18.0
+
+/// Favorites first (the user's, in their order), then what's mounted. It scrolls when they don't all
+/// fit; what's at its foot stays.
+pub fn sidebar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.path.OsPath, l: Look) {
+    let fill = v.style(filled(ui.Style { clip_children: true, ..ui.Style {} }, l, l.sidebar))
+    let side = v.open_stack("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style: fill })
+    let l = l.over(l.sidebar)
+    let all = v.open_col("all", ui.Box { w: .Fill, h: .Fill })
+    v.spacer("strip", .Fill, .Fixed(STRIP_H))
+    let list = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 10.0 } })
+    v.describe(0, "Places")
+    heading(mut v, "favorites", "Favorites", l)
+    for i in 0..s.places.len() { place_row(mut v, s, home, i, l) }
+    if s.trash_place is .Some(p) { trash(mut v, p == s.panes[s.active].f.cwd, l) }
+    heading(mut v, "locations", "Locations", l)
+    let drives = s.panes[s.active].f.is_drives()
+    pick_row(mut v, "drives", satchel.drives.TITLE, "", drives, PLACE_ROW, place_shade(drives, false, l), l, .Side(.Drives))
+    for i in s.places.len()..satchel.sidebar.place_count(s.places, s.volumes) { place_row(mut v, s, home, i, l) }
+    v.end(move list)
+    let keys = s.keymap.label(.Settings)
+    foot(mut v, "settings", "Settings", "", BODY, l.t.text, keys, l.t.text_secondary.with_alpha(0.6), l, .Run(.Settings))
+    hr(mut v, "foot-line", l)
+    let ver = "v${satchel.update.current_version()}"
+    foot(mut v, "version", ver, "Check for Updates", NUM, l.t.text_secondary, "Updates", l.t.text_secondary.with_alpha(0.75), l, .Run(.CheckUpdates))
+    v.end(move all)
+    if s.side.drop_hover {
+        let mark = v.style(still(ui.Style { border_w: 2.0, border: .Some(l.accent), blocks_input: false, ..ui.Style {} }))
+        v.rect("drop", ui.Box { w: .Fill, h: .Fill, style: mark })
+        v.decorative()
+    }
+    v.end(move side)
+}
+
+priv fn heading(mut v: ui.View<satchel.app.Msg>, key: str, name: str, l: Look) {
+    let s = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 4.0 + l.sit(SMALL).bottom }, ..inked(l, SMALL, l.t.text_secondary) })
+    v.text_box(key, name, .Fill, .Fixed(l.px(SMALL.line() + 10.0)), s)
+    v.decorative()
+}
+
+/// Place `i`, the favorites first, then the volumes. A click goes there; a favorite drags up or down to
+/// another place in the list, and a volume that can be ejected has a ⏏.
+priv fn place_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.path.OsPath, i: u64, l: Look) {
+    let .Some((name, path)) = satchel.sidebar.place_at(s.places, s.volumes, i) else { return }
+    let fav = i < s.places.len()
+    let missing = fav && s.side.is_missing(path)
+    let c = place_shade(path == s.panes[s.active].f.cwd, missing, l)
+    if s.side.drag is .Some((from, to)) && fav {
+        // The favorite being dragged, dimmed, and where it would land.
+        if from == i {
+            c.fill = l.t.control_off.scale_alpha(0.6)
+            c.ink = c.ink.scale_alpha(0.6)
+            c.dim = c.dim.scale_alpha(0.6)
+            c.hovers = false
+        } else if to == i { c.fill = l.accent.with_alpha(0.22); c.hovers = false }
+    }
+    let here = path == s.panes[s.active].f.cwd
+    let hint = if place_cmd(i) is .Some(cmd) { s.keymap.label(cmd) } else { "" }
+    let eject = !fav && s.volumes[i - s.places.len()].eject
+    let how = PLACE_ROW
+    let hint_w = if hint.len > 0 { std.f32.ceil(v.measure_text(hint, l.font(how.hint, .Left))) } else { 0.0 }
+    let right = how.x + (if hint_w > 0.0 { hint_w + 6.0 } else { 0.0 }) + (if eject { EJECT_W + 6.0 } else { 0.0 })
+    let row = v.open_stack_at("place", i, ui.Box { w: .Fill, h: .Fixed(how.h) })
+    let base = ui.Style { radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: ui.Insets { left: how.x, top: 0.0, right, bottom: 0.0 }, ..ui.Style {} }
+    let look = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
+    v.button_box("press", name, .Fill, .Fill, look, .Side(.Go(i)))
+    let says = if missing { "${satchel.fs.pretty_in(path, home)} isn't there any more" } else { hint.clone() }
+    v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, says))
+    let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Place { i })
+    on_touch(mut v, held, { t => .Side(.Place { i, t }) })
+    if hint_w > 0.0 {
+        let marks = open_marks(mut v)
+        let back = how.x + if eject { EJECT_W + 6.0 } else { 0.0 }
+        print(mut v, l.over(c.fill), hint, ui.PaintText { at: ui.Rect.new(0.0 - back, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
+        v.end(move marks)
+    }
+    if eject {
+        let at = v.open_row("out", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: pad(how.x, 0.0) })
+        glyph_over(mut v, "eject", "⏏", "Eject “$name”", Glyph { w: EJECT_W, h: BODY.line(), t: BODY, color: l.t.text_secondary, radius: 4.0 }, l.over(c.fill), .Eject(path.clone()), { x, y => .Side(.Place { i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } }) })
+        v.end(move at)
+    }
+    v.end(move row)
+}
+
+/// The command that goes to place `i`, for the first nine.
+priv fn place_cmd(i: u64) -> Option<satchel.commands.Cmd> {
+    for c in satchel.commands.Cmd.ALL { if c.place() == .Some(i) { return .Some(c) } }
+    .None
+}
+
+/// The Trash: under the favorites and not one of them, so it has no shortcut and stays where it is.
+priv fn trash(mut v: ui.View<satchel.app.Msg>, here: bool, l: Look) {
+    let g = v.open_stack("trash", ui.Box { w: .Fill, h: .Hug })
+    pick_row(mut v, "row", satchel.trash.BIN, "", here, PLACE_ROW, place_shade(here, false, l), l, .Side(.Trash))
+    v.end(move g)
+    v.on_input({ move e => match touched(e, false) {
+        .Some(.Down { x, y, button: .Right, .. }) => .Send(.Side(.TrashMenu { x, y }))
+        _ => .Pass
+    } })
+}
+
+/// A row at the sidebar's foot: `name`, and `more` at its right edge. `says` is what a reader hears after
+/// the name.
+priv fn foot(mut v: ui.View<satchel.app.Msg>, key: str, name: str, says: str, t: TextStyle, ink: ui.Color, more: str, dim: ui.Color, l: Look, move msg: satchel.app.Msg) {
+    let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(FOOT_H) })
+    press_area(mut v, name, 0.0, true, CLEAR, l, move msg)
+    v.describe(0, if says.len > 0 { says } else { more })
+    let marks = open_marks(mut v)
+    print(mut v, l, name, ui.PaintText { at: ui.Rect.new(12.0, l.lift(t) - l.lift_in(t, FOOT_H), SIDEBAR_W - 24.0, t.line()), color: ink, font: l.font(t, .Left), pin_y: .Center })
+    if more.len > 0 {
+        print(mut v, l, more, ui.PaintText { at: ui.Rect.new(-12.0, l.lift(SMALL) - l.lift_in(SMALL, FOOT_H), SIDEBAR_W - 24.0, SMALL.line()), color: dim, font: l.font(SMALL, .Right), pin_x: .End, pin_y: .Center })
+    }
+    v.end(move marks)
+    v.end(move box)
+}

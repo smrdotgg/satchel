@@ -1,0 +1,420 @@
+/// The column view: what's in each column, what's read for it, and what an action in one is about.
+namespace satchel.folder
+
+/// d/{a/{b/{c/{deep.txt}, x.txt}, x.txt, y.txt}, other/{o.txt}, top.txt}: two `x.txt`s in two columns.
+fn with_tree(body: std.path.OsPath -> () from { body } fails E) needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError, E } {
+    with_folder(["a/", "other/", "top.txt"]) { d =>
+        fill(d.join_str("a"), ["b/", "x.txt", "y.txt"])?
+        fill(satchel.fs.inside(d, "a/b"), ["c/", "x.txt"])?
+        fill(satchel.fs.inside(d, "a/b/c"), ["deep.txt"])?
+        fill(d.join_str("other"), ["o.txt"])?
+        body(d)?
+    }?
+}
+
+/// A pane in `d` showing as columns, its root `d` (a sidebar place), with room for all of them, settled.
+fn columns_in(d: std.path.OsPath) -> Pane needs { satchel.Os } {
+    let p = Pane.open(d)
+    p.places = [d.clone()]
+    p.f.cols_w = 4000.0
+    p.f.view = .Columns
+    p.settle()
+    p
+}
+
+fn last_name(path: std.path.OsPath) -> str { if satchel.fs.file_name(path) is .Some(n) { satchel.fs.lossy(n) } else { "/" } }
+
+/// The columns, left to right: each one's folder's name and what's highlighted in it, `*` for the active
+/// one, then the one on the right with how many rows it has, or `preview`.
+fn Pane.shown(p: Pane) -> str {
+    let .Some(cols) = p.f.cols else { return "none" }
+    let out = ""
+    for c in cols.left { out.push("${if c.path == cols.root { "root" } else { last_name(c.path) }}>${if c.pick is .Some(n) { satchel.fs.lossy(n) } else { "-" }} ") }
+    out.push("*")
+    if cols.right is .Some(r) { out.push(" ${last_name(r.path)}:${if r.load is .Ready { "${r.visible.len()}" } else { "not read" }}") }
+    if cols.preview { out.push(" preview") }
+    out
+}
+
+/// The last names of the folders whose columns hold entries, but for the active one (the root's is `root`).
+fn Pane.holding(p: Pane) -> str {
+    let .Some(cols) = p.f.cols else { return "none" }
+    let out = ""
+    for h in cols.holding() { out.push(if h == cols.root { " root" } else { " ${last_name(h)}" }) }
+    out
+}
+
+fn Pane.pick(mut p: Pane, name: str) needs { satchel.Os } {
+    p.click(name)
+    p.settle()
+}
+
+/// Presses `name` in the column of `path`, as the window does before acting on it.
+fn Pane.press(mut p: Pane, path: std.path.OsPath, name: str) needs { satchel.Os } {
+    if path == p.f.cwd { p.f.press(os(name), mut p.fx) } else { p.go(path, .New, [os(name)]) }
+}
+
+/// Which columns are on screen.
+fn Pane.screen(p: Pane) -> (u64, u64) { if p.f.cols is .Some(c) { (c.shown().start, c.shown().end) } else { (0, 0) } }
+
+fn Pane.right_rows(p: Pane) -> str {
+    let out = ""
+    if p.f.cols is .Some(c) && c.right is .Some(r) { for i in r.visible.entries() { out.push(" ${r.entries[i.to_u64()].name}") } }
+    out
+}
+
+@target(os = "linux", os = "macos")
+test "the columns start at the deepest place, else the volume" {
+    let places: Vec<std.path.OsPath> = [os("/home/u"), os("/home/u/Documents"), os("/media/usb")]
+    assert satchel.columns.root_for(os("/home/u/Documents/a/b"), places) == os("/home/u/Documents")
+    assert satchel.columns.root_for(os("/home/u/Downloads"), places) == os("/home/u")
+    // A place is its own root.
+    assert satchel.columns.root_for(os("/home/u"), places) == os("/home/u")
+    // By whole names: /home/u isn't above /home/user2.
+    assert satchel.columns.root_for(os("/home/user2"), places) == os("/")
+    assert satchel.columns.root_for(os("/etc/x"), places) == os("/")
+    assert satchel.columns.ancestors(os("/home/u"), os("/home/u/a/b")) == [os("/home/u"), os("/home/u/a")]
+    assert satchel.columns.ancestors(os("/home/u"), os("/home/u")).is_empty()
+    assert satchel.columns.ancestors(os("/"), os("/etc")) == [os("/")]
+}
+
+@target(os = "windows")
+test "the columns start at the deepest place, else the drive" {
+    let places: Vec<std.path.OsPath> = [os("C:\\Users\\u"), os("C:\\Users\\u\\Documents")]
+    assert satchel.columns.root_for(os("C:\\Users\\u\\Documents\\a"), places) == os("C:\\Users\\u\\Documents")
+    assert satchel.columns.root_for(os("C:\\Users\\user2"), places) == os("C:\\")
+    assert satchel.columns.root_for(os("D:\\x\\y"), places) == os("D:\\")
+    assert satchel.columns.ancestors(os("C:\\"), os("C:\\Users\\u")) == [os("C:\\"), os("C:\\Users")]
+}
+
+/// → opens the selected folder as the active column from the listing on its right, with no read; ← goes back the
+/// same way, and the folder left becomes the right column at once. Selecting a folder in a column to the left
+/// replaces every deeper one; a file shows its preview on the right instead.
+test "columns open and close as the selection moves" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            assert p.f.cols is .Some(c) && c.root == d
+            assert p.shown() == "* a:3" && p.right_rows() == " b x.txt y.txt"
+            let (lands, reads) = (p.lands, p.reads)
+            p.into()
+            // Landed at once, from the column's listing.
+            assert !p.f.is_loading() && p.f.cwd == d.join_str("a") && p.lands == lands + 1 && p.reads == reads
+            assert p.picked() == " b" && p.shown() == "root>a * b:not read"
+            p.settle()
+            assert p.shown() == "root>a * b:2"
+            p.into()
+            p.settle()
+            assert p.shown() == "root>a a>b * c:1"
+            // Each move is a navigation: ⌘[ goes back.
+            assert p.f.back == [d.clone(), d.join_str("a")]
+            reads = p.reads
+            p.up()
+            assert !p.f.is_loading() && p.f.cwd == d.join_str("a") && p.picked() == " b"
+            assert p.shown() == "root>a * b:2" && p.reads == reads
+            // A file: its preview on the right, no column.
+            p.pick("x.txt")
+            assert p.shown() == "root>a * preview" && p.f.previews_file()
+            p.pick("b")
+            assert p.shown() == "root>a * b:2" && !p.f.previews_file()
+            // Into the deepest, then a press on another folder in the root's column: everything deeper goes.
+            p.into()
+            p.settle()
+            p.into()
+            p.settle()
+            assert p.f.cwd == satchel.fs.inside(d, "a/b/c") && p.shown() == "root>a a>b b>c * preview"
+            p.press(d, "other")
+            assert !p.f.is_loading() && p.f.cwd == d && p.picked() == " other"
+            p.settle()
+            assert p.shown() == "* other:1"
+            // Leaving the view drops every column.
+            p.f.view = .List
+            assert p.sync() && p.f.cols is .None && !p.sync()
+        }?
+    }
+}
+
+/// An older read of it, one for another folder, or one after it went off screen is dropped.
+test "a stale listing never lands in a column" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let n = Numbers.of(9)
+            let lanes: Vec<u64> = []
+            let (a, other) = (d.join_str("a"), d.join_str("other"))
+            let sort = by_name()
+            let c = satchel.columns.Column.new(a.clone(), mut n)
+            c.start(sort, false, mut lanes)
+            assert c.unsent()
+            let _ = c.ask(1, 10)
+            // Read again before it's in: its lane goes back.
+            c.start(sort, false, mut lanes)
+            let _ = c.ask(2, 11)
+            assert lanes == [1]
+            let old = Answer.new(10, sort, satchel.fs.list(a, sort))
+            assert !c.land(mut old, mut n, mut lanes)
+            let elsewhere = Answer.new(11, sort, satchel.fs.list(other, sort))
+            assert !c.land(mut elsewhere, mut n, mut lanes)
+            assert c.load is .Loading
+            c.drop_entries(mut n, mut lanes)
+            let late = Answer.new(11, sort, satchel.fs.list(a, sort))
+            assert !c.land(mut late, mut n, mut lanes) && c.entries.is_empty() && lanes == [1, 2]
+            c.start(sort, false, mut lanes)
+            let _ = c.ask(3, 12)
+            let got = Answer.new(12, sort, satchel.fs.list(a, sort))
+            assert c.land(mut got, mut n, mut lanes) && c.load is .Ready && c.visible.len() == 3 && lanes == [1, 2, 3]
+            // Through the folder: the cursor moving on before a column's read is in. Only the one still on
+            // screen fills.
+            let p = columns_in(d)
+            p.click("a")
+            let _ = p.sync()
+            p.work()
+            p.click("other")
+            let _ = p.sync()
+            p.settle()
+            assert p.shown() == "* other:1" && p.holding() == " other"
+        }?
+    }
+}
+
+/// Scrolled off, a column drops its entries; scrolled back (the wheel), it's read again. The active column
+/// always stays on screen.
+test "columns off screen hold no entries" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            for name in ["a", "b", "c"] {
+                p.pick(name)
+                p.into()
+                p.settle()
+            }
+            assert p.f.cwd == satchel.fs.inside(d, "a/b/c") && p.holding() == " root a b"
+            // Room for three: a/b, the active one and the preview of deep.txt.
+            p.f.cols_w = 3.0 * (satchel.columns.COL_W + satchel.columns.DIVIDER)
+            assert p.sync()
+            assert p.f.cols is .Some(c) && c.fit == 3 && c.slots() == 5 && c.preview_shown()
+            assert p.screen() == (2, 5) && p.holding() == " b"
+            assert p.f.cols is .Some(c) && c.left[0].load is .Off && c.left[1].load is .Off && c.left[0].visible.is_empty()
+            assert p.f.columns_wheel(200.0)
+            p.settle()
+            assert p.screen() == (1, 4) && p.holding() == " a b"
+            // The preview, scrolled off, closes.
+            assert p.f.cols is .Some(c) && !c.preview_shown()
+            // The active one stays: no further.
+            assert !p.f.columns_wheel(20_000.0)
+            // A move shows the deepest again; scrolled back past it, the right column drops its entries too.
+            p.up()
+            p.settle()
+            assert p.f.cols is .Some(c) && c.slots() == 4
+            assert p.screen() == (1, 4) && p.f.columns_wheel(200.0)
+            p.settle()
+            assert p.screen() == (0, 3) && p.holding() == " root a"
+            p.pick("x.txt")
+            assert p.screen() == (1, 4) && p.f.cols is .Some(c) && c.preview_shown()
+            // The edge's "‹" goes one at a time too.
+            p.f.columns_back()
+            p.settle()
+            assert p.screen() == (0, 3)
+        }?
+    }
+}
+
+/// A press on `x.txt` in a's column while a/b (which has its own `x.txt`) is active makes a the active folder
+/// first: what acts then acts on a/x.txt.
+test "actions act on the column they are in" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            p.into()
+            p.settle()
+            p.into()
+            p.pick("x.txt")
+            assert p.only(satchel.fs.inside(d, "a/b/x.txt"))
+            p.press(d.join_str("a"), "x.txt")
+            assert !p.f.is_loading() && p.only(satchel.fs.inside(d, "a/x.txt")) && p.f.dest().path == d.join_str("a")
+            // Again in the same column, now the active one: a press like any other.
+            p.press(d.join_str("a"), "y.txt")
+            assert p.only(satchel.fs.inside(d, "a/y.txt"))
+        }?
+    }
+}
+
+/// A column whose listing isn't in yet: pressed, it's the active folder at once, empty, so nothing acts on what
+/// was selected in the other one; the item pressed is selected when the listing lands.
+test "a column pressed before it's read selects what was pressed once it is" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            p.pick("top.txt")
+            p.click("a")
+            // Its read is on its way.
+            let _ = p.sync()
+            assert p.shown() == "* a:not read"
+            p.press(d.join_str("a"), "b")
+            assert p.f.cwd == d.join_str("a") && p.f.is_loading() && p.picked() == "" && p.f.back == [d.clone()]
+            // Pressed again elsewhere in it meanwhile: the last one counts.
+            p.press(d.join_str("a"), "y.txt")
+            p.settle()
+            assert p.only(satchel.fs.inside(d, "a/y.txt")) && p.f.back == [d.clone()] && p.shown() == "root>a * preview"
+        }?
+    }
+}
+
+/// A file operation that changes a folder shown as a column reads that column again, by identity, and so does
+/// ⌘R, the rows staying until the new listing lands.
+test "columns are read again after a change" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            p.pick("other")
+            assert p.right_rows() == " o.txt"
+            let to: Option<satchel.ops.Dest> = if p.f.cols is .Some(c) && c.right is .Some(r) { .Some(r.dest()) } else { .None }
+            assert to is .Some(t) && t.path == d.join_str("other") && t.id is .Some(_)
+            satchel.fs.rename(d.join_str("top.txt"), satchel.fs.inside(d, "other/top.txt"))?
+            // The operation says which folders it changed: this one, by another path.
+            let id: Option<satchel.noclobber.DirId> = if p.f.cols is .Some(c) && c.right is .Some(r) { r.dir_id } else { .None }
+            let req = p.next()
+            let _ = p.f.refresh(req, [(d.clone(), p.f.dir_id), (os("/by/another/path"), id)], [])
+            p.settle()
+            assert p.right_rows() == " o.txt top.txt" && p.names() == " a other"
+            satchel.fs.write(satchel.fs.inside(d, "other/new.txt"), "n")?
+            p.f.reread_columns()
+            p.reload()
+            let _ = p.sync()
+            // Still showing its rows while it's read again.
+            assert p.f.cols is .Some(c) && c.right is .Some(r) && r.listed() && r.load is .Loading && r.visible.len() == 2
+            p.settle()
+            assert p.right_rows() == " new.txt o.txt top.txt"
+            // Another folder's change reads nothing.
+            let reads = p.reads
+            let req = p.next()
+            assert !p.f.refresh(req, [(os("/somewhere/else"), .None)], [])
+            p.settle()
+            assert p.reads == reads
+        }?
+    }
+}
+
+/// Moving between columns whose listings are on screen moves those listings, nothing more: nothing read, and the
+/// same rows under the same version, drawn as the same element. That's what keeps such a move within a frame over
+/// a large folder.
+test "a move between listed columns keeps their rows" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            for i in 0..30u64 { satchel.fs.write(satchel.fs.inside(d, "a/f${10 + i}.txt"), "x")? }
+            let p = columns_in(d)
+            let was = right_of(p)
+            p.into()
+            assert p.f.cwd == d.join_str("a") && (p.f.version, p.f.list_key()) == was
+            p.settle()
+            let reads = p.reads
+            p.up()
+            p.settle()
+            assert p.reads == reads && right_of(p) == was && p.shown() == "* a:33"
+            // A filter in the folder left means its rows aren't the whole listing: worked out again.
+            p.into()
+            p.f.type_filter("f1")
+            let filtered = p.f.version
+            assert p.f.visible.len() == 10
+            p.up()
+            assert p.shown() == "* a:33" && right_of(p).0 != filtered
+        }?
+    }
+}
+
+/// The right column's version and element.
+fn right_of(p: Pane) -> (u64, str) { if p.f.cols is .Some(c) && c.right is .Some(r) { (r.version, r.key()) } else { (0, "") } }
+
+/// Every column follows the sort and hidden files, with no read for the sort; one made active later has them too.
+test "columns follow the sort and hidden files" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            satchel.fs.write(satchel.fs.inside(d, "a/.dot"), "some more")?
+            satchel.fs.write(satchel.fs.inside(d, "a/y.txt"), "the biggest one")?
+            let p = columns_in(d)
+            assert p.right_rows() == " b x.txt y.txt"
+            let reads = p.reads
+            p.f.set_sort(.Size)
+            assert p.sync() && p.right_rows() == " b y.txt x.txt"
+            p.f.set_hidden(true)
+            assert p.sync() && p.right_rows() == " b y.txt .dot x.txt" && p.reads == reads
+            p.into()
+            assert p.names() == " b y.txt .dot x.txt" && p.picked() == " b"
+            p.settle()
+            p.up()
+            p.settle()
+            assert p.right_rows() == " b y.txt .dot x.txt" && p.picked() == " a"
+        }?
+    }
+}
+
+/// Covered by Get Info, a pane's columns hold nothing and read nothing; they're read again once it shows.
+test "a covered pane's columns let go of their listings" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            p.into()
+            p.settle()
+            assert p.holding() == " root b"
+            p.at = Place { covered: true }
+            assert p.sync() && p.holding() == "" && !p.sync()
+            p.at = Place {}
+            p.settle()
+            assert p.holding() == " root b" && p.shown() == "root>a * b:2"
+        }?
+    }
+}
+
+/// Where a drag let go would land: the folder row under it, else the column's folder, as that column listed it.
+test "a drop in the columns lands in the folder under it" {
+    provide { satchel.Live, std.Unsafe } {
+        with_tree() { d =>
+            let p = columns_in(d)
+            p.into()
+            p.settle()
+            // Three columns, 100 points wide and 90 high, from 10 points down: the root's, a's (the active one)
+            // and b's, with rows 20 high.
+            let own = p.f.col_uid ?? 0
+            let hits: Vec<satchel.columns.Hit> = []
+            if p.f.cols is .Some(c) {
+                hits.push(laid_out(c.left[0].uid, 0.0, c.left[0].path, c.left[0].dir_id))
+                hits.push(laid_out(own, 101.0, p.f.cwd, p.f.dir_id))
+                if c.right is .Some(r) { hits.push(laid_out(r.uid, 202.0, r.path, r.dir_id)) }
+            }
+            assert hits.len() == 3
+            if std.mem.take(mut p.f.cols) is .Some(took) {
+                let c = move took
+                c.hits = move hits
+                p.f.cols = .Some(move c)
+            }
+            // The root: "other" is its second row, "top.txt" its third.
+            assert drop_at(p, 50.0, 35.0) == (d.join_str("other"), "")
+            assert drop_at(p, 50.0, 55.0) == (d.clone(), "")
+            // The active column's "b", highlighted by its name; then its files, and the space below.
+            assert drop_at(p, 150.0, 15.0) == (satchel.fs.inside(d, "a/b"), "b")
+            assert drop_at(p, 150.0, 35.0) == (d.join_str("a"), "")
+            assert drop_at(p, 150.0, 95.0) == (d.join_str("a"), "")
+            assert drop_at(p, 250.0, 15.0) == (satchel.fs.inside(d, "a/b/c"), "")
+            // Scrolled a row down.
+            p.f.scroll = 20.0
+            assert drop_at(p, 150.0, 15.0) == (d.join_str("a"), "")
+            // Outside them, and once a column shows another folder: nowhere.
+            assert drop_at(p, 100.5, 15.0).1 == "nowhere" && drop_at(p, 50.0, 5.0).1 == "nowhere"
+            p.go(d.join_str("other"), .New, [])
+            p.settle()
+            assert drop_at(p, 150.0, 15.0).1 == "nowhere"
+            // The highlight: told apart by path and row.
+            let row = os("o.txt")
+            assert p.f.set_cols_hover(.Some((d.clone(), .Some(row.clone())))) && !p.f.set_cols_hover(.Some((d.clone(), .Some(row.clone()))))
+            assert p.f.drop_target == .Some(row)
+            assert p.f.set_cols_hover(.None) && p.f.drop_target is .None && !p.f.set_cols_hover(.None)
+        }?
+    }
+}
+
+/// A column 100 points wide and 90 high, `x` points from the left and 10 down.
+fn laid_out(uid: u64, x: f32, path: std.path.OsPath, id: Option<satchel.noclobber.DirId>) -> satchel.columns.Hit { satchel.columns.Hit { rect: [x, 10.0, 100.0, 90.0], uid, path: path.clone(), dir_id: id } }
+
+/// Where a drop at (`x`, `y`) lands, and the row highlighted for it.
+fn drop_at(p: Pane, x: f32, y: f32) -> (std.path.OsPath, str) {
+    if p.f.column_drop_at([x, y], 20.0) is .Some(got) { (got.0.path.clone(), if got.1 is .Some(n) { satchel.fs.lossy(n) } else { "" }) } else { (std.path.OsPath.new(), "nowhere") }
+}

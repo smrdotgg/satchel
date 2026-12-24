@@ -1,0 +1,395 @@
+/// The parts in a window that isn't there: what presses them, and what a screen reader hears.
+namespace satchel.view
+
+priv enum PMsg { Ev(ListEv), Button(str), Close, Typed(ui.FieldChange), Picked(u64), Slid(Slide) }
+
+priv struct PApp {
+    page: str
+    press: bool = true
+    n: u64 = 100000
+    at: f64 = 0.0
+    text: ui.TextField = ui.TextField {}
+    evs: Vec<ListEv> = []
+    said: Vec<str> = []
+    /// The picture its cells have, once there is one.
+    pic: ui.ImageId = ui.ImageId.none()
+}
+
+priv fn p_on(mut a: PApp, move m: PMsg, move c: ui.Cmds<PMsg>) -> ui.Cmds<PMsg> {
+    match move m {
+        .Ev(e) => a.evs.push(e)
+        .Button(name) => a.said.push(move name)
+        .Close => a.said.push("close")
+        .Typed(c) => { let _ = a.text.apply_change(c); a.said.push("typed ${a.text.value}") }
+        .Picked(i) => a.said.push("picked $i")
+        .Slid(s) => a.said.push("$s")
+    }
+    c
+}
+
+priv fn p_rows(a: PApp) -> Rows { Rows.new(a.n, ROW_H, 240.0, a.at) }
+
+priv fn p_cells(a: PApp) -> Cells { Cells { g: satchel.grid.Geom.new(.Medium, 400.0), n: a.n, view: 240.0, at: a.at } }
+
+priv fn p_draw(a: PApp, mut v: ui.View<PMsg>) {
+    let l = look(true, a.press, Faces.system())
+    let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill })
+    let names = advances(mut v, l, BODY)
+    match a.page {
+        "list" => list_view(mut v, "list", "Files in here", p_rows(a), { mut v, i =>
+            file_row(mut v, i, FileRow { name: "file-$i.txt", mark: Mark { selected: i == 1, focused: true } }, [], "file-$i.txt, Text, 2 KB", 400.0, names, l)
+        }, { mut v => band_mark(mut v, ui.Rect.new(5.0, 5.0, 20.0, 20.0), l) }, { e => .Some(PMsg.Ev(e)) })
+        "grid" => grid_view(mut v, "grid", "Files in here", p_cells(a), { mut v, i =>
+            let c = p_cells(a).rect(i)
+            icon_cell(mut v, i, FileCell { name: "file-$i.txt", mark: Mark { selected: i == 1 } }, satchel.fs.Entry.test("file-$i.txt", false), if a.pic.is_none() { .Icon } else { .Image { id: a.pic, w: 40.0, h: 30.0 } }, 64.0, "file-$i.txt, Text", c.w, c.h, names, l)
+        }, { _ => () }, { e => .Some(PMsg.Ev(e)) })
+        "tiles" => grid_view(mut v, "grid", "Files in here", p_cells(a), { mut v, i =>
+            tile_cell(mut v, i, FileCell { name: "file-$i.txt", mark: Mark {} }, satchel.fs.Entry.test("file-$i.txt", false), .Image { id: a.pic, w: 40.0, h: 30.0 }, 48.0, "2 KB", "file-$i.txt, Text", p_cells(a).rect(i).w, p_cells(a).rect(i).h, names, l)
+        }, { _ => () }, { e => .Some(PMsg.Ev(e)) })
+        "buttons" => {
+            let g = v.open_col("col", ui.Box { w: .Fixed(300.0), h: .Hug })
+            button(mut v, "plain", "Cancel", Button {}, l, .Button("plain"))
+            button(mut v, "off", "Undo", Button { enabled: false }, l, .Button("off"))
+            button(mut v, "last", "Delete", Button { tone: .Danger, on_release: true }, l, .Button("last"))
+            glyph_button(mut v, "up", "↑", "Enclosing folder", Glyph { color: l.t.text }, l, .Button("up"))
+            view_button(mut v, "icons", .Icons, "As icons", true, l, .Button("icons"))
+            switch_row(mut v, "hidden", "Show hidden files", "Names that start with a dot", true, false, 300.0, l, .Button("hidden"))
+            checkbox(mut v, "all", "Do this for all", true, l, .Button("all"))
+            pick_row(mut v, "place", "Projects", "Ctrl+1", true, PLACE_ROW, place_shade(true, false, l), l, .Button("place"))
+            column_head(mut v, "size", "Size", .Some(false), .Fixed(80.0), true, l, .Some(PMsg.Button("size")), { _, _ => .Button("menu") })
+            column_head(mut v, "folder", "Folder", .None, .Fixed(80.0), false, l, .None, { _, _ => .Button("menu") })
+            v.end(move g)
+        }
+        "field" => {
+            let g = v.open_col("col", ui.Box { w: .Fixed(300.0), h: .Hug })
+            field(mut v, "f", "Find", "Text to find", a.text, Field {}, l, { move c => .Typed(move c) })
+            v.end(move g)
+        }
+        "slides" => {
+            let g = v.open_row("row", ui.Box { w: .Fixed(300.0), h: .Fixed(100.0) })
+            splitter(mut v, "split", "Size column width", 80.4, 12.0, 12.0, l, { s => .Slid(s) })
+            v.end(move g)
+        }
+        "menu" => {
+            button(mut v, "under", "Under", Button {}, l, .Button("under"))
+            let rows: [MenuRow; 4] = [
+                .Act { title: "Open", keys: "Enter", on: true, checked: .None }, .Separator
+                .Act { title: "Paste", keys: "Ctrl+V", on: false, checked: .None }
+                .Act { title: "Folders First", keys: "", on: true, checked: .Some(true) }
+            ]
+            menu(mut v, "menu", rows, 100.0, 50.0, [400.0, 240.0], .None, l, .Close, { i => .Picked(i) })
+        }
+        _ => {
+            button(mut v, "under", "Under", Button {}, l, .Button("under"))
+            let c = open_card(mut v, "ask", "Delete 3 items?", 300.0, l)
+            line(mut v, "title", "Delete 3 items?", TITLE, c.look.t.text, c.look)
+            button(mut v, "yes", "Delete", Button { tone: .Danger }, c.look, .Button("yes"))
+            close_card(mut v, move c, .Close)
+        }
+    }
+    v.end(move root)
+}
+
+priv struct Stage { sh: ui.Window, w: ui.Scene<PMsg>, a: PApp }
+
+priv fn stage(move a: PApp) -> Stage needs { ui.WindowHost } {
+    let s = Stage { sh: ui.Window.headless(.Dark), w: ui.Scene.open<PMsg>(64, 400.0, 240.0), a: move a }
+    calm(mut s.w)
+    s.show()
+    s
+}
+
+priv fn Stage.show(mut s: Stage) needs { ui.WindowHost } { let _ = s.w.step_with(s.a, mut s.sh, ui.OutlineText {}, p_draw) }
+
+/// `button` 0 is the left one, 1 the right. `mods`: 1 ⌘, 2 ⇧, 4 ⌥, 8 ⌃.
+priv fn Stage.send(mut s: Stage, kind: u32, x: f32, y: f32, button: u32, mods: u32, ms: u64) needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind, mods: mods | (button << ui.engine.BUTTON_SHIFT), a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: ms * 1_000_000 }
+    assert s.sh.route_event_with(ev, mut s.w, mut s.a, p_draw, p_on)
+    s.show()
+}
+
+priv fn Stage.down(mut s: Stage, x: f32, y: f32, ms: u64) needs { ui.WindowHost } { s.send(ui.engine.EV_DOWN, x, y, 0, 0, ms) }
+priv fn Stage.up(mut s: Stage, x: f32, y: f32, ms: u64) needs { ui.WindowHost } { s.send(ui.engine.EV_UP, x, y, 0, 0, ms) }
+
+/// The middle of the part at `path` under the root.
+priv fn Stage.mid(s: Stage, path: [str]) -> (f32, f32) {
+    let id = ui.key("root")
+    for p in path { id = id.child(p) }
+    let .Some(r) = s.w.rect_of(id) else { assert false; return (0.0, 0.0) }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+priv fn Stage.says(s: Stage, path: [str]) -> str {
+    let id = ui.key("root")
+    for p in path { id = id.child(p) }
+    s.w.a11y.speak(id)
+}
+
+test "a list of 100,000 rows builds only those on screen, and a reader hears each one's place among all" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "list" })
+        let rows = ui.key("root").child("list").child("rows")
+        // On Windows each row has its words in it once more, for a reader to find (`worded`).
+        let row: u64 = if std.os.windows() { 2 } else { 1 }
+        // The root, the list, its rows' box, ten rows and the selection rectangle.
+        assert s.w.node_count() == 4 + 10 * row
+        assert s.says(["list"]) == "group, Files in here"
+        assert s.w.a11y.speak(rows.index(0)) == "list item, file-0.txt, Text, 2 KB, 1 of 100000"
+        assert s.w.a11y.speak(rows.index(1)) == "list item, file-1.txt, Text, 2 KB, selected, 2 of 100000"
+        s.a.at = 1_200_012.0
+        s.w.invalidate()
+        s.show()
+        assert s.w.node_count() == 4 + 11 * row
+        assert s.w.a11y.speak(rows.index(50_005)) == "list item, file-50005.txt, Text, 2 KB, 50006 of 100000"
+        assert s.w.rect_of(rows.index(50_000)) == .Some(ui.Rect.new(0.0, -12.0, 400.0, 24.0))
+    }
+}
+
+test "a list says which row was pressed, with which button, how often and with what held" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "list", at: 2400.0 })
+        s.send(ui.engine.EV_DOWN, 50.0, 30.0, 0, 2, 1000)
+        s.up(50.0, 30.0, 1010)
+        s.down(50.0, 30.0, 1100)
+        s.up(50.0, 30.0, 1110)
+        s.send(ui.engine.EV_DOWN, 50.0, 60.0, 1, 1, 9000)
+        s.send(ui.engine.EV_UP, 50.0, 60.0, 1, 1, 9010)
+        let downs: Vec<ListEv> = []
+        for e in s.a.evs { if e is .Down { .. } { downs.push(e) } }
+        assert downs.len() == 3
+        assert downs[0] is .Down { at, button, clicks } && at.item == .Some(101) && at.mods.shift && !at.mods.cmd && button == .Left && clicks == 1 && at.x == 50.0 && at.y == 30.0
+        assert downs[1] is .Down { at, button: _, clicks } && at.item == .Some(101) && clicks == 2 && !at.mods.shift && at.now == 1_100_000_000
+        assert downs[2] is .Down { at, button, clicks } && at.item == .Some(102) && button == .Right && clicks == 1 && at.mods.cmd
+    }
+}
+
+test "a drag goes on when the row it began on has scrolled away, and past the list's edges" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "list" })
+        s.down(50.0, 30.0, 1000)
+        s.a.at = 24_000.0
+        s.w.invalidate()
+        s.show()
+        s.a.evs.clear()
+        s.send(ui.engine.EV_MOVE, 60.0, 100.0, 0, 0, 1010)
+        s.send(ui.engine.EV_MOVE, 60.0, -30.0, 0, 0, 1020)
+        s.up(60.0, -30.0, 1030)
+        assert s.a.evs.len() >= 3
+        assert s.a.evs[0] is .Move(at) && at.item == .Some(1004)
+        assert s.a.evs[1] is .Move(at) && at.item is .None && at.y == -30.0
+        assert s.a.evs[2] is .Up { at, button } && at.y == -30.0 && button == .Left
+    }
+}
+
+test "the wheel over a list is the list's" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "list" })
+        s.w.input_with(mut s.a, .Move { x: 50.0, y: 50.0 }, p_draw, p_on)
+        s.a.evs.clear()
+        s.w.input_with(mut s.a, .Wheel { x: 50.0, y: 50.0, dy: 30.0, precise: true }, p_draw, p_on)
+        assert s.a.evs.len() == 1 && s.a.evs[0] is .Wheel { at, dx, dy, precise } && at.item == .Some(2) && dx == 0.0 && dy == 30.0 && precise
+    }
+}
+
+test "a grid says which item was pressed, and none between two" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "grid" })
+        let c = p_cells(s.a)
+        assert c.g.cols == 3
+        let b = c.rect(4)
+        s.down(b.x + 10.0, b.y + 10.0, 1000)
+        s.up(b.x + 10.0, b.y + 10.0, 1010)
+        s.down(b.x - 3.0, b.y + 10.0, 9000)
+        let downs: Vec<ListEv> = []
+        for e in s.a.evs { if e is .Down { .. } { downs.push(e) } }
+        assert downs.len() == 2 && downs[0] is .Down { at, .. } && at.item == .Some(4)
+        assert downs[1] is .Down { at, .. } && at.item is .None
+        // What's drawn is where the geometry says it is.
+        let cell = ui.key("root").child("grid").child("rows").index(1).index(4)
+        assert s.w.rect_of(cell) == .Some(b)
+        assert s.w.a11y.speak(ui.key("root").child("grid").child("rows").index(0).index(1)) == "group, file-1.txt, Text, selected"
+    }
+}
+
+/// `ui` takes no text for a part that holds another one already, as a cell holds its picture.
+test "a cell with a picture keeps its words" {
+    provide { std.Unsafe, ui.WindowHost } {
+        for (page, words) in [("grid", 1u64), ("tiles", 3)] {
+            let s = stage(PApp { page: page.clone() })
+            // A window that isn't there takes no pictures: any number will do.
+            if ui.ExternalSlot.new(1) is .Some(slot) { s.a.pic = ui.ImageId.external(slot) }
+            s.w.invalidate()
+            s.show()
+            let decl = s.w.slab.v.decl
+            assert decl.images.len() >= 6 && decl.paint_texts.len() == decl.images.len() * words
+        }
+    }
+}
+
+/// Presses the control called `name`, at `at`: it acts once, going down when `press` and coming up when not.
+priv fn acts_once(mut s: Stage, name: str, at: (f32, f32), press: bool) needs { ui.WindowHost } {
+    s.a.said.clear()
+    s.down(at.0, at.1, 1000)
+    assert s.a.said.len() == (if press { 1 } else { 0 })
+    s.up(at.0, at.1, 1010)
+    assert s.a.said.len() == 1 && s.a.said[0] == name
+}
+
+priv fn acts(press: bool) needs { ui.WindowHost } {
+    let s = stage(PApp { page: "buttons", press })
+    let at = s.mid(["col", "plain"])
+    acts_once(mut s, "plain", at, press)
+    let at = s.mid(["col", "size"])
+    acts_once(mut s, "size", at, press)
+    for i in 0..5 {
+        let name = ["up", "icons", "hidden", "all", "place"][i].clone()
+        let at = s.mid(["col", name.clone(), "press"])
+        acts_once(mut s, name, at, press)
+    }
+    // Letting go somewhere else is the way out of what can't be undone.
+    let at = s.mid(["col", "last"])
+    s.a.said.clear()
+    s.down(at.0, at.1, 5000)
+    assert s.a.said.len() == 0
+    s.up(at.0, at.1 + 200.0, 5010)
+    assert s.a.said.len() == 0
+    s.down(at.0, at.1, 9000)
+    s.up(at.0, at.1, 9010)
+    assert s.a.said.len() == 1 && s.a.said[0] == "last"
+    // One that can't act doesn't.
+    let at = s.mid(["col", "off"])
+    s.a.said.clear()
+    s.down(at.0, at.1, 20_000)
+    s.up(at.0, at.1, 20_010)
+    assert s.a.said.len() == 0
+}
+
+test "a control acts once: as the button goes down when that's the setting, and as it comes up when it isn't" {
+    provide { std.Unsafe, ui.WindowHost } { acts(true); acts(false) }
+}
+
+test "the keyboard presses a control either way" {
+    provide { std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let s = stage(PApp { page: "buttons", press })
+            s.w.input_with(mut s.a, .Activate { id: ui.key("root").child("col").child("plain") }, p_draw, p_on)
+            assert s.a.said.len() == 1 && s.a.said[0] == "plain"
+        }
+    }
+}
+
+test "what a reader hears of the controls" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "buttons" })
+        assert s.says(["col", "plain"]) == "Cancel, button"
+        assert s.says(["col", "off"]) == "Undo, button, dimmed"
+        assert s.says(["col", "up", "press"]) == "Enclosing folder, button"
+        assert s.says(["col", "icons", "press"]) == chosen_says("As icons, button")
+        assert s.says(["col", "hidden", "press"]) == "Show hidden files, switch, Names that start with a dot, checked"
+        assert s.says(["col", "all", "press"]) == "Do this for all, switch, checked"
+        assert s.says(["col", "place", "press"]) == chosen_says("Projects, button, Ctrl+1")
+        // The marks drawn over a control aren't read out as well.
+        assert s.says(["col", "up", "marks"]) == ""
+        assert s.says(["col", "folder"]) == "Folder, text"
+    }
+}
+
+test "a field takes what's typed, and is called what it's for" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "field" })
+        assert s.says(["col", "f"]) == "Text to find, text field"
+        let at = s.mid(["col", "f"])
+        s.down(at.0, at.1, 1000)
+        s.up(at.0, at.1, 1010)
+        s.w.input_with(mut s.a, .Commit { text: "é中" }, p_draw, p_on)
+        s.show()
+        assert s.a.text.value == "é中" && s.a.said.len() == 1
+        s.a.text.set("holiday")
+        s.w.invalidate()
+        s.show()
+        assert s.says(["col", "f"]) == "Find, text field, holiday"
+    }
+}
+
+test "a splitter says how far it's dragged" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "slides" })
+        assert s.says(["row", "split", "name"]) == "Size column width, button, 80"
+        let at = s.mid(["row", "split"])
+        s.down(at.0, at.1, 1000)
+        s.send(ui.engine.EV_MOVE, at.0 + 30.0, at.1, 0, 0, 1010)
+        s.up(at.0 + 30.0, at.1, 1020)
+        assert s.a.said.len() >= 3 && s.a.said[0] == "${Slide.Start}" && s.a.said[s.a.said.len() - 1] == "${Slide.End}"
+        let moved = false
+        for t in s.a.said { if t == "${Slide.By { dx: 30.0, dy: 0.0 }}" { moved = true } }
+        assert moved
+    }
+}
+
+test "a menu takes every press: its own rows act, a row that can't doesn't, and anywhere else closes it" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "menu" })
+        assert s.says(["menu", "card", "row-0", "press"]) == "Open, button, Enter"
+        assert s.says(["menu", "card", "row-2", "press"]) == "Paste, button, Ctrl+V, dimmed"
+        assert s.says(["menu", "card", "row-3", "press"]) == "Folders First, switch, checked"
+        let at = s.mid(["menu", "card", "row-2", "press"])
+        s.down(at.0, at.1, 1000)
+        s.up(at.0, at.1, 1010)
+        assert s.a.said.len() == 0
+        let at = s.mid(["menu", "card", "row-0", "press"])
+        s.down(at.0, at.1, 5000)
+        s.up(at.0, at.1, 5010)
+        assert s.a.said.len() == 1 && s.a.said[0] == "picked 0"
+        // On the button under it, but outside the menu.
+        let at = s.mid(["under"])
+        s.a.said.clear()
+        s.down(at.0, at.1, 9000)
+        s.up(at.0, at.1, 9010)
+        assert s.a.said.len() == 1 && s.a.said[0] == "close"
+        s.a.said.clear()
+        s.send(ui.engine.EV_DOWN, 5.0, 200.0, 1, 0, 19_000)
+        assert s.a.said.len() == 1 && s.a.said[0] == "close"
+    }
+}
+
+test "a card has the window to itself" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "card" })
+        assert s.says(["ask", "room", "card"]) == "dialog, Delete 3 items?"
+        // What's behind it isn't there for a reader either.
+        assert s.says(["under"]) == ""
+        let at = s.mid(["ask", "room", "card", "title"])
+        s.down(at.0, at.1, 1000)
+        s.up(at.0, at.1, 1010)
+        assert s.a.said.len() == 0
+        let at = s.mid(["ask", "room", "card", "yes"])
+        s.down(at.0, at.1, 5000)
+        s.up(at.0, at.1, 5010)
+        assert s.a.said.len() == 1 && s.a.said[0] == "yes"
+        s.a.said.clear()
+        s.down(3.0, 200.0, 9000)
+        s.up(3.0, 200.0, 9010)
+        assert s.a.said.len() == 1 && s.a.said[0] == "close"
+    }
+}
+
+priv fn is_still(move page: str) needs { ui.WindowHost } {
+    let s = stage(PApp { page: move page })
+    assert !s.w.wants_frame() && s.w.next_deadline_ns() is .None
+    s.send(ui.engine.EV_MOVE, 60.0, 60.0, 0, 0, 1000)
+    assert !s.w.wants_frame() && s.w.next_deadline_ns() is .None
+}
+
+test "nothing moves by itself" {
+    provide { std.Unsafe, ui.WindowHost } { is_still("list"); is_still("grid"); is_still("buttons"); is_still("menu"); is_still("card") }
+}
+
+test "a field's caret stays put: it doesn't blink" {
+    provide { std.Unsafe, ui.WindowHost } {
+        let s = stage(PApp { page: "field" })
+        let at = s.mid(["col", "f"])
+        s.down(at.0, at.1, 1000)
+        s.up(at.0, at.1, 1010)
+        assert !s.w.wants_frame() && s.w.next_deadline_ns() is .None
+    }
+}

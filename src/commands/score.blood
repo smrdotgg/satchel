@@ -1,0 +1,109 @@
+/// Matching what's typed in the palette against titles and ids, and the nearest id to a misspelt one.
+namespace satchel.commands
+
+/// A score no match has.
+priv const NONE: i32 = -500000000
+
+/// How well `query` matches `text`, higher is better; `None` when it doesn't. The query's characters
+/// must appear in order (case-insensitive, spaces ignored), the first one starting a word. A prefix
+/// of the whole text ranks first, then the query starting a word ("folder" in "New Folder"), then a
+/// scatter that lands on word starts ("nf" for New Folder) over one that doesn't, consecutive letters
+/// over gaps, and shorter texts over longer ones.
+pub fn score(query: str, text: str) -> Option<i32> {
+    let q = lowered(query, true)
+    if q.is_empty() { return .Some(0) }
+    let t = lowered(text, false)
+    let n = t.len()
+    if q.len() > n { return .None }
+    // The first letter must start a word, so "ren" finds Rename but not "Move Here".
+    // best[j]: the best score with the query so far matched and its last character at t[j].
+    let best: Vec<i32> = [if t[j] == q[0] && starts_word(t, j) { bonus(t, j) } else { NONE } for j in 0..n]
+    let next: Vec<i32> = [NONE for _ in 0..n]
+    for k in 1..q.len() {
+        let before = NONE // the best of best[..j - 1]: a match with a gap
+        for j in 0..n {
+            if j >= 2 { before = std.num.max(before, best[j - 2]) }
+            next[j] = NONE
+            if t[j] != q[k] { continue }
+            let run = if j >= 1 { best[j - 1] + 6 } else { NONE }
+            let from = std.num.max(run, before - 2)
+            if from > NONE / 2 { next[j] = from + bonus(t, j) }
+        }
+        std.mem.swap(mut best, mut next)
+    }
+    let fuzzy = NONE
+    for b in best { fuzzy = std.num.max(fuzzy, b) }
+    if fuzzy <= NONE / 2 { return .None }
+    let lower = satchel.casing.lower(text)
+    let whole = satchel.casing.lower(satchel.words.trim(query))
+    let tier: i32 = if lower.starts_with(whole) { 2000 } else if word_starts_with(lower, whole) { 1000 } else { 0 }
+    .Some(tier + fuzzy * 4 - n.to_i32())
+}
+
+/// The characters of `s` in lower case, each on its own, with or without its white space.
+priv fn lowered(s: str, no_space: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in std.text.chars(s) {
+        if no_space && std.text.is_whitespace(c) { continue }
+        // The one letter whose lower case is two characters.
+        if c == 0x130 {
+            out.push('i')
+            out.push(0x307)
+        } else {
+            let l: u32 = std.text.lower_char(c)
+            out.push(l)
+        }
+    }
+    out
+}
+
+priv fn starts_word(t: [u32], j: u64) -> bool { j == 0 || !is_word(t[j - 1]) }
+
+priv fn bonus(t: [u32], j: u64) -> i32 { if starts_word(t, j) { 11 } else { 1 } }
+
+/// Whether `whole` appears in `s` where a word starts. Looks past each appearance, not into it.
+priv fn word_starts_with(s: str, whole: str) -> bool {
+    let at: u64 = 0
+    while (try std.text.find_from(s, whole, at)) is .Ok(i) {
+        if i == 0 { return true }
+        let before = std.text.decode_char(s, std.text.char_start_before(s, i))
+        if !std.text.is_alphanumeric(before.c) { return true }
+        at = i + whole.len()
+    }
+    false
+}
+
+/// The command id closest to `id` by edit distance, for "did you mean" in settings errors.
+pub fn closest_id(id: str) -> Option<str> {
+    let asked: Vec<u32> = []
+    for c in std.text.chars(id) {
+        let one: u32 = c
+        asked.push(one)
+    }
+    let best: Option<str> = .None
+    let least: u64 = 4
+    for c in Cmd.ALL {
+        let d = distance(asked, c.id())
+        if d < least {
+            least = d
+            best = .Some(c.id())
+        }
+    }
+    best
+}
+
+/// How many characters to add, drop or change to make `b` of `a`.
+priv fn distance(a: [u32], b: str) -> u64 {
+    let row: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let prev = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let cur = row[j + 1]
+            let swap = prev + if a[i] == b.byte(j).to_u32() { 0 } else { 1 }
+            row[j + 1] = std.num.min(swap, std.num.min(row[j], cur) + 1)
+            prev = cur
+        }
+    }
+    row[b.len()]
+}

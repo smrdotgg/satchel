@@ -1,0 +1,15 @@
+/// `ui.WindowHost` can't be called off the UI thread, so this binds the one call that can be:
+/// posting an event is locked inside `ui`'s host.
+namespace satchel
+
+/// A kind `ui` doesn't route, so it ends the wait and does nothing else.
+pub const EV_WAKE: u64 = 9000
+
+pub shareable extern service WakeSys {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
+}
+
+/// Ends the wait of the window `host`; safe from any thread, and on a window already closed.
+pub fn wake(host: u64) needs { WakeSys } {
+    if host != 0 { let _ = WakeSys.post(host, EV_WAKE, 0, 0, 0) }
+}

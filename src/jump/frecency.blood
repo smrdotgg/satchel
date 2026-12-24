@@ -1,0 +1,483 @@
+/// The aggregate: each folder's frecency (visits weighted by how recent they are), and ranking
+/// folders against what's typed (every word in order, the last one in the folder's own name).
+namespace satchel.jump
+
+/// A rewritten log keeps one line for each of this many folders, the highest frecency first.
+pub const KEEP: u64 = 5_000
+
+/// When the ranks add up to more than this, they all shrink to 90% of it and folders under rank 1
+/// go (zoxide's aging), so old habits fade.
+pub const MAX_AGE: f64 = 10_000.0
+
+/// Rows the box ranks and shows at most: far more than anyone scrolls through.
+pub const LIMIT: u64 = 200
+
+pub const HOUR: u64 = 3600
+pub const DAY: u64 = 24 * HOUR
+pub const WEEK: u64 = 7 * DAY
+
+/// One folder in the history.
+pub struct Dir {
+    pub path: std.path.OsPath
+    pub rank: f64
+    /// When it was last visited (Unix seconds).
+    pub last: u64
+    /// As shown: the home folder as `~`.
+    pub shown: str
+    /// `shown` folded for matching ([`fold`]), so an index here is a character index in `shown`.
+    pub low: Vec<std.text.Char>
+    /// Where the last folder name starts in `low`.
+    pub tail: u64
+    /// The whole path folded the same way, for go-to's "folders under what's typed".
+    pub full: Vec<std.text.Char>
+}
+
+pub fn Dir.new(path: std.path.OsPath, home: std.path.OsPath, rank: f64, last: u64) -> Dir {
+    let shown = satchel.fs.pretty_in(path, home)
+    let low = fold(shown)
+    let tail = tail_of(low)
+    Dir { path: path.clone(), rank, last, shown, low, tail, full: fold(satchel.fs.lossy(path)) }
+}
+
+/// Where the last name of a folded path starts. A root ("/", "C:\") is all last name.
+priv fn tail_of(low: [std.text.Char]) -> u64 {
+    let i = low.len
+    while i > 0 && low[i - 1] != '/' { i -= 1 }
+    if i == low.len { 0 } else { i }
+}
+
+/// Rank weighted by how recently it was visited (zoxide's buckets).
+pub fn Dir.frecency(d: Dir, now: u64) -> f64 {
+    let age = now.saturating_sub(d.last)
+    d.rank * (if age < HOUR { 4.0 } else if age < DAY { 2.0 } else if age < WEEK { 0.5 } else { 0.25 })
+}
+
+/// `s` for matching: each character lowercased to one character, and `\` as `/` on Windows.
+pub fn fold(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = Vec.with_capacity(s.len())
+    // Nearly every path is, and a long history has thousands.
+    if std.text.is_ascii(s) {
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            out.push(even(std.text.Char((if b >= 'A' && b <= 'Z' { b + 32 } else { b }).to_u32())))
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        out.push(even(std.text.lower_char(c.c)))
+        i += c.len
+    }
+    out
+}
+
+/// Windows takes either slash.
+priv fn even(c: std.text.Char) -> std.text.Char { if std.os.target() is .Windows && c == '\\' { '/' } else { c } }
+
+/// A query's words folded for matching (and for [`Hit.marks`]).
+pub fn words(query: str) -> Vec<Vec<std.text.Char>> {
+    let out: Vec<Vec<std.text.Char>> = []
+    for w in split(query) { out.push(fold(w)) }
+    out
+}
+
+/// The words of `s`, by any white space.
+priv fn split(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if std.text.is_whitespace(c.c) {
+            if i > from { out.push(s[from..i].clone()) }
+            from = i + c.len
+        }
+        i += c.len
+    }
+    if i > from { out.push(s[from..i].clone()) }
+    out
+}
+
+/// `p` as one spelling for all the ways to write the same folder: `/a/b`, `/a//b/` and `/a/./b`
+/// are one, as are `C:\a` and `c:/a` on Windows. `..` stays: where it leads depends on the links.
+pub fn spelling(p: std.path.OsPath) -> std.path.OsPath {
+    let windows = std.os.target() is .Windows
+    let b = p.view_of()
+    // Windows takes a path that starts like this as it's written.
+    if windows && b.len > 3 && b[0] == '\\' && b[1] == '\\' && b[2] == '?' && b[3] == '\\' { return p.clone() }
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    let i: u64 = 0
+    if windows && b.len > 1 && b[1] == ':' {
+        out.push(if b[0] >= 'a' && b[0] <= 'z' { b[0] - 32 } else { b[0] })
+        out.push(':')
+        i = 2
+    }
+    // Two in front name a server on Windows; anywhere else they're one.
+    if i < b.len && slash(b[i]) { out.push('/') }
+    if windows && i == 0 && b.len > 1 && slash(b[0]) && slash(b[1]) { out.push('/') }
+    let root = out.len()
+    while i < b.len {
+        while i < b.len && slash(b[i]) { i += 1 }
+        let from = i
+        while i < b.len && !slash(b[i]) { i += 1 }
+        if i == from { break }
+        // "./a" isn't "a" when it's what the path starts with.
+        if i - from == 1 && b[from] == '.' && from > 0 { continue }
+        if out.len() > root { out.push('/') }
+        out.push_bytes(b[from..i])
+    }
+    std.path.OsPath.from_bytes(out.view_of())
+}
+
+priv fn slash(c: u8) -> bool { c == '/' || (std.os.target() is .Windows && c == '\\') }
+
+/// Whether `p` starts at a root, as every folder in the log does.
+priv fn rooted(p: [u8]) -> bool {
+    if p.len > 0 && slash(p[0]) { return true }
+    std.os.target() is .Windows && p.len > 2 && p[1] == ':' && slash(p[2])
+}
+
+/// One thing the log records.
+@derive(Eq, Show)
+pub enum Event {
+    Visit { path: std.path.OsPath, at: u64, rank: f64 }
+    Drop { path: std.path.OsPath }
+}
+
+/// The line the log stores it as; `None` for a path that can't be one line of UTF-8.
+pub fn Event.line(e: Event, at: u64) -> Option<str> {
+    let (path, mid) = match e {
+        .Visit { path, rank, .. } => (path.clone(), if rank == 1.0 { "1" } else { std.text.fmt_f64_fixed_ties_even(rank, 3) })
+        .Drop { path } => (path.clone(), "-")
+    }
+    if path.is_empty() || !path.is_valid_utf8() { return .None }
+    // No NUL either: `parse` refuses a line with one (it marks a torn line).
+    for c in path.view_of() { if c == '\n' || c == '\r' || c == 0 { return .None } }
+    .Some("$at\t$mid\t${path.to_str_lossy()}\n")
+}
+
+/// What a line says, without its line break; `None` when it isn't a record.
+pub fn Event.parse(line: str) -> Option<Event> {
+    // A NUL marks a line cut short by a crash (see `append`): never a record.
+    if line.contains("\0") { return .None }
+    let .Some(a) = std.bytes.find_byte_opt(line, '\t') else { return .None }
+    let .Some(n) = std.bytes.find_byte_opt(line[a + 1..], '\t') else { return .None }
+    let b = a + 1 + n
+    let at: Option<u64> = try std.num.parse_u64(bare(line[..a]))
+    let .Some(at) = at else { return .None }
+    let path = std.path.OsPath.from_str(line[b + 1..])
+    if !rooted(path.view_of()) { return .None }
+    if line[a + 1..b] == "-" { return .Some(Event.Drop { path }) }
+    let .Ok(rank) = (try std.num.parse_f64(bare(line[a + 1..b]))) else { return .None }
+    if !(rank > 0.0) || rank > std.f64.MAX { return .None }
+    .Some(Event.Visit { path, at, rank })
+}
+
+/// `s` without the white space around it.
+priv fn bare(s: view str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    let to = s.len()
+    while to > from {
+        let before = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, before).c) { break }
+        to = before
+    }
+    s[from..to]
+}
+
+/// Every folder visited, with its rank and last visit.
+pub struct Frecency {
+    pub dirs: Vec<Dir>
+    /// Where in `dirs` each folder is, by its [`spelling`].
+    priv index: Map<std.path.OsPath, u64>
+    /// The ranks added up, for aging.
+    priv total: f64
+    /// Changes whenever `dirs` does, so a box narrowing its last matches knows they still hold.
+    priv generation: u64
+    priv home: std.path.OsPath
+}
+
+/// No folders yet; `home` is shown as `~`.
+pub fn Frecency.new(home: std.path.OsPath) -> Frecency { Frecency { dirs: [], index: Map.new(), total: 0.0, generation: 0, home: home.clone() } }
+
+pub fn Frecency.len(f: Frecency) -> u64 { f.dirs.len() }
+
+pub fn Frecency.is_empty(f: Frecency) -> bool { f.dirs.is_empty() }
+
+pub fn Frecency.get(f: Frecency, path: std.path.OsPath) -> Option<Dir> {
+    if f.index.lookup(spelling(path)) is .Some(i) { .Some(f.dirs[i].clone()) } else { .None }
+}
+
+pub fn Frecency.generation(f: Frecency) -> u64 { f.generation }
+
+pub fn Frecency.apply(mut f: Frecency, e: Event) {
+    match e {
+        .Visit { path, at, rank } => {
+            f.generation += 1
+            f.visit(path, at, rank)
+        }
+        .Drop { path } => { let _ = f.remove(path) }
+    }
+}
+
+priv fn Frecency.visit(mut f: Frecency, path: std.path.OsPath, at: u64, rank: f64) {
+    let key = spelling(path)
+    match f.index.lookup(key) {
+        .Some(i) => {
+            f.dirs[i].rank += rank
+            if at > f.dirs[i].last { f.dirs[i].last = at }
+        }
+        .None => {
+            f.index.insert(key, f.dirs.len())
+            f.dirs.push(Dir.new(path, f.home, rank, at))
+        }
+    }
+    f.total += rank
+    if f.total > MAX_AGE {
+        let k = 0.9 * MAX_AGE / f.total
+        for d in mut f.dirs { d.rank *= k }
+        f.dirs.retain { d => d.rank >= 1.0 }
+        f.total = 0.0
+        f.index.clear()
+        for i in 0..f.dirs.len() {
+            f.total += f.dirs[i].rank
+            f.index.insert(spelling(f.dirs[i].path), i)
+        }
+    }
+}
+
+/// Takes `path` out; true when it was there.
+pub fn Frecency.remove(mut f: Frecency, path: std.path.OsPath) -> bool {
+    f.generation += 1
+    let key = spelling(path)
+    let .Some(i) = f.index.lookup(key) else { return false }
+    let _ = f.index.remove(key)
+    if (try f.dirs.swap_remove(i)).ok() is .Some(gone) { f.total -= gone.rank }
+    // The last one took its place.
+    if i < f.dirs.len() { f.index.insert(spelling(f.dirs[i].path), i) }
+    true
+}
+
+/// The longest line of `history.log` read as a record, with its line break: more than any path
+/// (Windows' 32,767 UTF-16 units are at most about 96 KB of UTF-8; Linux's `PATH_MAX` is 4 KB)
+/// plus its time and rank.
+pub const MAX_LINE: u64 = 128 * 1024
+
+/// Reads a log a piece at a time, so one of any size is read whole without holding it in memory.
+/// A line longer than [`MAX_LINE`] can't be a record (no path is that long), so it's skipped as
+/// it's read, never held.
+///
+/// A last line without its line break was cut short (a crash mid-write), so it's left out; so is
+/// any line that doesn't parse, or isn't UTF-8 (Satchel writes only UTF-8: anything else is damage,
+/// and reading it as U+FFFD would make up a folder that was never visited).
+pub struct LogReader {
+    pub agg: Frecency
+    /// Whole lines so far, records or not.
+    pub lines: u64
+    /// The start of a line whose end hasn't come yet.
+    priv part: std.bytes.Bytes
+    /// That line is too long already: the rest of it is passed over.
+    priv over: bool
+}
+
+pub fn LogReader.new(home: std.path.OsPath) -> LogReader { LogReader { agg: Frecency.new(home), lines: 0, part: std.bytes.Bytes.new(), over: false } }
+
+/// The log's next bytes.
+pub fn LogReader.take(mut r: LogReader, piece: [u8]) {
+    let from: u64 = 0
+    while from < piece.len {
+        let nl = std.bytes.find_byte(piece, from, piece.len, '\n')
+        let whole = nl < piece.len
+        let end = if whole { nl + 1 } else { piece.len }
+        if !r.over && r.part.len() + (end - from) > MAX_LINE { r.over = true; r.part.clear() }
+        if whole {
+            r.lines += 1
+            if !r.over {
+                // Almost every line is whole in its piece, and is read where it is.
+                if r.part.is_empty() { r.agg.read(piece[from..nl]) } else {
+                    r.part.push_bytes(piece[from..nl])
+                    r.agg.read(r.part.view_of())
+                    r.part.clear()
+                }
+            }
+            r.over = false
+        } else if !r.over { r.part.push_bytes(piece[from..end]) }
+        from = end
+    }
+}
+
+/// How much of an unfinished line is held.
+pub fn LogReader.held(r: LogReader) -> u64 { r.part.cap() }
+
+/// One line of the log, without its line break.
+priv fn Frecency.read(mut f: Frecency, line: [u8]) {
+    let n = line.len
+    while n > 0 && line[n - 1] == '\r' { n -= 1 }
+    let .Ok(text) = (try std.text.from_utf8(line[0..n].to_vec())) else { return }
+    if Event.parse(text) is .Some(e) { f.apply(e) }
+}
+
+/// The aggregate of a log's text, and how many lines it had.
+pub fn Frecency.from_log(text: str, home: std.path.OsPath) -> (Frecency, u64) {
+    let r = LogReader.new(home)
+    r.take(text)
+    (r.agg, r.lines)
+}
+
+/// The log rewritten: one line per folder for the top [`KEEP`] by frecency.
+pub fn Frecency.compacted(f: Frecency, now: u64) -> str {
+    let out = ""
+    for i in f.best(now, KEEP, { _ => true }) {
+        let d = f.dirs[i]
+        if (Event.Visit { path: d.path.clone(), at: d.last, rank: d.rank }).line(d.last) is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+/// The `limit` folders of the highest frecency among those `which` takes, best first; equal ones in
+/// the order they're kept.
+priv fn Frecency.best(f: Frecency, now: u64, limit: u64, which: (Dir) -> bool) -> Vec<u64> {
+    let v: Vec<(f64, u64)> = []
+    for i in 0..f.dirs.len() { if which(f.dirs[i]) { v.push((f.dirs[i].frecency(now), i)) } }
+    v.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    v.truncate(limit)
+    [x.1 for x in v]
+}
+
+/// A row in the box.
+@derive(Eq, Show)
+pub struct Hit {
+    pub path: std.path.OsPath
+    pub shown: str
+    /// Where the last name starts in `shown` folded, to find what matched when the row is built
+    /// ([`Hit.marks`]); `None` for the typed path in go-to mode.
+    pub tail: Option<u64>
+    pub score: f64
+}
+
+/// Byte ranges of `shown` that `words` (folded) matched, to emphasise. Worked out only for the rows
+/// being built, not for every row ranked.
+pub fn Hit.marks(h: Hit, words: Vec<Vec<std.text.Char>>) -> Vec<(u64, u64)> {
+    let .Some(tail) = h.tail else { return [] }
+    let marks: Vec<(u64, u64)> = []
+    let _ = quality(words, fold(h.shown), tail) { a, b => marks.push((a, b)) }
+    byte_ranges(h.shown, marks)
+}
+
+/// The folders matching `query`, best first, at most `limit`, and every folder that matched, for
+/// the next key to narrow. Every word of the query must appear in the path in order (case doesn't
+/// matter); the last word should be in the last folder name, as zoxide has it ("proj sat" finds
+/// `~/projects/satchel`). A path whose last word only matches a parent still shows, far down.
+/// Score: frecency × how well it matched (the last word starting or being the folder's name counts
+/// most).
+///
+/// Among `among` (indices of folders that matched a query this one narrows, from this generation),
+/// or all.
+pub fn Frecency.rank_in(f: Frecency, query: str, now: u64, limit: u64, among: Option<[u64]>) -> (Vec<Hit>, Vec<u64>) {
+    let words = words(query)
+    let matched: Vec<u64> = []
+    let top: Vec<(f64, u64)> = []
+    let n = if among is .Some(ix) { ix.len } else { f.dirs.len() }
+    for k in 0..n {
+        let i = if among is .Some(ix) { ix[k] } else { k }
+        let d: view Dir = f.dirs[i]
+        if quality(words, d.low, d.tail, { _, _ => () }) is .Some(q) {
+            matched.push(i)
+            top.insert_top_k((d.frecency(now) * q, i), limit) { a, b => f.ahead(a, b) }
+        }
+    }
+    let hits: Vec<Hit> = []
+    for (score, i) in top { hits.push(f.hit(i, .Some(f.dirs[i].tail), score)) }
+    (hits, matched)
+}
+
+/// The higher score first; then the shorter path, then by the alphabet.
+priv fn Frecency.ahead(f: Frecency, a: (f64, u64), b: (f64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    let (da, db): (view Dir, view Dir) = (f.dirs[a.1], f.dirs[b.1])
+    if da.low.len() != db.low.len() { return da.low.len() < db.low.len() }
+    da.shown < db.shown
+}
+
+priv fn Frecency.hit(f: Frecency, i: u64, tail: Option<u64>, score: f64) -> Hit {
+    Hit { path: f.dirs[i].path.clone(), shown: f.dirs[i].shown.clone(), tail, score }
+}
+
+/// The folders under (or at) the path being typed, by frecency: what go-to in Jump offers.
+pub fn Frecency.under(f: Frecency, typed: std.path.OsPath, now: u64, limit: u64) -> Vec<Hit> {
+    let want = fold(satchel.fs.lossy(typed))
+    [f.hit(i, .None, f.dirs[i].frecency(now)) for i in f.best(now, limit, { d => at(d.full, want, 0) })]
+}
+
+/// Whether every folder matching `new` also matches `old`, so `new` can rank among `old`'s matches:
+/// the same words, the last one extended, or more words after. (Matching is words in order as
+/// substrings, so a longer word or one more word only ever matches fewer.)
+pub fn narrows(old: str, new: str) -> bool {
+    let (a, b) = (split(old), split(new))
+    if a.is_empty() { return true }
+    if b.len() < a.len() { return false }
+    let last = a.len() - 1
+    for i in 0..last { if a[i] != b[i] { return false } }
+    b[last].starts_with(a[last])
+}
+
+/// Whether `word` is in `low` at `i`.
+priv fn at(low: [std.text.Char], word: [std.text.Char], i: u64) -> bool {
+    if low.len < word.len || i > low.len - word.len { return false }
+    for k in 0..word.len { if low[i + k] != word[k] { return false } }
+    true
+}
+
+/// `word`'s first match in `low` from `from` on.
+priv fn find(low: [std.text.Char], word: [std.text.Char], from: u64) -> Option<u64> {
+    if word.len == 0 { return .Some(std.num.min(from, low.len)) }
+    let i = from
+    while i + word.len <= low.len {
+        if low[i] == word[0] && at(low, word, i) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// How well `words` match a folder's folded path (see [`Frecency.rank_in`]), `None` when they
+/// don't. `mark` hears the character range each word matched.
+priv fn quality(words: Vec<Vec<std.text.Char>>, low: [std.text.Char], tail: u64, mark: (u64, u64) -> ()) -> Option<f64> {
+    let q: f64 = 1.0
+    let pos: u64 = 0
+    for k in 0..words.len() {
+        let w: [std.text.Char] = words[k]
+        let last = k + 1 == words.len()
+        let named: Option<u64> = if last { find(low, w, std.num.max(pos, tail)) } else { .None }
+        let .Some(i) = (if named is .Some(_) { named } else { find(low, w, pos) }) else { return .None }
+        let end = i + w.len
+        let starts_word = i == 0 || !std.text.is_alphanumeric(low[i - 1])
+        if !last { if starts_word { q *= 1.1 } }
+        else if named is .None { q *= 0.2 }
+        else if i == tail && end == low.len { q *= 2.0 }
+        else if i == tail { q *= 1.5 }
+        else if starts_word { q *= 1.2 }
+        mark(i, end)
+        pos = end
+    }
+    .Some(q)
+}
+
+/// Character ranges in `s` as byte ranges.
+priv fn byte_ranges(s: str, chars: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        starts.push(i)
+        i += std.text.decode_char(s, i).len
+    }
+    starts.push(s.len())
+    let out: Vec<(u64, u64)> = []
+    for (a, b) in chars { if a < b && b < starts.len() { out.push((starts[a], starts[b])) } }
+    out
+}

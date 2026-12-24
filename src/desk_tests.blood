@@ -1,0 +1,126 @@
+namespace satchel
+
+test "a folder asked for is answered" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        desk.ask(3, 1, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") }))
+        let got = desk.take_within(5000)
+        assert got is .Some(_)
+        if move got is .Some(d) {
+            assert d.lane == 3
+            assert d.answer is .Looked { gone: false, .. }
+        }
+        desk.release()
+    }
+}
+
+test "only the newest request in a lane is answered" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        for i in 1..=20 { desk.ask(0, i, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") })) }
+        let got = desk.take_within(5000)
+        assert got is .Some(d) && d.req == 20
+        assert desk.take_within(50) is .None
+        desk.release()
+    }
+}
+
+test "a cancelled lane answers nothing" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        desk.ask(0, 1, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") }))
+        desk.cancel(0)
+        assert desk.take_within(50) is .None
+        desk.release()
+    }
+}
+
+test "a stop is seen by everyone who shares it" {
+    let s = Stop.new()
+    let other = s.share()
+    assert !other.now()
+    s.set()
+    assert other.now()
+    other.release()
+    s.release()
+}
+
+priv fn number(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+/// How low this process's threads run (`nice`), lowest first.
+priv fn levels() -> Vec<i64> needs { Os } {
+    let out: Vec<i64> = []
+    let dir = std.path.OsPath.from_str("/proc/self/task")
+    for t in fs.listed("/proc/self/task") {
+        let .Ok(line) = (try fs.read_to_string(dir.join_str("${t.name}/stat"))) else { continue }
+        // The name, in brackets, can hold anything; the level is the 17th field after it.
+        let n = 0u64
+        let from = line.len()
+        while from > 0 && line.byte(from - 1) != ')' { from -= 1 }
+        for word in line[from..].trim().split(" ") {
+            n += 1
+            if n == 17 && number(word) is .Some(v) { out.push(v) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// A walk and a volume's question run on threads of their own, below the others.
+@target(os: "linux")
+test "what can wait runs below the window" {
+    provide { Live, std.Unsafe } {
+        let desk = Desk.new()
+        let before = levels()
+        desk.ask(0, 1, .Look(satchel.sidebar.Look { slot: 0, path: std.path.OsPath.from_str("/") }))
+        assert desk.take_within(5000) is .Some(_)
+        assert levels().len() == before.len() + 1 && levels()[before.len()] == before[before.len() - 1]
+        desk.ask(1, 1, .Space(volinfo.Query { slot: 0, path: std.path.OsPath.from_str("/") }))
+        assert desk.take_within(5000) is .Some(d) && d.answer is .Space { .. }
+        let after = levels()
+        assert after.len() == before.len() + 2
+        assert after[after.len() - 1] == std.num.min(before[0] + 10, 19)
+        desk.release()
+    }
+}
+
+/// Every thread of a walk leaves it when it's over, those with nothing to read too: a folder in a
+/// folder keeps one of them busy, and the rest asleep.
+test "a walk gives its threads back" {
+    provide { Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-desk") { d =>
+            let at = std.path.OsPath.from_str(d)
+            for i in 0..40 { at = at.join_str("d$i") }
+            fs.create_dir_all(at)?
+            let .Ok(.Some(query)) = (try search.Query.parse("d")) else { return }
+            let desk = Desk.new()
+            for stopped in [false, true] {
+                let r = search.start(desk, [0, 1, 2, 3], if stopped { 2 } else { 1 }, search.Spec { root: std.path.OsPath.from_str(d), query: query.clone(), show_hidden: false, cross_devices: false, max: 1000 })
+                if stopped { r.stop(desk) } else {
+                    let found = 0u64
+                    loop {
+                        let _ = desk.take_within(5000)
+                        let got = r.take(desk)
+                        found += got.batch.len()
+                        if got.done { break }
+                    }
+                    assert found == 40
+                }
+                let tries = 0u64
+                while desk.behind_busy() > 0 && tries < 5000 {
+                    satchel.host.wait(desk.bell, [], 1)
+                    let _ = desk.take()
+                    tries += 1
+                }
+                assert desk.behind_busy() == 0
+            }
+            desk.release()
+        }?
+    }
+}
+
+/// What each of `d`'s lanes waits for, for a test that changes it while work is being done.
+pub fn wants_of(d: Desk) -> Shared<Mutex<Vec<u64>>> { d.want.share() }

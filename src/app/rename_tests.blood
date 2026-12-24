@@ -1,0 +1,435 @@
+/// The inline rename, and New File and New Folder, which one follows: what's shown at once, what waits for
+/// the disk, and which item an action after it is about.
+namespace satchel.app
+
+/// The review's case of a rename to a name already taken: the row pointed at the other item until the refusal
+/// landed. The new name is a label until the worker says how it went, and actions on the row wait.
+test "a pending rename never points an action at another item" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-pending", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        rig.pick("a")
+        rig.retitle("b")
+        assert rig.app.busy() && rig.picked() == " a" && rig.says() == "b"
+        for cmd in [satchel.commands.Cmd.Open, .Copy, .Cut, .Rename, .OpenWith, .CopyPath, .Trash, .Delete, .Info, .Compress, .Duplicate] {
+            assert rig.s.unavailable(rig.app, cmd) is .Some(_)
+        }
+        rig.settle()
+        assert rig.note() == "“b” already exists" && rig.picked() == " a" && rig.says() == "a"
+        assert rig.s.unavailable(rig.app, .Open) is .None && rig.text("d/a") == "d/a" && rig.text("d/b") == "d/b"
+    }
+}
+
+/// While a rename is on its way every action on its row is refused, saying so, from its key, a double click
+/// and a drag; nothing resolves the row to the new name.
+test "actions on a row being renamed wait, and say so" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-wait", ["d/", "d/old/", "d/other.txt", "into/"])?
+        defer rig.close()
+        rig.beside("into")
+        rig.pick("old")
+        rig.retitle("renamed")
+        let told = rig.unheard()
+        assert rig.has("d/renamed")
+        satchel.fs.create_dir(rig.path("d/old"))?
+        assert rig.says() == "renamed"
+        for cmd in [satchel.commands.Cmd.Open, .Into, .Copy, .Cut, .Trash, .Delete, .Duplicate, .Rename, .CopyToOther, .MoveToOther, .CopyPath, .Reveal, .OpenInNewWindow, .Compress, .MakeLink] {
+            assert rig.s.unavailable(rig.app, cmd) == .Some(UPDATING)
+        }
+        assert rig.s.folder_to_open() is .None
+        let (pane, i, version) = (rig.s.cur().id, rig.s.cur().selection.sel, rig.s.cur().version)
+        assert !rig.s.drag_out(mut rig.app, pane, i, version)
+        rig.run(.Into)
+        assert rig.at() == rig.path("d") && rig.note() == UPDATING
+        rig.s.note = .None
+        rig.on(.Rows(RowDrag { pane, i, version, stage: .Drop { on: .Some(.List { pane: rig.s.panes[1].f.id }), copy: false } }))
+        assert rig.note() == UPDATING
+        rig.s.note = .None
+        rig.s.open_selected(mut rig.app)
+        assert rig.at() == rig.path("d") && rig.note() == UPDATING
+        // It's heard and the folder read: the renamed folder, selected, and nothing waits.
+        rig.heard(move told)
+        rig.settle()
+        assert rig.picked() == " renamed" && rig.names() == " old renamed other.txt"
+        rig.did(.Into)
+        assert rig.at() == rig.path("d/renamed")
+    }
+}
+
+/// A folder renamed, moved away, and another put under its new name before the folder is read again: nothing
+/// that can't be taken back, and nothing that can, is done to the newcomer. Before the read, each item is
+/// checked against what was renamed; after it, nothing is selected in its place.
+test "what took a renamed item's name is never trashed or deleted for it" {
+    provide { satchel.Live, std.Unsafe } {
+        for (how, big) in [(satchel.commands.Cmd.Trash, false), (.Delete, false), (.Trash, true), (.Delete, true)] {
+            for wait in [false, true] {
+                let rig = on_d("satchel-rename-taken", ["d/", "d/old/", "d/old/mine", "d/other.txt"])?
+                defer rig.close()
+                if big { rig.s.panes[0].f.scan_max = 0 }
+                rig.pick("old")
+                rig.retitle("renamed")
+                let told = rig.unheard()
+                rig.swap("renamed")?
+                rig.heard(move told)
+                assert !rig.app.busy() && rig.says() == "renamed" && rig.s.is_loading()
+                if wait {
+                    // The read lands first: the newcomer isn't what was selected, so nothing is.
+                    rig.settle()
+                    assert rig.names() == " renamed other.txt" && rig.picked() == ""
+                    assert rig.s.unavailable(rig.app, how) == .Some("Select an item first")
+                }
+                rig.s.note = .None
+                // (In a folder too big to change, the row waits for the read.)
+                let refusal = if big { UPDATING } else if how is .Trash { "was replaced since the folder was read" } else { "isn't the item you chose" }
+                rig.run(how)
+                if rig.s.asking is .Some(_) { rig.on(.Answer(.Action)) }
+                rig.settle()
+                assert rig.text("d/renamed/theirs") == "someone else's" && rig.has("aside/mine") && rig.has("d/other.txt")
+                assert rig.app.undo.len() == 1 && rig.picked() == ""
+                // It says why, plainly.
+                assert wait || rig.note().contains(refusal)
+            }
+        }
+    }
+}
+
+/// The folder at `~/d/name` is moved to `~/aside`, and another is made in its place.
+priv fn Rig.swap(r: Rig, name: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.fs.rename(r.path("d/$name"), r.path("aside"))?
+    satchel.fs.create_dir(r.path("d/$name"))?
+    r.write("d/$name/theirs", "someone else's")?
+}
+
+/// The same for a file and for a batch, whose results the read selects by name.
+test "what took a name a batch gave is never selected for it" {
+    provide { satchel.Live, std.Unsafe } {
+        for big in [false, true] {
+            let rig = on_d("satchel-rename-batch-taken", ["d/", "d/a", "d/b", "d/c"])?
+            defer rig.close()
+            if big { rig.s.panes[0].f.scan_max = 0 }
+            rig.pick_all(["a", "b"])
+            rig.can(.Rename)
+            rig.on(.Batch(.Edit { field: .Replace, change: says("new {n}") }))
+            rig.settle()
+            rig.on(.Batch(.Apply))
+            let told = rig.unheard()
+            assert rig.inside("d") == " c new 1 new 2"
+            rig.replace("d/new 2")?
+            rig.heard(move told)
+            rig.settle()
+            assert rig.names() == " c new 1 new 2" && rig.picked() == " new 1"
+            rig.did(.Trash)
+            assert rig.inside("d") == " .trash c new 2" && rig.text("d/new 2") == "someone else's"
+        }
+    }
+}
+
+/// A rename that goes well has nothing to say, is undoable, and shows at once; one that's refused says why and
+/// puts the row right; while another operation runs the field stays open.
+test "an inline rename runs on the worker" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-worker", ["d/", "d/a.txt"])?
+        defer rig.close()
+        rig.pick("a.txt")
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(r) && r.edit.value == "a.txt" && r.edit.selected() == "a"
+        assert rig.fx.contains(Fx.Focus("rename"))
+        rig.enter("b.txt")
+        assert rig.s.rename is .None && rig.app.busy() && rig.has("d/a.txt") && rig.says() == "b.txt"
+        rig.settle()
+        assert rig.inside("d") == " b.txt" && rig.s.note is .None && rig.app.undo.len() == 1 && rig.picked() == " b.txt"
+        rig.did(.NewFolder)
+        assert rig.has("d/untitled folder") && rig.s.rename is .Some(_) && rig.app.undo.len() == 2
+        assert rig.key("escape") && rig.s.rename is .None && rig.picked() == " untitled folder"
+        // Refused: the list shows what's on disk.
+        rig.write("d/c.txt", "c")?
+        rig.pick("b.txt")
+        rig.retitle("c.txt")
+        rig.settle()
+        assert rig.note() == "“c.txt” already exists" && rig.row("b.txt") is .Some(_) && rig.text("d/c.txt") == "c"
+        // Nothing to do, and names nothing can have.
+        rig.pick("b.txt")
+        for same in ["", "  ", "b.txt", " b.txt "] {
+            rig.retitle(same)
+            assert !rig.app.busy() && rig.s.rename is .None
+        }
+        for bad in ["x/y", ".", ".."] {
+            rig.retitle(bad)
+            assert !rig.app.busy() && rig.note() == "“$bad” isn't a valid name"
+        }
+        // Busy: the field stays open, and goes once it can.
+        rig.pick("c.txt")
+        rig.can(.Duplicate)
+        rig.pick("b.txt")
+        rig.run(.Rename)
+        rig.enter("d.txt")
+        assert rig.s.rename is .Some(r) && r.edit.value == "d.txt" && rig.note() == BUSY
+        assert rig.s.unavailable(rig.app, .NewFolder) == .Some(BUSY)
+        rig.settle()
+    }
+}
+
+/// Starting a rename and cancelling it leaves the selection exactly as it was: one item selected with the
+/// cursor ⌘-clicked off another stays that item, not the cursor's.
+test "a cancelled rename leaves the selection as it was" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-cancel", ["d/", "d/a", "d/b", "d/c"])?
+        defer rig.close()
+        rig.s.panes[0].f.select(0)
+        rig.s.panes[0].f.toggle_mark(1)
+        rig.s.panes[0].f.toggle_mark(1)
+        assert rig.picked() == " a"
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(r) && r.os.eq_bytes("a")
+        // Keys that reach the window while the field hasn't got them are still its own.
+        assert rig.key("down") && rig.s.rename is .Some(_)
+        rig.on(.Rename(.Cancel))
+        assert rig.s.rename is .None && rig.picked() == " a"
+    }
+}
+
+/// The rename is on disk, its old name made again by someone else, and the folder read before what the rename
+/// came to is heard: what's selected is the item, under its new name.
+test "a read after the rename is on disk follows the item" {
+    provide { satchel.Live, std.Unsafe } {
+        for hide in [false, true] {
+            let rig = on_d("satchel-rename-follow", ["d/", "d/a", "d/b"])?
+            defer rig.close()
+            rig.pick("a")
+            rig.retitle("renamed")
+            if hide { rig.can(.NewTab) }
+            let told = rig.unheard()
+            rig.write("d/a", "newcomer")?
+            if hide { rig.can(.PrevTab) } else { rig.s.reload(mut rig.app) }
+            while rig.s.is_loading() { if !rig.land() { assert rig.app.desk.work() } }
+            assert rig.app.busy() && rig.picked() == " renamed"
+            rig.heard(move told)
+            rig.settle()
+            assert rig.picked() == " renamed" && rig.text("d/a") == "newcomer"
+        }
+    }
+}
+
+/// It lands, or fails, while its tab is hidden: shown again, the tab has the item selected under the name it
+/// has, with no label.
+test "a rename that ends while its tab is hidden" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-hidden", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        for (new, now) in [("renamed", " renamed"), ("b", " a")] {
+            rig.pick("a")
+            rig.retitle(new)
+            rig.can(.NewTab)
+            rig.settle()
+            assert !rig.app.busy()
+            rig.can(.PrevTab)
+            rig.settle()
+            assert rig.picked() == now && " ${rig.says()}" == now && rig.s.unavailable(rig.app, .Duplicate) is .None
+            rig.can(.NextTab)
+            rig.can(.CloseTab)
+            rig.settle()
+            if new == "renamed" { satchel.fs.rename(rig.path("d/renamed"), rig.path("d/a"))?; rig.did(.Reload) }
+        }
+    }
+}
+
+/// Someone else's folder under the old name, chosen before the rename is heard of, stays what's selected.
+test "a late outcome never redirects a newcomer" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-late", ["d/", "d/old/"])?
+        defer rig.close()
+        rig.pick("old")
+        rig.retitle("renamed")
+        let told = rig.unheard()
+        satchel.fs.create_dir(rig.path("d/old"))?
+        rig.s.reload(mut rig.app)
+        while rig.s.is_loading() { if !rig.land() { assert rig.app.desk.work() } }
+        assert rig.app.busy()
+        rig.pick("old")
+        assert rig.says() == "old"
+        rig.can(.Split)
+        rig.heard(move told)
+        assert rig.picked() == " old"
+        rig.settle()
+        assert rig.picked() == " old"
+    }
+}
+
+/// A navigation started before the rename's outcome is in, and failing: the folder is read again anyway, and
+/// the item is selected under its new name.
+test "a failed navigation never strands a renamed row" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-nav", ["d/", "d/old"])?
+        defer rig.close()
+        rig.pick("old")
+        rig.retitle("renamed")
+        rig.s.go_to(mut rig.app, rig.path("d/not-here"))
+        rig.settle()
+        assert rig.at() == rig.path("d") && rig.s.cur().labels.is_empty() && !rig.s.cur().updating() && rig.picked() == " renamed"
+    }
+}
+
+/// Renamed again: once the first has landed, as any rename.
+test "a renamed row is renamed again" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-twice", ["d/", "d/a", "d/b"])?
+        defer rig.close()
+        rig.pick("a")
+        rig.retitle("first")
+        rig.run(.Rename)
+        assert rig.s.rename is .None && rig.note() == UPDATING
+        rig.finish()
+        rig.settle()
+        rig.retitle("second")
+        rig.settle()
+        assert rig.picked() == " second" && rig.text("d/second") == "d/a" && rig.inside("d") == " b second"
+        // One undo each.
+        rig.did(.Undo)
+        rig.did(.Undo)
+        assert rig.inside("d") == " a b" && rig.picked() == " a"
+    }
+}
+
+/// New File makes "untitled.txt" and, once it's listed, renames it inline with the name before its extension
+/// selected, in each view: in the columns, in the active column's folder.
+test "New File starts its rename in every view" {
+    provide { satchel.Live, std.Unsafe } {
+        for view in [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles, .AsColumns] {
+            let rig = on_d("satchel-new-file-view", ["d/", "d/f0", "d/f1", "d/Docs/", "d/Docs/readme"])?
+            defer rig.close()
+            if view != .AsList { rig.did(view) }
+            let here = "d"
+            if view is .AsColumns {
+                rig.pick("Docs")
+                rig.did(.Into)
+                assert rig.s.cur().cols is .Some(_) && rig.at() == rig.path("d/Docs")
+                here = "d/Docs"
+            }
+            rig.can(.NewFile)
+            assert rig.app.busy()
+            rig.settle()
+            assert rig.text("$here/untitled.txt") == "" && rig.has("$here/untitled.txt")
+            assert rig.s.rename is .Some(r) && r.os.eq_bytes("untitled.txt") && r.edit.value == "untitled.txt" && r.edit.selected() == "untitled" && rig.s.note is .None
+            rig.enter("notes.md")
+            rig.settle()
+            assert rig.has("$here/notes.md") && !rig.has("$here/untitled.txt") && rig.app.undo.len() == 2
+        }
+    }
+}
+
+/// With a folder selected in the columns (its contents open in the next one), new items go beside it, in the
+/// column holding the selection.
+test "in the columns new items go where the selection is" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-new-columns", ["d/", "d/sub/"])?
+        defer rig.close()
+        rig.did(.AsColumns)
+        rig.pick("sub")
+        rig.carry()
+        rig.settle()
+        for cmd in [satchel.commands.Cmd.NewFile, .NewFolder] {
+            rig.did(cmd)
+            let _ = rig.key("escape")
+        }
+        assert rig.inside("d") == " sub untitled folder untitled.txt" && rig.inside("d/sub") == ""
+    }
+}
+
+/// The folder on screen was replaced since it was listed: New File and New Folder make nothing, in either
+/// folder, and say why.
+test "New File refuses a folder replaced since it was listed" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-new-replaced", ["d/", "d/here/"])?
+        defer rig.close()
+        for cmd in [satchel.commands.Cmd.NewFile, .NewFolder] {
+            rig.go(rig.path("d/here"))
+            satchel.fs.rename(rig.path("d/here"), rig.path("d/moved"))?
+            satchel.fs.create_dir(rig.path("d/here"))?
+            rig.did(cmd)
+            assert rig.note().starts_with("Nothing was made: “here” is another folder now") && rig.s.rename is .None
+            assert rig.inside("d/here") == "" && rig.inside("d/moved") == ""
+            satchel.fs.remove_dir(rig.path("d/moved"))?
+            rig.go(rig.path("d"))
+        }
+    }
+}
+
+/// A filter that would hide the new file ("rep" shows report.txt) is cleared, so it shows, and the rename
+/// starts on it, in every view.
+test "New File under a filter renames the new file, not another" {
+    provide { satchel.Live, std.Unsafe } {
+        for view in [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles, .AsColumns] {
+            let rig = on_d("satchel-new-filter", ["d/", "d/report.txt", "d/notes.md"])?
+            defer rig.close()
+            if view != .AsList { rig.did(view) }
+            rig.type("rep")
+            assert rig.cursor() == "report.txt" && rig.names() == " report.txt"
+            rig.did(.NewFile)
+            assert rig.has("d/untitled.txt") && rig.s.cur().filter == "" && rig.cursor() == "untitled.txt"
+            assert rig.s.rename is .Some(r) && r.os.eq_bytes("untitled.txt")
+        }
+    }
+}
+
+/// The new file is moved away, or another takes its name, before it's listed: no rename starts on whatever row
+/// is there instead.
+test "New File starts no rename on a row that isn't it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-new-gone", ["d/", "d/a.txt"])?
+        defer rig.close()
+        rig.can(.NewFile)
+        let told = rig.unheard()
+        satchel.fs.rename(rig.path("d/untitled.txt"), rig.path("d/moved.txt"))?
+        rig.heard(move told)
+        assert rig.s.is_loading()
+        rig.settle()
+        assert rig.s.rename is .None
+        rig.can(.NewFile)
+        let told = rig.unheard()
+        rig.replace("d/untitled.txt")?
+        rig.heard(move told)
+        rig.settle()
+        assert rig.s.rename is .None && rig.text("d/untitled.txt") == "someone else's"
+    }
+}
+
+/// An item renamed in one window while another trashes it: the rename ends once the folder is read again.
+/// Its field went with the row, and would otherwise keep every key.
+test "a rename of an item another window removed ends" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-gone", ["d/", "d/file.txt", "d/other"])?
+        defer rig.close()
+        rig.run(.NewWindow)
+        rig.settle()
+        rig.pick("file.txt")
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(_)
+        let here = rig.s.win
+        rig.turn_to(rig.more[0].win)
+        rig.pick("file.txt")
+        rig.did(.Trash)
+        rig.turn_to(here)
+        assert rig.s.rename is .None && rig.names() == " other"
+    }
+}
+
+/// The field shows a line break in a name as a space. Return on an untouched field renames nothing all the same.
+test "an untouched name with a line break in it stays as it is" {
+    // Windows has no such names.
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let rig = on_d("satchel-rename-break", ["d/", "d/a\nb.txt"])?
+        defer rig.close()
+        rig.pick("a\nb.txt")
+        rig.run(.Rename)
+        assert rig.s.rename is .Some(r) && r.edit.value == "a b.txt" && r.edit.selected() == "a b"
+        rig.on(.Rename(.Done))
+        assert !rig.app.busy() && rig.s.rename is .None
+        rig.settle()
+        assert rig.has("d/a\nb.txt") && !rig.has("d/a b.txt")
+        rig.run(.Rename)
+        rig.enter("c.txt")
+        rig.settle()
+        assert rig.has("d/c.txt") && !rig.has("d/a\nb.txt")
+    }
+}

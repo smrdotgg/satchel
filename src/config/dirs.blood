@@ -1,0 +1,80 @@
+/// Where the settings are kept, and what `~` stands for: read from the environment once, on the main
+/// thread, and handed to whatever needs them.
+namespace satchel.config
+
+/// The folders the settings go by.
+@derive(Eq, Show)
+pub struct Dirs {
+    /// The user's folder, which `~` stands for. `/` when the environment doesn't say.
+    pub home: std.path.OsPath
+    /// The folder the settings file and `columns.toml` are in: `None` without a home folder to put it
+    /// in. It may not exist yet.
+    pub config: Option<std.path.OsPath>
+}
+
+/// The environment variables that decide it.
+priv struct Vars {
+    root: Option<std.path.OsPath> = .None
+    home: Option<std.path.OsPath> = .None
+    xdg_config: Option<std.path.OsPath> = .None
+    app_data: Option<std.path.OsPath> = .None
+    user_profile: Option<std.path.OsPath> = .None
+    home_drive: Option<std.path.OsPath> = .None
+    home_path: Option<std.path.OsPath> = .None
+}
+
+/// Reads the environment. On the main thread only: another can't.
+pub fn Dirs.read() -> Dirs needs { satchel.Os } {
+    let vars = Vars {
+        root: set("RUNE_DIRS_ROOT")
+        home: set("HOME")
+        xdg_config: set("XDG_CONFIG_HOME")
+        app_data: set("APPDATA")
+        user_profile: set("USERPROFILE")
+        home_drive: set("HOMEDRIVE")
+        home_path: set("HOMEPATH")
+    }
+    Dirs { home: satchel.fs.home(), config: config_in(vars, satchel.commands.KeyPlatform.current()) }
+}
+
+/// A variable that's set to something.
+priv fn set(name: str) -> Option<std.path.OsPath> needs { satchel.Os } {
+    let .Some(b) = std.sys.Env.var_bytes(name) else { return .None }
+    if b.len() == 0 { .None } else { .Some(std.path.OsPath.from_bytes(b)) }
+}
+
+/// Satchel's folder for settings on `platform`:
+///
+/// - macOS `~/Library/Application Support/Satchel`
+/// - Windows `%APPDATA%\Satchel`, or `<home>\AppData\Roaming\Satchel` when that isn't set
+/// - elsewhere `$XDG_CONFIG_HOME/satchel`, or `~/.config/satchel` when that isn't set or isn't a whole
+///   path, as the XDG rules say.
+///
+/// `RUNE_DIRS_ROOT` moves it to `<root>/config`, so a test or an isolated run leaves the real one alone.
+priv fn config_in(v: Vars, platform: satchel.commands.KeyPlatform) -> Option<std.path.OsPath> {
+    let own = if platform is .Linux { "satchel" } else { "Satchel" }
+    if v.root is .Some(root) { return .Some(root.join_str("config").join_str(own)) }
+    match platform {
+        .Mac => if v.home is .Some(h) { .Some(h.join_str("Library").join_str("Application Support").join_str(own)) } else { .None }
+        .Windows => {
+            if v.app_data is .Some(d) { return .Some(d.join_str(own)) }
+            if windows_home(v) is .Some(h) { .Some(h.join_str("AppData").join_str("Roaming").join_str(own)) } else { .None }
+        }
+        .Linux => {
+            if v.xdg_config is .Some(d) && d.is_absolute_in(.Posix) { return .Some(d.join_str(own)) }
+            if v.home is .Some(h) { .Some(h.join_str(".config").join_str(own)) } else { .None }
+        }
+    }
+}
+
+priv fn windows_home(v: Vars) -> Option<std.path.OsPath> {
+    if v.user_profile is .Some(p) { return .Some(p.clone()) }
+    if v.home_drive is .Some(d) && v.home_path is .Some(p) {
+        // Put together as text: the second begins with the separator.
+        let whole: Vec<u8> = []
+        for b in d.view_of() { whole.push(b) }
+        for b in p.view_of() { whole.push(b) }
+        return .Some(std.path.OsPath.from_bytes(whole))
+    }
+    .None
+}

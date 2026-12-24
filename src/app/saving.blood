@@ -1,0 +1,81 @@
+/// The list's columns and the settings on their way to their files. Each is what's still to be
+/// written, as plain data the UI thread keeps; the writing runs on a worker, one write at a time in a
+/// lane of its own.
+namespace satchel.app
+
+/// The columns: only the newest matter.
+pub struct ColsSaver {
+    /// Where they're kept; `None`: nowhere.
+    pub file: Option<std.path.OsPath>
+    priv home: std.path.OsPath
+    priv due: Option<satchel.listcols.ListCols> = .None
+    priv out: bool = false
+    priv failures: satchel.persist.Failures
+}
+
+/// The settings' changes, in the order they were made.
+pub struct SettingsSaver {
+    /// Where they're kept; `None`: nowhere.
+    pub file: Option<std.path.OsPath>
+    priv home: std.path.OsPath
+    priv due: Vec<satchel.config.Change> = []
+    priv out: bool = false
+}
+
+/// What a worker is to write.
+pub enum Save {
+    Cols { file: std.path.OsPath, home: std.path.OsPath, cols: satchel.listcols.ListCols }
+    Settings { file: std.path.OsPath, home: std.path.OsPath, changes: Vec<satchel.config.Change> }
+}
+
+/// How it went.
+pub enum Saved {
+    Cols(Result<(), str>)
+    /// Something to say, whether it failed or not.
+    Settings(Option<satchel.config.Note>)
+}
+
+pub fn Save.run(s: Save) -> Saved needs { satchel.Os } {
+    match s {
+        .Cols { file, home, cols } => .Cols(match (try satchel.listcols.save(file, cols, home)) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.say.clone()) })
+        .Settings { file, home, changes } => .Settings(satchel.config.save(file, changes, home))
+    }
+}
+
+pub fn ColsSaver.new(file: Option<std.path.OsPath>, home: std.path.OsPath) -> ColsSaver {
+    ColsSaver { file: file.clone(), home: home.clone(), failures: satchel.persist.Failures.new() }
+}
+
+pub fn ColsSaver.save(mut s: ColsSaver, cols: satchel.listcols.ListCols) { if s.file is .Some(_) { s.due = .Some(cols) } }
+
+/// The next write, if one is due and none is out.
+pub fn ColsSaver.start(mut s: ColsSaver) -> Option<Save> {
+    if s.out { return .None }
+    let .Some(file) = s.file.clone() else { return .None }
+    let .Some(cols) = std.mem.take(mut s.due) else { return .None }
+    s.out = true
+    .Some(.Cols { file: move file, home: s.home.clone(), cols })
+}
+
+/// How the write went. What to say, once per run of failures.
+pub fn ColsSaver.done(mut s: ColsSaver, r: Result<(), str>) -> Option<str> {
+    s.out = false
+    s.failures.note(r) { why => why.clone() }
+}
+
+pub fn ColsSaver.idle(s: ColsSaver) -> bool { !s.out && s.due is .None }
+
+pub fn SettingsSaver.new(file: Option<std.path.OsPath>, home: std.path.OsPath) -> SettingsSaver { SettingsSaver { file: file.clone(), home: home.clone() } }
+
+pub fn SettingsSaver.save(mut s: SettingsSaver, change: satchel.config.Change) { if s.file is .Some(_) { s.due.push(change.clone()) } }
+
+pub fn SettingsSaver.start(mut s: SettingsSaver) -> Option<Save> {
+    if s.out || s.due.is_empty() { return .None }
+    let .Some(file) = s.file.clone() else { return .None }
+    s.out = true
+    .Some(.Settings { file: move file, home: s.home.clone(), changes: std.mem.take(mut s.due) })
+}
+
+pub fn SettingsSaver.done(mut s: SettingsSaver) { s.out = false }
+
+pub fn SettingsSaver.idle(s: SettingsSaver) -> bool { !s.out && s.due.is_empty() }

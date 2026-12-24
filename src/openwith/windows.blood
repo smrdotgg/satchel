@@ -1,0 +1,49 @@
+/// Windows' own Open With dialog.
+namespace satchel.openwith
+
+/// `OPENASINFO`: two addresses of text, then what to offer.
+@repr(C)
+pub struct OpenAsInfo { priv file: u64, priv class: u64 = 0, priv flags: u32 }
+
+/// Each `[u16]` ends with a NUL.
+@target(os: "windows")
+pub shareable extern service WinShell {
+    fn com_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
+    fn com_end() = "CoUninitialize";
+    fn open_with(parent: u64, info: OpenAsInfo) -> i32 = "SHOpenWithDialog";
+    /// A copy of the text, at an address that stays put; [`WinShell.free`] frees it.
+    fn copy(@ptr text: [u16]) -> u64 = "StrDupW";
+    fn free(address: u64) -> u64 = "LocalFree";
+}
+
+/// `OAIF_ALLOW_REGISTRATION | OAIF_EXEC`: it may be made the default, and it opens the file.
+priv const REGISTER_AND_OPEN: u32 = 5
+/// `COINIT_APARTMENTTHREADED`.
+priv const APARTMENT: u32 = 2
+
+/// Shows Windows' own Open With dialog for `file` (it lists the apps, the default first, and
+/// "Choose another app"), on a thread of its own: it's modal and waits for the user. A `headless`
+/// run shows nothing.
+pub fn windows_dialog(file: std.path.OsPath, headless: bool) needs { satchel.Os } {
+    if !headless { satchel.host.ask_open_with(file) }
+}
+
+/// The dialog itself, for its own thread: it returns once it's answered.
+pub fn show_dialog(file: std.path.OsPath) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = WinShell.com_start(0, APARTMENT)
+    let at = WinShell.copy(wide(file.view_of()))
+    if at != 0 {
+        let _ = WinShell.open_with(0, OpenAsInfo { file: at, flags: REGISTER_AND_OPEN })
+        let _ = WinShell.free(at)
+    }
+    WinShell.com_end()
+}
+
+/// `text` (UTF-8, or a Windows name as `OsPath` holds it) as Windows reads it, with a NUL at the
+/// end.
+pub fn wide(text: [u8]) -> Vec<u16> {
+    let out = (try std.utf16.wtf8_to_utf16(text)).ok() ?? std.utf16.utf8_to_utf16(std.text.from_utf8_lossy(text))
+    out.push(0)
+    out
+}

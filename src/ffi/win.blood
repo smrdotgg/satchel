@@ -1,0 +1,84 @@
+/// The Windows calls made here rather than through `std`, which can't name every path (a name may
+/// hold half a surrogate pair) and keeps few of these. All of them answer 0 for "no" (or -1 for a
+/// handle), with the reason in `last_error`.
+namespace satchel.ffi
+
+/// `INVALID_HANDLE_VALUE`.
+pub const NO_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A `FILETIME`: 100 ns steps since 1601.
+@derive(Copy, Eq)
+@repr(C)
+pub struct FileTime { pub lo: u32, pub hi: u32 }
+
+/// `BY_HANDLE_FILE_INFORMATION`.
+@derive(Copy)
+@repr(C)
+pub struct ByHandle {
+    pub attrs: u32, pub created: FileTime, pub accessed: FileTime, pub modified: FileTime,
+    pub volume: u32, pub size_hi: u32, pub size_lo: u32, pub links: u32, pub index_hi: u32, pub index_lo: u32,
+}
+
+/// `WIN32_FIND_DATAW`.
+@repr(C)
+pub struct FindData {
+    pub attrs: u32, pub created: FileTime, pub accessed: FileTime, pub modified: FileTime,
+    pub size_hi: u32, pub size_lo: u32, pub tag: u32, pub reserved: u32,
+    pub name: [u16; 260], pub short: [u16; 14],
+}
+
+/// `OVERLAPPED`, for the lock calls, which take a place in the file.
+@derive(Copy)
+@repr(C)
+pub struct Overlapped { pub internal: u64, pub internal_high: u64, pub at_lo: u32, pub at_hi: u32, pub event: u64 }
+
+/// `PROCESS_INFORMATION`.
+@derive(Copy)
+@repr(C)
+pub struct ProcessInfo { pub process: u64, pub thread: u64, pub pid: u32, pub tid: u32 }
+
+/// `SYSTEMTIME`.
+@derive(Copy)
+@repr(C)
+pub struct SystemTime { pub year: u16, pub month: u16, pub weekday: u16, pub day: u16, pub hour: u16, pub minute: u16, pub second: u16, pub ms: u16 }
+
+/// Each `[u16]` path ends with a NUL (`wide`, `wide_path`).
+@target(os: "windows")
+pub shareable extern service Win {
+    fn last_error() -> u32 = "GetLastError";
+    fn format_message(flags: u32, source: Option<Null>, code: u32, lang: u32, @ptr mut into: [u16], len: u32, args: Option<Null>) -> u32 = "FormatMessageW";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<Null>, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read(h: Option<Null>, @ptr mut into: [u8], len: u32, mut got: u32, at: Option<Null>) -> i32 = "ReadFile";
+    fn write(h: Option<Null>, @ptr from: [u8], len: u32, mut got: u32, at: Option<Null>) -> i32 = "WriteFile";
+    fn seek(h: u64, by: i64, mut at: i64, from: u32) -> i32 = "SetFilePointerEx";
+    fn flush(h: u64) -> i32 = "FlushFileBuffers";
+    fn by_handle(h: u64, mut into: ByHandle) -> i32 = "GetFileInformationByHandle";
+    fn by_handle_ex(h: u64, class: u32, @ptr mut into: [u8], len: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn set_by_handle(h: u64, class: u32, @ptr info: [u8], len: u32) -> i32 = "SetFileInformationByHandle";
+    fn set_file_time(h: u64, created: Option<FileTime>, accessed: Option<FileTime>, modified: Option<FileTime>) -> i32 = "SetFileTime";
+    fn get_attrs(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn set_attrs(@ptr path: [u16], attrs: u32) -> i32 = "SetFileAttributesW";
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn copy_file(@ptr from: [u16], @ptr to: [u16], tell: |i64, i64, i64, i64, u32, u32, Option<Null>, Option<Null>, std.ffi.Ctx| -> u32, ctx: std.ffi.Ctx, @ptr cancel: Option<[u32]>, flags: u32) -> i32 = "CopyFileExW";
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn create_dir(@ptr path: [u16], security: Option<Null>) -> i32 = "CreateDirectoryW";
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn hard_link(@ptr to: [u16], @ptr from: [u16], security: Option<Null>) -> i32 = "CreateHardLinkW";
+    fn symbolic_link(@ptr at: [u16], @ptr target: [u16], flags: u32) -> u8 = "CreateSymbolicLinkW";
+    fn find_first(@ptr path: [u16], level: u32, mut into: FindData, op: u32, filter: Option<Null>, flags: u32) -> u64 = "FindFirstFileExW";
+    fn find_next(h: u64, mut into: FindData) -> i32 = "FindNextFileW";
+    fn find_close(h: u64) -> i32 = "FindClose";
+    fn disk_space(@ptr path: [u16], mut free: u64, mut total: u64, mut all_free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn volume_name(@ptr mount: [u16], @ptr mut into: [u16], len: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
+    fn lock(h: u64, flags: u32, reserved: u32, len_lo: u32, len_hi: u32, mut at: Overlapped) -> i32 = "LockFileEx";
+    fn final_path(h: u64, @ptr mut into: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn full_path(@ptr path: [u16], len: u32, @ptr mut into: [u16], file: Option<Null>) -> u32 = "GetFullPathNameW";
+    fn device_io(h: u64, code: u32, @ptr input: Option<[u8]>, in_len: u32, @ptr mut into: [u8], out_len: u32, mut got: u32, at: Option<Null>) -> i32 = "DeviceIoControl";
+    fn create_process(app: Option<Null>, @ptr mut line: [u16], proc_security: Option<Null>, thread_security: Option<Null>, inherit: i32, flags: u32, env: Option<Null>, dir: Option<Null>, @ptr startup: [u64], mut info: ProcessInfo) -> i32 = "CreateProcessW";
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn to_system_time(t: FileTime, mut into: SystemTime) -> i32 = "FileTimeToSystemTime";
+    fn from_system_time(t: SystemTime, mut into: FileTime) -> i32 = "SystemTimeToFileTime";
+    fn to_local(zone: Option<Null>, utc: SystemTime, mut local: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTimeEx";
+}

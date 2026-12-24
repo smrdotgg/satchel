@@ -1,0 +1,72 @@
+namespace satchel.persist
+
+priv fn at(d: str, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d).join_str(name) }
+
+test "replacing makes the folder and leaves no temporary file" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-persist-replace") { d =>
+            let p = at(d, "sub/deep/file.txt")
+            for how in [Durability.Plain, .Durable] {
+                replace(p, "one", how)?
+                replace(p, "two", how)?
+                assert satchel.fs.read_to_string(p)? == "two"
+            }
+            // Only the file.
+            assert satchel.fs.listed("$d/sub/deep").len() == 1
+            // A failed rename (the target is a folder with something in it) removes the temporary file.
+            satchel.fs.create_dir_all(at(d, "blocked/x"))?
+            assert (try replace(at(d, "blocked"), "x", .Plain)) is .Err(_)
+            // `sub` and `blocked`, nothing else.
+            assert satchel.fs.listed(d).len() == 2
+        }?
+    }
+}
+
+test "temporary names are never reused" {
+    provide { satchel.Live, std.Unsafe } {
+        let p = std.path.OsPath.from_str("/x/history.log")
+        let (a, b) = (temp_beside(p)?, temp_beside(p)?)
+        assert a != b && satchel.fs.parent(a) == .Some(std.path.OsPath.from_str("/x"))
+        assert satchel.fs.file_name(a) is .Some(n) && n.starts_with_bytes("history.log.") && n.ends_with_bytes(".tmp")
+    }
+}
+
+test "a run of failures is said once" {
+    let f = Failures.new()
+    let said: Vec<str> = []
+    let results: Vec<Result<(), str>> = [.Err("a"), .Err("b"), .Ok(()), .Err("c")]
+    for r in results { if f.note(r, { e => e.clone() }) is .Some(s) { said.push(s) } }
+    assert said == ["a", "c"]
+}
+
+/// While one holds the lock nobody else gets it, and it's free again after, however that ended.
+test "a file's lock is held by one at a time" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-persist-lock") { d =>
+            let p = at(d, "sub/history.log")
+            assert lock_of(p)? == at(d, "sub/history.lock")
+            let lock = lock_of(p)?
+            let n: u64 = locked(p, { => assert !free(lock); .Ok(7u64) })?
+            assert n == 7 && free(lock)
+            let r: Result<u64, satchel.fs.IoError> = try locked(p, { => .Err(satchel.fs.IoError.of(.Other, "no")) })
+            assert r is .Err(e) && e.say == "no"
+            assert free(lock)
+            // It's never the file itself that's made.
+            assert !satchel.fs.exists(p)
+        }?
+    }
+}
+
+/// Whether the lock file at `p` could be taken now, without waiting for it.
+priv fn free(p: std.path.OsPath) -> bool needs { satchel.Os } {
+    let .Ok(f) = (try satchel.fs.File.open_how(p, satchel.fs.How { write: true })) else { return false }
+    defer satchel.fs.File.close(move f)
+    if std.os.target() is .Windows {
+        let o = satchel.ffi.Overlapped { internal: 0, internal_high: 0, at_lo: 0, at_hi: 0, event: 0 }
+        // LOCKFILE_FAIL_IMMEDIATELY too.
+        return satchel.ffi.Win.lock(f.handle(), 3, 0, std.u32.MAX, std.u32.MAX, mut o) != 0
+    }
+    // LOCK_NB too.
+    if std.os.target() is .Linux | .MacOs { return (try satchel.ffi.Unix.flock(f.fd(), 6)) is .Ok(_) }
+    false
+}

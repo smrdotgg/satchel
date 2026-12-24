@@ -1,0 +1,153 @@
+/// How a [`Chord`] reads: the names a chord string uses, the text a settings file keeps, and the
+/// keycaps of each platform. One table per kind of name serves reading, writing and labels.
+namespace satchel.commands
+
+/// Each modifier's names, the one it's written with first, and its keycap on macOS and elsewhere, in
+/// the order they're written. Super's keycap reads "Win" on Windows.
+priv struct ModRow { is_: ChordMod, names: str, glyph: str, word: str }
+
+priv const MODS: [ModRow; 5] = [
+    ModRow { is_: .Primary, names: "mod primary", glyph: "⌘", word: "Ctrl" }
+    ModRow { is_: .Ctrl, names: "ctrl control", glyph: "⌃", word: "Ctrl" }
+    ModRow { is_: .Alt, names: "alt option opt", glyph: "⌥", word: "Alt" }
+    ModRow { is_: .Shift, names: "shift", glyph: "⇧", word: "Shift" }
+    ModRow { is_: .Super, names: "super cmd command meta win logo", glyph: "⌘", word: "Super" }
+]
+
+/// Each named key: its names, the one it's written with first, and its keycap on macOS and elsewhere.
+priv struct KeyRow { is_: ChordKey, names: str, glyph: str, word: str }
+
+priv const KEYS: [KeyRow; 18] = [
+    KeyRow { is_: .Enter, names: "enter return", glyph: "↩", word: "Enter" }
+    KeyRow { is_: .Tab, names: "tab", glyph: "⇥", word: "Tab" }
+    KeyRow { is_: .Escape, names: "escape esc", glyph: "⎋", word: "Esc" }
+    KeyRow { is_: .Backspace, names: "backspace", glyph: "⌫", word: "Backspace" }
+    KeyRow { is_: .Delete, names: "delete del", glyph: "⌦", word: "Delete" }
+    KeyRow { is_: .Insert, names: "insert ins", glyph: "Insert", word: "Insert" }
+    KeyRow { is_: .Home, names: "home", glyph: "↖", word: "Home" }
+    KeyRow { is_: .End, names: "end", glyph: "↘", word: "End" }
+    KeyRow { is_: .PageUp, names: "pageup pgup", glyph: "⇞", word: "Page Up" }
+    KeyRow { is_: .PageDown, names: "pagedown pgdn", glyph: "⇟", word: "Page Down" }
+    KeyRow { is_: .Left, names: "left arrowleft", glyph: "←", word: "←" }
+    KeyRow { is_: .Right, names: "right arrowright", glyph: "→", word: "→" }
+    KeyRow { is_: .Up, names: "up arrowup", glyph: "↑", word: "↑" }
+    KeyRow { is_: .Down, names: "down arrowdown", glyph: "↓", word: "↓" }
+    KeyRow { is_: .ContextMenu, names: "contextmenu menu", glyph: "Menu", word: "Menu" }
+    KeyRow { is_: .PrintScreen, names: "printscreen prtsc", glyph: "Print Screen", word: "Print Screen" }
+    KeyRow { is_: .ScrollLock, names: "scrolllock", glyph: "Scroll Lock", word: "Scroll Lock" }
+    KeyRow { is_: .Pause, names: "pause break", glyph: "Pause", word: "Pause" }
+]
+
+/// Characters a chord string can also name. They're written by name only when the syntax uses them
+/// itself (space, "+", ","); the rest read as themselves.
+priv struct CharRow { is_: u32, name: str }
+
+priv const CHARS: [CharRow; 13] = [
+    CharRow { is_: ' ', name: "space" }, CharRow { is_: '+', name: "plus" }, CharRow { is_: ',', name: "comma" }
+    CharRow { is_: '-', name: "minus" }, CharRow { is_: '=', name: "equal" }, CharRow { is_: '.', name: "period" }
+    CharRow { is_: '/', name: "slash" }, CharRow { is_: '\\', name: "backslash" }, CharRow { is_: '`', name: "backquote" }
+    CharRow { is_: ';', name: "semicolon" }, CharRow { is_: '\'', name: "quote" }
+    CharRow { is_: '[', name: "bracketleft" }, CharRow { is_: ']', name: "bracketright" }
+]
+
+/// Whether `name` is one of `names`, which spaces separate.
+priv fn among(names: str, name: str) -> bool {
+    for n in names.split(" ") { if n == name { return true } }
+    false
+}
+
+priv fn first_of(names: str) -> str {
+    let end = match std.text.find_byte_from(names, 0, |c| c == ' ') { .Some(i) => i, .None => names.len() }
+    let first: view str = names[0..end]
+    first.to_owned()
+}
+
+priv fn modifier_named(name: str) -> Option<ChordMod> {
+    for m in MODS { if among(m.names, name) { return .Some(m.is_) } }
+    .None
+}
+
+priv fn key_named_word(name: str) -> Option<ChordKey> {
+    for k in KEYS { if among(k.names, name) { return .Some(k.is_) } }
+    .None
+}
+
+priv fn char_named(name: str) -> Option<u32> {
+    for c in CHARS { if c.name == name { return .Some(c.is_) } }
+    .None
+}
+
+/// How the chord reads here: "⇧⌘T" on macOS, "Ctrl+Shift+T" on Windows and Linux.
+pub fn Chord.label(c: Chord) -> str { c.label_on(KeyPlatform.current()) }
+
+/// How the chord reads on `platform`: macOS glyphs run together in Apple's order (⌃⌥⇧⌘), elsewhere
+/// words join with "+" in Ctrl, Alt, Shift, Win (Super) order.
+pub fn Chord.label_on(c: Chord, platform: KeyPlatform) -> str {
+    std.text.join(c.keycaps_on(platform), if platform is .Mac { "" } else { "+" })
+}
+
+/// One label per key, modifiers first, for drawing each as a keycap.
+pub fn Chord.keycaps_on(c: Chord, platform: KeyPlatform) -> Vec<str> {
+    let caps: Vec<str> = []
+    for m in c.mods_on(platform) {
+        for r in MODS {
+            if r.is_ != m { continue }
+            caps.push(if platform is .Mac { r.glyph.clone() } else if platform is .Windows && m is .Super { "Win" } else { r.word.clone() })
+        }
+    }
+    caps.push(match c.key() {
+        .Char(' ') => "Space"
+        .Char(ch) => one_char(capital(ch))
+        .Function(n) => "F$n"
+        key => named_cap(key, platform)
+    })
+    caps
+}
+
+priv fn named_cap(key: ChordKey, platform: KeyPlatform) -> str {
+    for k in KEYS { if k.is_ == key { return if platform is .Mac { k.glyph.clone() } else { k.word.clone() } } }
+    ""
+}
+
+/// `c` in capitals, when that's one character that lowercases back to it; `c` itself otherwise.
+priv fn capital(c: u32) -> u32 {
+    let .Some(ch) = std.text.Char.check(c) else { return c }
+    let up = satchel.casing.capitals(ch)
+    if up[1] == 0 && up[0] != 0x130 && lower(up[0]) == c { up[0] } else { c }
+}
+
+priv fn one_char(c: u32) -> str {
+    let s = ""
+    s.push_scalar(c)
+    s
+}
+
+/// The form `parse` reads back: modifiers in mod, ctrl, alt, shift, super order, then the key
+/// ("mod+shift+t", "ctrl+tab", "mod+comma").
+pub fn Chord.spec(c: Chord) -> str { spec_with(c, "mod") }
+
+/// [`Chord.spec`] with the primary modifier called `primary`.
+priv fn spec_with(c: Chord, primary: str) -> str {
+    let s = ""
+    for m in MODS {
+        if !c.has(m.is_) { continue }
+        s.push(if m.is_ is .Primary { primary } else { first_of(m.names) })
+        s.push("+")
+    }
+    s.push(match c.key() {
+        .Char(ch) => if ch == ' ' || ch == '+' || ch == ',' { char_name(ch) } else { one_char(ch) }
+        .Function(n) => "f$n"
+        key => key_name(key)
+    })
+    s
+}
+
+priv fn char_name(c: u32) -> str {
+    for n in CHARS { if n.is_ == c { return n.name.clone() } }
+    ""
+}
+
+priv fn key_name(key: ChordKey) -> str {
+    for k in KEYS { if k.is_ == key { return first_of(k.names) } }
+    ""
+}

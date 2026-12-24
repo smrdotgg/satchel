@@ -1,0 +1,121 @@
+namespace satchel.mounts
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+priv fn paths(v: [str]) -> Vec<std.path.OsPath> { [p(s) for s in v] }
+
+/// Up to `most` of `parts`, in any order.
+priv fn pieces(mut r: std.rand.Rng, parts: [str], most: u64) -> str {
+    let out = ""
+    for _ in 0..r.below(most + 1) { out = "$out${parts[r.below(parts.len)]}" }
+    out
+}
+
+/// What the kernel writes: `\` and three octal digits for a byte (at most `\377`); anything
+/// else is itself.
+priv fn reference(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let skip = 0u64
+    for i in 0..b.len {
+        if skip > 0 { skip -= 1; continue }
+        let v = 0u64
+        let ok = b[i] == '\\' && i + 3 < b.len
+        if ok {
+            for k in 1..4 {
+                let d = b[i + k]
+                if d < '0' || d > '7' { ok = false; break }
+                v = v * 8 + (d - '0').to_u64()
+            }
+        }
+        if ok && v < 256 { out.push(v.to_u8()); skip = 3 } else { out.push(b[i]) }
+    }
+    out
+}
+
+/// Any field: escapes undone exactly as the kernel writes them, never a trap or a wrapped byte on
+/// one it can't have written.
+test "any mount field unescapes exactly" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..250 {
+        let s = pieces(mut r, ["\\", "0", "1", "3", "4", "7", "8", "a", " ", "/", "\\040", "\\777", "\\400", "é"], 16)
+        assert unescape_bytes(s) == reference(s)
+    }
+}
+
+/// Any mount table text: never a trap, and every mount point a field that was there.
+test "any mount table parses" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let text = pieces(mut r, ["22 1 8:1 / ", "/media/a\\040b", " ", "\n", " - ", "ext4 ", "fuse.sshfs ", "nfs ", "/dev/sdb1 ", "\\", "x"], 30)
+        let lines = 1u64
+        let bytes: [u8] = text
+        for b in bytes { if b == '\n' { lines += 1 } }
+        assert Mounts.parse(text).points.len() <= lines && local_points_in(text).len() <= lines
+    }
+}
+
+/// `\777` is no byte: the kernel writes at most `\377`.
+test "an escape past a byte is left as it is" {
+    assert std.bytes.eq(unescape_bytes("/a\\777b").view_of(), "/a\\777b")
+    assert unescape_bytes("/a\\377b") == [47u8, 97, 255, 98]
+}
+
+test "reads the mount table" {
+    let m = Mounts.parse("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n36 22 0:31 / /media/my\\040disk rw,nosuid - fuse.sshfs host: rw\n37 22 0:32 /sub /srv/bind rw - ext4 /dev/root rw\n")
+    assert m.points == paths(["/", "/media/my disk", "/srv/bind"])
+    assert m.under(p("/media")) == paths(["/media/my disk"])
+    assert m.under(p("/")) == m.points
+    // The start of a name isn't a parent.
+    assert m.under(p("/srv/bin")).is_empty()
+}
+
+/// Empty Trash looks only on local disks: not a network share, a FUSE mount (but a USB
+/// disk through `fuseblk`), or the kernel's own file systems.
+test "local points leave out network, kernel and fuse mounts" {
+    let got = local_points_in("22 1 8:1 / / rw - ext4 /dev/root rw\n23 22 0:5 / /proc rw - proc proc rw\n24 22 0:31 / /media/my\\040disk rw - vfat /dev/sdb1 rw\n25 22 0:32 / /mnt/share rw - cifs //nas/share rw\n26 22 0:33 / /mnt/remote rw - fuse.sshfs host: rw\n27 22 0:34 / /media/usb rw - fuseblk /dev/sdc1 rw\n28 22 0:35 / /tmp rw - tmpfs tmpfs rw\n29 22 0:36 / /mnt/nfs rw - nfs4 server:/x rw\n")
+    assert got == paths(["/", "/media/my disk", "/media/usb", "/tmp"])
+}
+
+test "this machine's own mounts" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Linux {
+            assert Mounts.read().under(p("/")).len() > 0
+            assert Mounts.read().under(p("/proc")).len() > 0
+        }
+        let local = local_points()
+        for m in local { assert m.is_absolute() && !satchel.fs.is_under(m, p("/proc")) }
+        if !(std.os.target() is .Windows) { assert local.len() > 0 }
+    }
+}
+
+priv fn crossing(f: Fence, q: std.path.OsPath) -> bool needs { satchel.Os } fails { satchel.fs.IoError } { f.crosses(q, satchel.fs.symlink_metadata(q)?) }
+
+/// A tree's fence: other devices, and the mount points inside it, whichever way its path is
+/// written.
+test "a fence stops at other disks and at mounts inside" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-fence") { d =>
+            let real = satchel.fs.canonicalize(p(d))?
+            for f in ["tree", "tree/bind", "tree/bind/in", "tree/binder"] { satchel.fs.create_dir(satchel.fs.inside(real, f))? }
+            satchel.fs.symlink(real, real.join_str("way"), true)?
+            let mounts = Mounts.of([p("/"), satchel.fs.inside(real, "tree/bind")])
+            for root in [real.join_str("tree"), satchel.fs.inside(real, "way/tree")] {
+                let fence = Fence.new(root, mounts)
+                assert !fence.crosses(root, satchel.fs.symlink_metadata(root)?)
+                assert crossing(fence, root.join_str("bind"))?
+                assert crossing(fence, satchel.fs.inside(root, "bind/in"))?
+                assert !crossing(fence, root.join_str("binder"))?
+                assert fence.crosses_dev(root.join_str("x"), .Some(1), false) != (std.os.target() is .Windows)
+            }
+            // The root itself mounted: a removal stops, a reading walk goes on.
+            let bind = satchel.fs.inside(real, "tree/bind")
+            assert Fence.new(bind, mounts).crosses(bind, satchel.fs.symlink_metadata(bind)?)
+            assert !Fence.below(bind, mounts).crosses(bind, satchel.fs.symlink_metadata(bind)?)
+
+            // The parent's links are followed, never its own.
+            assert canonical(satchel.fs.inside(real, "way/way")) == real.join_str("way")
+            assert canonical(satchel.fs.inside(real, "gone/x")) == satchel.fs.inside(real, "gone/x")
+            assert canonical(p("/")) == p("/")
+        }?
+    }
+}

@@ -1,0 +1,224 @@
+/// Image files made for the tests, some of them wrong on purpose.
+namespace satchel.preview
+
+/// Red grows to the right, green down.
+pub fn gradient(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            px.push((x * 255 / w).to_u8())
+            px.push((y * 255 / h).to_u8())
+            px.push(128)
+            px.push(255)
+        }
+    }
+    px
+}
+
+/// A picture nothing can compress.
+pub fn noise(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let r = satchel.prop.Rng.new(seed)
+    [if i % 4 == 3 { 255u8 } else { (r.next() & 255).to_u8() } for i in 0..w * h * 4]
+}
+
+priv fn picture_of(w: u64, h: u64, move px: Vec<u8>) -> image.Image { image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px } }
+
+pub fn a_png(w: u64, h: u64, move px: Vec<u8>) -> Vec<u8> { try { image.png_encode(picture_of(w, h, move px))? } catch { _ => [] } }
+pub fn a_jpeg(w: u64, h: u64, move px: Vec<u8>, halved: bool) -> Vec<u8> {
+    let i = picture_of(w, h, move px)
+    try { if halved { image.jpeg_encode_420(i, 90)? } else { image.jpeg_encode(i, 90)? } } catch { _ => [] }
+}
+pub fn a_bmp(w: u64, h: u64, move px: Vec<u8>) -> Vec<u8> { try { image.bmp_encode(picture_of(w, h, move px))? } catch { _ => [] } }
+
+pub fn hex(s: str) -> Vec<u8> { try { std.enc.hex_decode_vec(s)? } catch { std.Malformed { .. } => [] } }
+
+/// Lossless WebP, 640 × 480: [`gradient`].
+pub fn a_webp() -> Vec<u8> {
+    hex("5249464608010000574542505650384cfb0000002f7fc2770011a04004f2276f44f43f75350112c2fffd4244ff535770dcb69124d5e69ff5fe6f03e2040c603070dbb6510701ddbe6f9cc7713deb95affbf9fffbff371ffcfd06ff5900fe22ff0280f88bfc0bfeb300fc45fe0500f117f917fc6701f88bfc0b00e22ff22ff8cf02f017f91700c45fe45ff09f05e02ff22f0088bfc8bfe03f0bc05fe45f00107f917fc17f1680bfc8bf0020fe22ff82ff2c007f917f0140fc45fe05ff5900fe22ff0280f88bfc0bfeb300fc45fe0500f117f917fc6701f88bfc0b00e22ff22ff8cf02f017f91700c45fe45ff09f05e02ff22f0088bfc8bfe03f0bc05fe45f00107f917fc17f1680bfc8bff01ffce70000")
+}
+/// Lossy WebP, 64 × 48: [`gradient`].
+pub fn a_lossy_webp() -> Vec<u8> {
+    hex("52494646ba0000005745425056503820ae0000009005009d012a400030003ed158a44bbfa523a1b00803f01a096600b11f3dc448cc052dd06ab99c54647ffd994dca5f9bc3ffffbb0000feef8432e9a6afe3fffabaef9ae9a0a30518a5992ca822e9d431ee1cc58d2b5c83f8dcec533c281b12e5f129fc1fcfcaa0b9dbb52349cdf0b96604070d5e08f962b9dd4ac891026125bfd4b17ee028a666bee838e4f3bb9dbb52349af4c7207c0b166736c18cf1a60794c56f8f2187838dc8992458000000")
+}
+/// An animation, 8 × 6: a red frame, then a green one.
+pub fn a_moving_webp() -> Vec<u8> {
+    hex("524946468400000057454250565038580a00000002000000070000050000414e494d06000000000000000000414e4d4628000000000000000000070000050000640000025650384c0f0000002f074001000710fd8ffe0722a2ff0100414e4d4628000000000000000000070000050000640000005650384c0f0000002f0740010007d0ff88fe0722a2ff0100")
+}
+/// Lossless JPEG, 4 × 3, 8-bit gray.
+pub fn a_lossless_jpeg() -> Vec<u8> {
+    hex("ffd8ffc3000b080003000401011100ffc400240000000000110000000000000000000000000102030405060708090a0b0c0d0e0f10ffda000801010004000043f9a83648a525128f690288f04b58ef4fe7ffd9")
+}
+/// Lossless JPEG, 3 × 2, 12-bit RGB, a scan for each colour, restarts.
+pub fn a_deep_jpeg() -> Vec<u8> {
+    hex("ffd8ffc300110c0002000303011100021100031100ffc400240000000000110000000000000000000000000102030405060708090a0b0c0d0e0f10ffdd00040003ffda000801010007000063ff00abe8660bff00ffd002c082637fffda000801020007000058040c3fffd05fa0502ea05fffda00080103000700005fff00600033ff00ff00ffd063ff00b3ff00d8001fffd9")
+}
+
+/// One chunk of a PNG.
+priv fn chunk(mut out: Vec<u8>, name: str, body: [u8]) {
+    let at = out.len()
+    out.push_bytes([0u8, 0, 0, 0])
+    out.put_u32_be(at, body.len.to_u32())
+    out.push_str(name)
+    out.push_bytes(body)
+    let sum = std.hash.crc32(out.view_of()[at + 4..])
+    let end = out.len()
+    out.push_bytes([0u8, 0, 0, 0])
+    out.put_u32_be(end, sum)
+}
+
+/// A PNG of `w` × `h` with `data` as its one data chunk. `kind` 0 is gray, 6 RGBA.
+pub fn png_with(w: u32, h: u32, bits: u8, kind: u8, interlaced: bool, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, bits, kind, 0, 0, if interlaced { 1 } else { 0 }]
+    head.put_u32_be(0, w)
+    head.put_u32_be(4, h)
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", data)
+    chunk(mut out, "IEND", [])
+    out
+}
+
+/// A PNG's header, and nothing worth decoding.
+pub fn png_header(w: u32, h: u32) -> Vec<u8> { png_with(w, h, 8, 6, false, [0u8, 0, 0, 0, 0, 0, 0, 0]) }
+
+/// `n` × 8 bits of GIF or JPEG data, put together a few at a time.
+struct Bits8 { out: Vec<u8> = [], held: u64 = 0, n: u64 = 0 }
+fn Bits8.low(mut b: Bits8, v: u64, width: u64) {
+    b.held = b.held | (v << b.n)
+    b.n += width
+    while b.n >= 8 {
+        b.out.push((b.held & 255).to_u8())
+        b.held = b.held >> 8
+        b.n -= 8
+    }
+}
+
+/// Where a GIF's frame goes.
+@derive(Copy)
+pub struct Put { w: u64, h: u64, left: u64, top: u64 }
+
+priv fn gif_start(cw: u64, ch: u64, f: Put, interlaced: bool) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"GIF89a")
+    for v in [cw, ch] { b.push((v & 255).to_u8()); b.push((v >> 8).to_u8()) }
+    b.push_bytes([0xF7u8, 0, 0])
+    for i in 0..256 { for _ in 0..3 { b.push(i.to_u8()) } }
+    b.push(0x2C)
+    for v in [f.left, f.top, f.w, f.h] { b.push((v & 255).to_u8()); b.push((v >> 8).to_u8()) }
+    b.push(if interlaced { 0x40 } else { 0 })
+    b.push(8)
+    b
+}
+
+priv fn gif_end(mut b: Vec<u8>, mut bits: Bits8) {
+    if bits.n > 0 { bits.low(0, 8 - bits.n) }
+    let at = 0u64
+    while at < bits.out.len() {
+        let n = std.num.min<u64>(255, bits.out.len() - at)
+        b.push(n.to_u8())
+        b.push_bytes(bits.out.view_of()[at..at + n])
+        at += n
+    }
+    b.push(0)
+    b.push(0x3B)
+}
+
+/// The gray at `x`, `y` in a GIF of [`a_gif`]'s, `w` wide: the red of [`gradient`], and `tall` more
+/// for each row.
+pub fn gray(x: u64, y: u64, w: u64, tall: u64) -> u8 { ((x * 255 / w + y * tall) & 255).to_u8() }
+
+/// A GIF of gray levels ([`gray`]) at `f` on a canvas of `cw` × `ch`.
+pub fn a_gif(cw: u64, ch: u64, f: Put, tall: u64, interlaced: bool) -> Vec<u8> {
+    let b = gif_start(cw, ch, f, interlaced)
+    let bits = Bits8 {}
+    let since = 200u64
+    let order: Vec<u64> = []
+    if interlaced {
+        for (from, step) in [(0u64, 8u64), (4, 8), (2, 4), (1, 2)] {
+            let y = from
+            while y < f.h { order.push(y); y += step }
+        }
+    } else {
+        for y in 0..f.h { order.push(y) }
+    }
+    for y in order {
+        for x in 0..f.w {
+            // Started over before the codes grow: each stays 9 bits.
+            if since == 200 { bits.low(256, 9); since = 0 }
+            bits.low(gray(x, y, f.w, tall).to_u64(), 9)
+            since += 1
+        }
+    }
+    bits.low(257, 9)
+    gif_end(mut b, mut bits)
+    b
+}
+
+/// A black GIF of any size in very few bytes: each code stands for one pixel more than the last.
+pub fn a_black_gif(w: u64, h: u64) -> Vec<u8> {
+    let b = gif_start(w, h, Put { w, h, left: 0, top: 0 }, false)
+    let bits = Bits8 {}
+    let left = w * h
+    while left > 0 {
+        let width = 9u64
+        bits.low(256, width)
+        bits.low(0, width)
+        left -= 1
+        let next = 258u64
+        let run = 2u64
+        while left > 0 && next < 4095 {
+            bits.low(next, width)
+            left = left.saturating_sub(run)
+            run += 1
+            next += 1
+            if next == 1 << width && width < 12 { width += 1 }
+        }
+        if left > 0 && next == 4095 {
+            // The table is full with one more; start over.
+            bits.low(256, width)
+        }
+    }
+    gif_end(mut b, mut bits)
+    b
+}
+
+/// A gray JPEG of any size where every block says "as the last one", two bits each.
+pub fn a_flat_jpeg(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"\xFF\xD8\xFF\xDB\0\x43\0")
+    for _ in 0..64 { b.push(1) }
+    b.push_bytes(b"\xFF\xC0\0\x0B\x08")
+    for v in [h, w] { b.push((v >> 8).to_u8()); b.push((v & 255).to_u8()) }
+    b.push_bytes([1u8, 1, 0x11, 0])
+    // One code in each table, "0": no difference, and the end of the block.
+    for class in [0u8, 0x10] {
+        b.push_bytes(b"\xFF\xC4\0\x14")
+        b.push(class)
+        b.push(1)
+        for _ in 0..15 { b.push(0) }
+        b.push(0)
+    }
+    b.push_bytes(b"\xFF\xDA\0\x08\x01\x01\0\0\x3F\0")
+    let blocks = ((w + 7) / 8).to_u64() * ((h + 7) / 8).to_u64()
+    for _ in 0..(blocks * 2 + 7) / 8 { b.push(0) }
+    b.push_bytes(b"\xFF\xD9")
+    b
+}
+
+/// A black PNG of any size, gray.
+pub fn a_black_png(w: u32, h: u32) -> Vec<u8> {
+    let rows: Vec<u8> = Vec.zeroed_u8((w.to_u64() + 1) * h.to_u64())
+    png_with(w, h, 8, 0, false, std.compress.deflate.deflate_zlib(rows))
+}
+
+/// One file in each format, 640 × 480.
+pub fn every_image() -> Vec<(str, Format, Vec<u8>)> {
+    [
+        ("a.png", .Png, a_png(640, 480, gradient(640, 480)))
+        ("b.jpg", .Jpeg, a_jpeg(640, 480, gradient(640, 480), true))
+        ("c.bmp", .Bmp, a_bmp(640, 480, gradient(640, 480)))
+        ("d.webp", .Webp, a_webp())
+        ("e.gif", .Gif, a_gif(640, 480, Put { w: 640, h: 480, left: 0, top: 0 }, 0, false))
+    ]
+}

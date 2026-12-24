@@ -1,0 +1,224 @@
+/// A folder with what reads for it, for tests: a read is done, and lands, when the test says.
+namespace satchel.folder
+
+pub struct Pane {
+    pub f: Folder
+    pub q: satchel.volinfo.Queue
+    /// What it has asked of the window so far.
+    pub fx: Vec<satchel.app.Fx> = []
+    /// Asked for and not read yet, by lane: a newer request takes an older one's place.
+    pub asked: Vec<(u64, Ask)> = []
+    /// Read and not landed yet, by lane.
+    pub came: Vec<(u64, Answer)> = []
+    /// Listings landed in the folder.
+    pub lands: u64 = 0
+    /// Reads done.
+    pub reads: u64 = 0
+    /// The last failure.
+    pub failed: Option<Failed> = .None
+    /// The sidebar's places, for the columns.
+    pub places: Vec<std.path.OsPath> = []
+    pub at: Place = Place {}
+    priv req: u64 = 0
+    priv lanes: u64 = 1
+}
+
+pub fn by_name() -> satchel.fs.Sort { satchel.fs.Sort.new(.Name, false) }
+
+/// A pane showing `d`, its first listing landed.
+pub fn Pane.open(d: std.path.OsPath) -> Pane needs { satchel.Os } {
+    let p = Pane.on(d)
+    let req = p.next()
+    p.f.request(req, d.clone(), .Reload, [], false)
+    p.settle()
+    p
+}
+
+/// A pane about to show `d`: nothing asked for.
+pub fn Pane.on(d: std.path.OsPath) -> Pane { Pane { f: Folder.new(1, 0, d.clone(), by_name(), false), q: satchel.volinfo.Queue.new() } }
+
+pub fn Pane.next(mut p: Pane) -> u64 {
+    p.req += 1
+    p.req
+}
+
+/// Sends what the folder and its columns have to read, as the window would.
+pub fn Pane.send(mut p: Pane) {
+    if p.f.read(mut p.q, "tester") is .Some(ask) { p.put(0, move ask) }
+    for lane in p.f.done_lanes() {
+        p.asked.retain { a => a.0 != lane }
+        p.came.retain { a => a.0 != lane }
+    }
+    while p.f.unsent_column() {
+        let (lane, req) = (p.lanes, p.next())
+        p.lanes += 1
+        if p.f.ask_column(lane, req) is .Some(ask) { p.put(lane, move ask) }
+    }
+}
+
+priv fn Pane.put(mut p: Pane, lane: u64, move ask: Ask) {
+    p.asked.retain { a => a.0 != lane }
+    p.came.retain { a => a.0 != lane }
+    p.asked.push((lane, move ask))
+}
+
+/// Does everything asked for: the answers wait to land.
+pub fn Pane.work(mut p: Pane) needs { satchel.Os } {
+    p.send()
+    let stop = satchel.Stop.new()
+    for a in move std.mem.take(mut p.asked) {
+        let (lane, ask) = move a
+        p.reads += 1
+        if read_until(move ask, stop) is .Some(got) { p.came.push((lane, move got)) }
+    }
+    stop.release()
+}
+
+/// Lands an answer, as the window would. True when it changed what's shown.
+pub fn Pane.land(mut p: Pane, move a: Answer) -> bool needs { satchel.Os } {
+    let next = p.next()
+    match p.f.land(move a, next, mut p.q, mut p.fx) {
+        .Stale | .Later => false
+        .Column => true
+        .Shown(_) => { p.lands += 1; true }
+        .Failed(why) => { p.failed = .Some(why.clone()); true }
+    }
+}
+
+/// Lands everything that's been read, and does and lands what that asks for in turn, until nothing is on its
+/// way.
+pub fn Pane.settle(mut p: Pane) needs { satchel.Os } {
+    p.sync()
+    for _ in 0..20u64 {
+        p.work()
+        if p.came.is_empty() { break }
+        for a in move std.mem.take(mut p.came) { let (_lane, got) = move a; let _ = p.land(move got) }
+        p.sync()
+    }
+    assert p.came.is_empty() && p.asked.is_empty() && !p.f.is_loading()
+}
+
+/// The columns follow the folder.
+pub fn Pane.sync(mut p: Pane) -> bool {
+    let at = Place { preview: p.f.previews_file(), col_w: p.at.col_w, covered: p.at.covered }
+    let changed = p.f.sync_columns(at, p.places, mut p.fx)
+    p.send()
+    changed
+}
+
+/// Goes to `path`, as the window would: from a column when one shows it.
+pub fn Pane.go(mut p: Pane, path: std.path.OsPath, nav: Nav, move select: Vec<std.path.OsPath>) needs { satchel.Os } {
+    let req = p.next()
+    match p.f.adopt_column(req, path, nav, select.clone()) {
+        .No => p.f.request(req, path.clone(), nav, move select, false)
+        .Unread => {}
+        .Ready(a) => {
+            p.asked.retain { a => a.0 != 0 }
+            let _ = p.land(move a)
+        }
+    }
+    let _ = p.sync()
+}
+
+/// Into the selected folder.
+pub fn Pane.into(mut p: Pane) needs { satchel.Os } {
+    let to: Option<std.path.OsPath> = if p.f.selected() is .Some(e) && e.is_dir { .Some(p.f.cwd.join_path(e.os)) } else { .None }
+    assert to is .Some(_)
+    if to is .Some(path) { p.go(path, .New, []) }
+}
+
+/// Up to the folder it's in, the one it came from selected.
+pub fn Pane.up(mut p: Pane) needs { satchel.Os } {
+    if satchel.fs.parent(p.f.cwd) is .Some(up) && satchel.fs.file_name(p.f.cwd) is .Some(n) { p.go(up, .New, [n]) }
+}
+
+pub fn Pane.reload(mut p: Pane) needs { satchel.Os } {
+    let req = p.next()
+    p.f.reload(req, [], false)
+    p.send()
+}
+
+/// Another tab is shown here for a while, and this one again: its folder is read afresh.
+pub fn Pane.hide_and_show(mut p: Pane) {
+    let m = p.f.memo()
+    let req = p.next()
+    p.f.show(req, move m, mut p.q)
+    p.send()
+}
+
+/// The names shown, in order, each after a space.
+pub fn Pane.names(p: Pane) -> str {
+    let out = ""
+    for r in 0..p.f.visible.len() { out.push(" ${p.f.entries[p.f.visible.at(r)].name}") }
+    out
+}
+
+/// The names selected, in order, each after a space.
+pub fn Pane.picked(p: Pane) -> str {
+    let out = ""
+    for i in p.f.targets() { out.push(" ${p.f.entries[i].name}") }
+    out
+}
+
+/// What the row of the item selected says, `-` with none.
+pub fn Pane.says(p: Pane) -> str { if p.f.selected() is .Some(e) { p.f.label(e) } else { "-" } }
+
+pub fn Pane.cursor(p: Pane) -> str { if p.f.cursor() is .Some(e) { e.name.clone() } else { "-" } }
+
+/// Clicks the row named `name`.
+pub fn Pane.click(mut p: Pane, name: str) {
+    let row = p.f.row_of(std.path.OsPath.from_str(name))
+    assert row is .Some(_)
+    p.f.select(row ?? 0)
+}
+
+/// ⌘-clicks it.
+pub fn Pane.toggle(mut p: Pane, name: str) {
+    let row = p.f.row_of(std.path.OsPath.from_str(name))
+    assert row is .Some(_)
+    p.f.toggle_mark(row ?? 0)
+}
+
+/// The selected item's inline rename to `new` is on its way: what it was and will be.
+pub fn Pane.rename(mut p: Pane, new: str) -> (std.path.OsPath, std.path.OsPath) {
+    let row = p.f.selected_row() ?? 0
+    p.f.select(row)
+    let at = p.f.visible.at(row)
+    let old = p.f.entries[at].os.clone()
+    p.f.rename_pending(old, new, .Some(at))
+    (p.f.cwd.join_path(old), p.f.cwd.join_str(new))
+}
+
+/// A rename's outcome comes: what `moved`, or nothing when it failed.
+pub fn Pane.outcome(mut p: Pane, moved: Vec<(std.path.OsPath, std.path.OsPath)>) needs { satchel.Os } {
+    let done = p.f.land_pending(moved)
+    p.f.renamed_paths([m.clone() for m in moved if !done.contains(m)])
+    let req = p.next()
+    let _ = p.f.refresh(req, [(p.f.cwd.clone(), p.f.dir_id)], [])
+    p.send()
+}
+
+/// [`Pane.outcome`] of one item's rename.
+pub fn Pane.renamed(mut p: Pane, from: std.path.OsPath, to: std.path.OsPath) needs { satchel.Os } { p.outcome([(from.clone(), to.clone())]) }
+
+/// Whether `path` is what's selected, and nothing else.
+pub fn Pane.only(p: Pane, path: std.path.OsPath) -> bool { p.f.target_paths() == [path.clone()] }
+
+/// Files named `names` in `d` (a folder for one ending in `/`), each holding its own name.
+pub fn fill(d: std.path.OsPath, names: [str]) needs { satchel.Os } fails { satchel.fs.IoError } {
+    for n in names { if n.ends_with("/") { satchel.fs.create_dir_all(satchel.fs.inside(d, n[0..n.len() - 1]))? } else { satchel.fs.write(satchel.fs.inside(d, n), n)? } }
+}
+
+/// Runs `body` in a temporary folder holding `names` ([`fill`]).
+pub fn with_folder(names: [str], body: std.path.OsPath -> () from { body } fails E) needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError, E } {
+    std.r#test.with_temp_dir("satchel-folder") { t =>
+        let d = satchel.fs.real(t)
+        fill(d, names)?
+        body(d)?
+    }?
+}
+
+pub fn os(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// `n` bytes.
+pub fn bytes(n: u64) -> Vec<u8> { [120u8 for _ in 0..n] }

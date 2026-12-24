@@ -1,0 +1,348 @@
+/// Buttons, modifiers and drags on one Wayland connection.
+namespace satchel.host
+
+/// `WL_MARSHAL_FLAG_DESTROY`: the object ends with the request.
+const AND_END: u32 = 1
+
+priv const WL_FILES: std.ffi.CStr = c"text/uri-list"
+priv const WL_TEXT: std.ffi.CStr = c"text/plain;charset=utf-8"
+
+/// Makes and ends Satchel's own pointer and keyboard as the seat gets and loses them. (Asking for one
+/// the seat never had ends the connection.)
+fn have_inputs(line: u64, seat: u64, caps: u32) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let v = Wl.version(seat)
+    let (pointer, keyboard) = std.hot.with_box<Line, (u64, u64)>(line) { l => (l.pointer, l.keyboard) }
+    if caps & 1 != 0 && pointer == 0 {
+        pointer = Wl.call(seat, 0, Wl.pointer_kind().raw(), v, 0, [0u64])
+        if pointer != 0 { let _ = Wl.listen(pointer, table_of(line, OF_POINTER), line) }
+    } else if caps & 1 == 0 && pointer != 0 { end_input(pointer, 1); pointer = 0 }
+    if caps & 2 != 0 && keyboard == 0 {
+        keyboard = Wl.call(seat, 1, Wl.keyboard_kind().raw(), v, 0, [0u64])
+        if keyboard != 0 { let _ = Wl.listen(keyboard, table_of(line, OF_KEYBOARD), line) }
+    } else if caps & 2 == 0 && keyboard != 0 { end_input(keyboard, 0); keyboard = 0 }
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.pointer = pointer; l.keyboard = keyboard; if keyboard == 0 { l.mods = 0; l.key = 0 } }
+}
+
+/// `release`, which `op` is, came with the third version.
+fn end_input(p: u64, op: u32) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let v = Wl.version(p)
+        if v >= 3 { let _ = Wl.call(p, op, 0, v, AND_END, [0u64]) } else { Wl.end(p) }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_pointer_in")
+pub fn heard_pointer_in(line: u64, pointer: u64, serial: u32, surface: u64, x: i32, y: i32) {
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.surface = surface; l.x = x; l.y = y }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_pointer_out")
+pub fn heard_pointer_out(line: u64, pointer: u64, serial: u32, surface: u64) {
+    let post = std.hot.with_box<Line, u64>(line) { l => l.post }
+    if post != 0 { post_put(post, .Away(line)) }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_pointer_moved")
+pub fn heard_pointer_moved(line: u64, pointer: u64, time: u32, x: i32, y: i32) {
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.x = x; l.y = y }
+}
+
+/// The kernel's number for a button, as compositors pass it on. Mice name their side ones in two ways.
+fn knob_by_code(code: u32) -> Option<Knob> {
+    match code {
+        0x111 => .Some(.Right)
+        0x112 => .Some(.Middle)
+        0x113 | 0x116 => .Some(.Back)
+        0x114 | 0x115 => .Some(.Forward)
+        _ => .None
+    }
+}
+
+priv fn press_at(line: u64, knob: Knob, down: bool) {
+    let (post, p) = std.hot.with_box<Line, (u64, Press)>(line) { l => (l.post, Press { win: line, knob, down, x: l.x.to_f32() / 256.0, y: l.y.to_f32() / 256.0, mods: l.mods }) }
+    if post != 0 { post_put(post, .Press(p)) }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_button")
+pub fn heard_button(line: u64, pointer: u64, serial: u32, time: u32, button: u32, down: u32) {
+    if down != 0 { std.hot.with_box_mut<Line, ()>(line) { mut l => l.serial = serial } }
+    if knob_by_code(button) is .Some(knob) { press_at(line, knob, down != 0) }
+}
+
+/// Whole steps of the sideways wheel in `turned`, and what's left of it.
+fn steps_in(turned: i32, step: i32) -> (i32, i32) { (turned / step, turned % step) }
+
+@target(os: "linux")
+@c_fn("satchel_wl_axis")
+pub fn heard_axis(line: u64, pointer: u64, time: u32, axis: u32, by: i32) {
+    // `ui` hears the other one.
+    if axis != 1 { return }
+    let steps = std.hot.with_box_mut<Line, i32>(line) { mut l =>
+        let (steps, rest) = steps_in(l.turned.wrapping_add(by), l.step)
+        l.turned = rest
+        steps
+    }
+    for _ in 0..std.num.min(steps.abs(), 100i32) {
+        press_at(line, if steps < 0 { .WheelLeft } else { .WheelRight }, true)
+        press_at(line, if steps < 0 { .WheelLeft } else { .WheelRight }, false)
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_axis_source")
+pub fn heard_axis_source(line: u64, pointer: u64, source: u32) {
+    // A finger, or something else without notches.
+    let step = if source == 1 || source == 2 { FINGER } else { NOTCH }
+    std.hot.with_box_mut<Line, ()>(line) { mut l => if l.step != step { l.step = step; l.turned = 0 } }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_keymap")
+pub fn heard_keymap(line: u64, keyboard: u64, format: u32, fd: i32, bytes: u32) {
+    provide { satchel.Live, std.Unsafe } { if fd >= 0 { let _ = Posix.close(fd) } }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_keyboard_left")
+pub fn heard_keyboard_left(line: u64, keyboard: u64, serial: u32, surface: u64) { std.hot.with_box_mut<Line, ()>(line) { mut l => l.mods = 0; l.key = 0 } }
+
+@target(os: "linux")
+@c_fn("satchel_wl_modifiers")
+pub fn heard_modifiers(line: u64, keyboard: u64, serial: u32, held: u32, latched: u32, locked: u32, group: u32) {
+    // The eight modifiers X has always had, in the order it has them, as on X11.
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.mods = mods_of(held | latched) }
+}
+
+/// Keys that don't repeat: Ctrl, Shift, Alt and Windows, left and right, and the locks.
+priv const QUIET_KEYS: [u32; 10] = [29u32, 97u32, 42u32, 54u32, 56u32, 100u32, 125u32, 126u32, 58u32, 69u32]
+
+@target(os: "linux")
+@c_fn("satchel_wl_key")
+pub fn heard_key(line: u64, keyboard: u64, serial: u32, time: u32, key: u32, down: u32) {
+    provide { satchel.Live, std.Unsafe } {
+        for quiet in QUIET_KEYS { if key == quiet { return } }
+        let now = std.sys.Clock.now()
+        std.hot.with_box_mut<Line, ()>(line) { mut l => if down != 0 { l.key = key; l.key_ns = now } else if l.key == key { l.key = 0 } }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_repeat")
+pub fn heard_repeat(line: u64, keyboard: u64, rate: i32, delay: i32) {
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.rate = rate; l.delay = if delay > 0 { delay } else { 400 } }
+}
+
+/// How long to wait for a held key's next repeat, `ms` after it went down; -1 when it has none.
+fn repeat_in(ms: u64, rate: i32, delay: i32) -> i32 {
+    if rate <= 0 { return -1 }
+    let first = delay.to_u64()
+    // A millisecond over, so that it's due when `ui` looks.
+    if ms < first { (first - ms).to_i32() + 1 } else { 1000 / std.num.min(rate, 1000i32) + 1 }
+}
+
+/// Files came over the window.
+fn visited(line: u64, serial: u32, x: i32, y: i32, offer: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    forget_visit(line)
+    let (files, post) = std.hot.with_box<Line, (bool, u64)>(line) { l => (offer != 0 && l.newest == offer && l.newest_files, l.post) }
+    if !files || post == 0 { return }
+    // The list is asked for now, so that it's here by the time it's dropped. Satchel knows its own.
+    let own = std.hot.with_box<Post, bool>(post) { p => p.from is .Some(_) }
+    let from: i32 = if own { -1 } else { try { ask_for_list(offer)? } catch { std.os.Errno { .. } => return } }
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.visit = Visitor { offer, serial, from } }
+    let _ = post_hover(post, hover_at(line, x, y, own), true)
+    welcome(line, true)
+}
+
+priv fn hover_at(line: u64, x: i32, y: i32, own: bool) -> Hover {
+    // `ui`'s data device is of a version that says nothing of moves and links: a copy is what the
+    // program the files come from hears, and all it needs to.
+    let mods = std.hot.with_box<Line, u32>(line) { l => l.mods }
+    Hover { win: line, x: x.to_f32() / 256.0, y: y.to_f32() / 256.0, act: .Copy, mods, own }
+}
+
+priv fn ask_for_list(offer: u64) -> i32 needs { satchel.Os } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return -1 }
+    let ends: [i32; 2] = [-1, -1]
+    let _ = Posix.pipe(mut ends)?
+    errdefer { let _ = Posix.close(ends[0]) }
+    // It's sent as a copy, so this one closes whatever happens.
+    defer { let _ = Posix.close(ends[1]) }
+    keep_from_children(ends[0])?
+    keep_from_children(ends[1])?
+    never_block(ends[0])?
+    let _ = Wl.call(offer, 1, 0, Wl.version(offer), 0, [WL_FILES.as_ptr(), ends[1].to_u32().to_u64()])
+    // The request holds a copy of its own until it's sent.
+    ends[0]
+}
+
+/// Tells the compositor whether a drop here would be taken.
+fn welcome(line: u64, yes: bool) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let (offer, serial) = std.hot.with_box_mut<Line, (u64, u32)>(line) { mut l => l.visit.welcome = yes; (l.visit.offer, l.visit.serial) }
+    if offer != 0 { let _ = Wl.call(offer, 0, 0, Wl.version(offer), 0, [serial.to_u64(), if yes { WL_FILES.as_ptr() } else { 0u64 }]) }
+}
+
+fn visit_moved(line: u64, x: i32, y: i32) needs { satchel.Os } {
+    let (post, here) = std.hot.with_box<Line, (u64, bool)>(line) { l => (l.post, l.visit.offer != 0 && l.visit.dropped is .None) }
+    if post == 0 || !here { return }
+    let own = std.hot.with_box<Post, bool>(post) { p => p.from is .Some(_) }
+    let _ = post_hover(post, hover_at(line, x, y, own), false)
+}
+
+fn visit_left(line: u64) needs { satchel.Os } {
+    let (post, here) = std.hot.with_box<Line, (u64, bool)>(line) { l => (l.post, l.visit.offer != 0) }
+    if post != 0 && here { let _ = post_left(post) }
+    forget_visit(line)
+}
+
+priv fn forget_visit(line: u64) needs { satchel.Os } {
+    let from = std.hot.with_box_mut<Line, i32>(line) { mut l =>
+        let from = l.visit.from
+        l.visit = Visitor {}
+        from
+    }
+    if std.os.target() is .Linux { if from >= 0 { let _ = Posix.close(from) } }
+}
+
+fn visit_dropped(line: u64) needs { satchel.Os } {
+    let (post, here) = std.hot.with_box<Line, (u64, bool)>(line) { l => (l.post, l.visit.offer != 0) }
+    if post == 0 || !here { return }
+    let at = std.hot.with_box<Post, Option<Hover>>(post) { p => p.over }
+    let _ = post_left(post)
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.visit.dropped = at }
+    if at is .None { forget_visit(line); return }
+    read_list(line)
+}
+
+/// Takes what has come of the list, and passes on the drop once it's all here.
+fn read_list(line: u64) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let from = std.hot.with_box<Line, i32>(line) { l => l.visit.from }
+    let part: [u8; 16384] = [0u8; 16384]
+    while from >= 0 {
+        let n = try { Posix.read(from, mut part)? } catch { std.os.Errno { code } => if code == 11 { return } else if code == 4 { continue } else { 0i64 } }
+        if n <= 0 {
+            let _ = Posix.close(from)
+            from = -1
+            std.hot.with_box_mut<Line, ()>(line) { mut l => l.visit.from = -1 }
+        } else {
+            let got = part[0..n.to_u64()].to_vec()
+            std.hot.with_box_mut<Line, ()>(line) { mut l => l.visit.list.append_copy(got) }
+        }
+    }
+    let (post, dropped) = std.hot.with_box<Line, (u64, Option<Hover>)>(line) { l => (l.post, l.visit.dropped) }
+    let .Some(h) = dropped else { return }
+    let list = std.hot.with_box_mut<Line, Vec<u8>>(line) { mut l => std.mem.replace(mut l.visit.list, []) }
+    let files = if h.own { own_files(post) } else { from_uri_list(list, host_name()) }
+    if files.len() > 0 { post_put(post, .Drop(Drop { win: h.win, files: move files, x: h.x, y: h.y, act: h.act, mods: h.mods, own: h.own })) }
+    forget_visit(line)
+    Wl.let_go(line)
+}
+
+/// What Satchel's own drag carries.
+priv fn own_files(post: u64) -> Vec<std.path.OsPath> {
+    let from = std.hot.with_box<Post, u64>(post) { p => if p.from is .Some(s) { s.win } else { 0u64 } }
+    if from == 0 { [] } else { std.hot.with_box<Line, Vec<std.path.OsPath>>(from, { l => l.out.files.clone() }) }
+}
+
+/// Begins a drag of `files`, off the press that was heard last.
+fn drag_from(line: u64, files: [std.path.OsPath]) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return false }
+    let (registry, name, manager) = std.hot.with_box<Line, (u64, u32, u64)>(line) { l => (l.registry, l.manager_name, l.manager) }
+    let (device, surface, serial) = std.hot.with_box<Line, (u64, u64, u32)>(line) { l => (l.device, l.surface, l.serial) }
+    if device == 0 || surface == 0 || serial == 0 || name == 0 { return false }
+    if manager == 0 {
+        let kind = Wl.manager_kind().raw()
+        manager = Wl.call(registry, 0, kind, 3, 0, [name.to_u64(), c"wl_data_device_manager".as_ptr(), 3, 0])
+        if manager == 0 { return false }
+        std.hot.with_box_mut<Line, ()>(line) { mut l => l.manager = manager }
+    }
+    let source = Wl.call(manager, 0, Wl.source_kind().raw(), 3, 0, [0u64])
+    if source == 0 { return false }
+    let _ = Wl.listen(source, table_of(line, OF_SOURCE), line)
+    for mime in [WL_FILES, WL_TEXT] { let _ = Wl.call(source, 0, 0, 3, 0, [mime.as_ptr()]) }
+    // Copy or move.
+    let _ = Wl.call(source, 2, 0, 3, 0, [3u64])
+    let all = files.to_vec()
+    let out: Option<Outgoing> = .Some(Outgoing { source, files: move all })
+    std.hot.with_box_mut<Line, ()>(line) { mut l => if std.mem.take(mut out) is .Some(o) { l.out = move o } }
+    // No picture under the pointer.
+    let _ = Wl.call(device, 0, 0, Wl.version(device), 0, [source, surface, 0, serial.to_u64()])
+    true
+}
+
+/// Ends the drag's source, and says what became of the files.
+fn drag_is_over(line: u64, took: bool) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let (post, source, act) = std.hot.with_box_mut<Line, (u64, u64, Act)>(line) { mut l =>
+        let source = l.out.source
+        l.out.source = 0
+        (l.post, source, l.out.act)
+    }
+    if source == 0 { return }
+    let _ = Wl.call(source, 1, 0, 3, AND_END, [0u64])
+    post_ended(post, if took { .Some(act) } else { .None })
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_action")
+pub fn heard_action(line: u64, source: u64, action: u32) {
+    std.hot.with_box_mut<Line, ()>(line) { mut l => l.out.act = if action == 2 { .Move } else { .Copy } }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_cancelled")
+pub fn heard_cancelled(line: u64, source: u64) { provide { satchel.Live, std.Unsafe } { drag_is_over(line, false) } }
+
+@target(os: "linux")
+@c_fn("satchel_wl_finished")
+pub fn heard_finished(line: u64, source: u64) { provide { satchel.Live, std.Unsafe } { drag_is_over(line, true) } }
+
+/// What a thread writes to another program.
+priv struct Page { to: i32, bytes: Vec<u8> }
+
+@target(os: "linux")
+@c_fn("satchel_wl_send")
+pub fn heard_send(line: u64, source: u64, mime: u64, fd: i32) {
+    provide { satchel.Live, std.Unsafe } {
+        let files = is_named(mime, "text/uri-list")
+        let bytes = std.hot.with_box<Line, std.bytes.Bytes>(line) { l => if files { uri_list(l.out.files) } else { as_lines(l.out.files) } }
+        // The other program may be slow to read, or never read at all.
+        let arg = std.hot.box_new_shared<Page>(Page { to: fd, bytes: (move bytes).into_vec() })
+        let id: u64 = 0
+        if PThread.create(mut id, 0, WlHeard.writer(), arg) == 0 { let _ = PThread.detach(id) } else {
+            std.hot.box_drop<Page>(arg)
+            let _ = Posix.close(fd)
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_wl_writer")
+pub fn write_page(arg: u64) -> u64 {
+    let page = std.hot.box_into_inner<Page>(arg)
+    provide { satchel.Live, std.Unsafe } {
+        // `SIG_BLOCK`, `SIGPIPE`: a program that has gone is no reason to end this one.
+        let _ = PThread.mask(0, [0x1000u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0)
+        let at: u64 = 0
+        while at < page.bytes.len() {
+            let n = try { Posix.write(page.to, page.bytes[at..page.bytes.len()])? } catch { std.os.Errno { code } => {
+                // Full: the other end asked for writes that don't wait. `POLLOUT`.
+                let room = [PollFd { fd: page.to, events: 4i16 }]
+                if code == 11 { let _ = Posix.poll(mut room, -1) ?? 0 }
+                if code == 11 || code == 4 { continue }
+                break
+            } }
+            if n <= 0 { break }
+            at += n.to_u64()
+        }
+        let _ = Posix.close(page.to)
+    }
+    0
+}

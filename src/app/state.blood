@@ -1,0 +1,269 @@
+/// One window: its panes, what's open over them, and its own copy of what every window has (the
+/// settings, the keys, the favorites, the volumes).
+///
+/// Everything that happens to it comes through [`State.on`] (input), [`State.land`] (answers from the
+/// desk) and [`State.read_mail`] (the other windows). None of them touch the window itself or the
+/// system: what they want done there is left in [`State.fx`] and [`App.fx`] for the main loop.
+namespace satchel.app
+
+/// Rows a Page Up or Page Down moves.
+pub const PAGE: u64 = 20
+
+/// Why a command that starts a file operation can't run while another one does.
+pub const BUSY: str = "Another file operation is running"
+/// [`BUSY`], when the operation is another window's (only that window shows and cancels it).
+pub const BUSY_ELSEWHERE: str = "Another file operation is running in another window"
+/// Why an action on a row showing a label waits: its rename is on its way, or landed while the folder
+/// was being read, and it's being read again.
+pub const UPDATING: str = "Updating… try again in a moment"
+/// Why a command that needs two panes can't run.
+pub const NOT_SPLIT: str = "The window isn't split"
+/// Why nothing goes into a pane showing search results (which folder would it be?).
+pub const IN_OTHER_SEARCH: str = "The other pane is showing search results"
+
+/// An inline rename in progress (always in the active pane).
+pub struct Rename {
+    pub os: std.path.OsPath
+    /// What's in the field, and what's selected in it: as it opens, the name before its extension.
+    pub edit: ui.TextField
+    /// What the field held as it opened: the name, with a space for each line break in it.
+    pub was: str
+    /// Its index in the listing when the rename started (checked before it's used): found without
+    /// looking through a big folder.
+    pub at: Option<u64> = .None
+}
+
+/// What ⌘C or ⌘X put aside, so a paste knows a cut means move, and each item as its listing knew it.
+pub struct Clip {
+    pub paths: Vec<std.path.OsPath>
+    pub cut: bool
+    pub expect: satchel.ops.Checks = satchel.ops.Checks {}
+}
+
+/// ⌘V or ⌥⌘V, waiting for the clipboard: the folder that was on screen in the active pane when it was
+/// asked for (its path and its identity, from its listing), and whether it moves. Each request has
+/// its own, answered by its own clipboard read (`id`), so two pastes asked before either answer each
+/// go where, and as, they were asked.
+pub struct PasteReq {
+    pub id: u64
+    pub dest: std.path.OsPath
+    pub dest_id: Option<satchel.noclobber.DirId>
+    pub mv: bool
+}
+
+/// The lanes a window has for its own questions; each folder on screen has one more
+/// ([`App.lane`]). They come back when the window closes.
+pub struct Lanes {
+    pub boot: u64
+    /// A go-to's look at what's at its path.
+    pub path: u64
+    pub settings: u64
+    pub volumes: u64
+    /// Making Satchel the default for folders, or not.
+    pub default: u64
+    /// The favorites, by slot.
+    pub looks: Vec<u64>
+    /// What's in the Trash, being counted for Empty Trash's dialog.
+    pub count: u64
+    /// The apps Open With lists.
+    pub apps: u64
+    pub eject: u64
+    /// Batch Rename's folders, and its plans.
+    pub batch: u64
+    pub plan: u64
+    /// Get Info's details, and its total.
+    pub info: u64
+    pub total: u64
+    /// The Updates panel's check or download.
+    pub updates: u64
+    /// Tab in the go-to field.
+    pub complete: u64
+    /// What was dropped on the sidebar, being looked at.
+    pub dropped: u64
+}
+
+fn Lanes.lend(mut app: App, win: u64) -> Lanes {
+    Lanes {
+        boot: NO_LANE, default: app.lane(win), path: app.lane(win), settings: app.lane(win), volumes: app.lane(win)
+        looks: [app.lane(win) for _ in 0..satchel.sidebar.LOOKERS]
+        count: app.lane(win), apps: app.lane(win), eject: app.lane(win), batch: app.lane(win), plan: app.lane(win)
+        info: app.lane(win), total: app.lane(win), updates: app.lane(win), complete: app.lane(win), dropped: app.lane(win)
+    }
+}
+
+pub struct State {
+    /// Which window this is.
+    pub win: u64
+    /// What the main loop is to do to the window once this is handled.
+    pub fx: Vec<Fx> = []
+    pub lanes: Lanes
+    /// One pane, or two side by side (left first).
+    pub panes: Vec<Pane>
+    /// The pane that gets keys, commands and the status bar.
+    pub active: u64 = 0
+    /// Closed tabs, newest last, for "Reopen Closed Tab". Lightweight state only.
+    pub closed: Vec<satchel.folder.TabMemo> = []
+    pub next_pane: u64 = 1
+    /// How long showing a hidden tab, a go-to and the startup read are waited for before drawing
+    /// without them, in milliseconds.
+    pub show_wait: u64 = FIRST_PAINT_WAIT
+    /// The column view's column width, for every pane (its dividers drag it; until the window closes).
+    pub col_w: f32 = satchel.columns.COL_W
+    /// How long a change waits for the columns it needs to be read, in milliseconds.
+    pub column_wait: u64 = satchel.columns.WAIT
+    /// Folder reads the column view started.
+    pub col_reads: u64 = 0
+    /// Counts listings landed, for timing.
+    pub lands: u64 = 0
+    /// The pane a row drag between panes is over.
+    pub pane_drop: Option<u64> = .None
+    pub show_hidden: bool
+    /// The user toggled hidden files (even back to where it was), so settings that land late at
+    /// startup leave it alone.
+    pub hidden_set: bool = false
+    /// Folders above files in every tab's sort, and whether the user toggled it since the window
+    /// opened (late settings then leave it alone).
+    pub folders_first: bool
+    pub folders_set: bool = false
+    /// A column header's edge being dragged.
+    pub head_drag: Option<satchel.listcols.HeadDrag> = .None
+    /// The sidebar's favorites, by name.
+    pub places: Vec<(str, std.path.OsPath)>
+    /// The last error or note, shown in the status bar until the next action.
+    pub note: Option<str> = .None
+    /// The note when it reports a failure (a refused undo, an operation's errors, a folder that can't
+    /// be read): assistive technology announces it at once, not when idle. Only while `note` still
+    /// says it.
+    pub alert: Option<str> = .None
+    /// The file operation's outcome `note` says, by number, while it may still say it: an undo of that
+    /// outcome (from any window) takes the note away ([`State.outcome_undone`]).
+    pub note_of: Option<(u64, str)> = .None
+    /// What an operation cut short by quitting left, for its note's Show button: the item, and the note.
+    pub leftover: Option<(std.path.OsPath, str)> = .None
+    /// The leftovers record as the startup read found it, until its note has been shown.
+    pub leftovers_seen: Option<satchel.leftovers.Seen> = .None
+    pub rename: Option<Rename> = .None
+    /// The item New File or New Folder just made, and its identity when it could be read: its rename
+    /// starts once a reload lists it selected, and only on it.
+    pub made: Option<(std.path.OsPath, Option<satchel.fs.Ident>)> = .None
+    /// The confirmation dialog, while it's open: it has every key.
+    pub asking: Option<satchel.confirm.Ask> = .None
+    /// What Empty Trash's dialog has found so far.
+    pub trash_count: Option<satchel.trash.Summary> = .None
+    /// The menu, while one is open.
+    pub menu: Option<satchel.menu.Menu> = .None
+    /// Batch Rename's dialog, while it's open, the rule it had last, and how many plans were made.
+    pub batch: Option<satchel.batch.BatchBox> = .None
+    pub batch_rule: satchel.rename.Rule = satchel.rename.Rule {}
+    pub batch_plans: u64 = 0
+    /// Open With's list, while it's open.
+    pub open_with: Option<satchel.openwith.OpenWithBox> = .None
+    /// How far the lists on cards and the text preview are scrolled.
+    pub scrolls: Scrolls = Scrolls {}
+    /// The dates the panel beside the list says.
+    pub moments: Moments = Moments {}
+    /// What files dragged over the window are over.
+    pub drop_spot: Option<Spot> = .None
+    /// Pastes asked for whose clipboard reads haven't come back yet, oldest first.
+    pub paste_reqs: Vec<PasteReq> = []
+    /// Which keys run which command (defaults plus the settings file).
+    pub keymap: satchel.commands.Keymap
+    /// The settings as last read, so "Reload Settings" applies only what changed.
+    pub settings: satchel.config.Settings
+    pub palette: Option<satchel.palette.Palette> = .None
+    /// Select by Pattern's box, while it's open.
+    pub pick: Option<satchel.select.PickBox> = .None
+    /// The Settings page, while it's open: which setting has the keys.
+    pub prefs: Option<u64> = .None
+    /// Jump to Folder's box, while it's open.
+    pub jump: Option<JumpBox> = .None
+    /// The clipboard was asked for, for the open card's field.
+    pub card_paste: Option<u64> = .None
+    /// This window asked for the Jump history to be cleared, and says how it went.
+    pub clearing_jump: bool = false
+    /// The Updates panel, while it's open.
+    pub updates: Option<satchel.update.UpdateBox> = .None
+    /// Get Info's panel, while it's open.
+    pub info: Option<satchel.info.Info> = .None
+    /// The quick preview's panel, while it's open, and its reads (one at a time, however fast it
+    /// opens and closes).
+    pub preview: Option<Preview> = .None
+    pub preview_seat: Seat
+    /// Its size in device pixels, as last laid out: what an image shrinks to fit. Geometry, not file
+    /// data: kept across opens.
+    pub preview_fit: [u32; 2] = satchel.preview.DEFAULT_FIT
+    /// Previews asked for, and those that landed, for timing.
+    pub preview_reads: u64 = 0
+    pub preview_lands: u64 = 0
+    /// The preview is the column view's own, drawn in its last column.
+    pub col_preview: bool = false
+    /// Space turned the column view's previews off.
+    pub col_preview_off: bool = false
+    /// The column view's column width when a drag of a divider started.
+    pub col_resize: Option<f32> = .None
+    /// Column listings landed, for timing.
+    pub col_lands: u64 = 0
+    /// Tab in the go-to field.
+    pub completer: satchel.complete.Completer
+    /// The icon view's thumbnails, on both sides of a split.
+    pub thumbs: Thumbs
+    /// The decoded pictures on screen, from their pixels to what the window calls them.
+    pub pictures: Pictures
+    /// The startup read's request, while the settings or the first listing haven't landed yet.
+    pub boot: Option<u64> = .None
+    /// The first folder's read request, while it's the one its pane waits for: the startup listing
+    /// lands only for it, and late settings retarget only it.
+    pub boot_req: Option<u64> = .None
+    /// The read a Jump asked for, so a folder that's gone is dropped from the history.
+    pub jump_req: Option<u64> = .None
+    /// Which go-to is waited for.
+    pub going_to: Option<u64> = .None
+    /// "Make Satchel the Default for Folders" or its restore, running on a worker.
+    pub default_req: Option<u64> = .None
+    /// Requests from other apps shown so far.
+    pub external_shows: u64 = 0
+    /// The sidebar's favorites' state beyond `places`.
+    pub side: satchel.sidebar.Side
+    /// The sidebar's Locations, read on a worker after the first frame.
+    pub volumes: Vec<satchel.volumes.Volume> = []
+    /// Whether the first read of the volumes was asked for.
+    pub volumes_asked: bool = false
+    /// The volume being ejected.
+    pub ejecting: Option<str> = .None
+    /// The sidebar item a menu was opened on, when it's a volume: (its index then, the volume).
+    pub menu_volume: Option<(u64, satchel.volumes.Volume)> = .None
+    /// The drive a context menu was opened on in the Drives view.
+    pub menu_drive: Option<satchel.drives.Drive> = .None
+    /// The sidebar's Trash: the folder it opens (`None` on Windows). A path only.
+    pub trash_place: Option<std.path.OsPath> = .None
+    /// A tab being dragged: its pane, from where, and where it would land in its own strip.
+    pub tab_drag: Option<(u64, u64, u64)> = .None
+    /// A drag-select rectangle being dragged out.
+    pub band: Option<satchel.band.Band> = .None
+    /// The last rectangle moved: the press its row gets on release isn't a click.
+    pub band_click: bool = false
+    /// The last clicks.
+    pub clicks: satchel.click.Clicks
+    /// How big the icon view's icons are, for every pane.
+    pub icon_size: satchel.grid.IconSize
+    /// The user chose a view or icon size since the window opened, so settings that land late at
+    /// startup leave them alone.
+    pub view_chosen: bool = false
+    /// Device pixels per point, written as the window is drawn: thumbnails decode to the icon's side
+    /// in them.
+    pub ui_scale: f32 = 1.0
+    /// The window's size in points, its colours and its fonts, as it's drawn with them.
+    pub size: [f32; 2] = satchel.view.WINDOW
+    pub dark: bool = true
+    pub faces: satchel.view.Faces
+    /// Where the pointer was last seen in the window, in points, and the item of a pane's list (or of
+    /// a column's) it's on: the pane's or the column's number, and the row.
+    pub pointer: Option<[f32; 2]> = .None
+    pub hover: Option<(u64, u64)> = .None
+    /// What's said beside the control the pointer has rested on.
+    pub tip: Option<satchel.view.Tip> = .None
+    /// What the button went down on, while it's held.
+    pub held: Option<Held> = .None
+    /// The dates of the items on screen, on the wall clock.
+    pub dates: Vec<Dates> = []
+}

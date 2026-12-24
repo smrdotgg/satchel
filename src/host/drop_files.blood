@@ -1,0 +1,87 @@
+/// Lists of files the way Windows passes them in drags and on the clipboard (`CF_HDROP`).
+namespace satchel.host
+
+/// `CF_HDROP`, `CF_UNICODETEXT`.
+const CF_FILES: u32 = 15
+const CF_TEXT: u32 = 13
+
+priv fn push_unit(mut out: std.bytes.Bytes, u: u16) { out.push_byte((u & 0xff).to_u8()); out.push_byte((u >> 8).to_u8()) }
+
+/// A path as the shell reads one: backslashes only.
+fn shell_path(p: std.path.OsPath) -> Vec<u16> {
+    let units = wide(p.view_of())
+    for i in 0..units.len() { if units[i] == '/' { units[i] = '\\' } }
+    move units
+}
+
+/// `DROPFILES`: twenty bytes that say where the names start and that they're wide, then each name
+/// with a NUL after it, then one more. An empty name would end the list early.
+fn drop_files(files: [std.path.OsPath]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for word in [20u8, 0u8, 0u8, 0u8, 1u8] { out.push_byte(word); for _ in 0..3 { out.push_byte(0u8) } }
+    for f in files {
+        let name = shell_path(f)
+        if name.len() > 1 { for u in name { push_unit(mut out, u) } }
+    }
+    push_unit(mut out, 0)
+    move out
+}
+
+/// `text` for `CF_UNICODETEXT`, its lines ended as Windows programs end them.
+fn wide_text(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let last: u16 = 0
+    for u in wide(text) {
+        if u == '\n' && last != '\r' { push_unit(mut out, '\r') }
+        push_unit(mut out, u)
+        last = u
+    }
+    move out
+}
+
+/// The files' paths as text, one to a line.
+fn wide_lines(files: [std.path.OsPath]) -> std.bytes.Bytes {
+    let all: Vec<u8> = []
+    for f in files {
+        if all.len() > 0 { all.push('\n') }
+        for b in f.view_of() { all.push(if b == '/' { '\\' } else { b }) }
+    }
+    wide_text(all)
+}
+
+/// `Preferred DropEffect`, which tells a cut from a copy: what a paste is to do.
+const EFFECT_COPY: u32 = 1
+const EFFECT_MOVE: u32 = 2
+const EFFECT_LINK: u32 = 4
+
+fn is_cut(preferred: u32) -> bool { preferred & (EFFECT_COPY | EFFECT_MOVE) == EFFECT_MOVE }
+
+/// What the keys held while dragging ask for; without any it's a copy, which leaves it to the
+/// window to say.
+fn act_asked(keys: u32, allowed: u32) -> Act {
+    let want: Act = match keys & (KEY_SHIFT | KEY_CTRL) { 4 => .Move, 12 => .Link, _ => .Copy }
+    if effect_for(.Some(want), allowed) == effect_of(want) { want } else if allowed & EFFECT_COPY != 0 { .Copy } else if allowed & EFFECT_MOVE != 0 { .Move } else { .Link }
+}
+
+/// `MK_SHIFT`, `MK_CONTROL`, `MK_LBUTTON`.
+const KEY_SHIFT: u32 = 4
+const KEY_CTRL: u32 = 8
+const KEY_LEFT: u32 = 1
+
+priv fn effect_of(act: Act) -> u32 { match act { .Copy => EFFECT_COPY, .Move => EFFECT_MOVE, .Link => EFFECT_LINK } }
+
+/// The answer to a drag that allows `allowed`: what the window said, or a copy if that's not on
+/// offer.
+fn effect_for(would: Option<Act>, allowed: u32) -> u32 {
+    let .Some(act) = would else { return 0 }
+    if allowed & effect_of(act) != 0 { effect_of(act) } else { allowed & EFFECT_COPY }
+}
+
+/// The answer to a drop that was taken. Never a move: on hearing that, the program the files came
+/// from deletes them, and Satchel is about to move them itself.
+fn effect_taken(allowed: u32) -> u32 { allowed & EFFECT_COPY }
+
+/// What became of the files, from the effect a drag ended with.
+fn effect_done(effect: u32) -> Option<Act> {
+    if effect & EFFECT_COPY != 0 { .Some(.Copy) } else if effect & EFFECT_MOVE != 0 { .Some(.Move) } else if effect & EFFECT_LINK != 0 { .Some(.Link) } else { .None }
+}

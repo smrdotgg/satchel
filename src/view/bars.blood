@@ -1,0 +1,53 @@
+/// What shows how much: a volume's usage, a download's progress. And what's dragged to share out room.
+namespace satchel.view
+
+/// A volume's bar: blue, or red once it's nearly full.
+pub fn bar_blue(dark: bool) -> ui.Color { if dark { oklch(0.64, 0.16, 245.0) } else { oklch(0.56, 0.17, 245.0) } }
+pub fn bar_red(dark: bool) -> ui.Color { if dark { oklch(0.62, 0.19, 25.0) } else { oklch(0.54, 0.20, 25.0) } }
+
+/// How much of a volume is used, across the room there is. `None`: the volume doesn't say. The numbers
+/// are in the text beside it, so it isn't read out.
+pub fn usage_bar<Msg>(mut v: ui.View<Msg>, key: str, used: Option<f32>, low: bool, w: f32, l: Look) {
+    bar(mut v, key, used, 10.0, if low { bar_red(l.dark) } else { bar_blue(l.dark) }, w, l)
+}
+
+/// How far something is, `0.0` to `1.0`. It moves only when `done` does.
+pub fn progress_line<Msg>(mut v: ui.View<Msg>, key: str, done: f32, w: f32, l: Look) { bar(mut v, key, .Some(done), 8.0, l.accent, w, l) }
+
+priv fn bar<Msg>(mut v: ui.View<Msg>, key: str, part: Option<f32>, h: f32, fill: ui.Color, w: f32, l: Look) {
+    let s = v.style(filled(ui.Style { radius: 3.0, border_w: 1.0, border: .Some(l.t.separator), ..ui.Style {} }, l, l.t.control_off))
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: s }) { mut v =>
+        mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, filled_w(part, w), h), fill, radius: 2.0 })
+    }
+    v.decorative()
+}
+
+/// How much of a bar `w` points wide is filled: none of an empty one, a sliver of nearly nothing,
+/// and all of it only when it's full.
+fn filled_w(part: Option<f32>, w: f32) -> f32 {
+    let .Some(f) = part else { return 0.0 }
+    if !(f > 0.0) { return 0.0 }
+    if f >= 0.999 { return w }
+    std.f32.min(std.f32.max(std.f32.max(f, 0.02) * w, 2.0), w)
+}
+
+/// What a splitter says while it's dragged: how far the pointer is from where it went down.
+@derive(Copy, Eq, Show)
+pub enum Slide { Start, By { dx: f32, dy: f32 }, End, Cancel }
+
+/// A strip `w` points wide and as tall as its row, dragged to share out the room on its two sides, with
+/// a line `line_h` points tall in its middle. `label` says what it sets and `value` how wide that is.
+pub fn splitter<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: f32, w: f32, line_h: f32, l: Look, send: |Slide| -> Msg) {
+    let g = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fill })
+    mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, line_h), fill: l.t.separator, pin_x: .Center, pin_y: .Center })
+    let s = v.style(filled(ui.Style { color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }, l, CLEAR))
+    v.text_box("name", label, .Fill, .Fill, s)
+    v.describe(0, "${std.f32.round(value).to_u64()}")
+    v.on_drag({ e => .Some(send(match e.kind {
+        .Start => Slide.Start
+        .Move => Slide.By { dx: e.dx, dy: e.dy }
+        .End => Slide.End
+        .Cancel => Slide.Cancel
+    })) })
+    v.end(move g)
+}

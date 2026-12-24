@@ -1,0 +1,344 @@
+/// The sidebar's "Locations": mounted volumes, and ejecting them.
+///
+/// - **macOS:** what's mounted in `/Volumes`, without the boot volume's alias (a link to `/`) or a
+///   folder left behind with nothing mounted on it.
+/// - **Linux:** the user's mounts from `/proc/self/mounts`: under `/media/$USER`,
+///   `/run/media/$USER`, `/media` and `/mnt` (one level down), not the kernel's own file systems.
+/// - **Windows:** the drive letters (one bitmask call), each drive's type, and its label except for
+///   network drives (asking a disconnected one can take seconds).
+///
+/// Read on a worker, never on the window's thread: at startup (after the first frame's listing, not
+/// before it), and again only when asked: opening a sidebar item's context menu, ⌘R, after an
+/// eject, and when the OS says a volume came or went (`volumes/watch.blood`).
+///
+/// **Eject** runs on a worker and says what happened: macOS asks NSWorkspace, Linux `udisksctl`
+/// (unmount, then power off) or `gio mount -e`, Windows locks, dismounts and ejects the volume,
+/// which fails while another app has a file open there. A pane showing the volume goes to the home
+/// folder first.
+namespace satchel.volumes
+
+/// One mounted volume.
+@derive(Eq, Show)
+pub struct Volume {
+    pub name: str
+    pub path: std.path.OsPath
+    /// Eject is offered (removable, a disk image, a network share on macOS; a udisks mount on Linux).
+    pub eject: bool
+    /// Linux: the device it's mounted from (`/dev/sdb1`), for `udisksctl`.
+    pub device: Option<str> = .None
+    /// What tells this volume from another mounted at the same place later ([`identity`]), read
+    /// with the list for those that can be ejected. Eject checks it again right before acting, so a
+    /// refresh or a swapped disk never redirects it to another volume.
+    pub id: Option<str> = .None
+}
+
+/// The volumes mounted now, for the user named `user` ([`user_name`]). Touches the disk: call on a
+/// worker.
+pub fn list(user: str) -> Vec<Volume> needs { satchel.Os } {
+    let v = match std.os.target() {
+        .MacOs => mac_list()
+        .Windows => win_list()
+        _ => from_mounts(std.sys.Fs.read("/proc/self/mounts") ?? [], user)
+    }
+    // Only those that can be ejected: a dead network mount's `stat` could hang.
+    for vol in mut v { if vol.eject { vol.id = identity(vol.path) } }
+    v
+}
+
+/// What tells the volume mounted at `path` from another mounted there later: its device number,
+/// what it's mounted from (Linux: the mount table's source; macOS: `statfs`'s `f_mntfromname`) and
+/// its file system's UUID where it has one (Linux: the `/dev/disk/by-uuid` link to its source;
+/// macOS: `getattrlist`'s `ATTR_VOL_UUID`), since another stick can get the same device name and
+/// number and be mounted at the same place; on Windows the volume's GUID path. `None` when it can't
+/// be read. Touches the disk: call on a worker.
+pub fn identity(path: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    if std.os.target() is .Windows { return win_volume_guid(path) }
+    let dev = (try std.sys.Fs.stat_follow_os(path)).ok()?.dev
+    if std.os.target() is .MacOs {
+        let from = mac_source(path)?
+        return .Some("$dev $from ${mac_volume_uuid(path) ?? ""}")
+    }
+    let from = mount_source(std.sys.Fs.read("/proc/self/mounts") ?? [], path) ?? ""
+    .Some("$dev $from ${fs_uuid(from, "/dev/disk/by-uuid") ?? ""}")
+}
+
+/// The UUID of the file system on device `source`: the name of the link in `by_uuid` (udev's
+/// `/dev/disk/by-uuid`) that leads to it. `None` without one (no udev, a file system with no UUID,
+/// a source that isn't a device).
+pub fn fs_uuid(source: str, by_uuid: str) -> Option<str> needs { std.sys.Fs } {
+    let dev = file_at(source)?
+    for e in (try std.sys.Fs.list(by_uuid)).ok()? {
+        if file_at("$by_uuid/${e.name}") is .Some(to) && to == dev { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+/// Which file a path leads to, through any links.
+priv fn file_at(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let s = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()?
+    .Some((s.dev, s.inode))
+}
+
+/// The source of the last mount at `at` in a `/proc/self/mounts` text (a later mount on the same
+/// point hides the earlier one).
+pub fn mount_source(text: [u8], at: std.path.OsPath) -> Option<str> {
+    let found: Option<str> = .None
+    for m in mount_lines(text) { if same(m.at, at) { found = m.from.clone() } }
+    found
+}
+
+// ---- Linux ---------------------------------------------------------------------------------
+
+/// The user's name, for `/media/$USER`: `$USER`, else what the home folder is called.
+pub fn user_name(user: Option<str>, home: std.path.OsPath) -> str {
+    if user is .Some(u) && !u.is_empty() { return u.clone() }
+    if home.file_name() is .Some(n) { std.text.from_utf8_lossy(n) } else { "" }
+}
+
+/// Kernel and system file systems that are never a place for files of one's own.
+priv const PSEUDO: [str; 19] = [
+    "autofs", "binfmt_misc", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts", "devtmpfs", "efivarfs", "fusectl",
+    "hugetlbfs", "mqueue", "nsfs", "proc", "pstore", "securityfs", "sysfs", "tracefs",
+]
+
+/// One line of `/proc/self/mounts`.
+pub struct MountLine {
+    /// `None` when it isn't UTF-8: a device named that way is never guessed at.
+    pub from: Option<str>
+    /// Byte for byte, a name that isn't UTF-8 too.
+    pub at: std.path.OsPath
+    /// The file system: `ext4`, `nfs4`.
+    pub kind: str
+}
+
+/// The table's lines. Only a space (or a tab) separates the fields, as the kernel writes them: it
+/// leaves any other white space in a name as it is.
+pub fn mount_lines(text: [u8]) -> Vec<MountLine> {
+    let out: Vec<MountLine> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let fields = blank_fields(text[from..end])
+        if fields.len() >= 2 {
+            out.push(MountLine {
+                from: unescape_mount(fields[0])
+                at: std.path.OsPath.from_bytes(satchel.mounts.unescape_bytes(fields[1]))
+                kind: if fields.len() > 2 { std.text.from_utf8_lossy(fields[2]) } else { "" }
+            })
+        }
+        from = end + 1
+    }
+    out
+}
+
+priv fn blank_fields(line: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..=line.len() {
+        if i < line.len() && line[i] != ' ' && line[i] != '\t' { continue }
+        if i > from { out.push(line[from..i].to_vec()) }
+        from = i + 1
+    }
+    out
+}
+
+/// A field of `/proc/self/mounts`, its escapes undone, as text: `None` when it isn't UTF-8.
+fn unescape_mount(s: [u8]) -> Option<str> { (try std.text.from_utf8_slice(satchel.mounts.unescape_bytes(s))).ok() }
+
+/// The user-visible volumes in a `/proc/self/mounts` text, in mount order: one level under
+/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`, skipping kernel file systems. A later
+/// mount on the same point hides the earlier one. Ejectable: a block device mounted under `/media`
+/// or `/run/media` (where udisks mounts what's plugged in).
+pub fn from_mounts(text: [u8], user: str) -> Vec<Volume> {
+    let out: Vec<Volume> = []
+    let mine = std.path.OsPath.from_str("/media/$user")
+    let bases = [std.path.OsPath.from_str(b) for b in ["/media/$user/", "/run/media/$user/", "/media/", "/mnt/"]]
+    for m in mount_lines(text) {
+        if m.kind.is_empty() || PSEUDO.any({ p => p == m.kind }) { continue }
+        // One level down from a base, and not the user's own folder under /media.
+        let name: Option<str> = .None
+        for b in bases {
+            if depth(m.at) == depth(b) + 1 && rest(m.at, b) is .Some(r) { name = .Some(std.text.from_utf8_lossy(r)); break }
+        }
+        if name is .None || same(m.at, mine) { continue }
+        let on_disk = if m.from is .Some(d) { d.starts_with("/dev/") } else { false }
+        let eject = on_disk && (under(m.at, std.path.OsPath.from_str("/media/")) || under(m.at, std.path.OsPath.from_str("/run/media/")))
+        out.retain { v => !same(v.path, m.at) }
+        out.push(Volume { name: name ?? "", path: m.at.clone(), eject, device: m.from.clone() })
+    }
+    out
+}
+
+/// Where `prog` is on the `PATH` (`path_var`), if anywhere.
+pub fn find_program(prog: str, path_var: Option<std.path.OsPath>) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let list = path_var?
+    let raw = list.view_of()
+    let sep: u8 = if std.os.windows() { ';' } else { ':' }
+    let from: u64 = 0
+    while from <= raw.len() {
+        let end = std.bytes.find_byte(raw, from, raw.len(), sep)
+        let at = std.path.OsPath.from_bytes(raw[from..end]).join_str(prog)
+        let is_file = if (try std.sys.Fs.stat_follow_os(at)).ok() is .Some(s) { s.kind is .File } else { false }
+        if is_file { return .Some(move at) }
+        from = end + 1
+    }
+    .None
+}
+
+// ---- macOS ---------------------------------------------------------------------------------
+
+/// One entry of `/Volumes`: its name, whether it's a link to `/` (the boot volume's alias), and
+/// whether something is mounted there (its device differs from `/Volumes`'s).
+pub struct VolumesEntry { pub name: str, pub root_link: bool, pub mounted: bool }
+
+/// The volumes among `/Volumes`' entries: mounted ones, not the boot volume's alias, not hidden
+/// (`.timemachine`) or the system's own (`com.apple.…`). All can be ejected (an internal disk's
+/// other volumes refuse, and say so).
+pub fn from_volumes_dir(entries: Vec<VolumesEntry>, dir: std.path.OsPath) -> Vec<Volume> {
+    let v = [Volume { name: e.name.clone(), path: dir.join_str(e.name), eject: true }
+        for e in entries if !e.root_link && e.mounted && !e.name.starts_with(".") && !e.name.starts_with("com.apple.")]
+    v.sort_by_key { v => v.name.lower() }
+    v
+}
+
+// ---- Windows -------------------------------------------------------------------------------
+
+/// `GetDriveTypeW`'s answers that Satchel tells apart.
+pub const DRIVE_REMOVABLE: u32 = 2
+pub const DRIVE_REMOTE: u32 = 4
+pub const DRIVE_CDROM: u32 = 5
+
+/// The drives in `GetLogicalDrives`' bitmask, each with its type and label (`label`: `None` when it
+/// has none or wasn't asked). Removable drives and discs can be ejected.
+pub fn from_drives(mask: u32, kind: (u8) -> u32, label: (u8, u32) -> Option<str>) -> Vec<Volume> {
+    let out: Vec<Volume> = []
+    for i: u32 in 0..26 {
+        if (mask >> i) & 1 == 0 { continue }
+        let l: u8 = 'A' + i.to_u8()
+        let k = kind(l)
+        let letter = std.text.from_scalar(l.to_u32())
+        let said = (label(l, k) ?? "").trim()
+        out.push(Volume {
+            name: if said.is_empty() { "$letter:" } else { "$said ($letter:)" }
+            path: std.path.OsPath.from_str("$letter:\\")
+            eject: k == DRIVE_REMOVABLE || k == DRIVE_CDROM
+        })
+    }
+    out
+}
+
+// ---- eject ---------------------------------------------------------------------------------
+
+/// Why an eject didn't happen.
+@derive(Eq, Show)
+pub enum EjectError {
+    /// Another app has something open on it.
+    InUse
+    /// It isn't the volume that was picked any more (another was mounted there since, or its
+    /// identity can't be read): nothing was done.
+    Changed
+    /// Unmounted, but the drive couldn't be powered off (Linux): it's not safe to pull yet.
+    NotPoweredOff { why: str }
+    Failed { why: str }
+}
+
+/// What an eject says in the status bar.
+pub fn eject_note(name: str, r: Result<(), EjectError>) -> str {
+    match r {
+        .Ok(_) => "Ejected “$name”"
+        .Err(.InUse) => "“$name” is in use by another app, so it wasn't ejected"
+        .Err(.Changed) => "“$name” changed since; refresh and try again"
+        .Err(.NotPoweredOff { why }) => "Unmounted “$name”, but it couldn't be powered off: $why"
+        .Err(.Failed { why }) => "Couldn't eject “$name”: $why"
+    }
+}
+
+/// Whether a tool's error output says the volume is busy.
+pub fn says_busy(text: str) -> bool {
+    let t = text.lower()
+    t.contains("busy") || t.contains("in use") || t.contains("dissented")
+}
+
+/// What Eject says while a file operation runs (before the volume's name).
+pub const EJECT_BUSY: str = "Wait for the file operation to finish (or cancel it with Esc), then eject"
+
+/// Whether an eject touches the disk. A headless run and the tests only pretend.
+pub enum Ejecting {
+    /// `path` is `$PATH`, where Linux's tools are looked for.
+    ForReal { path: Option<std.path.OsPath> }
+    Pretend
+}
+
+/// Ejects `v`, if it's still the volume that was picked ([`Volume::id`], checked right before
+/// acting). Blocks until the OS answers: call on a worker.
+pub fn eject(v: Volume, how: Ejecting) needs { satchel.Os } fails { EjectError } {
+    if v.id is .None || identity(v.path) != v.id { fail EjectError.Changed }
+    let .ForReal { path } = how else { return }
+    match std.os.target() {
+        .MacOs => mac_eject(v.path)?
+        .Windows => win_eject(v.path)?
+        _ => linux_eject(v, path)?
+    }
+}
+
+/// udisks (unmount, then power off), else `gio mount -e`, found in `path` (`$PATH`).
+priv fn linux_eject(v: Volume, path: Option<std.path.OsPath>) needs { std.sys.Fs, std.sys.Process } fails { EjectError } {
+    let dev = v.device.clone() ?? ""
+    if dev.starts_with("/dev/") && find_program("udisksctl", path) is .Some(udisks) {
+        run_tool(udisks, ["unmount", "--no-user-interaction", "-b", dev.clone()], .None)?
+        // Powering the drive off is what makes it safe to pull; a drive with another volume still
+        // mounted says no, and the unmount stands, said as such.
+        return try { run_tool(udisks, ["power-off", "--no-user-interaction", "-b", dev], .None)? } catch {
+            EjectError.InUse => fail EjectError.NotPoweredOff { why: "another volume on the drive is in use" }
+            EjectError.Failed { why } | EjectError.NotPoweredOff { why } => fail EjectError.NotPoweredOff { why }
+            EjectError.Changed => fail EjectError.Changed
+        }
+    }
+    if find_program("gio", path) is .Some(gio) { return run_tool(gio, ["mount", "-e"], .Some(v.path.clone()))? }
+    fail EjectError.Failed { why: "ejecting needs udisksctl (udisks2) or gio, and neither is installed" }
+}
+
+priv fn run_tool(prog: std.path.OsPath, args: [str], last: Option<std.path.OsPath>) needs { std.sys.Process } fails { EjectError } {
+    let argv: Vec<std.bytes.Bytes> = [prog.clone().into_bytes()]
+    for a in args { argv.push(std.path.OsPath.from_str(a).into_bytes()) }
+    if last is .Some(p) { argv.push(p.clone().into_bytes()) }
+    let got = try { std.sys.run_bytes_batch([std.sys.RawCommand.new(move argv)], 1)? } catch {
+        std.sys.IoError { kind, .. } => fail EjectError.Failed { why: os_text(kind) }
+    }
+    if got[0].spawn is .Some(e) { fail EjectError.Failed { why: os_text(e.kind) } }
+    if got[0].status is .Code { code: 0 } { return }
+    let err = std.text.from_utf8_lossy(got[0].stderr).trim()
+    if says_busy(err) { fail EjectError.InUse }
+    let lines = err.lines()
+    fail EjectError.Failed { why: if lines.is_empty() { "it failed" } else { lines[lines.len() - 1].clone() } }
+}
+
+/// What the system says about a failure, with its number, as a person would search for it.
+pub fn os_text(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .NotEmpty => std.os.ENOTEMPTY
+        .Invalid => 22
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => 32
+        .UnexpectedEof => 0
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+    }
+    if code <= 0 || std.os.target() is .Windows { kind.message() } else { "${kind.message()} (os error $code)" }
+}
+
+/// The ejectable volume `cwd` is on, if any (the innermost).
+pub fn volume_here(volumes: Vec<Volume>, cwd: std.path.OsPath) -> Option<u64> {
+    let found: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..volumes.len() {
+        let v = volumes[i]
+        if v.eject && under(cwd, v.path) && v.path.len() >= longest { found = .Some(i); longest = v.path.len() }
+    }
+    found
+}

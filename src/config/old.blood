@@ -1,0 +1,66 @@
+/// `config.toml`, the settings file up to v0.1.0-alpha.11, read as if it were JSON: the same
+/// settings under the same names.
+namespace satchel.config
+
+/// A `config.toml`'s settings as the JSON reader would give them, and the text they were read from,
+/// which their places are in.
+priv struct Old { root: satchel.json.Node, src: str }
+
+priv fn read_toml(text: str, mut errors: Vec<str>) -> Option<Old> {
+    let src = text.clone()
+    let last: u64 = 0
+    // A line that doesn't parse is reported, commented out and the rest parsed again, a few times at
+    // most.
+    for _ in 0..16 {
+        match (try satchel.toml.parse(src)) {
+            .Ok(t) => {
+                let root = satchel.json.Node { at: 0, end: src.len(), kind: table_of(t) }
+                return .Some(Old { root, src })
+            }
+            .Err(e) => {
+                let at = std.num.min(e.at, src.len())
+                let line = satchel.words.line_of(src, at)
+                errors.push("line $line: ${e.say}")
+                let start = src.rskip_bytes(at, { c => c != '\n' })
+                if last == line || commented(src, start) { return .None }
+                last = line
+                let (before, after): (view str, view str) = (src[0..start], src[start..])
+                src = "$before#$after"
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the text from `at` begins with a comment, white space aside.
+priv fn commented(text: str, at: u64) -> bool {
+    let i = at
+    while i < text.len() {
+        let c = std.text.decode_char(text, i)
+        if !std.text.is_whitespace(c.c) { return c.c == '#' }
+        i += c.len
+    }
+    false
+}
+
+priv fn table_of(t: Vec<satchel.toml.Field>) -> satchel.json.Kind {
+    let out: Vec<satchel.json.Field> = []
+    for f in t {
+        out.push(satchel.json.Field { name: f.name.clone(), at: f.at, value: satchel.json.Node { at: f.at, end: f.at, kind: kind_of(f.value, f.at) } })
+    }
+    .Table(move out)
+}
+
+priv fn kind_of(v: satchel.toml.Value, at: u64) -> satchel.json.Kind {
+    match v {
+        .Str(s) => .Str(s.clone())
+        .Int(n) => .Num(n.to_f64())
+        .Float(x) => .Num(x)
+        .Bool(b) => .Bool(b)
+        .Date(s) => .Str(s.clone())
+        .List(items) => .List([satchel.json.Node { at: 0, end: 0, kind: kind_of(i, 0) } for i in items])
+        .Inline(t) => table_of(t)
+        .Table(t) => table_of(t)
+        .Tables(all) => .List([satchel.json.Node { at, end: at, kind: table_of(t) } for t in all])
+    }
+}

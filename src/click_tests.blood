@@ -1,0 +1,82 @@
+namespace satchel.click
+
+priv const MS: u64 = 1_000_000
+
+priv fn named(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// The button acts as it goes down: the press its release makes, at the same time, is that click.
+/// The keyboard's, at any other time, isn't.
+test "a click that acted isn't done again on the release" {
+    let c = Clicks.new()
+    assert c.click_down(true)
+    assert !c.click_over(100)
+    c.click_up(100)
+    assert c.click_over(100) && !c.click_over(101)
+    c.clicks_landed()
+    assert !c.click_over(100)
+}
+
+test "with clicks acting on the release, nothing acts before it" {
+    let c = Clicks.new()
+    assert !c.click_down(false)
+    c.click_up(100)
+    assert !c.click_over(100)
+}
+
+test "a key or a press that waits ends the click before it" {
+    let c = Clicks.new()
+    let _ = c.click_down(true)
+    c.clicks_done()
+    c.click_up(100)
+    assert !c.click_over(100)
+    let _ = c.click_down(true)
+    c.click_up(200)
+    c.clicks_done()
+    assert !c.click_over(200)
+    // The next press starts over.
+    let _ = c.click_down(true)
+    c.click_up(300)
+    let _ = c.click_down(true)
+    assert !c.click_over(300)
+    // A release with nothing pressed (the control that acted is gone) says nothing.
+    c.clicks_done()
+    c.click_up(400)
+    assert !c.click_over(400)
+}
+
+test "two presses on one item, soon and near, are a double-click" {
+    let half = 500 * MS
+    let (a, b) = (named("a.txt"), named("b.txt"))
+    let c = Clicks.new()
+    assert !c.second_click(1, a, 1000 * MS, [10.0, 10.0], half)
+    assert c.second_click(1, a, 1500 * MS, [14.0, 6.0], half)
+    // The third starts a new pair.
+    assert !c.second_click(1, a, 1600 * MS, [14.0, 6.0], half)
+    assert c.second_click(1, a, 1700 * MS, [14.0, 6.0], half)
+    // Too late, too far, another item, another pane: each is the first of a new pair.
+    assert !c.second_click(1, a, 2000 * MS, [10.0, 10.0], half)
+    assert !c.second_click(1, a, 2501 * MS, [10.0, 10.0], half)
+    assert !c.second_click(1, a, 2600 * MS, [10.0, 14.5], half)
+    assert !c.second_click(1, b, 2700 * MS, [10.0, 14.5], half)
+    assert !c.second_click(2, b, 2800 * MS, [10.0, 14.5], half)
+    assert c.second_click(2, b, 2900 * MS, [10.0, 14.5], half)
+}
+
+test "a press that became a drag isn't the first of a double-click" {
+    let c = Clicks.new()
+    let a = named("a.txt")
+    assert !c.second_click(1, a, 0, [10.0, 10.0], 500 * MS)
+    c.click_dragged(2.0, 3.0)
+    assert c.second_click(1, a, 100 * MS, [10.0, 10.0], 500 * MS)
+    assert !c.second_click(1, a, 200 * MS, [10.0, 10.0], 500 * MS)
+    c.click_dragged(3.0, 3.0)
+    assert !c.second_click(1, a, 300 * MS, [10.0, 10.0], 500 * MS)
+}
+
+test "the double-click time is one a person can click in" {
+    provide { satchel.Live, std.Unsafe } {
+        let ns = double_click_interval()
+        assert ns >= 100 * MS && ns <= 10_000 * MS
+        if !(std.os.target() is .MacOs) { assert ns == 500 * MS }
+    }
+}

@@ -1,0 +1,378 @@
+/// The Linux package's `install.sh` and `uninstall.sh`, run for real against a throwaway home (with
+/// a stand-in for the `satchel` binary), as a user would run them from the tarball.
+namespace satchel.packaging
+
+priv const MIME_KEY: str = "mimeapps.list inode/directory"
+priv const SERVICE_KEY: str = "dbus-1/services/org.freedesktop.FileManager1.service"
+priv const DESKTOP: str = ".local/share/applications/satchel.desktop"
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+priv fn folder(path: str) needs { satchel.Os } { try { satchel.fs.create_dir_all(p(path))? } catch { _ => assert false } }
+
+priv fn put(path: str, data: [u8]) needs { satchel.Os } { try { satchel.fs.write(p(path), data)? } catch { _ => assert false } }
+
+/// What the file holds; `None` when there's none.
+priv fn bytes(path: str) -> Option<Vec<u8>> needs { satchel.Os } {
+    let b = (try satchel.fs.read(p(path))).ok()?
+    .Some(b.view_of().to_vec())
+}
+
+priv fn text(path: str) -> str needs { satchel.Os } { if bytes(path) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "(no file)" } }
+
+priv fn here(path: str) -> bool needs { satchel.Os } { satchel.fs.exists(p(path)) }
+
+priv fn drop_file(path: str) needs { satchel.Os } { try { satchel.fs.remove_file(p(path))? } catch { _ => assert false } }
+
+priv fn program(path: str, body: [u8]) needs { satchel.Os } {
+    put(path, body)
+    try { satchel.fs.set_mode(p(path), 0o755)? } catch { _ => assert false }
+}
+
+/// A package folder as the tarball unpacks it: the scripts, the desktop file, icons, and a
+/// `satchel` that records `--restore-folder-default`.
+priv fn package(root: str) -> str needs { satchel.Os } {
+    let pkg = "$root/satchel-pkg"
+    folder("$pkg/icons")
+    for f in ["install.sh", "uninstall.sh", "satchel.desktop"] { put("$pkg/$f", text("packaging/linux/$f")) }
+    for n in [16u64, 24, 32, 48, 64, 128, 256, 512] { put("$pkg/icons/satchel-$n.png", "png") }
+    put("$pkg/icons/satchel.svg", "<svg/>")
+    program("$pkg/satchel", "#!/bin/sh\nif [ \"$$1\" = --restore-folder-default ]; then echo restored-by \"$$0\" >> \"$$HOME/restore.log\"; fi\n")
+    pkg
+}
+
+/// What a program did: whether it went well, and everything it said.
+priv struct Ran { ok: bool, out: str }
+
+priv fn ran(c: std.sys.Command) -> Ran needs { satchel.Os } {
+    try {
+        let o = std.sys.Process.run(c)?
+        Ran { ok: true, out: "${o.stdout}${o.stderr}" }
+    } catch {
+        std.sys.Nonzero { output } => Ran { ok: false, out: "${output.stdout}${output.stderr}" }
+        std.sys.IoError { .. } => Ran { ok: false, out: "it couldn't be run" }
+    }
+}
+
+/// Runs `script` from `pkg` with only `HOME` and a plain `PATH`, as CI does.
+priv fn run(pkg: str, script: str, home: str) -> Ran needs { satchel.Os } {
+    let c = std.sys.command("/bin/sh")
+    c.args.push("$pkg/$script")
+    c.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin"])
+    ran(c)
+}
+
+/// The first line of `text` that starts with `with`.
+priv fn line(text: str, with: str) -> str {
+    for l in text.split("\n") { if l.starts_with(with) { return l.clone() } }
+    "(no line)"
+}
+
+/// A home with a space and `&` (and a `%`) once came out as a desktop file that can't launch (the
+/// path unquoted, `&` turned into the matched text by sed). Exec is quoted and escaped as the
+/// Desktop Entry spec says, and validates.
+test "install writes any path into the desktop file correctly" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-special") { root =>
+            let pkg = package(root)
+            for name in ["plain", "my home & stuff", "50% off", "back\\slash \"quoted\" $$x"] {
+                let home = "$root/$name"
+                folder(home)
+                let r = run(pkg, "install.sh", home)
+                assert r.ok
+                let desktop = text("$home/$DESKTOP")
+                let exe = "$home/.local/bin/satchel"
+                let want = match name {
+                    "plain" => "Exec=$exe %F"
+                    "my home & stuff" => "Exec=\"$exe\" %F"
+                    "50% off" => "Exec=\"${exe.replace("%", "%%")}\" %F"
+                    // In the quotes \ " $ are escaped, then every backslash is doubled for the string.
+                    _ => "Exec=\"${exe.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$").replace("\\", "\\\\")}\" %F"
+                }
+                assert line(desktop, "Exec=") == want
+                assert line(desktop, "TryExec=") == "TryExec=${exe.replace("\\", "\\\\")}"
+                // Every other line as it was.
+                assert desktop.contains("\nMimeType=inode/directory;\n")
+                if here("/usr/bin/desktop-file-validate") {
+                    let c = std.sys.command("/usr/bin/desktop-file-validate")
+                    c.args.push("$home/$DESKTOP")
+                    let v = ran(c)
+                    assert v.ok && !v.out.contains("error")
+                }
+            }
+        }?
+    }
+}
+
+/// The files that make Satchel the default: the activation file, the folder default, the backup.
+priv struct Made { service: str, mimeapps: str, backup: str }
+
+/// Satchel made the default, as Make leaves them.
+priv fn made_default(home: str) -> Made needs { satchel.Os } {
+    let m = Made {
+        service: "$home/.local/share/$SERVICE_KEY", mimeapps: "$home/.config/mimeapps.list"
+        backup: "$home/.config/satchel/${satchel.handler.BACKUP_FILE}"
+    }
+    folder("$home/.local/share/dbus-1/services")
+    folder("$home/.config/satchel")
+    put(m.service, satchel.handler.service_text(p("$home/.local/bin/satchel")))
+    put(m.mimeapps, "[Added Associations]\ninode/directory=satchel.desktop;\n\n[Default Applications]\ninode/directory=satchel.desktop\ntext/plain=gedit.desktop\n")
+    save(m.backup, .Some(b"old.desktop;fallback.desktop;".to_vec()), .None)
+    m
+}
+
+priv fn own(text: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str(text)
+    v
+}
+
+/// Writes the backup: the folder default and the activation file there were.
+priv fn save(at: str, mime: Option<Vec<u8>>, service: Option<Vec<u8>>) needs { satchel.Os } {
+    try {
+        // One with nothing in it.
+        let b = satchel.handler.Backup.decode("${satchel.handler.BACKUP_HEADER}\n")?
+        b.put(MIME_KEY, mime)
+        b.put(SERVICE_KEY, service)
+        b.write(p(at))?
+    } catch { _ => assert false }
+}
+
+/// A package without any `satchel`, installed into a fresh home whose binary is gone too: only the
+/// script can put things back. The home.
+priv fn bare(root: str, name: str) -> (str, str) needs { satchel.Os } {
+    let pkg = package(root)
+    let home = "$root/$name"
+    folder(home)
+    assert run(pkg, "install.sh", home).ok
+    drop_file("$pkg/satchel")
+    drop_file("$home/.local/bin/satchel")
+    (pkg, home)
+}
+
+/// With the installed binary gone, uninstall once skipped Restore and left Satchel's activation file,
+/// so "Show in folder" failed to start anything. The Satchel beside the script restores; with none
+/// at all, the script takes back what Satchel wrote itself.
+test "uninstall never strands the folder default" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-uninstall") { root =>
+            // The installed binary gone, the package's still there: it restores.
+            let pkg = package(root)
+            let home = "$root/home1"
+            folder(home)
+            assert run(pkg, "install.sh", home).ok
+            drop_file("$home/.local/bin/satchel")
+            assert run(pkg, "uninstall.sh", home).ok
+            assert text("$home/restore.log").contains("$pkg/satchel")
+            // Neither: the script puts it back from the backup.
+            let (bare_pkg, home2) = bare(root, "home2")
+            let m = made_default(home2)
+            let r = run(bare_pkg, "uninstall.sh", home2)
+            assert r.ok
+            assert !here(m.service)
+            // The old default is back, only in its section.
+            assert text(m.mimeapps) == "[Added Associations]\ninode/directory=satchel.desktop;\n\n[Default Applications]\ninode/directory=old.desktop;fallback.desktop;\ntext/plain=gedit.desktop\n"
+            assert !here(m.backup)
+            assert r.out.contains("Removed Satchel's D-Bus activation file")
+            assert r.out.contains("Folders open in old.desktop;fallback.desktop; again")
+            // Someone else's activation file stays.
+            let home3 = "$root/home3"
+            folder(home3)
+            let other = made_default(home3)
+            put(other.service, "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/nautilus\n")
+            assert run(bare_pkg, "uninstall.sh", home3).ok
+            assert here(other.service)
+        }?
+    }
+}
+
+/// A `satchel` that lacks a library of the system's can't start (the loader says 127), so it can't restore either:
+/// the one beside the script does, or the script itself. One that starts and then can't restore
+/// still stops everything.
+test "a Satchel that doesn't start doesn't strand the folder default" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-broken") { root =>
+            let pkg = package(root)
+            let home = "$root/home1"
+            folder(home)
+            assert run(pkg, "install.sh", home).ok
+            program("$home/.local/bin/satchel", "#!/bin/sh\nexit 127\n")
+            assert run(pkg, "uninstall.sh", home).ok
+            assert text("$home/restore.log").contains("$pkg/satchel")
+            // Neither starts.
+            let home2 = "$root/home2"
+            folder(home2)
+            program("$pkg/satchel", "#!/bin/sh\nexit 127\n")
+            assert run(pkg, "install.sh", home2).ok
+            let m = made_default(home2)
+            assert run(pkg, "uninstall.sh", home2).ok
+            assert text(m.mimeapps).contains("\n[Default Applications]\ninode/directory=old.desktop;fallback.desktop;\n")
+            assert !here(m.service) && !here(m.backup) && !here("$home2/.local/bin/satchel")
+            // It started, and couldn't.
+            let home3 = "$root/home3"
+            folder(home3)
+            program("$pkg/satchel", "#!/bin/sh\nexit 1\n")
+            assert run(pkg, "install.sh", home3).ok
+            let kept = made_default(home3)
+            let r = run(pkg, "uninstall.sh", home3)
+            assert !r.ok && r.out.contains("nothing was removed")
+            assert here(kept.service) && here(kept.backup) && here("$home3/.local/bin/satchel")
+        }?
+    }
+}
+
+/// With no Satchel to ask, a FileManager1 activation file another file manager had (which the backup
+/// saved) was once deleted instead of put back, and the backup with it; an empty backup was taken
+/// for "nothing to restore" and discarded. Both saved values go back, and a damaged backup stops
+/// the script before anything changes, and stays.
+test "fallback uninstall restores both values and refuses a damaged backup" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-saved") { root =>
+            let theirs = "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/previous-manager\n"
+            let (pkg, home) = bare(root, "home1")
+            let m = made_default(home)
+            save(m.backup, .Some(b"old.desktop;".to_vec()), .Some(own(theirs)))
+            assert run(pkg, "uninstall.sh", home).ok
+            // Their activation file is back, and everything with it, so the backup goes.
+            assert text(m.service) == theirs
+            assert text(m.mimeapps).contains("\n[Default Applications]\ninode/directory=old.desktop;\n")
+            assert !here(m.backup)
+            // An empty activation file was there before (zero bytes, an empty hex field): a valid
+            // backup, and it goes back empty (it was once refused as damaged).
+            let (pkg2, home2) = bare(root, "home-empty")
+            let m2 = made_default(home2)
+            save(m2.backup, .None, .Some([]))
+            assert run(pkg2, "uninstall.sh", home2).ok
+            assert bytes(m2.service) == .Some([])
+            assert !here(m2.backup)
+            // Damaged backups: empty, no header, an entry missing, or a record that isn't whole (hex
+            // of half a byte, not hex, a field missing, a name twice).
+            let header = satchel.handler.BACKUP_HEADER
+            let whole = "$header\n616263\t$MIME_KEY\n-\t$SERVICE_KEY\n"
+            let cases = [
+                "", "\n", "$header\n"
+                "$header\n${std.text.to_hex(b"old.desktop;".to_vec())}\t$MIME_KEY\n"
+                "$header\n616\t$MIME_KEY\n-\t$SERVICE_KEY\n"
+                "$header\nzz\t$MIME_KEY\n-\t$SERVICE_KEY\n"
+                "$header\n616263\n-\t$SERVICE_KEY\n-\t$MIME_KEY\n"
+                "$whole-\t$MIME_KEY\n"
+                // A folder default that isn't one line of text (it would add lines to mimeapps.list).
+                "$header\n${std.text.to_hex(b"x.desktop\n[Default Applications]\ntext/html=evil.desktop".to_vec())}\t$MIME_KEY\n-\t$SERVICE_KEY\n"
+                "$header\n${std.text.to_hex(b"caf\xe9".to_vec())}\t$MIME_KEY\n-\t$SERVICE_KEY\n"
+            ]
+            for i in 0..cases.len {
+                let (bad_pkg, bad_home) = bare(root, "damaged$i")
+                let d = made_default(bad_home)
+                put(d.backup, cases[i])
+                let (service, mimeapps) = (text(d.service), text(d.mimeapps))
+                let r = run(bad_pkg, "uninstall.sh", bad_home)
+                assert !r.ok
+                assert r.out.contains("damaged") && r.out.contains("nothing was changed")
+                assert text(d.service) == service
+                assert text(d.mimeapps) == mimeapps
+                // The backup stays, and nothing was removed.
+                assert text(d.backup) == cases[i]
+                assert here("$bad_home/$DESKTOP")
+            }
+        }?
+    }
+}
+
+/// `uninstall.sh` alone in a folder, with no `satchel` to ask.
+priv fn script(root: str) -> str needs { satchel.Os } {
+    let pkg = "$root/pkg"
+    folder(pkg)
+    put("$pkg/uninstall.sh", text("packaging/linux/uninstall.sh"))
+    pkg
+}
+
+/// Whether Satchel's own Restore takes the backup `text`.
+priv fn satchel_takes(text: str) -> bool needs { satchel.Os } {
+    let .Some(b) = (try satchel.handler.Backup.decode(text)).ok() else { return false }
+    if b.get(MIME_KEY) is .None || b.get(SERVICE_KEY) is .None { return false }
+    (try satchel.handler.saved_default(b, p("backup"))) is .Ok(_)
+}
+
+/// The script's UTF-8 check once took overlong encodings (`E0 80 80`), surrogates (`ED A0 80`) and
+/// code points past U+10FFFF (`F4 BF BF BF`), wrote them into mimeapps.list and deleted the backup,
+/// where Satchel's Restore refuses them. Each edge of each lead byte's range, against Satchel's own
+/// reader.
+test "the script's UTF-8 check agrees with Satchel at every edge" {
+    if !(std.os.target() is .Linux) { return }
+    // In hex: overlong; surrogates; past U+10FFFF; C1 controls; cut short, or a stray continuation.
+    let bad = [
+        "c080", "c1bf", "e08080", "e09fbf", "f0808080", "f08fbfbf", "eda080", "edbfbf", "f4908080", "f4bfbfbf", "f5808080", "ff"
+        "c280", "c29f", "e4b8", "f09f98", "80", "c3a9a9"
+    ]
+    // Valid: each range's edges.
+    let good = ["c2a0", "dfbf", "e0a080", "ecbfbf", "ed8080", "ed9fbf", "ee8080", "efbfbf", "f0908080", "f3bfbfbf", "f4808080", "f48fbfbf"]
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-utf8") { root =>
+            let pkg = script(root)
+            for i in 0..bad.len + good.len {
+                let hex = if i < bad.len { bad[i] } else { good[i - bad.len] }
+                let home = "$root/home$i"
+                let m = made_default(home)
+                put(m.backup, "${satchel.handler.BACKUP_HEADER}\n78${hex}2e6465736b746f70\t$MIME_KEY\n-\t$SERVICE_KEY\n")
+                assert satchel_takes(text(m.backup)) == (i >= bad.len)
+                assert run(pkg, "uninstall.sh", home).ok == (i >= bad.len)
+            }
+        }?
+    }
+}
+
+/// Any backup, valid or damaged in the ways a file can be (a value that isn't one line of text, a
+/// record cut short, a name twice, another app's activation file with any bytes in it, NULs too):
+/// `uninstall.sh` accepts exactly what Satchel's Restore accepts, and then puts back exactly what it
+/// records, byte for byte.
+test "the script's backup reader agrees with Satchel" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-agree") { root =>
+            let pkg = script(root)
+            let n = 0u64
+            assert satchel.prop.check("uninstall_backup", 40) { mut r =>
+                n += 1
+                agrees(mut r, pkg, "$root/home$n")
+            } is .None
+        }?
+    }
+}
+
+priv fn agrees(mut r: satchel.prop.Rng, pkg: str, home: str) -> bool needs { satchel.Os } {
+    let m = made_default(home)
+    let mime: Option<Vec<u8>> = match r.below(4) {
+        0 => .None
+        1 => {
+            let v = b"x.desktop".to_vec()
+            // A line of its own, CR, tab, NUL, half a character, Latin-1, a C1 control, DEL.
+            v.push_bytes((try std.text.from_hex(r.pick(["0a5b4576696c5d0a6b3d76", "0d", "09", "00", "c3", "e9", "c285", "7f"]))).ok() ?? [])
+            .Some(move v)
+        }
+        _ => {
+            .Some(own(r.joined(["org.", "gnome", ".Nautilus", ".desktop", ";", "-", "é", "中", " "], 6)))
+        }
+    }
+    let service: Option<Vec<u8>> = if r.one_in(3) { .None } else { .Some(r.bytes(80)) }
+    save(m.backup, mime, service)
+    let backup = text(m.backup)
+    match r.below(8) {
+        0 => backup.push("-\t$MIME_KEY\n")
+        1 => backup.push("6\tcut\n")
+        2 => backup.push("zz\tx\n")
+        _ => ()
+    }
+    put(m.backup, backup)
+    let ran = run(pkg, "uninstall.sh", home)
+    if ran.ok != satchel_takes(backup) { return false }
+    // Refused: the backup stays.
+    if !ran.ok { return ran.out.contains("damaged") && text(m.backup) == backup }
+    if bytes(m.service) != service || here(m.backup) { return false }
+    // (A value is read back trimmed, as Make records it.)
+    let want: Option<str> = if mime is .Some(v) { .Some(satchel.openwith.trim(std.text.from_utf8_lossy(v.view_of())).to_owned()) } else { .None }
+    satchel.handler.default_app(text(m.mimeapps), "inode/directory") == want
+}

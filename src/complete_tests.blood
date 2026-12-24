@@ -1,0 +1,332 @@
+namespace satchel.complete
+
+test "a typed path splits after its last separator" {
+    assert split("/usr/lo") == ("/usr/", "lo")
+    assert split("/usr/") == ("/usr/", "")
+    assert split("~/Doc") == ("~/", "Doc")
+    assert split("/") == ("/", "")
+    if std.os.windows() {
+        assert split("C:\\Users\\me\\Doc") == ("C:\\Users\\me\\", "Doc")
+        assert split("C:\\Users/x") == ("C:\\Users/", "x")
+    } else {
+        // A backslash is part of a name.
+        assert split("/a\\b") == ("/", "a\\b")
+    }
+    provide { satchel.Live, std.Unsafe } { assert satchel.fs.expand(split("~/Doc").0) == satchel.fs.home().join_str("") }
+}
+
+priv const TYPED: [str; 15] = ["/", "\\", "~", "~/", "~\\", "C:", "C:\\", "\\\\server\\share\\", "..", ".", "a", "é", " ", "Users", "me"]
+
+priv fn typed_by(mut r: satchel.prop.Rng) -> str { if r.one_in(4) { r.string(20) } else { r.joined(TYPED, 8) } }
+
+/// Any typed path, as on Windows and elsewhere: the folder and the name put back together
+/// are what was typed; the name holds no separator; the folder is nothing or ends in one.
+test "any typed path splits into its folder and a name" {
+    let bad = satchel.prop.check("goto_split", 5000) { mut r =>
+        let typed = typed_by(mut r)
+        let ok = true
+        for windows in [false, true] {
+            let (dir, name) = split_on(typed, windows)
+            if "$dir$name" != typed { ok = false }
+            for i in 0..name.len() { if is_sep_on(name.byte(i), windows) { ok = false } }
+            if !dir.is_empty() && !is_sep_on(dir.byte(dir.len() - 1), windows) { ok = false }
+        }
+        ok
+    }
+    assert bad is .None
+}
+
+/// Windows' drive and UNC syntax, on every OS: they split at backslashes as Windows does,
+/// and only there; a drive starts a path only there.
+test "windows drives and shares split on every OS" {
+    assert split_on("C:\\Users\\me\\Doc", true) == ("C:\\Users\\me\\", "Doc")
+    assert split_on("\\\\server\\share\\dir\\fi", true) == ("\\\\server\\share\\dir\\", "fi")
+    assert split_on("C:/Users\\x", true) == ("C:/Users\\", "x")
+    assert split_on("C:", true) == ("", "C:")
+    // A backslash is a name's elsewhere.
+    assert split_on("\\\\server\\share\\dir\\fi", false) == ("", "\\\\server\\share\\dir\\fi")
+    assert satchel.app.is_path_like_on("C:\\x", true) && !satchel.app.is_path_like_on("C:\\x", false)
+    assert satchel.app.is_path_like_on("\\\\server\\share", true) && satchel.app.is_path_like_on("~", false)
+    assert !satchel.app.is_path_like_on("report.txt", true) && !satchel.app.is_path_like_on("1:", false)
+    assert sep_for("C:\\Users\\") == SEP
+    assert sep_for("/usr/") == "/" && sep_for("") == SEP
+}
+
+/// Off Windows a backslash is part of a name: `~\x` names no folder in the home folder.
+@target(os: "linux", os: "macos")
+test "a tilde and a backslash is the home folder only on Windows" {
+    let home = std.path.OsPath.from_str("/home/me")
+    assert satchel.fs.expand_in("~\\x", home) == std.path.OsPath.from_str("~\\x")
+    assert satchel.fs.expand_in("~/x", home) == home.join_str("x")
+}
+
+/// Any typed path off Windows: only `~` alone or `~/` at the start is the home folder;
+/// everything else is the path as typed.
+@target(os: "linux", os: "macos")
+test "any typed path expands only its tilde" {
+    let home = std.path.OsPath.from_str("/home/me")
+    let bad = satchel.prop.check("goto_expand", 3000) { mut r =>
+        let typed = typed_by(mut r)
+        let got = satchel.fs.expand_in(typed, home)
+        if typed == "~" { got == home } else if typed.starts_with("~/") { got == home.join_str(typed[2..]) } else { got == std.path.OsPath.from_str(typed) }
+    }
+    assert bad is .None
+}
+
+/// A name that isn't text can't be typed: it isn't offered.
+@target(os: "linux")
+test "a name that isn't UTF-8 isn't offered" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            satchel.fs.write(dir.join(b"caf\xe9"), "x")?
+            satchel.fs.write(dir.join_str("cafe"), "x")?
+            assert candidates(dir, "caf", false, true, "/") == ["cafe"]
+        }?
+    }
+}
+
+test "matching and the common prefix follow the case rule" {
+    assert starts_with("Documents", "Doc", true) && !starts_with("Documents", "doc", true)
+    assert starts_with("Documents", "doc", false) && starts_with("ÉTÉ", "été", false)
+    assert starts_with("İstanbul", "i", false) && !starts_with("Doc", "docs", false)
+    assert common_prefix(["Documents/", "Downloads/"], true) == "Do"
+    assert common_prefix(["report-2024.pdf", "report-2025.pdf"], true) == "report-202"
+    assert common_prefix(["Photos/", "photos-old/"], true) == ""
+    // The first one's spelling.
+    assert common_prefix(["Photos/", "photos-old/"], false) == "Photos"
+    // Whole characters.
+    assert common_prefix(["naïve", "naïf"], true) == "naï"
+    assert common_prefix(["only"], true) == "only"
+    assert common_prefix([], true) == ""
+}
+
+test "candidates are sorted, with folders marked and hidden ones on request" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            for f in ["notes.txt", "Notebook.md", ".notes-secret", "other"] { satchel.fs.write(dir.join_str(f), "x")? }
+            satchel.fs.create_dir(dir.join_str("notes"))?
+            // Linux' rule: capitals count. Then macOS' and Windows'.
+            assert candidates(dir, "no", false, true, "/") == ["notes/", "notes.txt"]
+            assert candidates(dir, "no", false, false, "/") == ["Notebook.md", "notes/", "notes.txt"]
+            // A dot asks for hidden ones.
+            assert candidates(dir, ".no", false, true, "/") == [".notes-secret"]
+            assert candidates(dir, "", true, true, "/").len() == 5
+            assert candidates(dir, "", false, true, "/").len() == 4
+            assert candidates(dir.join_str("missing"), "", true, true, "/").is_empty()
+            if !std.os.windows() {
+                // A link to a folder is a folder.
+                satchel.fs.symlink(dir.join_str("notes"), dir.join_str("link-to-notes"), true)?
+                satchel.fs.symlink(dir.join_str("nowhere"), dir.join_str("link-to-nothing"), false)?
+                assert candidates(dir, "link", false, true, "/") == ["link-to-notes/", "link-to-nothing"]
+            }
+        }?
+    }
+}
+
+/// A go-to field and its completion, as a window holds them.
+priv struct Field { c: Completer, text: str, note: Option<str>, hidden: bool }
+
+priv fn field(text: str) -> Field { Field { c: Completer.new(), text: text.clone(), note: .None, hidden: false } }
+
+priv fn Field.does(mut f: Field, did: Did) {
+    if did.filter is .Some(t) { f.text = t.clone() }
+    if did.note is .Some(n) { f.note = .Some(n.clone()) }
+}
+
+/// Tab, with the folder answering in time.
+priv fn Field.tab(mut f: Field, back: bool) needs { satchel.Os } {
+    if f.slow_tab(back, true) is .Some(ask) { f.does(f.c.answer(1, f.text, true, back, .Some(run(ask)))) }
+}
+
+/// Tab, with the folder answering later: what it was asked. With `waits`, nothing's done about it yet.
+priv fn Field.slow_tab(mut f: Field, back: bool, waits: bool) -> Option<Ask> needs { satchel.Os } {
+    match move f.c.tab(1, f.text, f.hidden) {
+        .Set(t) => { f.text = t; .None }
+        .Read(ask) => {
+            if !waits { f.does(f.c.answer(1, f.text, true, back, .None)) }
+            .Some(ask)
+        }
+    }
+}
+
+/// A late answer; whether it changed something.
+priv fn Field.lands(mut f: Field, move got: Got) -> bool {
+    let .Some(did) = f.c.late(1, f.text, true, move got) else { return false }
+    f.does(did)
+    true
+}
+
+/// The candidates on the card, `None` without one.
+priv fn Field.card(f: Field) -> Option<Vec<str>> {
+    if f.c.completion(1, f.text, true) is .Some(k) { .Some(k.cands.clone()) } else { .None }
+}
+
+/// The first Tab completes the common prefix and lists the candidates; Tab again cycles
+/// them, ⇧Tab back; one candidate completes whole, a folder's with a separator; typing
+/// ends it.
+test "Tab completes the common prefix, then cycles" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            satchel.fs.create_dir(dir.join_str("report-2024"))?
+            satchel.fs.write(dir.join_str("report-2025.pdf"), "x")?
+            satchel.fs.write(dir.join_str("Readme"), "x")?
+            let f = field("$d/rep")
+            f.tab(false)
+            assert f.text == "$d/report-202"
+            assert f.card() == .Some(["report-2024/", "report-2025.pdf"])
+            assert f.c.complete is .Some(k) && k.at is .None
+            f.tab(false)
+            assert f.text == "$d/report-2024/"
+            f.tab(false)
+            assert f.text == "$d/report-2025.pdf"
+            // It wraps, and ⇧Tab goes back.
+            f.tab(false)
+            assert f.text == "$d/report-2024/"
+            f.tab(true)
+            assert f.text == "$d/report-2025.pdf"
+            // Another pane's field, and a plain filter, have no card.
+            assert f.c.completion(2, f.text, true) is .None && f.c.completion(1, f.text, false) is .None
+            // Typing ends it: the card goes, and the next Tab completes what's typed now.
+            f.text.push("x")
+            assert f.card() is .None
+            // One candidate: all of it.
+            f.text = "$d/Rea"
+            f.tab(false)
+            assert f.text == "$d/Readme" && f.card() is .None
+            // A folder gets a separator, ready for the next.
+            f.text = "$d/report-2024"
+            f.tab(false)
+            assert f.text == "$d/report-2024/"
+            // Nothing matches: the field stays, and it says so.
+            f.text = "$d/zzz"
+            f.tab(false)
+            assert f.text == "$d/zzz" && f.note == .Some("Nothing in $d/ starts with “zzz”")
+            // Lowercase "rea" finds "Readme" only where capitals don't count.
+            f.text = "$d/rea"
+            f.tab(false)
+            assert f.text == (if CASE_SENSITIVE { "$d/rea" } else { "$d/Readme" })
+        }?
+    }
+}
+
+test "Tab after a tilde goes into the home folder" {
+    provide { satchel.Live, std.Unsafe } {
+        let f = field("~")
+        f.tab(false)
+        assert f.text == "~$SEP" && f.card() is .None
+    }
+}
+
+/// Each Tab reads the folder again, so a removed name is skipped, one that appears joins, and the
+/// last one left completes whole.
+test "cycling reads the folder again each Tab" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            for n in ["Photographs", "Photos", "Pictures old"] { satchel.fs.create_dir(dir.join_str(n))? }
+            let f = field("$d/P")
+            f.tab(false)
+            f.tab(false)
+            assert f.text == "$d/Photographs/"
+            satchel.fs.remove_dir(dir.join_str("Photos"))?
+            f.tab(false)
+            assert f.text == "$d/Pictures old/"
+            assert f.card() == .Some(["Photographs/", "Pictures old/"])
+            satchel.fs.create_dir(dir.join_str("Plans"))?
+            f.tab(false)
+            assert f.text == "$d/Plans/"
+            satchel.fs.remove_dir(dir.join_str("Photographs"))?
+            satchel.fs.remove_dir(dir.join_str("Pictures old"))?
+            f.tab(false)
+            assert f.text == "$d/Plans/" && f.card() is .None
+        }?
+    }
+}
+
+test "a cycling Tab that finds nothing left says so" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            for n in ["Photo", "Plan"] { satchel.fs.create_dir(dir.join_str(n))? }
+            let f = field("$d/P")
+            f.tab(false)
+            f.tab(false)
+            for n in ["Photo", "Plan"] { satchel.fs.remove_dir(dir.join_str(n))? }
+            f.tab(false)
+            assert f.card() is .None && f.text == "$d/Photo/"
+            assert f.note is .Some(n) && n.starts_with("Nothing in $d/ starts with “") && n.ends_with("” any more")
+        }?
+    }
+}
+
+/// Hidden items complete while hidden files are shown, or once a dot is typed.
+test "hidden items complete when shown or asked for" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            satchel.fs.create_dir(dir.join_str(".config"))?
+            satchel.fs.write(dir.join_str("code.rs"), "x")?
+            let f = field("$d/")
+            f.tab(false)
+            assert f.text == "$d/code.rs"
+            f.text = "$d/."
+            f.tab(false)
+            assert f.text == "$d/.config/"
+            f.hidden = true
+            f.text = "$d/"
+            f.tab(false)
+            assert f.card() is .Some(c) && c.len() == 2
+        }?
+    }
+}
+
+/// A folder that's slow to read: the key doesn't wait for it, and the answer applies when
+/// it lands, unless the field changed meanwhile.
+test "a slow folder completes when it lands" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            satchel.fs.write(std.path.OsPath.from_str(d).join_str("alpha"), "x")?
+            let f = field("$d/al")
+            let ask = f.slow_tab(false, false)
+            assert f.text == "$d/al" && ask is .Some(_)
+            if ask is .Some(a) { assert f.lands(run(a)) }
+            assert f.text == "$d/alpha"
+            // Typed on before it landed: the late answer is dropped.
+            f.text = "$d/al"
+            let again = f.slow_tab(false, false)
+            f.text.push("x")
+            if again is .Some(a) { let _ = f.lands(run(a)) }
+            assert f.text == "$d/alx" && f.note is .None && f.card() is .None
+        }?
+    }
+}
+
+/// A cycling Tab whose folder answers late: the answer applies when it lands, so a name
+/// removed since doesn't stay in the field.
+test "a late answer while cycling applies when it lands" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-complete") { d =>
+            let dir = std.path.OsPath.from_str(d)
+            for n in ["Photo", "Picture", "Plan"] { satchel.fs.create_dir(dir.join_str(n))? }
+            let f = field("$d/P")
+            f.tab(false)
+            f.tab(false)
+            assert f.text == "$d/Photo/"
+            satchel.fs.remove_dir(dir.join_str("Picture"))?
+            // The folder answers after the key: the field shows what the last read said, then
+            // what the folder holds now.
+            let ask = f.slow_tab(false, false)
+            assert f.text == "$d/Picture/"
+            if ask is .Some(a) {
+                assert f.lands(run(a))
+                assert f.text == "$d/Plan/"
+                assert f.card() is .Some(c) && c.len() == 2
+                // The same again changes nothing.
+                assert !f.lands(run(a))
+            }
+        }?
+    }
+}
