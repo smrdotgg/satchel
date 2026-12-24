@@ -109,7 +109,7 @@ Darwin)
 	printf 'APPL????' >"$app/Contents/PkgInfo"
 	cp assets/icon/Satchel.icns "$app/Contents/Resources/Satchel.icns"
 	plutil -lint "$app/Contents/Info.plist"
-	# Ad-hoc: no Apple Developer ID, so no notarization (see the README's Install section).
+	# Ad-hoc: no Apple Developer ID, so no notarization (docs/GUIDE.md, "Install").
 	codesign --force --sign - --timestamp=none "$app"
 	codesign --verify --strict "$app"
 	ditto -c -k --sequesterRsrc --keepParent "$app" "$out/Satchel-$version-macos-$arch.zip"

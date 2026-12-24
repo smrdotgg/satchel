@@ -1,6 +1,6 @@
 # Architecture
 
-A map for finding your way. What Satchel does is in `README.md`; why, and what it must never do,
+A map for finding your way. What Satchel does is in `docs/GUIDE.md`; why, and what it must never do,
 in `NORTHSTAR.md`. Each module's own `//!` comment says more about it.
 
 ## The shape

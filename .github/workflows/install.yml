@@ -1,0 +1,109 @@
+name: Install
+
+# Runs the README's install commands (install.sh, install.ps1) on all three systems, as somebody
+# would, against the newest release on GitHub: a first install, then again over it. After every
+# release (ci.yml), on branches that change the scripts, and by hand.
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - install.sh
+      - install.ps1
+      - packaging/linux/*install.sh
+      - .github/workflows/install.yml
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  SATCHEL_GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  install:
+    name: install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Ubuntu Satchel runs on.
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The highest version there is (~ sorts before nothing: 0.1.0-alpha.9, then 0.1.0).
+      - name: Newest release
+        shell: bash
+        run: |
+          newest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName --jq '.[].tagName' |
+            grep -E '^v[0-9]' | sed 's/-/~/' | sort -V | tail -n1 | sed 's/~/-/')
+          echo "NEWEST=${newest#v}" | tee -a "$GITHUB_ENV"
+
+      - name: Check the script (Linux)
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh
+
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: |
+          for _ in 1 2; do sh <install.sh; done
+          test "$("$HOME/.local/bin/satchel" --version)" = "satchel $NEWEST"
+          test -f "$HOME/.local/share/applications/satchel.desktop"
+          sh <packaging/linux/uninstall.sh
+          test ! -e "$HOME/.local/bin/satchel"
+
+      - name: macOS
+        if: runner.os == 'macOS'
+        run: |
+          for _ in 1 2; do sh <install.sh; done
+          app=/Applications/Satchel.app
+          test "$("$app/Contents/MacOS/satchel" --version)" = "satchel $NEWEST"
+          codesign --verify --strict "$app"
+          # Gatekeeper asks about what's marked as downloaded; curl doesn't mark it.
+          if xattr -r "$app" | grep com.apple.quarantine; then exit 1; fi
+          test -z "$(find /Applications -maxdepth 1 -name '.satchel-install*')"
+          # One in ~/Applications is updated where it is.
+          mkdir -p ~/Applications && mv "$app" ~/Applications/
+          sh <install.sh
+          test -d ~/Applications/Satchel.app && test ! -e "$app"
+
+      # As the README's command runs it: `iex`, in both PowerShells, under the execution policy a
+      # new PC has.
+      - name: Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for ps in powershell pwsh; do
+            "$ps" -NoProfile -ExecutionPolicy Restricted -Command '
+              $ErrorActionPreference = "Stop"
+              $script = Get-Content -Raw install.ps1
+              $dir = "$env:LOCALAPPDATA\Programs\Satchel"
+              $exe = "$dir\satchel.exe"
+              function Check {
+                $is = (Get-Item $exe).VersionInfo.ProductVersion
+                if ($is -ne $env:NEWEST) { throw "installed $is, not $env:NEWEST" }
+                $link = Join-Path ([Environment]::GetFolderPath("Programs")) "Satchel.lnk"
+                $to = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+                if ($to -ne $exe) { throw "the shortcut opens $to" }
+                # SmartScreen asks about what is marked as downloaded.
+                if (Get-Item $exe -Stream Zone.Identifier -ErrorAction SilentlyContinue) { throw "marked as downloaded" }
+              }
+              $script | iex
+              Check
+              if ((Start-Process $exe --version -Wait -PassThru).ExitCode) { throw "satchel.exe does not start" }
+
+              # Over one that is running: a program that waits stands in for it.
+              Copy-Item "$env:SystemRoot\System32\PING.EXE" $exe -Force
+              $open = Start-Process $exe "-n 100 127.0.0.1" -PassThru -WindowStyle Hidden
+              $script | iex
+              Check
+              if (-not (Test-Path "$exe.old")) { throw "the running one is gone" }
+              Stop-Process $open; $open.WaitForExit()
+              $script | iex
+              Check
+              if (Test-Path "$exe.old") { throw "satchel.exe.old was left behind" }
+              Remove-Item $dir -Recurse -Force
+            '
+          done
