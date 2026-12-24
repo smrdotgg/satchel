@@ -136,9 +136,8 @@ priv fn Line.release(move l: Line) {
 /// Takes a job in; `true` when a thread should start for it ([`Line.short`] if none could).
 priv fn Line.add(l: Line, mut job: Option<Job>) -> bool {
     l.jobs.with { c => give(c, mut job) }
-    let waiting = l.jobs.with { c => c.len() }
     Shared.with_mutex(l.crew) { mut t =>
-        let more = !t.by_hand && waiting > t.free && t.threads < MOST_THREADS
+        let more = !t.by_hand && l.jobs.with({ c => c.len() }) > t.free && t.threads < MOST_THREADS
         if more { t.threads += 1; t.free += 1 }
         more
     }
@@ -195,7 +194,7 @@ pub fn Desk.waiting(d: Desk) -> u64 {
 }
 
 /// How many jobs that run behind the window there are, waiting or being done.
-fn Desk.behind_busy(d: Desk) -> u64 { d.later.jobs.with({ c => c.len() }) + Shared.with_mutex(d.later.crew, { mut t => t.threads - t.free }) }
+fn Desk.behind_busy(d: Desk) -> u64 { Shared.with_mutex(d.later.crew) { mut t => d.later.jobs.with({ c => c.len() }) + t.threads - t.free } }
 
 /// Makes room for lanes below `lanes`.
 pub fn Desk.widen(d: Desk, lanes: u64) { Shared.with_mutex(d.want) { mut w => while w.len() < lanes { w.push(0) } } }
@@ -255,11 +254,20 @@ pub fn Desk.serve(d: Desk) needs { Os } {
     } else { d.now.serve(d) }
 }
 
+/// Takes the job that waited longest, for a thread that isn't free from then on. In one step: between
+/// the two, a job asked for would be left to this thread, however long the one it has just taken lasts.
+priv fn Line.claim(l: Line) -> std.Result<Job, std.sync.TryRecvError> {
+    Shared.with_mutex(l.crew) { mut t =>
+        let got = l.jobs.with { c => c.try_recv() }
+        if got is .Ok(_) { t.free -= 1 }
+        move got
+    }
+}
+
 priv fn Line.serve(l: Line, d: Desk) needs { Os } {
     loop {
-        match move l.jobs.with({ c => c.try_recv() }) {
+        match move l.claim() {
             .Ok(job) => {
-                Shared.with_mutex(l.crew) { mut t => t.free -= 1 }
                 d.do(move job)
                 Shared.with_mutex(l.crew) { mut t => t.free += 1 }
             }
