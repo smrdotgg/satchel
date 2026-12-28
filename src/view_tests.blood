@@ -7,21 +7,60 @@ priv fn shows(c: ui.Color, rgb: u64) -> bool {
     near(c.r, rgb >> 16) && near(c.g, rgb >> 8) && near(c.b, rgb)
 }
 
-test "the colours are the look's, to a screen's precision" {
-    let d = look(true, true, Faces.system())
-    let l = look(false, true, Faces.system())
+test "Blue's colours, to a screen's precision" {
+    let d = look(.Blue, true, true, Faces.system())
+    let l = look(.Blue, false, true, Faces.system())
     assert shows(d.t.bg, 0x121314) && shows(d.t.card, 0x1c1d20) && shows(d.t.text, 0xeff0f2) && shows(d.t.text_secondary, 0xa2a5aa) && shows(d.t.knob, 0xfafafa)
     assert shows(l.t.bg, 0xf0f1f4) && shows(l.t.card, 0xffffff) && shows(l.t.text, 0x1a1c1f) && shows(l.t.text_secondary, 0x606369)
     assert shows(d.accent, 0x4392f7) && shows(l.accent, 0x2f7fe3) && shows(red(), 0xdb423c)
-    assert shows(kind_color(.Folder), 0x61a3e6) && shows(kind_color(.Image), 0x2fa465) && shows(kind_color(.Video), 0xd24c49) && shows(kind_color(.Audio), 0x9c63c2)
-    assert shows(kind_color(.Text), 0x7d8792) && shows(kind_color(.Code), 0x486fcc) && shows(kind_color(.Archive), 0xca933e) && shows(kind_color(.Document), 0xd86d38)
-    assert shows(kind_color(.App), 0x5552bb) && shows(kind_color(.Other), 0xa0a5ab)
-    assert shows(bar_blue(true), 0x0593e6) && shows(bar_blue(false), 0x0079d0) && shows(bar_red(true), 0xe24947) && shows(bar_red(false), 0xc9222b)
+    assert shows(kind_color(.Blue, .Folder), 0x61a3e6) && shows(kind_color(.Blue, .Image), 0x2fa465) && shows(kind_color(.Blue, .Video), 0xd24c49) && shows(kind_color(.Blue, .Audio), 0x9c63c2)
+    assert shows(kind_color(.Blue, .Text), 0x7d8792) && shows(kind_color(.Blue, .Code), 0x486fcc) && shows(kind_color(.Blue, .Archive), 0xca933e) && shows(kind_color(.Blue, .Document), 0xd86d38)
+    assert shows(kind_color(.Blue, .App), 0x5552bb) && shows(kind_color(.Blue, .Other), 0xa0a5ab)
+    assert shows(bar_used(.Blue, true), 0x0593e6) && shows(bar_used(.Blue, false), 0x0079d0) && shows(bar_red(true), 0xe24947) && shows(bar_red(false), 0xc9222b)
     assert d.sidebar == d.t.card && l.sidebar == l.t.control_track
+    // The accent does for text too, and the sidebar is as light or dark as the panes.
+    assert d.accent_text == d.accent && l.accent_text == l.accent && !l.side().dark && l.side().t == l.t && l.side().on == l.flat(l.sidebar)
+}
+
+test "Leather's sidebar is leather, with light text, beside dark panes and light ones" {
+    for dark in [true, false] {
+        let l = look(.Leather, dark, true, Faces.system()).at_scale(2.0).from(3.0, 4.0)
+        let s = l.side()
+        assert s.dark && s.t == colors(.Leather, true) && s.on == l.sidebar && s.scale == 2.0 && (s.from_x, s.from_y) == (3.0, 4.0)
+        // Brown: more red than green than blue.
+        for c in [l.sidebar, l.accent, l.t.bg] { assert c.r > c.g && c.g > c.b }
+    }
+}
+
+/// How well `a` stands out from `b`, 1 to 21, as WCAG counts it.
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (grey_of(a) + 0.05, grey_of(b) + 0.05)
+    std.f32.max(x, y) / std.f32.min(x, y)
+}
+
+test "every theme can be read, light and dark" {
+    for t in satchel.theme.Theme.ALL {
+        for dark in [true, false] {
+            let l = look(t, dark, true, Faces.system())
+            for on in [l, l.over(l.t.card), l.side()] {
+                assert contrast(on.t.text, on.on) >= 7.0
+                assert contrast(on.t.text_secondary, on.on) >= 4.0
+            }
+            // The accent as text, and white on it.
+            for on in [l, l.over(l.t.card)] { assert contrast(l.accent_text, on.on) >= 3.0 }
+            assert contrast(WHITE, l.accent) >= 3.0 && contrast(WHITE, red()) >= 3.0
+            // What's selected stands out from what isn't, and a nearly full drive from one that's not.
+            assert contrast(l.accent, l.t.bg) >= 3.0
+            let (used, full) = (bar_used(t, dark), bar_red(dark))
+            assert (used.r - full.r).abs() + (used.g - full.g).abs() + (used.b - full.b).abs() > 0.2
+            let (tip, says, _) = tip_colors(t, dark)
+            assert contrast(says, tip) >= 4.0
+        }
+    }
 }
 
 test "a see-through colour is laid over what's behind it as the web would" {
-    let l = look(true, true, Faces.system())
+    let l = look(.Blue, true, true, Faces.system())
     // As measured on the screen: every other row, a button that's on, a line.
     assert shows(l.flat(l.stripe), 0x171819)
     assert shows(l.flat(l.t.control_off), 0x262728)
@@ -236,7 +275,7 @@ test "the part of a selection rectangle that's in view" {
 }
 
 test "a row's colours say what it is" {
-    let l = look(true, true, Faces.system())
+    let l = look(.Blue, true, true, Faces.system())
     let m = Mark { focused: true }
     assert row_shade(m, l).fill == CLEAR && row_shade(Mark { odd: true, ..m }, l).fill == l.stripe
     let on = row_shade(Mark { selected: true, odd: true, hover: true, ..m }, l)

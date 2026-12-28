@@ -47,22 +47,6 @@ pub fn tile_kind(e: satchel.fs.Entry) -> str {
     if ext.len == 0 { word } else { "$word · ${std.text.upper(ext)}" }
 }
 
-/// Each kind's colour: what tells them apart at a glance.
-pub fn kind_color(k: Kind) -> ui.Color {
-    match k {
-        .Folder => oklch(0.70, 0.12, 250.0)
-        .Image => oklch(0.64, 0.14, 155.0)
-        .Video => oklch(0.60, 0.17, 25.0)
-        .Audio => oklch(0.60, 0.15, 310.0)
-        .Text => oklch(0.62, 0.02, 250.0)
-        .Code => oklch(0.56, 0.15, 265.0)
-        .Archive => oklch(0.70, 0.12, 75.0)
-        .Document => oklch(0.65, 0.15, 45.0)
-        .App => oklch(0.50, 0.16, 280.0)
-        .Other => oklch(0.72, 0.01, 250.0)
-    }
-}
-
 /// One shape with an edge of its own.
 priv fn edged<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color, l: Look) {
     mark(mut v, l, ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius, border_w: 1.0, border_color: l.t.separator })
@@ -73,7 +57,7 @@ priv fn edged<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: 
 /// an app is a rounded tile with a dot.
 pub fn paint_type_icon<Msg>(mut v: ui.View<Msg>, e: satchel.fs.Entry, x: f32, y: f32, s: f32, l: Look) {
     let k = kind(e)
-    let color = kind_color(k)
+    let color = kind_color(l.theme, k)
     match k {
         .Folder => {
             shape(mut v, l, x + s * 0.06, y + s * 0.14, s * 0.4, s * 0.16, s * 0.05, color.with_alpha(0.75))
@@ -113,9 +97,8 @@ pub const DRIVE_ICON: f32 = 42.0
 /// Paints a drive's icon at (`x`, `y`) of the open box: a disc, a stick, a box on a cable or a plain box,
 /// with a light that turns red when the drive is nearly full (`low`).
 pub fn paint_drive_icon<Msg>(mut v: ui.View<Msg>, kind: satchel.drives.DriveKind, low: bool, x: f32, y: f32, l: Look) {
-    let body = oklch(if l.dark { 0.36 } else { 0.84 }, 0.015, 250.0)
-    let face = oklch(if l.dark { 0.28 } else { 0.72 }, 0.015, 250.0)
-    let led = if low { bar_red(l.dark) } else { bar_blue(l.dark) }
+    let (body, face) = drive_colors(l.theme, l.dark)
+    let led = if low { bar_red(l.dark) } else { bar_used(l.theme, l.dark) }
     match kind {
         .Optical => {
             edged(mut v, x + 4.0, y + 4.0, 34.0, 34.0, 17.0, body, l)

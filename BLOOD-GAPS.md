@@ -51,7 +51,7 @@ Everything here is worked around in `src/view/`; nothing in `pkg/` is touched.
   look means it. Every see-through colour is laid over what's behind it first (`Look.flat`), so what's
   drawn is opaque and exact. Only the selection rectangle and shadows lie over several colours at
   once: they're right over the window's own colour and a little off over the rest.
-- **Shadows** are black only. The light look's is nearly black, so nobody will notice.
+- **Shadows** are black only. The light looks' are nearly black, so nobody will notice.
 - **Text on Linux at 1x** is drawn a pixel or two shorter, and lighter, than the look means it: `ui` fits
   letters to the pixel grid differently. Widths and baselines are the same.
 - **Equal-width digits.** Font features work on macOS only, so a copy of Inter with equal-width digits
@@ -63,7 +63,7 @@ Everything here is worked around in `src/view/`; nothing in `pkg/` is touched.
   between words and by character widths. Scripts without spaces break anywhere.
 - **Cutting text in the middle or at its start** is Satchel's. Characters beyond ASCII count as wide as
   the widest letter, so a name in another script may be cut a little earlier than it has to be.
-- **The selection's colour in a text field** is `ui`'s own blue in both looks.
+- **The selection's colour in a text field** is `ui`'s own blue in every theme.
 
 ### Input
 

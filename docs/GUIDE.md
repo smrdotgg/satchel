@@ -519,8 +519,8 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   **Empty the Trash…**. Windows has none: the Recycle Bin is a shell folder, not one Satchel can
   list. "Go to the Trash" in the palette does the same.
 - **Locations**: starts with **This PC** (on Windows; **Drives** on macOS and Linux), which shows
-  every mounted disk as a card with its capacity and a storage usage bar (blue normally, red at
-  or above 90% used — matching Windows Explorer). On Windows, Satchel opens in **This PC** by
+  every mounted disk as a card with its capacity and a storage usage bar (red at or
+  above 90% used, as in Windows Explorer). On Windows, Satchel opens in **This PC** by
   default when launched without a folder; on macOS and Linux it opens at your current or home
   folder (set `"start_folder": "drives"` in the settings to open Drives on any platform, or
   `start_folder = "~"` on Windows to start at Home). Pressing Backspace / ↑ from a drive root
@@ -1214,6 +1214,10 @@ increased contrast or a larger text size, so those settings don't change Satchel
 everyday ones. A change applies at once, in every window, and is saved. ↑ ↓ move, Space or Enter
 changes, ← → step through choices, Esc closes.
 
+**The theme** is the colours and nothing else: **Leather** (brown leather, brass and paper, as the icon;
+the default) or **Blue** (cool greys). Each has light and dark colours, and which of the two shows is
+your system's setting. All of them are in `src/view/themes.blood`.
+
 **Everything is in one JSON file**, `settings.json`, keybindings included, so you can keep it with
 your dotfiles. The page's "Open settings.json" (or "Open Settings File" in the palette) opens it,
 and makes it first if it isn't there, with every setting at its default. Nothing watches the file:
@@ -1244,6 +1248,7 @@ to fix.
     "click_on_press": true      // clicks act as the button goes down; false: when you let go
   },
   "view": {
+    "theme": "leather",         // the colours: "leather" or "blue"
     "default": "list",          // how new tabs show their folder: "list", "icons", "columns" or "tiles"
     "icon_size": "medium"       // the icon view's icons to start with: "small", "medium" or "large"
   },

@@ -48,6 +48,7 @@ A module is a namespace. `foo.blood` holds what others use of it, `foo/*.blood` 
 | Commands | `commands`, `commands/` | The command table (`Cmd`: id, title, default keys), key chords and their labels, palette scoring |
 | | `config`, `config/`, `json`, `toml` | `settings.json`: settings and key bindings, its writer, taking over an older `config.toml`; the JSON and TOML readers |
 | | `settings` | The Settings page: which settings it has, changing one in every window |
+| | `theme` | The themes' names; their colours are in `view/themes` |
 | | `click` | When a click acts, as the button goes down or comes up |
 | | `palette`, `menu`, `confirm` | The palette, the in-window context menu, the one dialog |
 | File ops | `ops`, `ops/` | The operation worker (`worker`), copies and moves (`copy`), undo and redo (`undo`), batch rename (`batch`), fingerprints (`print`), Empty Trash and Put Back (`trashed`), New File and Make Symbolic Link (`links`, `lnk`), Compress and Extract Here (`archive`) |
@@ -72,7 +73,7 @@ A module is a namespace. `foo.blood` holds what others use of it, `foo/*.blood` 
 | | `handler`, `handler/` | Making Satchel the default for folders, and restoring |
 | | `incoming`, `incoming/` | Folders other apps send (Apple events, D-Bus, a pipe); the desktop portal |
 | | `signals` | SIGTERM, SIGINT and SIGHUP quit as ⌘Q does |
-| UI | `view`, `view/` | Every element. `placed` works out where the parts lie from the state and the window's size; `look` has the colours and type; `parts`, `cards`, `rows` and `icons` are shared pieces that take plain values; the rest draw one part each |
+| UI | `view`, `view/` | Every element. `placed` works out where the parts lie from the state and the window's size; `themes` has every theme's colours, `look` the ones in use and the type; `parts`, `cards`, `rows` and `icons` are shared pieces that take plain values; the rest draw one part each |
 | Shared | `fs/`, `persist`, `mounts`, `dirfd`, `ffi`, `stop`, `words` | See [Patterns](#patterns-to-reuse); folder reads, sorting, formatting |
 | Tooling | `timing`, `timing/`, `coldstart`, `draglog` | Opt-in logs (`SATCHEL_TIMING`, `SATCHEL_TIMING_FILE`, `SATCHEL_BENCH`, `SATCHEL_DRAG_LOG`) |
 
