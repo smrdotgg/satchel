@@ -183,18 +183,18 @@ blood test src --skip-tag bench          # the tests
 scripts/package.sh                       # a release build and its package, into dist/
 ```
 
-A build needs [Blood](https://github.com/anomalyco/blood/releases) 0.0.19, which there is for Linux
-and Apple silicon Macs, and:
+A build needs [Blood](https://github.com/anomalyco/blood/releases) 0.0.25, which publishes native
+compilers for Linux (x86_64 and arm64), Apple Silicon Macs (arm64), and Windows (x86_64,
+experimental), plus:
 
-- **macOS**: Xcode's command line tools.
+- **macOS**: Apple Silicon Mac with Xcode's command line tools.
 - **Linux**: Clang 19 or later and lld (`BLOOD_CC` says which Clang), wgpu-native
   (`sudo scripts/wgpu.sh`, which downloads the pinned version and checks it), and
   `libxcb1-dev libxcb-randr0-dev libwayland-dev libxkbcommon-dev libharfbuzz-dev libfreetype-dev
   libfontconfig-dev`.
-- **Windows**: there's no Blood for it, so Satchel is built in two halves. Linux writes the program
-  out as LLVM IR (`scripts/package.sh --windows-ir`, into `build/windows-ir`); Windows, with LLVM and
-  Visual Studio's libraries, compiles and links it in Git Bash (`scripts/package.sh`).
-  `scripts/windows-exe.sh` is what both use.
+- **Windows**: Blood for Windows, LLVM (Clang 19+, `lld-link`, `llvm-rc`), and Visual Studio C++
+  Build Tools / Windows SDK in Git Bash. `scripts/package.sh` exports LLVM IR natively with Blood
+  and links the windowed binary + `.res` icon/version resource via `scripts/windows-exe.sh`.
 
 `pkg/` holds Blood's own packages (the UI library and what it needs), as they are at the commit in
 `BLOOD_REV`; it's gitignored, and `scripts/vendor.sh` gets them. With them there, builds are offline.
@@ -205,11 +205,8 @@ hook on.
 
 `scripts/package.sh` makes the package (see [Install](#install)) from a release build in `build/`:
 
-- On a Mac it builds a universal `Satchel.app`: an Apple silicon and an Intel slice, joined with
-  `lipo`, both for macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, matching the Info.plist's
-  `LSMinimumSystemVersion`). `ARCH=native` builds this Mac's slice alone, and `SLICE=arm64` or
-  `SLICE=x86_64` builds one slice and stops, which is how CI builds the two at the same time before
-  another job joins them (`NO_BUILD=1`).
+- On a Mac it builds an Apple Silicon (`arm64`) `Satchel.app` for macOS 11 (`MACOSX_DEPLOYMENT_TARGET`,
+  matching the Info.plist's `LSMinimumSystemVersion`). Intel Macs are not supported.
 - On Linux it links wgpu-native and libxcb-randr into the program, so the program is one file, and
   refuses one that needs a library or a glibc that people who have Satchel may not have: an update
   brings nothing but the program.
@@ -227,13 +224,8 @@ CI (`.github/workflows/ci.yml`) runs on every push to a branch and on pull reque
 jobs side by side. A new push to a branch stops that branch's run in progress (never on `main`), and
 nothing is cached between runs. What it checks:
 
-- **Linux and macOS**: the tests; that the package builds, holds what it should, and its program
-  prints its version; on a Mac also both slices' minimum version, and the Intel slice's `--version`
-  under Rosetta when the runner has (or can install) it. Without Rosetta it warns, and that slice is
-  only checked, not run.
-- **Windows**: `blood test` can't run there, so `scripts/tests-exe.py` makes one program of all the
-  tests, which is built in two halves like Satchel and run on Windows. The package is made and its
-  program prints its version.
+- **Linux (x86_64 and arm64), macOS (arm64), and Windows (x86_64)**: `blood test` runs natively on
+  every target, and each target builds and checks its release package and verifies `--version`.
 - **Nowhere**: that a window opens and draws. The runners have no real screen or GPU.
 
 The OS thumbnail timings (`.github/workflows/thumbnails.yml`) are a measurement, run by hand.

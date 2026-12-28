@@ -1,6 +1,6 @@
 # What Blood leaves out
 
-Satchel uses Blood 0.0.19 (`BLOOD_REV`) as it is: nothing in `pkg/` is changed and the compiler isn't
+Satchel uses Blood 0.0.25 (`BLOOD_REV`) as it is: nothing in `pkg/` is changed and the compiler isn't
 patched. Where the language, its standard library or its UI package `ui` lacks something, Satchel works
 round it, and it's written down here with what people notice of it. Take an entry out when Blood has what it
 asks for.
@@ -747,30 +747,19 @@ Nobody using Satchel notices any of these, unless it says so.
 
 ### Building
 
-- **No Blood for Windows.** Linux writes Satchel out as LLVM IR and Windows compiles and links it
-  (`scripts/windows-exe.sh`). The export doesn't say which system libraries the packages ask for, or
-  that Clang's own runtime is needed for half-precision numbers on processors from before 2013; the
-  script adds both.
-- **`blood test` runs only where Blood does**, and can't write its tests out for another system.
-  `scripts/tests-exe.py` copies the sources, makes a function of every test and one program of them
-  all. It knows the few forms tests take here, and stops at one it doesn't.
 - **No say in the link.** `ui` names its libraries and the run path `/usr/local/lib`, and `blood build`
-  has no option for static ones, other objects or another run path. `scripts/package.sh` gives
-  Blood a compiler of its own that puts them in or takes them out. Blood also clears the
-  environment, so what Clang needs from it is written into that compiler.
+  has no option for static ones, other objects, a Windows `.res` file, `/SUBSYSTEM:WINDOWS`, or
+  another run path. On Linux `scripts/package.sh` gives Blood a compiler wrapper that adjusts the
+  link; on Windows it exports LLVM IR natively with Blood and links via `scripts/windows-exe.sh`
+  (adding the package system libs, resource file, windowed subsystem, and Clang's `compiler-rt`
+  builtins for pre-2013 CPUs). Blood also clears the environment, so what Clang needs from it is
+  written into that compiler.
 - **Newer glibc's names.** Blood's runtime, compiled on Ubuntu 24.04, asks for versions of three
   functions that 22.04 doesn't have. `packaging/linux/older-glibc.c` answers to them.
-- **Processors.** Blood builds for AVX2, so for PCs from 2013 on. `BLOOD_CPU` asks for any 64-bit one; for
-  another architecture it takes `generic` only, which on an Intel Mac is the oldest there is.
+- **Processors.** Blood builds for AVX2, so for PCs from 2013 on. `BLOOD_CPU` asks for any 64-bit
+  one (`x86-64` on x86_64, `generic` on arm64).
 - **macOS 15.** Blood's own floor. `MACOSX_DEPLOYMENT_TARGET` moves it to 11, and CI has Clang refuse
   anything newer in the parts written in C and Objective-C. **Not tried** on a Mac older than CI's.
-- **No Blood for Intel Macs** either, so an Intel Mac can't build Satchel. The Intel slice is made on
-  an Apple silicon one.
-- **`--target x86_64-apple-darwin` doesn't build.** What Blood hands Clang measures from one file to a
-  name in another, which can't be written for Intel Macs, so Clang stops with "unsupported relocation
-  with subtraction expression". `scripts/package.sh` gives Blood a compiler of its own that puts an
-  empty, weak name in each file; the linker then takes the real one. If Blood writes these names
-  another way, the build stops with the same error, or because the names aren't in the program.
 
 ### What `ui` asks for
 

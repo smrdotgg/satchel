@@ -31,8 +31,9 @@ irm https://raw.githubusercontent.com/smrdotgg/satchel/main/install.ps1 | iex
 No administrator rights needed. Then open Satchel from Applications, the Start menu or your app
 launcher.
 
-It needs macOS 11 or later, 64-bit Windows 10 or 11, or 64-bit (x86) Linux from 2022 or later, such
-as Ubuntu 22.04 or Debian 12, with a Vulkan graphics driver.
+It needs an Apple Silicon Mac (macOS 11 or later), 64-bit Windows 10 or 11, or 64-bit Linux
+(x86_64 or arm64) from 2022 or later, such as Ubuntu 22.04 or Debian 12, with a Vulkan graphics
+driver.
 
 **To update,** click the version number at the bottom left of the window, or run the same command
 again.

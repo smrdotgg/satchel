@@ -17,6 +17,10 @@ Linux-x86_64)
 	zip=wgpu-linux-x86_64-release.zip
 	sum=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 	;;
+Linux-aarch64)
+	zip=wgpu-linux-aarch64-release.zip
+	sum=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
+	;;
 *)
 	echo "wgpu.sh: no checksum here for wgpu-native on $(uname -s) $(uname -m)" >&2
 	exit 1

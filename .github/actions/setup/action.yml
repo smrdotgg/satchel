@@ -1,8 +1,9 @@
 name: Set up a build
 description: >
   Blood, its packages at the commit in BLOOD_REV and, on Linux, Clang and what the UI library
-  needs. Runs after actions/checkout. Nothing is cached: a run compiles everything again, in
-  minutes, so it can't pass on something an earlier run left.
+  needs; on Windows, MSVC DevShell and Blood's Windows compiler. Runs after actions/checkout.
+  Nothing is cached: a run compiles everything again, in minutes, so it can't pass on something an
+  earlier run left.
 
 runs:
   using: composite
@@ -31,28 +32,75 @@ runs:
       shell: bash
       run: sudo scripts/wgpu.sh
 
+    # Windows: locate MSVC & Windows SDK import libraries for Clang/lld-link, and exclude workspace
+    # and temp folders from Defender scanning so native builds and tests stay fast.
+    - name: Windows toolchain environment
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
+          if ($p) { try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch {} }
+        }
+        $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+        Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+        $beforePath = $env:PATH -split ';'
+        Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+        $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+        foreach ($p in ($env:PATH -split ';')) {
+          if ($p -and -not $beforeSet.Contains($p)) {
+            $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+        }
+        foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+          $val = [System.Environment]::GetEnvironmentVariable($v)
+          if (-not [string]::IsNullOrWhiteSpace($val)) {
+            "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+        }
+        $clang = (Get-Command clang.exe -ErrorAction Stop).Source
+        "BLOOD_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "BLOOD_WIN_DIRECT_LLD=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        & $clang --version
+
     # The checksums are the release's SHA256SUMS.txt. Change all of them with the version, and
     # BLOOD_REV to the commit it was made from.
     - name: Blood
       shell: bash
       run: |
-        version=0.0.19
+        version=0.0.25
+        ext=tar.gz
         case "$RUNNER_OS-$RUNNER_ARCH" in
-          Linux-X64)   name=linux-x86_64 sum=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
-          Linux-ARM64) name=linux-arm64  sum=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
-          macOS-ARM64) name=macos-arm64  sum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+          Linux-X64)   name=linux-x86_64   sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+          Linux-ARM64) name=linux-arm64    sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+          macOS-ARM64) name=macos-arm64    sum=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+          Windows-X64) name=windows-x86_64 sum=5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914 ext=zip ;;
           *) echo "::error::Blood $version has no release for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
         esac
         dir=$RUNNER_TEMP/blood
         mkdir -p "$dir"
-        curl -fsSL --retry 5 --retry-all-errors -o "$dir.tar.gz" \
-          "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$name.tar.gz"
-        echo "$sum  $dir.tar.gz" | shasum -a 256 -c -
-        # With the files' own times, which Blood checks its standard library by.
-        tar -C "$dir" -xzf "$dir.tar.gz"
-        rm "$dir.tar.gz"
-        echo "$dir" >> "$GITHUB_PATH"
-        "$dir/blood" --version
+        archive="$dir.$ext"
+        curl -fsSL --retry 5 --retry-all-errors -o "$archive" \
+          "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$name.$ext"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "$sum  $archive" | sha256sum -c -
+        else
+          echo "$sum  $archive" | shasum -a 256 -c -
+        fi
+        if [ "$ext" = zip ]; then
+          unzip -q "$archive" -d "$dir"
+        else
+          # With the files' own times, which Blood checks its standard library by.
+          tar -C "$dir" -xzf "$archive"
+        fi
+        rm "$archive"
+        bin=$dir
+        if [ -d "$dir/bin" ]; then bin=$dir/bin; fi
+        echo "$bin" >> "$GITHUB_PATH"
+        "$bin/blood" --version
 
     - name: Blood's packages
       shell: bash

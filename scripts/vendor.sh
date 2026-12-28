@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 scripts/install-hooks.sh
 
 rev=$(cat BLOOD_REV)
-packages=(abi image objc regex ui verify)
+packages=(abi color gpu image motion objc regex ui verify)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
