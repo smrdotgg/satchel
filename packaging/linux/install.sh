@@ -2,7 +2,7 @@
 # Installs Satchel for this user only, no root needed:
 #   ~/.local/bin/satchel
 #   ~/.local/share/applications/satchel.desktop   (so the desktop lists it, and it can be the folder default)
-#   ~/.local/share/icons/hicolor/*/apps/satchel.png and scalable/apps/satchel.svg
+#   ~/.local/share/icons/hicolor/*/apps/satchel.png
 # It doesn't make Satchel the default for folders: that's "Make Satchel the Default for Folders…"
 # in Satchel's command palette (Ctrl+K), which "Restore the System Default for Folders…" undoes.
 #
@@ -56,8 +56,9 @@ for n in 16 24 32 48 64 128 256 512; do
 	mkdir -p "$data/icons/hicolor/${n}x${n}/apps"
 	cp "$here/icons/satchel-$n.png" "$data/icons/hicolor/${n}x${n}/apps/satchel.png"
 done
-mkdir -p "$data/icons/hicolor/scalable/apps"
-cp "$here/icons/satchel.svg" "$data/icons/hicolor/scalable/apps/satchel.svg"
+# Older packages installed a scalable SVG glyph; remove it so icon themes don't keep preferring it
+# over the PNGs.
+rm -f "$data/icons/hicolor/scalable/apps/satchel.svg"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
 	update-desktop-database -q "$data/applications" || true
