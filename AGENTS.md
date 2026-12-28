@@ -28,6 +28,10 @@ record it in [`DECISIONS.md`](DECISIONS.md) so it can be reviewed and undone.
 (`docs/GUIDE.md`, "Releasing"). Never make a `v*` tag or bump the version to release; only push to
 `main` what is ready to ship.
 
+**Commit messages:** never add a Claude or Anthropic name, email or attribution line. The
+`.githooks/commit-msg` hook rejects them and CI checks every commit; `scripts/vendor.sh` enables
+the hook for a fresh clone, or run `scripts/install-hooks.sh` once in an existing clone.
+
 **Satchel has a dossier.** It lives in the `dossier` app under the name `satchel` and holds what
 earlier sessions learned — decisions, releases, naming, signing and launch history. Wake it before
 you start, and note anything lasting there before you finish.

@@ -180,6 +180,9 @@ cargo build --profile dist          # stripped, LTO build: target/dist/satchel
 
 Builds are fully offline. Dependencies are vendored in `vendor/` (see `.cargo/config.toml`).
 `vendor/` is gitignored because it's about 550 MB, so a fresh clone runs `scripts/vendor.sh` first.
+That also enables the repo's hooks (`scripts/install-hooks.sh`): the `commit-msg` hook rejects any
+commit message line with a Claude or Anthropic name, email or attribution line, and CI checks every
+commit too. Existing clones run `scripts/install-hooks.sh` once to turn the hook on.
 `scripts/package.sh` makes the package (see [Install](#install)); on a Mac it builds a
 universal `Satchel.app`: this Mac's slice as usual and the other with `--target` (once:
 `rustup target add x86_64-apple-darwin` on Apple silicon), joined with `lipo`, both built for

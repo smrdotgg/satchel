@@ -9,6 +9,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+scripts/install-hooks.sh
 HOST="${HOST:-smr@tabot-dev}"
 REV="${REV:-$(cat RUNE_REV)}"
 [ "${HOST#*@}" = "$(hostname -s)" ] && HOST=local

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Reject commit messages that credit Claude or Anthropic.
+# scripts/install-hooks.sh enables it (scripts/vendor.sh runs that for fresh clones).
+set -eu
+
+msg_file=${1:?commit-msg hook needs the commit message file}
+
+offending=$(
+	awk '
+		/^# ------------------------ >8 ------------------------/ { exit }
+		/^#/ { next }
+		tolower($0) ~ /claude|anthropic/ { printf "line %d: %s\n", NR, $0 }
+	' "$msg_file"
+)
+
+if [ -n "$offending" ]; then
+	printf '%s\n' "commit-msg: commit rejected: Claude/Anthropic attribution lines cannot be added." >&2
+	printf '%s\n' "Remove the offending line(s):" >&2
+	printf '%s\n' "$offending" | sed 's/^/  /' >&2
+	exit 1
+fi
