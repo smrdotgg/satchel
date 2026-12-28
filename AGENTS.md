@@ -25,9 +25,10 @@ Recording permission prompts. GUI checks go through the project manager's Codex 
 When the owner is away, don't block on questions: pick the recommended option, carry on, and
 record it in [`DECISIONS.md`](DECISIONS.md) so it can be reviewed and undone.
 
-**Every push to `main` is a release.** Once CI passes it tags the commit and publishes it to users
-(`docs/GUIDE.md`, "Releasing"). Never make a `v*` tag or bump the version to release; only push to
-`main` what is ready to ship.
+**Every push to `main` is a release**, unless it changes only `website/`. Once CI passes it tags the
+commit and publishes it to users (`docs/GUIDE.md`, "Releasing"). Never make a `v*` tag or bump the
+version to release; only push to `main` what is ready to ship. A push to `main` also deploys the
+website.
 
 **Commit messages:** never add a Claude or Anthropic name, email or attribution line. The
 `.githooks/commit-msg` hook rejects them and CI checks every commit; `scripts/vendor.sh` enables

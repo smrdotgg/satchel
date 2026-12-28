@@ -2,13 +2,16 @@ name: CI
 
 # Runs on every push to a branch, on pull requests from forks, and by hand. On main, a run that
 # passes also publishes its packages: every push to main, a merged pull request included, is a
-# release, with a version and tag nobody makes by hand (scripts/version.sh).
+# release, with a version and tag nobody makes by hand (scripts/version.sh). Unless it changes only
+# the website: then only `messages` runs, and nothing is released. website.yml deploys the website.
 #
 # Satchel builds for every desktop target Blood natively publishes:
 #   Linux x86_64, Linux arm64, macOS arm64 (Apple Silicon), Windows x86_64.
 #
-# The jobs run side by side, so a run takes as long as its slowest job, not their sum:
+# After `changes` the jobs run side by side, so a run takes as long as its slowest job, not their
+# sum:
 #   messages         no Claude/Anthropic attribution lines in any commit message
+#   changes          whether there is more to it than the website; what follows runs only if so
 #   test             the tests, on Linux (x86_64 and arm64), macOS (arm64) and Windows (x86_64)
 #   package-linux    the release build and installable tarball, Linux x86_64 and arm64
 #   package-mac      the release build and Satchel.app zip, macOS arm64
@@ -29,7 +32,7 @@ permissions:
 
 # A new push to a branch stops that branch's run in progress: only the newest commit's result
 # is wanted, and macOS runners are few (five at once on GitHub's free plan).
-# Runs on main are never stopped or queued behind each other: each one is a release.
+# Runs on main are never stopped or queued behind each other: each one can be a release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
@@ -61,10 +64,35 @@ jobs:
           done
           exit "$failed"
 
+  changes:
+    name: what changed
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.app.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # On main, since the last push. On a branch, all of it: its newest push may be only the website
+      # when the one before, whose run this one stopped, was not. By hand, everything runs.
+      - id: app
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            "push refs/heads/main") from=$BEFORE ;;
+            push\ * | pull_request\ *) from=$(git merge-base origin/main HEAD || true) ;;
+            *) from= ;;
+          esac
+          scripts/app-changed.sh "$from" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.name }})
+    needs: changes
     # A pull request from a branch of this repository already has that branch's push run.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      needs.changes.outputs.app == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +153,10 @@ jobs:
   # count on. Every run uploads its packages; the release job publishes main's.
   package-linux:
     name: package (Linux ${{ matrix.arch }})
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: >-
+      needs.changes.outputs.app == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -172,7 +203,10 @@ jobs:
 
   package-windows:
     name: package (Windows x86_64)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: >-
+      needs.changes.outputs.app == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -215,7 +249,10 @@ jobs:
   # Satchel.app and its zip for Apple Silicon (arm64).
   package-mac:
     name: package (macOS arm64)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: >-
+      needs.changes.outputs.app == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: macos-latest
     timeout-minutes: 60
     steps:

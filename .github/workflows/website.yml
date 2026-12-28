@@ -1,0 +1,93 @@
+# Puts website/ on https://satchel.smr.gg from main, and on https://<alias>-satchel.smr.gg from any
+# other branch, for as long as the branch is there. website/scripts/branch.mjs works out the alias.
+# `npm run secrets` in website/ sets the two secrets.
+name: Website
+on:
+  push:
+    branches: ["**"]
+  delete:
+  workflow_dispatch:
+    inputs:
+      remove:
+        description: A branch to take the website of away, in place of putting this one's up
+permissions:
+  contents: read
+concurrency:
+  # One at a time for each branch, and never stopped halfway: that can leave SST's state locked.
+  group: website-${{ inputs.remove || (github.event_name == 'delete' && github.event.ref) || github.ref_name }}
+  cancel-in-progress: false
+env:
+  CLOUDFLARE_DEFAULT_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_DEFAULT_ACCOUNT_ID }}
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+jobs:
+  deploy:
+    if: github.event_name != 'delete' && !inputs.remove
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: ${{ github.ref_name == 'main' && 'production' || 'preview' }}
+      url: https://${{ steps.place.outputs.host }}
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - name: See where it goes
+        id: place
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: node scripts/branch.mjs "$BRANCH" | tee -a "$GITHUB_OUTPUT"
+      - name: Deploy
+        env:
+          SITE_HOST: ${{ steps.place.outputs.host }}
+          STAGE: ${{ steps.place.outputs.stage }}
+        run: npx sst deploy --stage "$STAGE"
+      - name: Check the site
+        env:
+          SITE: https://${{ steps.place.outputs.host }}
+        run: |
+          # A new name takes a while to have a certificate.
+          for try in $(seq 40); do
+            if curl -fsS -m 10 "$SITE" | grep -q "data-commit=\"$GITHUB_SHA\""; then break; fi
+            if [ "$try" = 40 ]; then echo "$SITE does not have this commit."; exit 1; fi
+            sleep 6
+          done
+          # Not all of Cloudflare has it at once, so that one answer is no promise of the next.
+          for script in install.sh install.ps1; do
+            for try in $(seq 20); do
+              if curl -fsS -m 30 "$SITE/$script" | cmp - "../$script"; then break; fi
+              if [ "$try" = 20 ]; then echo "$SITE does not have this $script."; exit 1; fi
+              sleep 6
+            done
+          done
+          echo "$SITE" >> "$GITHUB_STEP_SUMMARY"
+
+  # On `delete` this is main's own copy of the workflow.
+  remove:
+    if: inputs.remove || (github.event_name == 'delete' && github.event.ref_type == 'branch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - name: Take it away
+        env:
+          BRANCH: ${{ inputs.remove || github.event.ref }}
+        run: |
+          stage="$(node scripts/branch.mjs "$BRANCH" | sed -n 's/^stage=//p')"
+          if [ "$stage" = production ]; then echo "That is the site itself."; exit 1; fi
+          npx sst remove --stage "$stage"

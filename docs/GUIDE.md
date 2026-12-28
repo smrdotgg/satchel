@@ -221,7 +221,8 @@ them.
 
 CI (`.github/workflows/ci.yml`) runs on every push to a branch and on pull requests from forks, as
 jobs side by side. A new push to a branch stops that branch's run in progress (never on `main`), and
-nothing is cached between runs. What it checks:
+nothing is cached between runs. Changes to only the website skip all but the check of the commit
+messages ([Releasing](#releasing)). What it checks:
 
 - **Linux (x86_64 and arm64), macOS (arm64), and Windows (x86_64)**: `blood test` runs natively on
   every target, and each target builds and checks its release package and verifies `--version`.
@@ -243,9 +244,22 @@ version has a suffix like `-alpha.11`). Nobody makes a tag or bumps a version fo
   `src/update/version.blood` in the change you push: that commit is released as exactly that
   version.
 - **If CI fails**, nothing is released. Re-run the failed jobs, or push a fix.
-- `[skip ci]` in the commit message pushes without a release.
+- **A push that changes only the website** (`website/` and its workflow) isn't tested or released.
+  `scripts/app-changed.sh` decides. On another branch it's the whole branch that counts, not its
+  newest push.
+- `[skip ci]` in the commit message pushes without a release, and without the website.
 
 A build made anywhere else has that file's version as it is.
+
+## The website
+
+[`website/`](../website) is the page at [satchel.smr.gg](https://satchel.smr.gg), made with Astro. A push
+to `main` deploys it there (`.github/workflows/website.yml`, with SST, to Cloudflare Workers), and a push
+to any other branch deploys that branch's to `<alias>-satchel.smr.gg` until the branch is deleted.
+[Its README](../website/README.md) has how the alias is made, the secrets it needs and the pictures.
+
+It serves `install.sh` and `install.ps1` from the root of the repository, so a change to them on `main`
+is on the site once that deploys.
 
 ## Measuring speed
 

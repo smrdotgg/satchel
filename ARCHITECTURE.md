@@ -80,6 +80,8 @@ A module is a namespace. `foo.blood` holds what others use of it, `foo/*.blood` 
 C is used in two places, both because Blood can't say it: `view/fonts.c` (the built-in Inter, handed
 to fontconfig and DirectWrite) and `thumb/block.c` (the shape of a block given to Quick Look).
 
+`website/` is satchel.smr.gg, an Astro page with a README of its own. No build of the app reads it.
+
 ## Threads
 
 Nothing runs in the background unless the user did something, and nothing polls.
