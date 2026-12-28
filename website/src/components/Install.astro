@@ -1,0 +1,90 @@
+---
+import { systems } from "../satchel"
+
+// Where a line may end: after a slash of the address, and never inside `install.sh | sh`.
+const broken = (command: string) =>
+  command.replace(/(?<=[^/:])\/(?=[^/])/g, "/<wbr>").replace(/[^ >]+ \| \w+$/, "<span>$&</span>")
+---
+
+<form class="install" aria-label="Install">
+  <fieldset>
+    {
+      systems.map(({ id, name }) => (
+        <label>
+          <input type="radio" name="system" value={id} checked={id === "unix"} />
+          {name}
+        </label>
+      ))
+    }
+  </fieldset>
+  {
+    systems.map(({ id, command }) => (
+      <div class="command" data-system={id}>
+        <code set:html={broken(command)} />
+        <button type="button" data-copy={command} aria-live="polite">Copy</button>
+      </div>
+    ))
+  }
+</form>
+<script is:inline>
+  // Before anything shows, so that the right tab is the first one seen.
+  if (/Windows/.test(navigator.userAgent)) {
+    document.querySelector("input[value=windows]").checked = true
+  }
+</script>
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
+    let back = 0
+    button.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(button.dataset["copy"] ?? "")
+      button.textContent = "Copied"
+      clearTimeout(back)
+      back = window.setTimeout(() => (button.textContent = "Copy"), 1500)
+    })
+  }
+</script>
+
+<style is:global>
+  /* The bare form. The page dresses it. */
+  .install {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .install fieldset {
+    display: flex;
+    padding: 0;
+    border: 0;
+  }
+  .install label {
+    cursor: pointer;
+  }
+  .install input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .install .command {
+    display: none;
+    align-items: stretch;
+  }
+  .install:has([value="windows"]:checked) [data-system="windows"],
+  .install:has([value="unix"]:checked) [data-system="unix"] {
+    display: flex;
+  }
+  .install code {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font: 14px/1.5 "Courier Prime", ui-monospace, monospace;
+    user-select: all;
+  }
+  .install code span {
+    white-space: nowrap;
+  }
+  .install button {
+    flex: none;
+    border: 0;
+    font: inherit;
+    cursor: pointer;
+  }
+</style>
