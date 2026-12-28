@@ -11,6 +11,18 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-28 · Themes, and Leather is the default (Review).** The owner asked for themes that are only
+  colours, with a brown, old corporate America look as the default. The judgment calls:
+  - **Two themes:** Leather, new, and Blue, which is exactly the colours Satchel had. Everyone gets Leather
+    with the update, since no settings file names a theme yet.
+  - **Light or dark stays the system's choice.** A theme has both.
+  - **Leather's sidebar is dark leather in light mode too**, beside panes the colour of paper.
+  - **Folders are manila and the file kinds are quieter colours** in Leather. Blue's are as they were.
+  - **The accent as text is brass in dark Leather** (`accent_text`), where the brown of the selection would
+    be too faint to read.
+  - Left as it is: the blue behind selected text in a field, which is `ui`'s own (`BLOOD-GAPS.md`).
+  - Undo: `theme: .Blue` in `Settings` (`src/config.blood`).
+
 - **2026-12-23 · Satchel is written in Blood (Review).** The owner asked for the whole project to be
   rewritten in [Blood](https://github.com/anomalyco/blood), with Blood's `ui` as the UI library. It's one
   pull request, and merging it publishes it to users, so it's a draft until the points below are settled.
