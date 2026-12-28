@@ -150,6 +150,7 @@ rm -f "$bin/satchel" "$data/applications/satchel.desktop"
 for n in 16 24 32 48 64 128 256 512; do
 	rm -f "$data/icons/hicolor/${n}x${n}/apps/satchel.png"
 done
+# Also an older package's scalable icon.
 rm -f "$data/icons/hicolor/scalable/apps/satchel.svg"
 if command -v update-desktop-database >/dev/null 2>&1; then
 	update-desktop-database -q "$data/applications" || true

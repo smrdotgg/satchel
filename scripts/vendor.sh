@@ -10,6 +10,7 @@
 # root (`pkg/ui/*.blood`), so they have to sit at pkg/ and in real directories, not links.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+scripts/install-hooks.sh
 
 rev=$(cat BLOOD_REV)
 packages=(abi image objc regex ui verify)

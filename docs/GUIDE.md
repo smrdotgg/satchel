@@ -198,6 +198,10 @@ and Apple silicon Macs, and:
 
 `pkg/` holds Blood's own packages (the UI library and what it needs), as they are at the commit in
 `BLOOD_REV`; it's gitignored, and `scripts/vendor.sh` gets them. With them there, builds are offline.
+`scripts/vendor.sh` also enables the repo's hooks (`scripts/install-hooks.sh`): the `commit-msg`
+hook rejects any commit message line with a Claude or Anthropic name, email or attribution line,
+and CI checks every commit too. Existing clones run `scripts/install-hooks.sh` once to turn the
+hook on.
 
 `scripts/package.sh` makes the package (see [Install](#install)) from a release build in `build/`:
 
@@ -211,9 +215,11 @@ and Apple silicon Macs, and:
   brings nothing but the program.
 - Programs run on any 64-bit PC, not only those from 2013 on that Blood builds for by itself.
 
-`satchel --version` prints the version without a window. The icon is drawn by `scripts/icon.py` (an
-original satchel glyph; pure Python) into `assets/icon/`, and `scripts/package.sh --icns` turns it
-into `Satchel.icns` on a Mac. On Windows the icon and version information are in
+`satchel --version` prints the version without a window. The icon is a Blender render of a leather
+satchel: its 1024×1024 master is `assets/icon/satchel-1024.png` (the largest canvas any platform's
+icon format uses), and `scripts/icon.py` (pure Python) resamples it into the 16–512 px PNGs,
+`satchel.ico`, the macOS-grid `satchel-mac-1024.png` and `Satchel.icns` under `assets/icon/`;
+`scripts/package.sh --icns` rebuilds the `.icns`. On Windows the icon and version information are in
 `packaging/windows/satchel.rc`. Release builds there are windowed programs, so no console opens with
 them.
 

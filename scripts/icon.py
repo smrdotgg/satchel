@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Draws Satchel's icon: a pale satchel glyph (a bag seen from the front: a body, a flap over its
-top with a clasp, and a handle) on a green rounded square. Pure Python (no PIL): every shape is a
-signed distance, sampled once per pixel with analytic anti-aliasing, at each size it's written
-at, so small sizes stay crisp.
+"""Builds Satchel's icon assets from the Blender render master.
 
-    python3 scripts/icon.py                 # assets/icon/: satchel.svg, png/satchel-N.png, satchel.ico
-    python3 scripts/icon.py --mac DIR       # DIR/icon_*.png for iconutil (scripts/package.sh)
+The source is `assets/icon/satchel-1024.png`: a 1024x1024, 8-bit sRGB, RGBA render of the leather
+satchel. That is the largest canvas any platform's icon format uses (macOS's .icns goes up to
+1024, Linux's hicolor theme to 512, Windows's .ico to 256), so it is kept as the master and every
+other size is derived from it. Pure Python (no PIL, no ImageMagick): decodes that PNG, resamples
+it on premultiplied alpha with a Lanczos-3 filter for the odd sizes and an exact box-halving mip
+chain for the powers of two, and writes PNG, ICO and ICNS files.
 
-The geometry is in a 1024-unit square. `full` fills the square (Windows, Linux); `mac` sits in
-macOS's icon grid (an 824-unit tile with a 100-unit margin), as Finder and the Dock expect.
+    python3 scripts/icon.py                 # assets/icon/: png/satchel-N.png, satchel.ico,
+                                            #   satchel-mac-1024.png, Satchel.icns
+    python3 scripts/icon.py --icns FILE     # just the .icns at FILE (scripts/package.sh --icns)
+
+`full` fills the canvas (Windows, Linux). `mac` puts the render on macOS's icon grid: the render's
+rounded square spans 920 px of the 1024 master, and on macOS's grid the tile is 824 px of 1024
+with a 100 px margin, so the whole render is scaled by 824/920 and centred.
 """
 import math
 import os
@@ -16,117 +22,85 @@ import struct
 import sys
 import zlib
 
-# Colours (sRGB): a deep green, lighter at the top, and a warm off-white glyph.
-TOP = (0x3A, 0x9D, 0x6A)
-BOTTOM = (0x1B, 0x5E, 0x3F)
-GLYPH = (0xF6, 0xF2, 0xE6)
+FULL_SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+MAC_SIZES = (16, 32, 64, 128, 256, 512, 1024)
 
-# The glyph, in the 1024 square of the full variant. Boxes are (x0, y0, x1, y1, top corner
-# radius, bottom corner radius). The flap is a little wider than the body, and a groove of the
-# tile's green runs along its lower edge across the body; the clasp is a green ring over the
-# flap's edge, its middle the glyph's colour.
-HANDLE = (332, 196, 692, 430, 104, 104)  # drawn as an outline HANDLE_W wide
-HANDLE_W = 72
-BODY = (222, 380, 802, 836, 80, 92)
-FLAP = (192, 318, 832, 574, 92, 140)
-GROOVE_W = 44
-CLASP = (436, 518, 588, 644, 30, 30)  # drawn as a ring CLASP_W wide
-CLASP_W = 40
+# The render's rounded-square tile is 920 px wide in the 1024 px master; macOS's grid is 824 px.
+MAC_SCALE = 824 / 920
 
 
-def tile(variant):
-    """The rounded square's (inset, corner radius) in the 1024 square."""
-    return (100, 185) if variant == "mac" else (40, 210)
-
-
-def glyph_scale(variant):
-    """The glyph's scale about the centre: inside the mac tile it's smaller."""
-    return 824 / 944 if variant == "mac" else 1.0
-
-
-def sd_round_rect(x, y, inset, r):
-    # Distance to a rounded square from inset to 1024 - inset.
-    return sd_box(x, y, (inset, inset, 1024 - inset, 1024 - inset, r, r))
-
-
-def sd_box(px, py, box):
-    """Distance to a box (x0, y0, x1, y1, top radius, bottom radius); negative inside."""
-    x0, y0, x1, y1, rt, rb = box
-    r = rt if py < (y0 + y1) / 2 else rb
-    qx = abs(px - (x0 + x1) / 2) - ((x1 - x0) / 2 - r)
-    qy = abs(py - (y0 + y1) / 2) - ((y1 - y0) / 2 - r)
-    return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
-
-
-def shapes(variant, boost, solid_clasp=False):
-    """The glyph's boxes and line widths in 1024 units, scaled for the variant; `boost` thickens
-    the handle, the groove and the clasp at small sizes so they don't vanish, and `solid_clasp`
-    fills the clasp's ring in (at 16 px its middle would be a blur)."""
-    k = glyph_scale(variant)
-
-    def box(b):
-        x0, y0, x1, y1, rt, rb = b
-        return (512 + (x0 - 512) * k, 512 + (y0 - 512) * k, 512 + (x1 - 512) * k, 512 + (y1 - 512) * k, rt * k, rb * k)
-
-    return {
-        "handle": box(HANDLE),
-        "body": box(BODY),
-        "flap": box(FLAP),
-        "clasp": box(CLASP),
-        "handle_w": HANDLE_W * k * boost,
-        "groove_w": GROOVE_W * k * boost,
-        "clasp_w": CLASP_W * k * boost,
-        "solid_clasp": solid_clasp,
-    }
-
-
-def sd_glyph(x, y, g):
-    """Distance to the whole glyph: handle, flap and body together, less the groove below the
-    flap (on the body only, and not under the clasp) and the clasp's ring."""
-    flap = sd_box(x, y, g["flap"])
-    body = sd_box(x, y, g["body"])
-    clasp = sd_box(x, y, g["clasp"])
-    handle = abs(sd_box(x, y, g["handle"])) - g["handle_w"] / 2
-    d = min(handle, flap, body)
-    groove = max(-flap, flap - g["groove_w"], body, -(clasp - g["clasp_w"] / 2))
-    ring = (clasp if g["solid_clasp"] else abs(clasp)) - g["clasp_w"] / 2
-    return max(d, -groove, -ring)
-
-
-def render(size, variant):
-    """RGBA rows (bytes) of the icon at `size` pixels."""
-    inset, radius = tile(variant)
-    unit = 1024 / size  # 1024 units per image, so a pixel is this many units
-    boost = 1.0 if size >= 64 else 1.0 + (64 - size) / 64 * 0.45
-    g = shapes(variant, boost, solid_clasp=size < 24)
+def read_png(path):
+    """Width, height and RGBA byte rows of an 8-bit, non-interlaced, RGBA PNG."""
+    with open(path, "rb") as f:
+        b = f.read()
+    if b[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path}: not a PNG")
+    pos = 8
+    idat = []
+    width = height = None
+    while pos < len(b):
+        (length,) = struct.unpack(">I", b[pos : pos + 4])
+        kind = b[pos + 4 : pos + 8]
+        body = b[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            if (depth, color, interlace) != (8, 6, 0):
+                raise ValueError(f"{path}: need an 8-bit RGBA, non-interlaced PNG (got depth {depth}, color type {color}, interlace {interlace})")
+        elif kind == b"IDAT":
+            idat.append(body)
+        elif kind == b"IEND":
+            break
+    if width is None:
+        raise ValueError(f"{path}: no IHDR chunk")
+    raw = zlib.decompress(b"".join(idat))
+    stride = width * 4
     rows = []
-    for j in range(size):
-        y = (j + 0.5) * unit
-        shade = (y - inset) / (1024 - 2 * inset)
-        shade = min(max(shade, 0.0), 1.0)
-        bg = tuple(TOP[i] + (BOTTOM[i] - TOP[i]) * shade for i in range(3))
-        row = bytearray()
-        for i in range(size):
-            x = (i + 0.5) * unit
-            d_tile = sd_round_rect(x, y, inset, radius)
-            a_tile = min(max(0.5 - d_tile / unit, 0.0), 1.0)
-            if a_tile == 0.0:
-                row += b"\0\0\0\0"
-                continue
-            a = min(max(0.5 - sd_glyph(x, y, g) / unit, 0.0), 1.0)
-            rgb = [round(bg[c] + (GLYPH[c] - bg[c]) * a) for c in range(3)]
-            row += bytes(rgb + [round(255 * a_tile)])
-        rows.append(bytes(row))
-    return rows
+    prev = bytearray(stride)
+    p = 0
+    for _ in range(height):
+        filter_kind = raw[p]
+        p += 1
+        line = bytearray(raw[p : p + stride])
+        p += stride
+        if filter_kind == 1:  # Sub
+            for i in range(4, stride):
+                line[i] = (line[i] + line[i - 4]) & 255
+        elif filter_kind == 2:  # Up
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif filter_kind == 3:  # Average
+            for i in range(4):
+                line[i] = (line[i] + (prev[i] >> 1)) & 255
+            for i in range(4, stride):
+                line[i] = (line[i] + ((line[i - 4] + prev[i]) >> 1)) & 255
+        elif filter_kind == 4:  # Paeth
+            for i in range(stride):
+                a = line[i - 4] if i >= 4 else 0
+                up = prev[i]
+                c = prev[i - 4] if i >= 4 else 0
+                pred = a + up - c
+                pa = abs(pred - a)
+                pb = abs(pred - up)
+                pc = abs(pred - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else up if pb <= pc else c)) & 255
+        elif filter_kind != 0:
+            raise ValueError(f"{path}: unknown PNG filter {filter_kind}")
+        rows.append(line)
+        prev = line
+    return width, height, rows
 
 
-def png(size, rows):
+def png(width, height, rows):
+    """A PNG (8-bit RGBA) from byte rows."""
+
     def chunk(kind, data):
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
-    raw = b"".join(b"\0" + r for r in rows)
-    header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    raw = b"".join(b"\0" + bytes(r) for r in rows)
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
 
@@ -142,43 +116,132 @@ def ico(images):
     return out + entries + data
 
 
-def svg_box(b, **attrs):
-    """A box as an SVG path: a rounded rectangle with its own top and bottom corner radii."""
-    x0, y0, x1, y1, rt, rb = b
-    d = (
-        f"M{x0 + rt:g},{y0:g} H{x1 - rt:g} A{rt:g},{rt:g} 0 0 1 {x1:g},{y0 + rt:g} "
-        f"V{y1 - rb:g} A{rb:g},{rb:g} 0 0 1 {x1 - rb:g},{y1:g} H{x0 + rb:g} "
-        f"A{rb:g},{rb:g} 0 0 1 {x0:g},{y1 - rb:g} V{y0 + rt:g} A{rt:g},{rt:g} 0 0 1 {x0 + rt:g},{y0:g} Z"
-    )
-    extra = "".join(f' {k.replace("_", "-")}="{v}"' for k, v in attrs.items())
-    return f'<path d="{d}"{extra}/>'
+def icns(images):
+    """A .icns of PNG elements: (four-byte type, PNG bytes) pairs."""
+    body = b"".join(kind + struct.pack(">I", len(data) + 8) + data for kind, data in images)
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
 
 
-def svg(variant="full"):
-    inset, radius = tile(variant)
-    g = shapes(variant, 1.0)
-    side = 1024 - 2 * inset
-    glyph = f"#{GLYPH[0]:02x}{GLYPH[1]:02x}{GLYPH[2]:02x}"
-    # The groove and the clasp's ring are painted in the tile's gradient (in user space, so it
-    # lines up with the tile's): the flap's outline, twice the groove wide and clipped to the
-    # body, is covered on its inner half by the flap itself.
-    lines = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">',
-        "  <!-- Generated by scripts/icon.py; edit the geometry there. -->",
-        f'  <defs><linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="{inset}" x2="0" y2="{1024 - inset}">'
-        f'<stop offset="0" stop-color="#{TOP[0]:02x}{TOP[1]:02x}{TOP[2]:02x}"/>'
-        f'<stop offset="1" stop-color="#{BOTTOM[0]:02x}{BOTTOM[1]:02x}{BOTTOM[2]:02x}"/></linearGradient>',
-        f'  <clipPath id="body">{svg_box(g["body"])}</clipPath></defs>',
-        f'  <rect x="{inset}" y="{inset}" width="{side}" height="{side}" rx="{radius}" fill="url(#bg)"/>',
-        "  " + svg_box(g["handle"], fill="none", stroke=glyph, stroke_width=f'{g["handle_w"]:g}'),
-        "  " + svg_box(g["body"], fill=glyph),
-        "  " + svg_box(g["flap"], fill="none", stroke="url(#bg)", stroke_width=f'{2 * g["groove_w"]:g}', clip_path="url(#body)"),
-        "  " + svg_box(g["flap"], fill=glyph),
-        "  " + svg_box(g["clasp"], fill=glyph, stroke="url(#bg)", stroke_width=f'{g["clasp_w"]:g}'),
-        "</svg>",
-        "",
-    ]
-    return "\n".join(lines)
+def lanczos(x):
+    if x == 0:
+        return 1.0
+    if x <= -3 or x >= 3:
+        return 0.0
+    px = math.pi * x
+    return (math.sin(px) / px) * (math.sin(px / 3) / (px / 3))
+
+
+def weights(src, dst):
+    """Lanczos-3 taps for each destination coordinate, widened on downsizing and normalised."""
+    scale = src / dst
+    support = 3.0 * max(1.0, scale)
+    widen = max(1.0, scale)
+    out = []
+    for i in range(dst):
+        center = (i + 0.5) * scale - 0.5
+        lo = max(0, int(math.floor(center - support + 1)))
+        hi = min(src, int(math.floor(center + support)) + 1)
+        taps = []
+        total = 0.0
+        for j in range(lo, hi):
+            w = lanczos((j - center) / widen)
+            if w:
+                taps.append((j, w))
+                total += w
+        out.append([(j, w / total) for j, w in taps])
+    return out
+
+
+def resample(width, height, rows, out_width, out_height):
+    """Lanczos-3 resize of RGBA byte rows on premultiplied alpha."""
+    hw = weights(width, out_width)
+    mid = []
+    for y in range(height):
+        row = rows[y]
+        src = [(row[i], row[i + 1], row[i + 2], row[i + 3]) for i in range(0, width * 4, 4)]
+        out_row = []
+        for taps in hw:
+            r = g = b = a = 0.0
+            for j, w in taps:
+                sr, sg, sb, sa = src[j]
+                af = sa / 255.0
+                r += sr * af * w
+                g += sg * af * w
+                b += sb * af * w
+                a += sa * w
+            out_row.append((r, g, b, a))
+        mid.append(out_row)
+    vw = weights(height, out_height)
+    out = []
+    for taps in vw:
+        out_row = bytearray(out_width * 4)
+        o = 0
+        for x in range(out_width):
+            r = g = b = a = 0.0
+            for y, w in taps:
+                pr, pg, pb, pa = mid[y][x]
+                r += pr * w
+                g += pg * w
+                b += pb * w
+                a += pa * w
+            if a <= 0.0:
+                out_row[o : o + 4] = b"\0\0\0\0"
+            else:
+                inv = 255.0 / a
+                out_row[o] = min(255, max(0, round(r * inv)))
+                out_row[o + 1] = min(255, max(0, round(g * inv)))
+                out_row[o + 2] = min(255, max(0, round(b * inv)))
+                out_row[o + 3] = min(255, max(0, round(a)))
+            o += 4
+        out.append(out_row)
+    return out
+
+
+def box_half(width, height, rows):
+    """Halve an RGBA image by averaging exact 2x2 blocks, on premultiplied alpha."""
+    out_width, out_height = width // 2, height // 2
+    out = []
+    for y in range(0, height, 2):
+        top, bottom = rows[y], rows[y + 1]
+        out_row = bytearray(out_width * 4)
+        o = 0
+        for x in range(0, width, 2):
+            i = x * 4
+            a1, a2, a3, a4 = top[i + 3], top[i + 7], bottom[i + 3], bottom[i + 7]
+            a_sum = a1 + a2 + a3 + a4
+            if a_sum:
+                for c in range(3):
+                    v = top[i + c] * a1 + top[i + 4 + c] * a2 + bottom[i + c] * a3 + bottom[i + 4 + c] * a4
+                    out_row[o + c] = round(v / a_sum)
+                out_row[o + 3] = round(a_sum / 4)
+            o += 4
+        out.append(out_row)
+    return out_width, out_height, out
+
+
+def halving_chain(width, height, rows, stop):
+    """Images at each power-of-two halving from width down to stop."""
+    images = {width: rows}
+    while width > stop:
+        width, height, rows = box_half(width, height, rows)
+        images[width] = rows
+    return images
+
+
+def centred(rows, width, height, canvas):
+    """Paste RGBA rows (width x height) centred on a transparent canvas x canvas."""
+    off = (canvas - width) // 2
+    out = [bytearray(canvas * 4) for _ in range(canvas)]
+    for y in range(height):
+        out[y + off][off * 4 : (off + width) * 4] = rows[y]
+    return out
+
+
+def mac_1024(width, height, rows):
+    """The 1024 px render scaled onto macOS's 824 px grid and centred on a 1024 canvas."""
+    inner = round(1024 * MAC_SCALE)
+    scaled = resample(width, height, rows, inner, inner)
+    return centred(scaled, inner, inner, 1024)
 
 
 def write(path, data):
@@ -189,23 +252,50 @@ def write(path, data):
 
 def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "icon")
-    if len(sys.argv) == 3 and sys.argv[1] == "--mac":
-        # iconutil's names: icon_NxN.png and icon_NxN@2x.png.
-        out = sys.argv[2]
-        for base in (16, 32, 128, 256, 512):
-            for scale, suffix in ((1, ""), (2, "@2x")):
-                n = base * scale
-                write(os.path.join(out, f"icon_{base}x{base}{suffix}.png"), png(n, render(n, "mac")))
+    master = os.path.join(root, "satchel-1024.png")
+    width, height, src = read_png(master)
+    if (width, height) != (1024, 1024):
+        sys.exit(f"{master}: expected 1024x1024, got {width}x{height}")
+
+    mac = mac_1024(width, height, src)
+    mac_rows = halving_chain(1024, 1024, mac, 16)
+    mac_pngs = {n: png(n, n, mac_rows[n]) for n in MAC_SIZES}
+    mac_icns = [
+        (b"icp4", mac_pngs[16]),
+        (b"icp5", mac_pngs[32]),
+        (b"icp6", mac_pngs[64]),
+        (b"ic07", mac_pngs[128]),
+        (b"ic08", mac_pngs[256]),
+        (b"ic09", mac_pngs[512]),
+        (b"ic10", mac_pngs[1024]),
+        (b"ic11", mac_pngs[32]),
+        (b"ic12", mac_pngs[64]),
+        (b"ic13", mac_pngs[256]),
+        (b"ic14", mac_pngs[512]),
+    ]
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "--icns":
+        if len(sys.argv) > 3:
+            sys.exit(__doc__)
+        out = sys.argv[2] if len(sys.argv) == 3 else os.path.join(root, "Satchel.icns")
+        write(out, icns(mac_icns))
         return
     if len(sys.argv) != 1:
         sys.exit(__doc__)
-    write(os.path.join(root, "satchel.svg"), svg().encode())
-    pngs = {}
-    for n in (16, 24, 32, 48, 64, 128, 256, 512):
-        pngs[n] = png(n, render(n, "full"))
-        write(os.path.join(root, "png", f"satchel-{n}.png"), pngs[n])
-    write(os.path.join(root, "satchel.ico"), ico([(n, pngs[n]) for n in (16, 24, 32, 48, 64, 128, 256)]))
-    write(os.path.join(root, "satchel-mac-1024.png"), png(1024, render(1024, "mac")))
+
+    # Full canvas (Windows, Linux): powers of two from the exact box-halving chain, 48 and 24
+    # from the nearest smaller power of two with Lanczos (close enough in scale to keep detail).
+    chain = halving_chain(width, height, src, 16)
+    full_rows = {n: chain[n] for n in (16, 32, 64, 128, 256, 512)}
+    full_rows[48] = resample(128, 128, chain[128], 48, 48)
+    full_rows[24] = resample(64, 64, chain[64], 24, 24)
+    full_pngs = {n: png(n, n, full_rows[n]) for n in FULL_SIZES}
+
+    for n in FULL_SIZES:
+        write(os.path.join(root, "png", f"satchel-{n}.png"), full_pngs[n])
+    write(os.path.join(root, "satchel.ico"), ico([(n, full_pngs[n]) for n in ICO_SIZES]))
+    write(os.path.join(root, "satchel-mac-1024.png"), mac_pngs[1024])
+    write(os.path.join(root, "Satchel.icns"), icns(mac_icns))
 
 
 if __name__ == "__main__":

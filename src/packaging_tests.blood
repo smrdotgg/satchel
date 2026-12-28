@@ -36,7 +36,6 @@ priv fn package(root: str) -> str needs { satchel.Os } {
     folder("$pkg/icons")
     for f in ["install.sh", "uninstall.sh", "satchel.desktop"] { put("$pkg/$f", text("packaging/linux/$f")) }
     for n in [16u64, 24, 32, 48, 64, 128, 256, 512] { put("$pkg/icons/satchel-$n.png", "png") }
-    put("$pkg/icons/satchel.svg", "<svg/>")
     program("$pkg/satchel", "#!/bin/sh\nif [ \"$$1\" = --restore-folder-default ]; then echo restored-by \"$$0\" >> \"$$HOME/restore.log\"; fi\n")
     pkg
 }
@@ -100,6 +99,30 @@ test "install writes any path into the desktop file correctly" {
                     let v = ran(c)
                     assert v.ok && !v.out.contains("error")
                 }
+            }
+        }?
+    }
+}
+
+/// An older package installed a scalable SVG icon; installing the PNG-only package removes it,
+/// installs every PNG size, and uninstalling removes them.
+test "install replaces the old scalable icon with PNGs" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-pkg-icons") { root =>
+            let pkg = package(root)
+            let home = "$root/home"
+            let scalable = "$home/.local/share/icons/hicolor/scalable/apps/satchel.svg"
+            folder("$home/.local/share/icons/hicolor/scalable/apps")
+            put(scalable, "<svg/>")
+            assert run(pkg, "install.sh", home).ok
+            assert !here(scalable)
+            for n in [16u64, 24, 32, 48, 64, 128, 256, 512] {
+                assert here("$home/.local/share/icons/hicolor/${n}x${n}/apps/satchel.png")
+            }
+            assert run(pkg, "uninstall.sh", home).ok
+            for n in [16u64, 24, 32, 48, 64, 128, 256, 512] {
+                assert !here("$home/.local/share/icons/hicolor/${n}x${n}/apps/satchel.png")
             }
         }?
     }

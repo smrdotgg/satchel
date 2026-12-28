@@ -24,8 +24,8 @@
 #   Windows  no `blood`: there is none for Windows yet. It finishes the program Linux wrote into
 #            build/windows-ir, in Git Bash, with LLVM and Visual Studio's libraries.
 #
-# The macOS icon (assets/icon/Satchel.icns) is committed; `scripts/package.sh --icns` makes it
-# again from scripts/icon.py with iconutil (macOS only).
+# The icons in assets/icon/ are committed; `scripts/package.sh --icns` rebuilds
+# assets/icon/Satchel.icns from the render master (scripts/icon.py, pure Python).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,10 +35,7 @@ fail() {
 }
 
 if [ "${1:-}" = --icns ]; then
-	set=$(mktemp -d)/Satchel.iconset
-	python3 scripts/icon.py --mac "$set"
-	iconutil -c icns "$set" -o assets/icon/Satchel.icns
-	rm -rf "$(dirname "$set")"
+	python3 scripts/icon.py --icns assets/icon/Satchel.icns
 	echo "assets/icon/Satchel.icns"
 	exit 0
 fi
@@ -262,7 +259,7 @@ Linux)
 	cp "build/linux-$arch/satchel" "$stage/satchel"
 	cp packaging/linux/satchel.desktop packaging/linux/install.sh packaging/linux/uninstall.sh "$stage/"
 	chmod 755 "$stage/satchel" "$stage/install.sh" "$stage/uninstall.sh"
-	cp assets/icon/png/satchel-*.png assets/icon/satchel.svg "$stage/icons/"
+	cp assets/icon/png/satchel-*.png "$stage/icons/"
 	cp README.md LICENSE "$stage/"
 	licenses "$stage/licenses"
 	tar -C "$out" -czf "$out/$name.tar.gz" "$name"
