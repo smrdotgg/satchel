@@ -18,7 +18,6 @@ fn package(root: &Path, with_satchel: bool) -> PathBuf {
     for n in [16, 24, 32, 48, 64, 128, 256, 512] {
         std::fs::write(pkg.join(format!("icons/satchel-{n}.png")), "png").unwrap();
     }
-    std::fs::write(pkg.join("icons/satchel.svg"), "<svg/>").unwrap();
     if with_satchel {
         let stub = "#!/bin/sh\nif [ \"$1\" = --restore-folder-default ]; then echo restored-by \"$0\" >> \"$HOME/restore.log\"; fi\n";
         std::fs::write(pkg.join("satchel"), stub).unwrap();
@@ -72,6 +71,30 @@ fn install_writes_any_path_into_the_desktop_file_correctly() {
             let said = String::from_utf8_lossy(&v.stdout).to_string() + &String::from_utf8_lossy(&v.stderr);
             assert!(v.status.success() && !said.contains("error"), "{name}: {said}");
         }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An older package installed a scalable SVG icon; installing the PNG-only package removes it,
+/// installs every PNG size, and uninstalling removes them.
+#[test]
+fn install_replaces_the_old_scalable_icon_with_pngs() {
+    let root = tmp("icons");
+    let pkg = package(&root, true);
+    let home = root.join("home");
+    let scalable = home.join(".local/share/icons/hicolor/scalable/apps/satchel.svg");
+    std::fs::create_dir_all(scalable.parent().unwrap()).unwrap();
+    std::fs::write(&scalable, "<svg/>").unwrap();
+    let (ok, out) = run(&pkg, "install.sh", &home);
+    assert!(ok, "{out}");
+    assert!(!scalable.exists(), "the old scalable icon is gone: {out}");
+    for n in [16, 24, 32, 48, 64, 128, 256, 512] {
+        assert!(home.join(format!(".local/share/icons/hicolor/{n}x{n}/apps/satchel.png")).exists(), "{n} px installed: {out}");
+    }
+    let (ok, out) = run(&pkg, "uninstall.sh", &home);
+    assert!(ok, "{out}");
+    for n in [16, 24, 32, 48, 64, 128, 256, 512] {
+        assert!(!home.join(format!(".local/share/icons/hicolor/{n}x{n}/apps/satchel.png")).exists(), "{n} px removed: {out}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

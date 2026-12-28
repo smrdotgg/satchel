@@ -189,9 +189,11 @@ and stops, which is how CI builds the two at the same time on separate runners b
 joins them (`NO_BUILD=1`). `satchel --version` prints the version without a
 window. CI checks both slices and their minimum version, and, best effort when its runner has
 (or can install) Rosetta, runs the Intel slice's `--version` under it; without Rosetta it
-warns and the slice is only checked, not run. The icon is drawn by
-`scripts/icon.py` (an original satchel glyph; pure Python) into `assets/icon/`, and
-`scripts/package.sh --icns` turns it into `Satchel.icns` on a Mac. On Windows, `build.rs` writes
+warns and the slice is only checked, not run. The icon is a Blender render of a leather satchel:
+its 1024×1024 master is `assets/icon/satchel-1024.png` (the largest canvas any platform's icon
+format uses), and `scripts/icon.py` (pure Python) resamples it into the 16–512 px PNGs,
+`satchel.ico`, the macOS-grid `satchel-mac-1024.png` and `Satchel.icns` under `assets/icon/`;
+`scripts/package.sh --icns` rebuilds the `.icns`. On Windows, `build.rs` writes
 the icon and version information into a resource file the linker takes (no resource compiler,
 no extra crate). Release builds on Windows are windowed programs, so no console opens with them.
 `scripts/vendor.sh` refreshes them through a fast remote machine (default `smr@tabot-dev`) and

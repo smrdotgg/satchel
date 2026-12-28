@@ -1071,6 +1071,16 @@ _The project was called Arbor until 14 November 2026._
 
 ## Made with the owner's answer
 
+- **2026-12-28 · The icon is the Blender render of the leather satchel.** The owner supplied
+  `Renders/009 - with some edits/` and asked for a PR replacing the drawn glyph with it.
+  `assets/icon/satchel-1024.png` (8-bit sRGB, 1024×1024) is the committed master: it is the largest
+  canvas any platform's icon format uses (macOS 1024, Linux 512, Windows 256), so 2048 and 4096 add
+  no detail that reaches an icon, and the 16-bit renders match their 8-bit versions once converted
+  (the 2048 pair differs by 0 RMSE) while being about 3× larger. `Renders/` is gitignored;
+  `scripts/icon.py` (pure Python) derives every size from the master, with the macOS variant scaled
+  onto the 824 px icon grid. The old `satchel.svg` and Linux's `scalable` install are gone, and
+  `install.sh` removes a stale copy from older packages. Undo: revert the commit.
+
 - **2026-11-14 · The project is renamed from Arbor to Satchel (owner's decision;
   `feature/rename-satchel`).** Why: the old name collided with an existing UK/EU trademark for
   computer software and with an existing Rust file manager of the same name; "Satchel" had no
