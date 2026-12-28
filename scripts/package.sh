@@ -103,9 +103,9 @@ build_linux() {
 			done
 			for a in "$@"; do
 				shift
-				case $a in -Wl,-rpath,*) ;; *) set -- "$@" "$a" ;; esac
+				case $a in -Wl,-rpath,* | -Wl,-z,pack-relative-relocs | -Wl,--pack-dyn-relocs=*) ;; *) set -- "$@" "$a" ;; esac
 			done
-			exec "$cc" "-L$work/static" "$work/older-glibc.o" -Wl,-z,nopack-relative-relocs "$@"
+			exec "$cc" "-L$work/static" "$work/older-glibc.o" "$@" -Wl,-z,nopack-relative-relocs
 		CC
 	} >"$work/cc"
 	chmod 755 "$work/cc"
