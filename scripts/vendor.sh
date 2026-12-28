@@ -25,7 +25,7 @@ else
 	git -C "$tmp/src" config core.autocrlf false
 	git -C "$tmp/src" config core.symlinks false
 	git -C "$tmp/src" remote add origin https://github.com/anomalyco/blood
-	MSYS_NO_PATHCONV=1 git -C "$tmp/src" sparse-checkout set --no-cone "${packages[@]/#//pkg/}"
+	printf '/pkg/%s\n' "${packages[@]}" | git -C "$tmp/src" sparse-checkout set --no-cone --stdin
 	git -C "$tmp/src" fetch -q --depth 1 --filter=blob:none origin "$rev"
 	git -C "$tmp/src" checkout -q FETCH_HEAD
 	mv "$tmp/src/pkg" "$tmp/pkg"
