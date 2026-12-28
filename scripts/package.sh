@@ -105,7 +105,7 @@ build_linux() {
 				shift
 				case $a in -Wl,-rpath,*) ;; *) set -- "$@" "$a" ;; esac
 			done
-			exec "$cc" "-L$work/static" "$work/older-glibc.o" "$@"
+			exec "$cc" "-L$work/static" "$work/older-glibc.o" -Wl,--pack-dyn-relocs=none "$@"
 		CC
 	} >"$work/cc"
 	chmod 755 "$work/cc"
@@ -125,6 +125,9 @@ check_linux() {
 	new=$(echo "$needs" | grep -vE '^(ld-linux.*|lib(c|m|gcc_s|xcb|wayland-client|xkbcommon|fontconfig|freetype|harfbuzz))\.so\.[0-9]+$' || true)
 	if [ -n "$new" ]; then fail "the binary needs a library the last one didn't: $new"; fi
 	if readelf -d "$1" | grep -E '\((RPATH|RUNPATH)\)'; then fail "the binary has a run path of the build machine's"; fi
+	if readelf -V "$1" | grep -q 'GLIBC_ABI_DT_RELR'; then
+		fail "the binary requires GLIBC_ABI_DT_RELR (glibc 2.36+); pass -Wl,--pack-dyn-relocs=none"
+	fi
 	glibc=$(objdump -T "$1" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1)
 	if [ "$(printf '%s\nGLIBC_2.35\n' "$glibc" | sort -V | tail -n1)" != GLIBC_2.35 ]; then
 		objdump -T "$1" | grep -F "$glibc" >&2
