@@ -758,8 +758,9 @@ Nobody using Satchel notices any of these, unless it says so.
   functions that 22.04 doesn't have. `packaging/linux/older-glibc.c` answers to them.
 - **Processors.** Blood builds for AVX2, so for PCs from 2013 on. `BLOOD_CPU` asks for any 64-bit
   one (`x86-64` on x86_64, `generic` on arm64).
-- **macOS 15.** Blood's own floor. `MACOSX_DEPLOYMENT_TARGET` moves it to 11, and CI has Clang refuse
-  anything newer in the parts written in C and Objective-C. **Not tried** on a Mac older than CI's.
+- **macOS 14.4.** Blood 0.0.25's runtime requires macOS 14.4 (`os_sync_wait_on_address`) and its own
+  default is 15. `MACOSX_DEPLOYMENT_TARGET=14.4` pins the deployment floor to 14.4, and CI has Clang
+  refuse anything newer in the parts written in C and Objective-C. **Not tried** on a Mac older than CI's.
 
 ### What `ui` asks for
 

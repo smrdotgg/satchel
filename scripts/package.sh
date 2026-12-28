@@ -2,7 +2,7 @@
 # Builds Satchel's package for the platform it runs on, into dist/:
 #
 #   macOS    dist/Satchel.app (ad-hoc signed) and dist/Satchel-<version>-macos-arm64.zip
-#            (Apple Silicon, macOS 11 or later)
+#            (Apple Silicon, macOS 14.4 or later)
 #   Linux    dist/satchel-<version>-linux-<arch>.tar.gz: the binary, satchel.desktop, icons,
 #            install.sh and uninstall.sh (installs into ~/.local, no root)
 #   Windows  dist/satchel-<version>-windows-x86_64.zip: satchel.exe
@@ -51,12 +51,12 @@ case "$arch" in arm64 | aarch64) arch=arm64 ;; x86_64 | amd64) arch=x86_64 ;; es
 # $1 as one word for a shell to read.
 quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
-# Apple Silicon binary for macOS 11 (Info.plist's LSMinimumSystemVersion; Blood's own floor is 15).
+# Apple Silicon binary for macOS 14.4 (Info.plist's LSMinimumSystemVersion; Blood's runtime floor is 14.4).
 build_mac() {
 	if [ "$arch" != arm64 ]; then
 		fail "macOS packages require Apple Silicon (arm64); Intel Macs are not supported"
 	fi
-	export MACOSX_DEPLOYMENT_TARGET=11.0
+	export MACOSX_DEPLOYMENT_TARGET=14.4
 	mkdir -p build/mac-arm64
 	blood build satchel.main --release -o build/mac-arm64/satchel
 	ls -l build/mac-arm64/satchel
@@ -105,7 +105,7 @@ build_linux() {
 				shift
 				case $a in -Wl,-rpath,*) ;; *) set -- "$@" "$a" ;; esac
 			done
-			exec "$cc" "-L$work/static" "$work/older-glibc.o" -Wl,--pack-dyn-relocs=none "$@"
+			exec "$cc" "-L$work/static" "$work/older-glibc.o" -Wl,-z,nopack-relative-relocs "$@"
 		CC
 	} >"$work/cc"
 	chmod 755 "$work/cc"
@@ -126,7 +126,7 @@ check_linux() {
 	if [ -n "$new" ]; then fail "the binary needs a library the last one didn't: $new"; fi
 	if readelf -d "$1" | grep -E '\((RPATH|RUNPATH)\)'; then fail "the binary has a run path of the build machine's"; fi
 	if readelf -V "$1" | grep -q 'GLIBC_ABI_DT_RELR'; then
-		fail "the binary requires GLIBC_ABI_DT_RELR (glibc 2.36+); pass -Wl,--pack-dyn-relocs=none"
+		fail "the binary requires GLIBC_ABI_DT_RELR (glibc 2.36+); pass -Wl,-z,nopack-relative-relocs"
 	fi
 	glibc=$(objdump -T "$1" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1)
 	if [ "$(printf '%s\nGLIBC_2.35\n' "$glibc" | sort -V | tail -n1)" != GLIBC_2.35 ]; then

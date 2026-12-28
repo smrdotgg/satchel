@@ -78,12 +78,11 @@ three on every push: they're the run's artifacts (`satchel-macOS`, `satchel-Linu
 `satchel-Windows`). Each has the licences of what's inside the program in `licenses/`. Every push to
 `main`, merged pull requests included, is released once CI passes ([Releasing](#releasing)).
 
-- **macOS** (Apple silicon and Intel, macOS 11 or later): unzip
-  `Satchel-<version>-macos-universal.zip` and move `Satchel.app` to Applications. One binary holds
-  both: an Apple silicon slice and an Intel one. It's signed ad hoc, not notarized (that needs an Apple Developer
-  account), so the first time, right-click it, choose Open, and Open again (or run
-  `xattr -d com.apple.quarantine /Applications/Satchel.app`). Finder then lists it under "Open
-  With" for folders.
+- **macOS** (Apple Silicon, macOS 14.4 or later): unzip
+  `Satchel-<version>-macos-arm64.zip` and move `Satchel.app` to Applications. It's signed ad hoc,
+  not notarized (that needs an Apple Developer account), so the first time, right-click it, choose
+  Open, and Open again (or run `xattr -d com.apple.quarantine /Applications/Satchel.app`). Finder
+  then lists it under "Open With" for folders.
 - **Windows** (x64): unzip `satchel-<version>-windows-x86_64.zip` into a folder that stays put
   (`%LOCALAPPDATA%\Satchel`, say) and run `satchel.exe`. It isn't signed, so SmartScreen may say
   "Windows protected your PC": choose More info, then Run anyway.
@@ -205,7 +204,7 @@ hook on.
 
 `scripts/package.sh` makes the package (see [Install](#install)) from a release build in `build/`:
 
-- On a Mac it builds an Apple Silicon (`arm64`) `Satchel.app` for macOS 11 (`MACOSX_DEPLOYMENT_TARGET`,
+- On a Mac it builds an Apple Silicon (`arm64`) `Satchel.app` for macOS 14.4 (`MACOSX_DEPLOYMENT_TARGET`,
   matching the Info.plist's `LSMinimumSystemVersion`). Intel Macs are not supported.
 - On Linux it links wgpu-native and libxcb-randr into the program, so the program is one file, and
   refuses one that needs a library or a glibc that people who have Satchel may not have: an update

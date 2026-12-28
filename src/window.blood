@@ -45,6 +45,8 @@ struct Win {
     ticks: Option<Ticks> = .None
     /// What was built between two keys and isn't on screen yet.
     owed: ui.engine.FrameKind = .Idle
+    /// The last frame presented to `sh` asked for the next display refresh.
+    active: bool = false
     /// What a screen reader was told last.
     heard: satchel.view.Heard = satchel.view.Heard.new()
 }
@@ -74,12 +76,14 @@ priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.Window
     w.begins()
     let kind = std.mem.replace(mut w.owed, .Idle).join(w.build(mut app))
     let active = w.scene.wants_frame()
-    if kind is .Idle && !w.sh.has_pending_submit() { return false }
+    let disarm = w.active && !active
+    if kind is .Idle && !w.sh.has_pending_submit() && !disarm { return false }
     w.built()
     let us = w.sh.present(mut w.scene, kind, active)
+    w.active = active
     w.sent(us)
     w.heard.tell(w.sh, w.state, app)
-    true
+    !(kind is .Idle) || us > 0
 }
 
 /// Lets `ui` have `ev`; what the views make of it goes in `said`. `false` when the window is to close.
