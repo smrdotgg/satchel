@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds Satchel's package for the platform it runs on, into dist/:
 #
-#   macOS    dist/Satchel.app (ad-hoc signed) and dist/Satchel-<version>-macos-universal.zip: one
-#            binary with an Apple silicon and an Intel slice (lipo), both for macOS 11 or later
+#   macOS    dist/Satchel.app (ad-hoc signed) and dist/Satchel-<version>-macos-arm64.zip
+#            (Apple Silicon, macOS 14.4 or later)
 #   Linux    dist/satchel-<version>-linux-<arch>.tar.gz: the binary, satchel.desktop, icons,
 #            install.sh and uninstall.sh (installs into ~/.local, no root)
 #   Windows  dist/satchel-<version>-windows-x86_64.zip: satchel.exe
@@ -11,18 +11,14 @@
 #
 #   scripts/package.sh                 # builds a release first, into build/
 #   NO_BUILD=1 scripts/package.sh      # packages what build/ already has
-#   ARCH=native scripts/package.sh     # macOS: this Mac's architecture only (no lipo)
-#   SLICE=arm64 scripts/package.sh     # macOS: builds one slice of the universal binary and stops
-#   SLICE=x86_64 scripts/package.sh    #   (CI builds both at the same time, on two machines)
-#   scripts/package.sh --windows-ir    # Linux: build/windows-ir, which Windows needs (below)
+#   scripts/package.sh --windows-ir    # export build/windows-ir (LLVM IR) for scripts/windows-exe.sh
 #
 # It needs `blood` and Clang 19 or later ($BLOOD_CC, or `clang`; on a Mac, Xcode's), and:
 #
-#   macOS    an Apple silicon Mac: there is no Blood for Intel ones. It builds the Intel slice too.
+#   macOS    an Apple Silicon Mac.
 #   Linux    wgpu-native (scripts/wgpu.sh) and libxcb-randr as static libraries, and the development
 #            files docs/GUIDE.md lists. $LIBRARY_PATH and $CPATH say where, if not the usual places.
-#   Windows  no `blood`: there is none for Windows yet. It finishes the program Linux wrote into
-#            build/windows-ir, in Git Bash, with LLVM and Visual Studio's libraries.
+#   Windows  Blood for Windows, LLVM (clang/lld-link/llvm-rc) and Visual Studio's libraries in Git Bash.
 #
 # The icons in assets/icon/ are committed; `scripts/package.sh --icns` rebuilds
 # assets/icon/Satchel.icns from the render master (scripts/icon.py, pure Python).
@@ -55,61 +51,15 @@ case "$arch" in arm64 | aarch64) arch=arm64 ;; x86_64 | amd64) arch=x86_64 ;; es
 # $1 as one word for a shell to read.
 quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
-# One slice of the Mac binary. Both are for macOS 11, the Info.plist's LSMinimumSystemVersion;
-# Blood's own floor is macOS 15. `generic` is the first Intel Macs' processor: Blood's own choice
-# has instructions that Macs from before 2013, and Rosetta before macOS 15, don't.
+# Apple Silicon binary for macOS 14.4 (Info.plist's LSMinimumSystemVersion; Blood's runtime floor is 14.4).
 build_mac() {
-	local names
-	export MACOSX_DEPLOYMENT_TARGET=11.0
-	mkdir -p "build/mac-$1"
-	case "$1" in
-	arm64) blood build satchel.main --release -o build/mac-arm64/satchel ;;
-	x86_64)
-		intel_cc build/mac-x86_64/cc
-		BLOOD_CC=$PWD/build/mac-x86_64/cc BLOOD_CPU=generic \
-			blood build satchel.main --release --target x86_64-apple-darwin -o build/mac-x86_64/satchel
-		rm build/mac-x86_64/cc
-		# With an empty name in a real one's place, an error would be reported as nobody's.
-		names=$(LC_ALL=C tr '\0' '\n' <build/mac-x86_64/satchel | LC_ALL=C grep -ac '^satchel:satchel\.') || true
-		echo "Functions with a name: $names"
-		if [ "$names" -lt 500 ]; then fail "the functions' names were lost in the Intel slice"; fi
-		;;
-	*) fail "a slice is arm64 or x86_64, not $1" ;;
-	esac
-	ls -l "build/mac-$1/satchel"
-}
-
-# Writes the compiler Blood calls for the Intel slice to $1: Clang, with one thing in what Blood
-# hands it changed. Every file Blood makes says where it could stop with an error by how far the
-# function's name is from that note, and the names are all in one file. Clang can't write such a
-# distance to another file for Intel Macs ("unsupported relocation with subtraction expression"). So
-# every file gets an empty name of its own to measure to, a weak one: the linker drops those for the
-# real ones, as it does for every weak symbol, and the distances are then to them.
-intel_cc() {
-	local cc
-	cc=$(command -v "${BLOOD_CC:-clang}") || fail "no clang"
-	{
-		echo '#!/bin/sh'
-		echo "cc=$(quoted "$cc")"
-		cat <<-'CC'
-			for ir in "$@"; do :; done
-			case $ir in *.ll) ;; *) exec "$cc" "$@" ;; esac
-			LC_ALL=C sed 's/^\(@\.fn_[0-9a-f]*\) = external hidden constant i8$/\1 = weak hidden constant i8 0, section "__TEXT,__blood_blame", align 1/' \
-				"$ir" >"$ir.intel.ll" || exit 1
-			left=$#
-			for a in "$@"; do
-				shift
-				left=$((left - 1))
-				if [ $left = 0 ]; then a=$ir.intel.ll; fi
-				set -- "$@" "$a"
-			done
-			"$cc" "$@"
-			code=$?
-			rm -f "$ir.intel.ll"
-			exit $code
-		CC
-	} >"$1"
-	chmod 755 "$1"
+	if [ "$arch" != arm64 ]; then
+		fail "macOS packages require Apple Silicon (arm64); Intel Macs are not supported"
+	fi
+	export MACOSX_DEPLOYMENT_TARGET=14.4
+	mkdir -p build/mac-arm64
+	blood build satchel.main --release -o build/mac-arm64/satchel
+	ls -l build/mac-arm64/satchel
 }
 
 # The first of the folders libraries are in that has $1.
@@ -153,9 +103,9 @@ build_linux() {
 			done
 			for a in "$@"; do
 				shift
-				case $a in -Wl,-rpath,*) ;; *) set -- "$@" "$a" ;; esac
+				case $a in -Wl,-rpath,* | -Wl,-z,pack-relative-relocs | -Wl,--pack-dyn-relocs=*) ;; *) set -- "$@" "$a" ;; esac
 			done
-			exec "$cc" "-L$work/static" "$work/older-glibc.o" "$@"
+			exec "$cc" "-L$work/static" "$work/older-glibc.o" "$@" -Wl,-z,nopack-relative-relocs
 		CC
 	} >"$work/cc"
 	chmod 755 "$work/cc"
@@ -175,6 +125,9 @@ check_linux() {
 	new=$(echo "$needs" | grep -vE '^(ld-linux.*|lib(c|m|gcc_s|xcb|wayland-client|xkbcommon|fontconfig|freetype|harfbuzz))\.so\.[0-9]+$' || true)
 	if [ -n "$new" ]; then fail "the binary needs a library the last one didn't: $new"; fi
 	if readelf -d "$1" | grep -E '\((RPATH|RUNPATH)\)'; then fail "the binary has a run path of the build machine's"; fi
+	if readelf -V "$1" | grep -q 'GLIBC_ABI_DT_RELR'; then
+		fail "the binary requires GLIBC_ABI_DT_RELR (glibc 2.36+); pass -Wl,-z,nopack-relative-relocs"
+	fi
 	glibc=$(objdump -T "$1" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1)
 	if [ "$(printf '%s\nGLIBC_2.35\n' "$glibc" | sort -V | tail -n1)" != GLIBC_2.35 ]; then
 		objdump -T "$1" | grep -F "$glibc" >&2
@@ -185,7 +138,9 @@ check_linux() {
 
 build_windows() {
 	local work res
-	[ -f build/windows-ir/MANIFEST.txt ] || fail "no build/windows-ir: write it on Linux with scripts/package.sh --windows-ir"
+	if [ ! -f build/windows-ir/MANIFEST.txt ]; then
+		scripts/windows-exe.sh export satchel.main build/windows-ir
+	fi
 	work=build/windows-x86_64
 	rm -rf $work
 	mkdir -p $work
@@ -199,17 +154,9 @@ build_windows() {
 		-Wl,/SUBSYSTEM:WINDOWS -Wl,/ENTRY:mainCRTStartup "$res"
 }
 
-if [ "$os" = Darwin ]; then
-	slices="arm64 x86_64"
-	if [ "${ARCH:-universal}" = native ]; then slices=$arch; fi
-	if [ -n "${SLICE:-}" ]; then
-		build_mac "$SLICE"
-		exit 0
-	fi
-fi
 if [ "${NO_BUILD:-}" != 1 ]; then
 	case "$os" in
-	Darwin) for s in $slices; do build_mac "$s"; done ;;
+	Darwin) build_mac ;;
 	Linux) build_linux ;;
 	*) build_windows ;;
 	esac
@@ -233,13 +180,7 @@ case "$os" in
 Darwin)
 	app=$out/Satchel.app
 	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts"
-	if [ "$slices" = "$arch" ]; then
-		cp "build/mac-$arch/satchel" "$app/Contents/MacOS/satchel"
-	else
-		lipo -create build/mac-arm64/satchel build/mac-x86_64/satchel -output "$app/Contents/MacOS/satchel"
-		lipo "$app/Contents/MacOS/satchel" -verify_arch arm64 x86_64
-		arch=universal
-	fi
+	cp build/mac-arm64/satchel "$app/Contents/MacOS/satchel"
 	sed "s/@VERSION@/$version/g" packaging/macos/Info.plist >"$app/Contents/Info.plist"
 	printf 'APPL????' >"$app/Contents/PkgInfo"
 	cp assets/icon/Satchel.icns "$app/Contents/Resources/Satchel.icns"
@@ -250,7 +191,7 @@ Darwin)
 	# Ad-hoc: no Apple Developer ID, so no notarization (docs/GUIDE.md, "Install").
 	codesign --force --sign - --timestamp=none "$app"
 	codesign --verify --strict "$app"
-	ditto -c -k --sequesterRsrc --keepParent "$app" "$out/Satchel-$version-macos-$arch.zip"
+	ditto -c -k --sequesterRsrc --keepParent "$app" "$out/Satchel-$version-macos-arm64.zip"
 	;;
 Linux)
 	name=satchel-$version-linux-$arch

@@ -23,28 +23,8 @@ env:
   TEST: how long the OS's thumbnailer takes
 
 jobs:
-  # Blood has no release for Windows: the first half of the build is Linux's (scripts/windows-exe.sh).
-  windows-ir:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-      - name: The test
-        run: |
-          python3 scripts/tests-exe.py write build/tests windows "$TEST"
-          cd build/tests
-          ../../scripts/windows-exe.sh export satchel.all.main ../windows-tests-ir
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-ir
-          path: build/windows-tests-ir
-          if-no-files-found: error
-          retention-days: 1
-
   timings:
     name: ${{ matrix.os }}
-    needs: windows-ir
     strategy:
       fail-fast: false
       matrix:
@@ -53,15 +33,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out without converting line endings
+        if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-        if: runner.os == 'macOS'
-      - uses: actions/download-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: windows-ir
-          path: build/windows-tests-ir
 
       # The videos: ffmpeg's test pattern. Without ffmpeg, only the test's own PDFs are timed.
       - name: Videos
@@ -80,12 +55,10 @@ jobs:
           fi
           ls -l "$dir"
 
-      - name: Timings (macOS)
-        if: runner.os == 'macOS'
-        run: SATCHEL_THUMB_DIR="$RUNNER_TEMP/thumbs" blood test src/thumb_tests.blood --release --tag bench -k "$TEST" --show-output --timeout 600
-
-      - name: Timings (Windows)
-        if: runner.os == 'Windows'
+      - name: Timings
         run: |
-          scripts/windows-exe.sh link build/windows-tests-ir build/thumbnails.exe
-          SATCHEL_THUMB_DIR="$(cygpath -w "$RUNNER_TEMP")\\thumbs" build/thumbnails.exe 0
+          if [ "$RUNNER_OS" = Windows ]; then
+            SATCHEL_THUMB_DIR="$(cygpath -w "$RUNNER_TEMP")\\thumbs" blood test src/thumb_tests.blood --release --tag bench -k "$TEST" --show-output --timeout 600
+          else
+            SATCHEL_THUMB_DIR="$RUNNER_TEMP/thumbs" blood test src/thumb_tests.blood --release --tag bench -k "$TEST" --show-output --timeout 600
+          fi

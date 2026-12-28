@@ -95,13 +95,20 @@ install_linux() {
 # Everything runs from here, so a script cut short on the way does nothing.
 main() {
 	case $(uname -s) in
-	Darwin) package='Satchel-[^/"]*-macos-universal\.zip' ;;
+	Darwin)
+		case $(uname -m) in
+		arm64) ;;
+		*) fail "Satchel on macOS requires Apple Silicon (arm64); Intel Macs are not supported" ;;
+		esac
+		package='Satchel-[^/"]*-macos-(arm64|universal)\.zip'
+		;;
 	Linux)
 		case $(uname -m) in
-		x86_64 | amd64) ;;
-		*) fail "there's no Linux version for $(uname -m) yet, only x86_64" ;;
+		x86_64 | amd64) arch=x86_64 ;;
+		aarch64 | arm64) arch=arm64 ;;
+		*) fail "there's no Linux version for $(uname -m) yet, only x86_64 and arm64" ;;
 		esac
-		package='satchel-[^/"]*-linux-x86_64\.tar\.gz'
+		package="satchel-[^/\"]*-linux-$arch\.tar\.gz"
 		;;
 	MINGW* | MSYS* | CYGWIN*)
 		fail "on Windows, run this in PowerShell: irm https://raw.githubusercontent.com/$repo/main/install.ps1 | iex"

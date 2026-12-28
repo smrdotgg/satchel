@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 scripts/install-hooks.sh
 
 rev=$(cat BLOOD_REV)
-packages=(abi image objc regex ui verify)
+packages=(abi color gpu image motion objc regex ui verify)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -25,7 +25,7 @@ else
 	git -C "$tmp/src" config core.autocrlf false
 	git -C "$tmp/src" config core.symlinks false
 	git -C "$tmp/src" remote add origin https://github.com/anomalyco/blood
-	git -C "$tmp/src" sparse-checkout set --no-cone "${packages[@]/#//pkg/}"
+	printf '/pkg/%s\n' "${packages[@]}" | git -C "$tmp/src" sparse-checkout set --no-cone --stdin
 	git -C "$tmp/src" fetch -q --depth 1 --filter=blob:none origin "$rev"
 	git -C "$tmp/src" checkout -q FETCH_HEAD
 	mv "$tmp/src/pkg" "$tmp/pkg"

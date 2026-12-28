@@ -74,7 +74,7 @@ done < <(tr -d '\r' <MANIFEST.txt)
 xargs -P "$(nproc)" -L 1 sh -c 'exec "$cc" "@$0" -c "$1" -o "$2"' <$todo
 
 # Blood's own for a release: `$linkFlags = @('…', '…')` and `$sysLibs = @(…)` in its script.
-list() { tr -d '\r' <bootstrap.ps1 | sed -n "s/^\$$1 = @('\(.*\)')\$/\1/p" | sed "s/', '/\n/g"; }
+list() { tr -d '\r' <bootstrap.ps1 | sed -n "s/^[[:space:]]*\$$1 = @('\(.*\)')\$/\1/p" | sed "s/', '/\n/g"; }
 flags=$(list linkFlags)
 syslibs=$(list sysLibs)
 if [ -z "$flags" ] || [ -z "$syslibs" ]; then

@@ -1094,6 +1094,15 @@ _The project was called Arbor until 14 November 2026._
 
 ## Made with the owner's answer
 
+- **2026-12-28 · Upgrade to Blood 0.0.25 and match Blood's natively published targets.** The owner
+  decided Satchel should support the desktop targets Blood natively publishes: **Linux x86_64**,
+  **Linux arm64**, **macOS arm64 (Apple Silicon)**, and **Windows x86_64** (using Blood's
+  experimental native Windows compiler). Intel Mac (`x86_64-apple-darwin`, no Blood compiler or CI)
+  and the `intel_cc` / `lipo` universal-binary workaround are dropped; Windows CI now runs native
+  `blood test` and `scripts/package.sh` directly on `windows-latest` without a Linux `windows-ir`
+  cross-export job. `BLOOD_REV` moves to `427981f` (`v0.0.25`), adding Blood's `color`, `gpu`, and
+  `motion` packages to `scripts/vendor.sh` and `workspace.blood`. Undo: revert the commit.
+
 - **2026-12-28 · The icon is the Blender render of the leather satchel.** The owner supplied
   `Renders/009 - with some edits/` and asked for a PR replacing the drawn glyph with it.
   `assets/icon/satchel-1024.png` (8-bit sRGB, 1024×1024) is the committed master: it is the largest

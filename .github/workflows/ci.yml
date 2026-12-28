@@ -4,16 +4,15 @@ name: CI
 # passes also publishes its packages: every push to main, a merged pull request included, is a
 # release, with a version and tag nobody makes by hand (scripts/version.sh).
 #
-# The jobs run side by side, so a run takes as long as its slowest chain, not their sum:
+# Satchel builds for every desktop target Blood natively publishes:
+#   Linux x86_64, Linux arm64, macOS arm64 (Apple Silicon), Windows x86_64.
+#
+# The jobs run side by side, so a run takes as long as its slowest job, not their sum:
 #   messages         no Claude/Anthropic attribution lines in any commit message
-#   test             the tests, on Linux and on a Mac
-#   package-linux    the release build and the installable package
-#   windows-ir       Satchel and its tests, written out for Windows (Blood itself has no release
-#                    for Windows, so they're compiled in two halves: scripts/windows-exe.sh)
-#   test-windows     finishes the tests on Windows and runs them there
-#   package-windows  finishes Satchel on Windows and makes the package
-#   mac-slice        the Mac package's two release builds, one per architecture
-#   package-mac      joins the two slices into Satchel.app and checks it
+#   test             the tests, on Linux (x86_64 and arm64), macOS (arm64) and Windows (x86_64)
+#   package-linux    the release build and installable tarball, Linux x86_64 and arm64
+#   package-mac      the release build and Satchel.app zip, macOS arm64
+#   package-windows  the release build and zip, Windows x86_64
 #   release          main only, once all of the above pass: the tag and the GitHub Release
 #   install          main only, after that: the README's install commands, with the new release
 #
@@ -29,7 +28,7 @@ permissions:
   contents: read
 
 # A new push to a branch stops that branch's run in progress: only the newest commit's result
-# is wanted, and macOS runners are few (five at once on GitHub's free plan; a run uses three).
+# is wanted, and macOS runners are few (five at once on GitHub's free plan).
 # Runs on main are never stopped or queued behind each other: each one is a release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
@@ -70,15 +69,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux
+          - name: Linux x86_64
             os: ubuntu-24.04
-          - name: macOS
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+          - name: macOS arm64
             os: macos-latest
+          - name: Windows x86_64
+            os: windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
+      # Files exactly as committed, LF line endings on Windows too.
+      - name: Check out without converting line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+
+      # What the runner's registry says about its Recycle Bins (src/trash/win.blood reads it before a
+      # trash).
+      - name: Recycle Bin settings
+        if: runner.os == 'Windows'
+        run: reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket' //s || true
 
       - name: Test
         run: blood test src --skip-tag bench --timeout 60
@@ -86,34 +99,42 @@ jobs:
       # The selection's model test, 5,000 cases from the same fixed seed beyond the few dozen
       # every run has.
       - name: Selection model, 5,000 cases
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-24.04'
         run: blood test src/folder/model_tests.blood --tag bench -k 'in 5,000 runs' --timeout 1200
 
       # The cold-start scripts put back the caller's timing variables (scripts/coldstart-ab.ps1,
       # scripts/coldstart-probe-2.ps1), checked with stand-in exes.
       - name: Cold-start scripts keep the caller's environment
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-24.04'
         shell: pwsh
         run: ./scripts/test-coldstart-env.ps1
 
-      # Satchel is for macOS 11 and later, its UI library is tested on 15: a call to something newer
-      # than 11 has to ask first whether it's there, or Satchel would stop on an older Mac.
-      - name: Nothing newer than macOS 11 without asking
+      # Satchel is for macOS 14.4 and later (Blood's runtime floor), its UI library is tested on 15:
+      # a call to something newer than 14.4 has to ask first whether it's there.
+      - name: Nothing newer than macOS 14.4 without asking
         if: runner.os == 'macOS'
         run: |
           for f in pkg/ui/mac/*_mac.m; do
             echo "$f"
             xcrun clang -fsyntax-only -std=c23 -fobjc-arc -Ipkg/ui -Ipkg/ui/mac \
-              --target=arm64-apple-macosx11.0 -Werror=unguarded-availability "$f"
+              --target=arm64-apple-macosx14.4 -Werror=unguarded-availability "$f"
           done
 
   # The installable package for Linux (scripts/package.sh), whose binary has wgpu-native inside it.
   # The script checks that it needs no library, and no newer glibc, than an installed Satchel can
   # count on. Every run uploads its packages; the release job publishes main's.
   package-linux:
-    name: package (Linux)
+    name: package (Linux ${{ matrix.arch }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -131,7 +152,7 @@ jobs:
 
       - name: Check the package
         run: |
-          t=$(mktemp -d) && tar -C "$t" -xzf dist/satchel-*-linux-*.tar.gz
+          t=$(mktemp -d) && tar -C "$t" -xzf dist/satchel-*-linux-${{ matrix.arch }}.tar.gz
           env -i HOME="$t/home" PATH=/usr/bin:/bin sh "$t"/satchel-*/install.sh
           test -x "$t/home/.local/bin/satchel"
           grep -q "^Exec=$t/home/.local/bin/satchel %F$" "$t/home/.local/share/applications/satchel.desktop"
@@ -145,86 +166,22 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: satchel-Linux
+          name: satchel-Linux-${{ matrix.arch }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  # The first half of both Windows programs: LLVM IR and the C files, which need no Windows.
-  windows-ir:
-    name: windows, first half
+  package-windows:
+    name: package (Windows x86_64)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     timeout-minutes: 60
     steps:
+      - name: Check out without converting line endings
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
-
-      # On main, the version this commit is released as: it's compiled in here.
-      - name: Version
-        if: github.ref == 'refs/heads/main'
-        run: scripts/version.sh --stamp
-
-      - name: Satchel
-        run: scripts/package.sh --windows-ir
-
-      - name: The tests
-        run: |
-          python3 scripts/tests-exe.py write build/tests
-          cd build/tests
-          PROFILE=--dev ../../scripts/windows-exe.sh export satchel.all.main ../windows-tests-ir
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-ir
-          path: |
-            build/windows-ir
-            build/windows-tests-ir
-          if-no-files-found: error
-          retention-days: 1
-
-  test-windows:
-    name: test (Windows)
-    needs: windows-ir
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      # Files exactly as committed, LF line endings on Windows too.
-      - name: Check out without converting line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-ir
-          path: build
-
-      # What the runner's registry says about its Recycle Bins (src/trash/win.blood reads it before a
-      # trash).
-      - name: Recycle Bin settings
-        run: reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket' //s || true
-
-      - name: Build
-        run: scripts/windows-exe.sh link build/windows-tests-ir build/satchel-tests.exe
-
-      - name: Test
-        run: python scripts/tests-exe.py run build/satchel-tests.exe
-
-  package-windows:
-    name: package (Windows)
-    needs: windows-ir
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - name: Check out without converting line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # scripts/version.sh counts commits
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-ir
-          path: build
 
       # On main, the version this commit is released as.
       - name: Version
@@ -255,16 +212,10 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  # The Mac package is universal: an Apple silicon slice and an Intel one, each a whole release
-  # build. One job each, at the same time, both on Apple silicon runners (there's no Blood for Intel
-  # Macs, but it builds for them), handed to package-mac.
-  mac-slice:
-    name: mac slice (${{ matrix.arch }})
+  # Satchel.app and its zip for Apple Silicon (arm64).
+  package-mac:
+    name: package (macOS arm64)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, x86_64]
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -278,46 +229,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: scripts/version.sh --stamp
 
-      - name: Build the slice
-        run: SLICE=${{ matrix.arch }} scripts/package.sh
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mac-slice-${{ matrix.arch }}
-          path: build/mac-${{ matrix.arch }}/satchel
-          if-no-files-found: error
-          retention-days: 1
-
-  # Satchel.app and its zip from the two slices, each put back where its build left it. No
-  # toolchain here: nothing is compiled.
-  package-mac:
-    name: package (macOS)
-    needs: mac-slice
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # scripts/version.sh counts commits
-      - uses: actions/download-artifact@v4
-        with:
-          name: mac-slice-arm64
-          path: build/mac-arm64
-      - uses: actions/download-artifact@v4
-        with:
-          name: mac-slice-x86_64
-          path: build/mac-x86_64
-
-      # On main, the version this commit is released as.
-      - name: Version
-        if: github.ref == 'refs/heads/main'
-        run: scripts/version.sh --stamp
-
-      # Artifacts don't keep the executable bit.
       - name: Package
-        run: |
-          chmod +x build/mac-arm64/satchel build/mac-x86_64/satchel
-          NO_BUILD=1 scripts/package.sh
+        run: scripts/package.sh
 
       - name: Check the package
         run: |
@@ -326,23 +239,14 @@ jobs:
           sips -g pixelWidth -g pixelHeight dist/Satchel.app/Contents/Resources/Satchel.icns
           ls dist/Satchel.app/Contents/Resources/fonts/Inter-{Regular,Medium,SemiBold,Tabular}.ttf
           bin=dist/Satchel.app/Contents/MacOS/satchel
-          # Both slices, each built for the Info.plist's LSMinimumSystemVersion.
-          lipo -archs "$bin" && lipo "$bin" -verify_arch arm64 x86_64
+          # Apple Silicon binary, built for Info.plist's LSMinimumSystemVersion.
+          lipo -archs "$bin" && lipo "$bin" -verify_arch arm64
           min=$(plutil -extract LSMinimumSystemVersion raw dist/Satchel.app/Contents/Info.plist)
-          for a in arm64 x86_64; do
-            vtool -arch "$a" -show-build "$bin" | tee /dev/stderr | grep -Eq "minos $min$"
-          done
+          vtool -arch arm64 -show-build "$bin" | tee /dev/stderr | grep -Eq "minos $min$"
           # Nothing from the build machine: only the system's own libraries.
           if otool -L "$bin" | grep -E '^\s' | grep -vE '^\s+/(usr/lib|System/Library)/'; then exit 1; fi
           test "$("$bin" --version)" = "satchel $(scripts/version.sh --built)"
-          # The Intel slice, run under Rosetta (installed first if the runner lacks it).
-          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license || true
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            arch -x86_64 "$bin" --version
-          else
-            echo "::warning::No Rosetta on this runner: the Intel slice was built and checked, not run"
-          fi
-          ls dist/Satchel-*-macos-universal.zip
+          ls dist/Satchel-*-macos-arm64.zip
 
       - uses: actions/upload-artifact@v4
         with:
@@ -356,7 +260,7 @@ jobs:
   release:
     name: release
     if: github.ref == 'refs/heads/main'
-    needs: [messages, test, test-windows, package-linux, package-windows, package-mac]
+    needs: [messages, test, package-linux, package-windows, package-mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -376,9 +280,9 @@ jobs:
           version=$(scripts/version.sh)
           tag=v$version
           ls -l dist
-          # The three packages, all built as this version.
-          test "$(find dist -type f | wc -l)" -eq 3
-          test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 3
+          # The four packages (Linux x86_64 & arm64, macOS arm64, Windows x86_64), all this version.
+          test "$(find dist -type f | wc -l)" -eq 4
+          test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 4
           # A run repeated after it published has nothing left to do.
           if at=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
             if [ "$at" != "$GITHUB_SHA" ]; then
