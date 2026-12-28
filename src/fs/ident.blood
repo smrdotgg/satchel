@@ -1,0 +1,156 @@
+/// Whether what's at a path is still the item chosen from a listing or a search, edited or not.
+///
+/// An [`Ident`] is read for each entry when a folder is listed (or the search walk finds it), from
+/// the metadata read anyway, and compared right before each item is acted on: trash, move, copy,
+/// rename, permanent delete, Put Back and what a drag carries; Empty Trash compares the one its
+/// count read. Batch rename compares the fuller `ops.Seen` from its preview.
+///
+/// It's the object, not its contents: device and inode (Windows: creation time and whether it's a
+/// folder), type and birth time. Size and times of change aren't part of it, so a file edited
+/// after its folder was listed (Satchel doesn't watch folders) is still the item the user chose.
+/// Whether an item is *unchanged* is another question, with its own type, `ops.Print`.
+///
+/// Device and inode alone aren't enough: a file system reuses a freed inode at once (ext4 gave a
+/// new file at the same name the old one's inode in 100 of 100 tries). The birth time tells them
+/// apart, where the file system keeps one. Where it keeps none (ext2/3, some network and FUSE file
+/// systems, a kernel or sandbox without statx), Linux reads the file system's handle for the item
+/// (inode and generation on ext4, which a reused inode doesn't share) when a path is at hand
+/// ([`ident_of`]), and otherwise compares the inode's ctime too: on those systems alone an item
+/// edited since it was chosen reads as another, which refuses rather than guesses. Limits: ext4
+/// stamps from a clock that ticks every few ms, so a replacement made in the tick the original was
+/// made in reads as it.
+///
+/// Windows: a creation time alone doesn't tell an item from one made under its name soon after it
+/// went (NTFS's name tunnelling hands the newcomer the old item's creation time, up to 15 s later,
+/// and an item renamed onto that name too, so the same item's creation time changes). So every
+/// identity there has the volume serial number and file id where the file system gives them, and
+/// two that have both are equal when those are, whatever the creation times. Only where neither
+/// gives one does it fall back to the creation time.
+///
+/// Comparing (`==`): device and inode, type and birth time must match; then the handles if both
+/// sides have one, else the ctimes (both `None` where there's a birth time). So it isn't
+/// transitive across identities with and without a handle: it's only ever used to compare one item
+/// captured earlier with what's at its path now.
+namespace satchel.fs
+
+/// See the top of `fs/ident.blood`.
+@derive(Copy, Show)
+pub struct Ident {
+    /// Unix: device and inode. Windows: creation time and whether it's a folder.
+    priv node: (u64, u64)
+    /// 0 a file, 1 a folder, 2 a link, 3 anything else.
+    priv kind: u8
+    /// When it was made, where the file system says.
+    priv born: Option<Time>
+    /// Unix, only where there's no birth time: when its inode last changed (ctime).
+    priv changed: Option<Time>
+    /// The file system's own name for the object, where it was read: Linux's file handle (its type
+    /// and a hash of its bytes), only where there's no birth time; Windows' volume serial number
+    /// and file id.
+    priv handle: Option<(u64, u64)>
+}
+
+impl Eq for Ident {
+    fn eq(a: Self, b: Self) -> bool {
+        // Windows: the volume and file id are the object, when both sides have them; its creation
+        // time isn't (NTFS hands a renamed item the creation time of one removed under its new
+        // name moments before).
+        if std.os.target() is .Windows && a.handle is .Some(x) && b.handle is .Some(y) { return a.kind == b.kind && x == y }
+        if !a.same_but_ctime(b) { return false }
+        if a.handle is .Some(x) && b.handle is .Some(y) { x == y } else { a.changed == b.changed }
+    }
+}
+
+impl Hash for Ident {
+    // Only what every equal pair shares (on Windows a pair can be equal by file id with two
+    // creation times): look one up by `object_key` where it has one.
+    fn hash(p: Self) -> u64 {
+        let kind = p.kind.to_u64()
+        if std.os.target() is .Windows { return Hash.hash(kind) }
+        Hash.hash((p.node, kind))
+    }
+}
+
+/// What a map finds this identity by, as `==` tells it: on Windows its kind, volume and file id,
+/// when it has them; `None` otherwise (then look it up as an [`Ident`]).
+pub fn Ident.object_key(id: Ident) -> Option<(u8, u64, u64)> {
+    if std.os.target() is .Windows && id.handle is .Some(h) { .Some((id.kind, h.0, h.1)) } else { .None }
+}
+
+/// Whether both are the same kind of thing (a file, a folder, a link).
+pub fn Ident.same_kind(a: Ident, b: Ident) -> bool { a.kind == b.kind }
+
+/// Unix, from its parts. `changed` (ctime) is kept only without a birth time.
+pub fn Ident.of_parts(dev: u64, ino: u64, file_type: FileType, born: Option<Time>, changed: Option<Time>) -> Ident {
+    Ident { node: (dev, ino), kind: kind_number(file_type), born, changed: if born is .None { changed } else { .None }, handle: .None }
+}
+
+/// Windows, from its parts: a directory record or an open handle.
+pub fn Ident.of_windows(file_type: FileType, born: Time, handle: Option<(u64, u64)>) -> Ident {
+    Ident { node: (born.to_filetime(), if file_type == .Folder { 1 } else { 0 }), kind: kind_number(file_type), born: .Some(born), changed: .None, handle }
+}
+
+priv fn kind_number(t: FileType) -> u8 { match t { .File => 0, .Folder => 1, .Link => 2, .Other => 3 } }
+
+/// Whether it tells an item from a replacement by its ctime alone (no birth time, no handle), so
+/// Satchel's own rename, move or trash of it (or of another name for it) changes it.
+pub fn Ident.by_ctime(id: Ident) -> bool { id.changed is .Some(_) && id.handle is .None }
+
+/// The same device and inode, type and birth time: the same object, whatever its ctime.
+pub fn Ident.same_but_ctime(a: Ident, b: Ident) -> bool { a.node == b.node && a.kind == b.kind && a.born == b.born }
+
+/// Whether there's no birth time in it, so a handle would tell more (Linux).
+pub fn Ident.wants_handle(id: Ident) -> bool { std.os.target() is .Linux && id.born is .None }
+
+/// With the file system's handle for it (`dirfd.handle_key`).
+pub fn Ident.with_handle(id: Ident, handle: Option<(u64, u64)>) -> Ident { Ident { node: id.node, kind: id.kind, born: id.born, changed: id.changed, handle } }
+
+/// When it was made, ms since the Unix epoch; 0 where the file system doesn't say.
+pub fn Ident.born_ms(id: Ident) -> i64 { match id.born { .Some(t) => t.ms(), .None => 0 } }
+
+/// An item's identity from its metadata alone (read without following a link): no Linux file
+/// handle, so where there's no birth time its ctime stands in ([`ident_of`] does better with a
+/// path). `None` when nothing in it would tell the item from another.
+pub fn ident(m: Meta) -> Option<Ident> {
+    if std.os.target() is .Windows {
+        // Without a creation time nothing tells it from any other item: no identity (and nothing
+        // is deleted on a guess).
+        return match m.created { .Some(born) => .Some(Ident.of_windows(m.file_type, born, file_key(m.dev, m.ino))), .None => .None }
+    }
+    .Some(Ident.of_parts(m.dev, m.ino, m.file_type, m.created, m.changed))
+}
+
+/// Windows: volume and file id, unless the file system gives none (0, or all ones where ReFS's
+/// 128-bit id doesn't fit).
+pub fn file_key(volume: u64, id: u64) -> Option<(u64, u64)> { if id != 0 && id != std.u64.MAX { .Some((volume, id)) } else { .None } }
+
+/// The identity of the item at `path` (metadata `m`) as everything that carries a selection needs
+/// it. Everywhere the metadata has all of it; a check right before acting takes [`ident_of`].
+pub fn ident_here(path: std.path.OsPath, m: Meta) -> Option<Ident> {
+    let _ = path
+    ident(m)
+}
+
+/// [`ident`] for the item at `path`, whose metadata `m` is, with the file system's own name for it
+/// where that tells more: on Linux, where there's no birth time, its handle (one more call, only
+/// there). For checks right before acting, not walks.
+pub fn ident_of(path: std.path.OsPath, m: Meta) -> Option<Ident> needs { satchel.Os } {
+    let .Some(id) = ident(m) else { return .None }
+    if !id.wants_handle() { return .Some(id) }
+    let handle: Option<(u64, u64)> = try { satchel.dirfd.handle_key(std.os.AT_FDCWD, satchel.ffi.cstr(path)?.view_of(), 0) } catch { IoError { .. } => .None }
+    .Some(id.with_handle(handle))
+}
+
+/// The identity of the item held open as `f`, whatever is at its path by now. (A link's own handle
+/// is the link.)
+pub fn ident_of_file(f: File) -> Option<Ident> needs { satchel.Os } {
+    let .Ok(m) = (try f.metadata()) else { return .None }
+    let .Some(id) = ident(m) else { return .None }
+    if id.wants_handle() { .Some(id.with_handle(satchel.dirfd.handle_key(f.fd(), b"\0", std.os.AT_EMPTY_PATH))) } else { .Some(id) }
+}
+
+/// The identity of what's at `path` now (not following a link), `None` when nothing is or it can't
+/// be read: compare it with the one captured earlier, right before acting on the path.
+pub fn ident_at(path: std.path.OsPath) -> Option<Ident> needs { satchel.Os } {
+    match (try symlink_metadata(path)) { .Ok(m) => ident_of(path, m), .Err(_) => .None }
+}

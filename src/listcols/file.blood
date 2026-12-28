@@ -1,0 +1,92 @@
+/// `columns.toml`: reading it, and the text Satchel writes.
+namespace satchel.listcols
+
+/// Where the columns are kept.
+pub fn file_path(dirs: satchel.config.Dirs) -> Option<std.path.OsPath> {
+    if dirs.config is .Some(d) { .Some(d.join_str(FILE)) } else { .None }
+}
+
+/// What the startup read found: the columns (the defaults when there's no file or it's bad), and a
+/// problem to show.
+@derive(Eq, Show)
+pub struct Loaded { pub cols: ListCols, pub error: Option<str> }
+
+/// Reads the columns file at `path` (at startup, off the window's thread). `home` is the user's folder,
+/// for what's said.
+pub fn load(path: Option<std.path.OsPath>, home: std.path.OsPath) -> Loaded needs { satchel.Os } {
+    let .Some(p) = path else { return Loaded { cols: ListCols.defaults(), error: .None } }
+    let why = match (try satchel.config.read_text(p, home)) {
+        .Ok(.None) => return Loaded { cols: ListCols.defaults(), error: .None }
+        .Ok(.Some(text)) => match (try parse(text)) {
+            .Ok(cols) => return Loaded { cols, error: .None }
+            .Err(e) => e.say.clone()
+        }
+        .Err(e) => e.say.clone()
+    }
+    let say = "Columns: couldn't use ${satchel.fs.pretty_in(p, home)} ($why); showing the default columns. Your next change to them replaces it"
+    Loaded { cols: ListCols.defaults(), error: .Some(say) }
+}
+
+/// The columns in `text`: `shown = ["kind", …]` and a `[width]` table. Names Satchel doesn't know (from
+/// a newer version) are left out; widths are kept within their limits. A missing `shown` or width is
+/// the default.
+pub fn parse(text: str) -> ListCols fails { satchel.Refused } {
+    let root = match (try satchel.toml.parse(text)) {
+        .Ok(t) => t
+        .Err(e) => fail no("line ${satchel.words.line_of(text, e.at)}: ${e.say}")
+    }
+    let cols = ListCols.defaults()
+    if found(root, "shown") is .Some(v) {
+        let .List(names) = v else { fail no("shown isn't a list") }
+        for f in Field.ALL { cols.set_shown(f, false) }
+        for n in names {
+            let .Str(id) = n else { fail no("shown has something that isn't a column's name") }
+            if Field.from_id(id) is .Some(f) { cols.set_shown(f, true) }
+        }
+    }
+    let .Some(v) = found(root, "width") else { return cols }
+    match v {
+        .Inline(t) => set_widths(mut cols, t)?
+        .Table(t) => set_widths(mut cols, t)?
+        _ => fail no("width isn't a table")
+    }
+    cols
+}
+
+priv fn set_widths(mut cols: ListCols, t: Vec<satchel.toml.Field>) fails { satchel.Refused } {
+    for w in t {
+        let n: f64 = match w.value {
+            .Int(i) => i.to_f64()
+            .Float(x) => x
+            _ => fail no("the width of ${w.name} isn't a number")
+        }
+        if Field.from_id(w.name) is .Some(f) { cols.set_width(f, n.to_f32()) }
+    }
+}
+
+priv fn no(say: str) -> satchel.Refused { satchel.Refused { say: say.clone() } }
+
+priv fn found(t: Vec<satchel.toml.Field>, name: str) -> Option<view satchel.toml.Value> {
+    for i in 0..t.len() { if t[i].name == name { return .Some(t[i].value) } }
+    .None
+}
+
+/// The file's text for `cols`.
+pub fn serialize(cols: ListCols) -> str {
+    let shown: Vec<str> = []
+    for f in Field.ALL { if cols.shown(f) { shown.push("\"${f.id()}\"") } }
+    let s = "# Satchel's list columns: which are shown, and how wide they are (points). Satchel rewrites this\n# file when you show, hide or resize a column. Delete it to go back to the defaults.\n"
+    s.push("shown = [${std.text.join(shown, ", ")}]\n\n[width]\n")
+    // Always whole points.
+    for f in Field.ALL { s.push("${f.id()} = ${cols.width(f).to_u64()}\n") }
+    s
+}
+
+/// Writes the columns file at `path`: the whole of it, renamed over the old one. The failure is said
+/// once for a run of them. Not on the window's thread.
+pub fn save(path: std.path.OsPath, cols: ListCols, home: std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    match (try satchel.persist.replace(path, serialize(cols), .Plain)) {
+        .Ok(_) => {}
+        .Err(e) => fail no("Couldn't save the columns (${satchel.fs.pretty_in(path, home)}): ${e.say}")
+    }
+}

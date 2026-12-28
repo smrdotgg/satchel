@@ -1,0 +1,64 @@
+/// Plain threads of the operating system. Blood's task pool waits on a timer and has to be joined
+/// before the program can end; these sleep in the kernel, and one stuck on a dead disk is left
+/// behind when Satchel quits.
+namespace satchel.host
+
+@target(os: "linux", os: "macos")
+pub shareable extern service PThread {
+    fn create(mut id: u64, attr: u64, start: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create";
+    fn detach(id: u64) -> i32 = "pthread_detach";
+    fn mask(how: i32, @ptr signals: [u64], before: u64) -> i32 = "pthread_sigmask";
+    @target(os: "linux") fn nice(what: i32, who: u32, level: i32) -> i32 = "setpriority";
+    @target(os: "linux") fn io_nice(nr: i64, ...what: i64, who: i64, level: i64) -> i64 = "syscall";
+    @target(os: "macos") fn quality(class: u32, less: i32) -> i32 = "pthread_set_qos_class_self_np";
+    @c_symbol("satchel_thread") fn entry() -> std.ffi.CFn<u64>;
+    @target(os: "linux") @c_symbol("satchel_clipboard") fn clipboard_entry() -> std.ffi.CFn<u64>;
+}
+
+/// Starts a thread that serves `desk`; `false` when the system has none to give.
+pub fn start(move desk: satchel.Desk) -> bool needs { satchel.Os } {
+    let arg = match move std.hot.try_box_new_shared<satchel.Desk>(move desk) {
+        .Ok(at) => at
+        .Err(d) => { satchel.Desk.release(move d); return false }
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let id: u64 = 0
+        if PThread.create(mut id, 0, PThread.entry(), arg) == 0 { let _ = PThread.detach(id); return true }
+    }
+    if std.os.target() is .Windows {
+        let id: u32 = 0
+        let h = Win32.create_thread(0, 0, Tables.thread(), arg, 0u32, mut id)
+        if h != 0 { let _ = Win32.close(h); return true }
+    }
+    satchel.Desk.release(std.hot.box_into_inner<satchel.Desk>(arg))
+    false
+}
+
+/// The best-effort class at its lowest level.
+priv const LAST_AT_THE_DISK: i64 = (2 << 13) | 7
+/// `QOS_CLASS_UTILITY`: progress somebody sees, below what they touch.
+priv const UTILITY: u32 = 0x11
+priv const BELOW_NORMAL: i32 = -1
+
+/// Puts the calling thread below the window's, for processor and disk alike, for good: Linux lets nobody but
+/// root raise a thread again.
+pub fn background() needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        // Linux takes both for one thread, and 0 is the one that calls.
+        let _ = PThread.nice(0, 0u32, 10)
+        let _ = PThread.io_nice(satchel.ffi.nr_ioprio_set(), 1, 0, LAST_AT_THE_DISK)
+    }
+    if std.os.target() is .MacOs { let _ = PThread.quality(UTILITY, 0) }
+    if std.os.target() is .Windows { let _ = Win32.set_priority(Win32.this_thread(), BELOW_NORMAL) }
+}
+
+@c_fn("satchel_thread")
+pub fn thread_main(arg: u64) -> u64 {
+    if arg == 0 { return 0 }
+    let desk = std.hot.box_into_inner<satchel.Desk>(arg)
+    provide { satchel.Live, std.Unsafe } {
+        desk.serve()
+        satchel.Desk.release(move desk)
+    }
+    0
+}

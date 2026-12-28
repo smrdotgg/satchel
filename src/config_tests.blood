@@ -1,0 +1,527 @@
+namespace satchel.config
+
+/// Tests: whose settings they are.
+priv fn someone() -> std.path.OsPath { plain("/home/t") }
+
+/// The path `s`, as the system writes it.
+priv fn plain(s: str) -> std.path.OsPath { satchel.fs.native(std.path.OsPath.from_str(s)) }
+
+priv fn toml(text: str, on: satchel.commands.KeyPlatform = .Linux) -> Config { Config.parse_toml(text, on, someone()) }
+
+priv fn json(text: str, on: satchel.commands.KeyPlatform = .Linux) -> Config { Config.parse(text, on, someone()) }
+
+/// The keys `cmd` has, as the settings file writes them.
+priv fn keys_of(c: Config, cmd: satchel.commands.Cmd) -> Vec<str> { [satchel.commands.chord_spec(k) for k in c.keymap.chords(cmd)] }
+
+/// The command `spec` runs on `on`.
+priv fn runs(c: Config, spec: str, on: satchel.commands.KeyPlatform) -> Option<satchel.commands.Cmd> {
+    let want = (try satchel.commands.parse_chord(spec)).ok()
+    let .Some(w) = want else { return .None }
+    c.keymap.find { k => k.same_keys(w, on) }
+}
+
+/// `[view]`: the default view for new tabs and the icon size, and what a bad value says.
+test "view settings" {
+    let c = toml("[view]\ndefault = \"icons\"\nicon_size = \"large\"\n")
+    assert c.errors == [] && c.settings.view_default is .Icons && c.settings.icon_size is .Large
+    let d = toml("")
+    assert d.settings.view_default is .List && d.settings.icon_size is .Medium
+    assert toml("[view]\ndefault = \"columns\"\n").settings.view_default is .Columns
+    assert toml("[view]\ndefault = \"tiles\"\n").settings.view_default is .Tiles
+    let bad = toml("[view]\ndefault = \"gallery\"\nicon_size = 3\nzoom = 1\n")
+    assert bad.errors == [
+        "line 2: default should be \"list\", \"icons\", \"columns\" or \"tiles\"",
+        "line 3: icon_size should be \"small\", \"medium\" or \"large\"",
+        "line 4: unknown setting 'zoom' under 'view' (settings are default, icon_size)",
+    ]
+    // A bad value changes nothing.
+    assert bad.settings.view_default is .List
+}
+
+test "parses settings and keys" {
+    let c = toml("""
+            [general]
+            show_hidden = true
+            sort = "size"
+            start_folder = "~/Projects"
+            places = ["~", "/tmp"]
+
+            [keys]
+            "file.trash" = ["cmd+backspace", "Shift+Delete"]
+            "file.duplicate" = []
+            "app.palette" = "ctrl+space"
+            """)
+    assert c.errors == []
+    assert c.settings.show_hidden
+    assert c.settings.sort == satchel.fs.Sort.new(.Size, true)
+    assert c.settings.start_folder == .Some(someone().join_str("Projects"))
+    assert c.settings.places == .Some([someone(), plain("/tmp")])
+    assert keys_of(c, .Trash) == ["cmd+backspace", "shift+delete"]
+    assert keys_of(c, .Duplicate) == []
+    assert keys_of(c, .Palette) == ["ctrl+space"]
+    assert runs(c, "cmd+space", .Linux) == .Some(.Palette)
+    // Unbound commands keep their defaults.
+    assert keys_of(c, .Copy) == ["cmd+c"]
+}
+
+/// `cmd` is Ctrl off macOS, so "cmd+g" and "ctrl+g" are one key there: a later line binding either
+/// takes it from every earlier binding, under both spellings.
+test "a later binding takes every alias of its keys" {
+    let text = "[keys]\n\"nav.goto\" = [\"cmd+g\", \"ctrl+g\"]\n\"nav.reload\" = [\"cmd+g\"]\n"
+    let others: [satchel.commands.KeyPlatform; 2] = [.Linux, .Windows]
+    for on in others {
+        let c = toml(text, on)
+        assert runs(c, "ctrl+g", on) == .Some(.Reload) && runs(c, "cmd+g", on) == .Some(.Reload)
+        assert keys_of(c, .GoTo) == []
+        assert c.errors == ["line 3: cmd+g is also bound to nav.goto on line 2; nav.reload gets it"]
+        // And one command listing both spellings has the key once.
+        assert keys_of(toml("[keys]\n\"nav.goto\" = [\"cmd+g\", \"ctrl+g\"]\n", on), .GoTo) == ["cmd+g"]
+    }
+    // On macOS ⌘G and ⌃G are different keys: Go to Path keeps ⌃G.
+    let c = toml(text, .Mac)
+    assert runs(c, "cmd+g", .Mac) == .Some(.Reload) && runs(c, "ctrl+g", .Mac) == .Some(.GoTo)
+    assert keys_of(c, .GoTo) == ["ctrl+g"]
+}
+
+/// Only `[]` unbinds. A list whose every key is a typo is reported and keeps the defaults.
+test "a list of only typos keeps the defaults" {
+    let c = toml("[keys]\n\"file.trash\" = [\"cmd+nope\"]\n\"file.copy\" = []\n\"file.cut\" = [\"cmd+nah\", \"f9\"]\n")
+    assert keys_of(c, .Trash) == ["cmd+backspace", "delete"]
+    assert keys_of(c, .Copy) == []
+    assert keys_of(c, .Cut) == ["f9"]
+    assert c.errors.len() == 2
+    assert c.errors[0].starts_with("line 2: 'cmd+nope'") && c.errors[1].starts_with("line 4: 'cmd+nah'")
+}
+
+test "unknown command and setting" {
+    let c = toml("[general]\nshow_hiden = true\nsort = \"colour\"\n\n[keys]\n\"file.trahs\" = [\"delete\"]\n")
+    assert c.errors == [
+        "line 2: unknown setting 'show_hiden' (settings are show_hidden, sort, sort_descending, folders_first, start_folder, places)",
+        "line 3: sort should be \"name\", \"kind\", \"size\", \"modified\" or \"created\"",
+        "line 6: unknown command 'file.trahs' (did you mean 'file.trash'?)",
+    ]
+    assert c.summary() == .Some("Settings: ${c.errors[0]} (+2 more)")
+    // The bad line changes nothing.
+    assert keys_of(c, .Trash) == ["cmd+backspace", "delete"]
+    assert toml("show_hidden = true\n[colors]\nx = 1\n").errors == [
+        "line 1: 'show_hidden' belongs under 'general'",
+        "line 2: unknown section 'colors' (sections are general, mouse, view, jump, search, select, updates, keys)",
+    ]
+}
+
+test "a bad chord keeps the good ones" {
+    let c = toml("[keys]\n\"file.trash\" = [\"cmd+nope\", \"f8\"]\n\"nav.back\" = 3\n")
+    assert c.errors.len() == 2
+    assert c.errors[0].starts_with("line 2: 'cmd+nope' isn't a key chord")
+    assert c.errors[1].starts_with("line 3: nav.back should be a list of keys")
+    assert keys_of(c, .Trash) == ["f8"]
+    assert keys_of(c, .Back) == ["cmd+[", "alt+left"]
+}
+
+test "conflicts go to the later binding" {
+    // Taking a default's key is silent; the default loses it.
+    let c = toml("[keys]\n\"nav.goto\" = [\"cmd+d\"]\n")
+    assert c.errors == [] && keys_of(c, .GoTo) == ["cmd+d"] && keys_of(c, .Duplicate) == []
+    // Two lines with the same key: reported, the later one wins.
+    c = toml("[keys]\n\"nav.goto\" = [\"cmd+g\"]\n\"nav.reload\" = [\"ctrl+g\", \"f5\"]\n")
+    assert c.errors == ["line 3: ctrl+g is also bound to nav.goto on line 2; nav.reload gets it"]
+    assert keys_of(c, .GoTo) == [] && keys_of(c, .Reload) == ["ctrl+g", "f5"]
+    // On macOS ctrl and cmd are different keys, so there's no conflict.
+    assert toml("[keys]\n\"nav.goto\" = [\"cmd+g\"]\n\"nav.reload\" = [\"ctrl+g\"]\n", .Mac).errors == []
+}
+
+test "malformed lines are skipped" {
+    let c = toml("[general]\nshow_hidden = yes please\nsort = \"kind\"\n[keys\n\"file.copy\" = [\"f9\"]\n")
+    assert c.errors == [
+        "line 2: string values must be quoted, expected literal string",
+        "line 4: unclosed table, expected `]`",
+        "line 5: unknown setting 'file.copy' (settings are show_hidden, sort, sort_descending, folders_first, start_folder, places)",
+    ]
+    // The valid lines still apply.
+    assert c.settings.sort.key is .Kind && !c.settings.show_hidden
+    // Hopeless input gives up quietly with defaults.
+    c = toml("\"\"\"never closed")
+    assert c.errors != [] && c.settings == Settings {}
+}
+
+/// Every setting in the file, and a mistake of each kind.
+test "json sets everything" {
+    let c = json("""
+            {
+              // Comments are fine.
+              "general": {"show_hidden": true, "sort": "size", "folders_first": false, "start_folder": "drives", "places": ["/tmp"]},
+              "mouse": {"click_on_press": false},
+              "view": {"default": "tiles", "icon_size": "small"},
+              "jump": {"enabled": false, "exclude": ["/tmp/**"]},
+              "search": {"cross_devices": true},
+              "select": {"case_sensitive": true},
+              "updates": {"include_prereleases": false},
+              "keys": {"file.duplicate": [], "app.palette": "ctrl+space", "file.trash": ["f8"],},
+            }
+            """)
+    assert c.errors == []
+    assert c.settings == Settings {
+        show_hidden: true
+        sort: satchel.fs.Sort { key: .Size, desc: true, dirs_first: false }
+        start_folder: .Some(satchel.drives.path())
+        places: .Some([plain("/tmp")])
+        jump_enabled: false
+        jump_exclude: ["/tmp/**"]
+        case_sensitive: .Some(true)
+        search_cross_devices: true
+        view_default: .Tiles
+        icon_size: .Small
+        updates_include_prereleases: false
+        click_on_press: false
+    }
+    assert keys_of(c, .Duplicate) == [] && keys_of(c, .Palette) == ["ctrl+space"] && keys_of(c, .Trash) == ["f8"]
+
+    c = json("{\n\"mouse\": {\"click_on_press\": 1, \"x\": 2},\n\"general\": 3,\n\"keys\": {\n\"file.trahs\": []\n}\n\"view\": {\"default\": \"icons\"},\n\"a\": oops}")
+    assert c.errors == [
+        "line 2: click_on_press should be true or false",
+        "line 2: unknown setting 'x' under 'mouse' (settings are click_on_press)",
+        "line 3: 'general' should be a section of settings",
+        "line 5: unknown command 'file.trahs' (did you mean 'file.trash'?)",
+        "line 6: missing , after this",
+        "line 8: expected a value (text goes in \"quotes\")",
+    ]
+    // What's right still applies.
+    assert c.settings.click_on_press && c.settings.view_default is .Icons
+    assert json("[1]").errors == ["line 1: the settings should be inside { … }"]
+    for nothing in ["", " \n", "\u{feff}", "{}", "{\"general\": null, \"view\": {\"default\": null}, \"keys\": {\"file.copy\": null}}"] {
+        let c = json(nothing)
+        assert c.errors == [] && c.settings == Settings {} && keys_of(c, .Copy) == ["cmd+c"]
+    }
+}
+
+test "the drives view and an empty folder as the start folder" {
+    for name in ["drives", "This PC", " Computer "] {
+        assert json("{\"general\": {\"start_folder\": \"$name\"}}").settings.start_folder == .Some(satchel.drives.path())
+    }
+    assert json("{\"general\": {\"start_folder\": \"\", \"places\": []}}").settings == Settings {}
+    let c = json("{\"general\": {\"sort\": \"date\", \"sort_descending\": false}, \"jump\": {\"exclude\": [\"/tmp/**\", \"{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b}\"]}}")
+    assert c.settings.sort == satchel.fs.Sort.new(.Modified, false)
+    assert c.settings.jump_exclude == ["/tmp/**"] && c.errors.len() == 1 && c.errors[0].starts_with("line 1: exclude \"{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b}\": ")
+}
+
+/// The file Satchel makes is strict JSON that changes nothing, and lists every setting.
+test "a new file is the defaults" {
+    let t = new_file(.None)
+    let c = json(t)
+    assert c.errors == [] && c.settings == Settings {} && keys_of(c, .Trash) == ["cmd+backspace", "delete"]
+    assert !t.contains("//") && !t.contains(",\n}") && !t.contains(",\n  }")
+    let root = satchel.json.parse(t)?
+    let .Some(sections) = root.as_table() else { assert false; return }
+    assert sections.len() == SECTIONS.len()
+    for i in 0..sections.len() { assert sections[i].name == SECTIONS[i] }
+    let .Some(general) = root.get("general") else { assert false; return }
+    for name in GENERAL { assert general.get(name) is .Some(_) }
+    assert t.starts_with("{\n  \"general\": {\n    \"show_hidden\": false,\n") && t.ends_with("\"keys\": {}\n}\n")
+}
+
+priv fn change(section: str, name: str, value: str) -> Vec<Change> { [Change { section: section.clone(), name: name.clone(), value: value.clone() }] }
+
+test "an edit changes only its own setting" {
+    let mine = "{\n  // mine\n  \"mouse\": { \"click_on_press\": false }, \"later\": [1]\n}\n"
+    let e = edit(.Some(mine.clone()), .None, change("mouse", "click_on_press", "true"))?
+    assert e.text == std.text.replace(mine, "false", "true") && !e.took_over
+    // An empty one is as good as none, and so is one with only a byte order mark.
+    for blank in ["", " \n", "\u{feff}\n"] { assert edit(.Some(blank.clone()), .None, [])? == edit(.None, .None, [])? }
+    // The old settings only count while there are no new ones.
+    let old = "[general]\nshow_hidden = true\n"
+    assert edit(.Some("{}"), .Some(old.clone()), [])? == Edited { text: "{}", took_over: false }
+    let over = edit(.None, .Some(old), [])?
+    assert over.took_over && json(over.text).settings == Settings { show_hidden: true }
+    // One with too many mistakes to read is left behind.
+    assert edit(.None, .Some("a line of words\n".repeat(20)), [])? == edit(.None, .None, [])?
+}
+
+// ---- on the disk --------------------------------------------------------------------------------
+
+/// Tests: a path in the temp folder `d`.
+priv fn within(d: std.r#test.TempDir, name: str) -> std.path.OsPath { satchel.fs.inside(std.path.OsPath.from_str(d.path()), name) }
+
+priv fn put(p: std.path.OsPath, text: str) needs { satchel.Os } {
+    if satchel.fs.parent(p) is .Some(dir) { assert (try satchel.fs.create_dir_all(dir)) is .Ok(_) }
+    assert (try satchel.fs.write(p, text)) is .Ok(_)
+}
+
+priv fn text_of(p: std.path.OsPath) -> str needs { satchel.Os } { (try satchel.fs.read_to_string(p)).ok() ?? "nothing there" }
+
+test "a pipe at the settings' path is refused without waiting" {
+    if std.os.target() is .Linux | .MacOs {
+        provide { satchel.Live, std.Unsafe } {
+            let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+            defer std.r#test.TempDir.close_quiet(move d)
+            let p = within(d, FILE)
+            let _ = satchel.ffi.Unix.mkfifo(satchel.ffi.cstr(p)?.view_of(), 0o600)?
+            // Waiting for the pipe's other end would hang here.
+            let c = Config.read(p, someone())
+            assert c.errors.len() == 1 && c.errors[0].ends_with("isn't a regular file, so it was ignored")
+            assert c.settings == Settings {}
+        }
+    }
+}
+
+test "a folder or a huge file is refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let c = Config.read(std.path.OsPath.from_str(d.path()), someone())
+        assert c.errors.len() == 1 && c.errors[0].contains("isn't a regular file")
+        let p = within(d, FILE)
+        let text = "{\"general\": {\"show_hidden\": true}} //"
+        while text.len() < MAX_BYTES + 40 { text.push("#") }
+        put(p, text)
+        c = Config.read(p, someone())
+        assert c.errors.len() == 1 && c.errors[0].contains("is 1024 KB, more than the 1024 KB a settings file can be")
+        // Nothing in it applies.
+        assert !c.settings.show_hidden
+        // Up to the limit is read.
+        let most: view str = text[0..MAX_BYTES]
+        put(p, most)
+        c = Config.read(p, someone())
+        assert c.errors == [] && c.settings.show_hidden
+    }
+}
+
+test "a binary file is refused" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = within(d, FILE)
+        satchel.fs.write(p, b"\x80\xff")?
+        let c = Config.read(p, someone())
+        assert c.errors.len() == 1 && c.errors[0].ends_with("isn't text (UTF-8), so it was ignored")
+    }
+}
+
+test "a missing or empty file gives the defaults" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let c = Config.read(within(d, "nope/nope.json"), someone())
+        assert c.errors == [] && c.settings == Settings {} && keys_of(c, .Trash) == ["cmd+backspace", "delete"]
+        assert Config.load(Dirs { home: someone(), config: .None }).errors == []
+        assert Config.load(Dirs { home: someone(), config: .Some(within(d, "nope")) }).errors == []
+        let e = toml("")
+        assert e.errors == [] && e.summary() is .None
+    }
+}
+
+test "a file that can't be read says so, with the home folder as ~" {
+    if std.os.target() is .Linux | .MacOs {
+        provide { satchel.Live, std.Unsafe } {
+            let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+            defer std.r#test.TempDir.close_quiet(move d)
+            let home = std.path.OsPath.from_str(d.path())
+            put(within(d, "dir"), "a file")
+            let c = Config.read(within(d, "dir/settings.json"), home)
+            assert c.errors == ["can't read ~/dir/settings.json: Not a directory (os error 20)"]
+        }
+    }
+}
+
+/// The first change makes `settings.json`; later ones change only their own setting.
+test "writes one setting at a time" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let p = within(d, "sub/settings.json")
+        assert !write(p, change("mouse", "click_on_press", "false"), someone())?
+        assert !Config.read(p, someone()).settings.click_on_press
+        let mine = "{\n  // mine\n  \"mouse\": { \"click_on_press\": false }, \"later\": [1]\n}\n"
+        put(p, mine)
+        assert !write(p, change("mouse", "click_on_press", "true"), someone())?
+        assert text_of(p) == std.text.replace(mine, "false", "true")
+        // One with a mistake isn't touched, and says where it is.
+        put(p, "{\n  \"mouse\": {\n")
+        let said = match (try write(p, change("mouse", "click_on_press", "true"), someone())) { .Err(e) => e.say.clone(), .Ok(_) => "written" }
+        assert said.contains("has a mistake on line 3")
+        assert text_of(p) == "{\n  \"mouse\": {\n"
+        // An empty one is as good as none.
+        put(p, "")
+        assert !write(p, change("view", "default", "\"icons\""), someone())?
+        assert Config.read(p, someone()).settings.view_default is .Icons
+        // Nothing is left beside it but its lock.
+        assert satchel.fs.listed("${d.path()}/sub").len() == 2
+    }
+}
+
+/// A dotfile manager's link stays one: the file it points to is written.
+test "a link to the settings stays a link" {
+    if std.os.target() is .Linux | .MacOs {
+        provide { satchel.Live, std.Unsafe } {
+            let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+            defer std.r#test.TempDir.close_quiet(move d)
+            let real = within(d, "dotfiles/satchel.json")
+            put(real, "{}")
+            let p = within(d, FILE)
+            satchel.fs.symlink(std.path.OsPath.from_str("dotfiles/satchel.json"), p, false)?
+            assert !write(p, change("mouse", "click_on_press", "false"), someone())?
+            assert satchel.fs.symlink_metadata(p)?.is_symlink()
+            assert !Config.read(real, someone()).settings.click_on_press
+        }
+    }
+}
+
+/// `config.toml` is read until the first change, which carries over all it says.
+test "config.toml is taken over" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (p, old) = (within(d, FILE), within(d, OLD_FILE))
+        let toml = "[general]\nshow_hidden = true\nplaces = [\"~/a \\\"b\\\"\"]\nodd = 1.5\n\n[keys]\n\"file.trash\" = [\"f8\"]\n\n[mine]\nx = { y = 1 }\n"
+        put(old, toml)
+        let before = Config.read(p, someone())
+        assert before.settings.show_hidden && before.errors.len() == 2
+        assert write(p, change("view", "icon_size", "\"large\""), someone())?
+        // Left as it was.
+        assert text_of(old) == toml
+        let after = Config.read(p, someone())
+        let want = move before.settings
+        want.icon_size = .Large
+        assert after.settings == want && keys_of(after, .Trash) == ["f8"]
+        // What Satchel doesn't know came along.
+        assert after.errors.len() == 2
+        // Once.
+        assert !write(p, change("view", "icon_size", "\"small\""), someone())?
+    }
+}
+
+test "what's said after a change" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home = std.path.OsPath.from_str(d.path())
+        let p = within(d, FILE)
+        put(within(d, OLD_FILE), "[general]\nshow_hidden = true\n")
+        assert save(p, change("mouse", "click_on_press", "false"), home) == .Some(Note { say: "Your settings are now in ${satchel.fs.pretty_in(p, home)}; config.toml isn't read any more", failed: false })
+        assert save(p, change("mouse", "click_on_press", "true"), home) is .None
+        put(p, "{")
+        let .Some(n) = save(p, change("mouse", "click_on_press", "true"), home) else { assert false; return }
+        assert n.failed && n.say.starts_with("Applied, but not saved: ${satchel.fs.pretty_in(p, home)} has a mistake on line 1: ")
+    }
+}
+
+test "opening the settings file makes it when there's none" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dirs = Dirs { home: someone(), config: .Some(within(d, "sub")) }
+        let (p, took_over) = ensure_file(dirs)?
+        assert p == within(d, "sub/settings.json") && !took_over && text_of(p) == new_file(.None)
+        // One that's there opens as it is, whatever is in it.
+        put(p, "{ nonsense")
+        let again = ensure_file(dirs)?
+        assert again.0 == p && !again.1 && text_of(p) == "{ nonsense"
+        assert (try ensure_file(Dirs { home: someone(), config: .None })) is .Err(e) && e.say == "no home folder to keep settings in"
+    }
+}
+
+priv fn os(s: str) -> Option<std.path.OsPath> { .Some(std.path.OsPath.from_str(s)) }
+
+/// Where [`config_in`] puts it, with `/` between the names.
+priv fn puts(v: Vars, on: satchel.commands.KeyPlatform) -> str {
+    if config_in(v, on) is .Some(p) { satchel.fs.slashed(p) } else { "nowhere" }
+}
+
+test "the path follows the platform" {
+    let h = os("/home/ann")
+    assert puts(Vars { home: h.clone() }, .Linux) == "/home/ann/.config/satchel"
+    assert puts(Vars { home: h.clone(), xdg_config: os("/etc/ann") }, .Linux) == "/etc/ann/satchel"
+    assert puts(Vars { home: h.clone(), xdg_config: os("relative") }, .Linux) == "/home/ann/.config/satchel"
+    assert puts(Vars { home: h.clone() }, .Mac) == "/home/ann/Library/Application Support/Satchel"
+    assert puts(Vars { root: os("/r"), home: h.clone(), xdg_config: os("/x") }, .Linux) == "/r/config/satchel"
+    assert puts(Vars { root: os("/r") }, .Mac) == "/r/config/Satchel"
+    assert config_in(Vars {}, .Linux) is .None && config_in(Vars {}, .Mac) is .None && config_in(Vars {}, .Windows) is .None
+    // Windows, with this machine's separator between what's put together.
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    assert config_in(Vars { app_data: os("C:\\R"), user_profile: os("C:\\ann") }, .Windows) == os("C:\\R${sep}Satchel")
+    assert config_in(Vars { user_profile: os("C:\\ann") }, .Windows) == os("C:\\ann${sep}AppData${sep}Roaming${sep}Satchel")
+    assert config_in(Vars { home_drive: os("D:"), home_path: os("\\ann") }, .Windows) == os("D:\\ann${sep}AppData${sep}Roaming${sep}Satchel")
+    assert config_in(Vars { home_drive: os("D:"), home: h }, .Windows) is .None
+    provide { satchel.Live, std.Unsafe } {
+        let .Some(p) = path(Dirs.read()) else { assert false; return }
+        let tail = if std.os.target() is .Linux { "satchel${sep}settings.json" } else { "Satchel${sep}settings.json" }
+        assert p.ends_with_bytes(tail)
+    }
+}
+
+// ---- any text -----------------------------------------------------------------------------------
+
+priv const BITS: [str; 58] = [
+    "[general]", "[keys]", "[jump]", "[select]", "[search]", "[[x]]", "\"general\"", "\"keys\"", "\"view\"", ":", "//", "/*", "null", "[", "]", "\n",
+    "\r\n", " ", "=", "\"", "'", "'''", "\"\"\"", "#", ",", "{", "}", ".", "\\", "\\u", "show_hidden", "sort", "true", "false", "1", "-1e9", "\"size\"",
+    "places", "start_folder", "\"~\"", "\"/tmp\"", "exclude", "\"**/x\"", "\"{a,b}\"", "\"file.trash\"", "\"nav.goto\"", "\"cmd+g\"", "\"ctrl+shift+f2\"",
+    "\"+\"", "\"cmd++\"", "\"é\"", "\0", "\u{feff}", "\u{301}", "😀", "case_sensitive", "cross_devices", "enabled",
+]
+
+/// Whether `c`, read from a text of `lines` lines, names only lines it has and binds no key twice.
+priv fn sound(c: Config, lines: u64, on: satchel.commands.KeyPlatform) -> bool {
+    for e in c.errors { if e.starts_with("line ") && (line_said(e) < 1 || line_said(e) > lines) { return false } }
+    let all: Vec<satchel.commands.Bind> = []
+    for cmd in satchel.commands.Cmd.ALL { for k in c.keymap.chords(cmd) { all.push(satchel.commands.Bind { chord: k, cmd }) } }
+    for i in 0..all.len() { for j in i + 1..all.len() { if all[i].cmd != all[j].cmd && all[i].chord.same_keys(all[j].chord, on) { return false } } }
+    true
+}
+
+/// Any text: every error names a line within the text (or none), and no chord ends up bound to two
+/// commands.
+test "any settings text parses" {
+    let bad = satchel.prop.check("config_parse", 400) { mut r =>
+        let text = if r.one_in(4) { r.string(200) } else { r.joined(BITS, 80) }
+        let lines = satchel.words.line_of(text, text.len())
+        let ok = true
+        let all: [satchel.commands.KeyPlatform; 3] = [.Mac, .Windows, .Linux]
+        for on in all { if !sound(json(text, on), lines, on) || !sound(toml(text, on), lines, on) { ok = false } }
+        ok
+    }
+    assert bad is .None
+}
+
+priv const KEY_BITS: [str; 48] = [
+    "cmd", "ctrl", "alt", "shift", "super", "option", "win", "meta", "mod", "command", "primary", "+", " ", "a", "Z", "1", ".", ",", "[", "]", "/", "=", "-", "`",
+    "'", ";", "enter", "escape", "backspace", "delete", "tab", "space", "up", "down", "left", "pageup", "home", "f1", "f12", "f24", "f25", "f0", "comma", "plus",
+    "é", "\u{301}", "😀", "\0",
+]
+
+/// A chord that parses is written back as text that parses to the same chord.
+test "chords round trip through their text" {
+    let bad = satchel.prop.check("chord_round_trip", 2000) { mut r =>
+        let s = if r.one_in(5) { r.string(12) } else { r.joined(KEY_BITS, 7) }
+        let first = (try satchel.commands.parse_chord(s)).ok()
+        first is .None || (first is .Some(c) && (try satchel.commands.parse_chord(satchel.commands.chord_spec(c))) is .Ok(again) && again == c)
+    }
+    assert bad is .None
+}
+
+/// Pathological files up to the size limit parse (or are refused) quickly, without overflowing the
+/// stack: deep nesting, one huge line, thousands of bad lines.
+test "pathological settings are bounded" {
+    let n = MAX_BYTES / 4
+    let keys = ""
+    for i in 0..n / 40 { keys.push("\"file.trash\" = [\"f${i % 30}\"]\n") }
+    let names = "{"
+    for i in 0..n / 8 { names.push("\"$i\":1,") }
+    names.push("}")
+    let cases: Vec<str> = [
+        "[general]\nplaces = ${"[".repeat(n)}"
+        "[general]\nx = ${"{a=".repeat(n / 3)}"
+        "[general]\nstart_folder = \"${"a".repeat(n)}\"\n"
+        "show_hidden = yes\n".repeat(n / 20)
+        keys
+        "[keys]\n".repeat(n / 8)
+        "{\"keys\":".repeat(n / 8)
+        names
+        "{\"keys\":{${"\"file.trash\":[\"f1\"],".repeat(n / 22)}}}"
+    ]
+    provide { std.sys.Clock.Live } {
+        for text in cases {
+            assert text.len() <= MAX_BYTES
+            let began = std.sys.Clock.now()
+            let said = toml(text).errors.len() + json(text).errors.len()
+            assert said < MAX_BYTES && std.sys.Clock.now() - began < 5_000_000_000
+        }
+    }
+}

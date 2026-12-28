@@ -1,0 +1,449 @@
+/// Each item is the one chosen, right up to the moment it's acted on; and permanent delete.
+namespace satchel.ops
+
+fn doomed(d: str, names: [str]) -> Vec<Doomed> needs { satchel.Os } { [Doomed.now(at(d, n)) for n in names] }
+
+/// `op` on items a search found, `path` having been `id` then.
+fn checked(from: Chosen, path: std.path.OsPath, id: Option<satchel.fs.Ident>, move op: Op) -> Op {
+    .Checked { expect: Checks { from, items: [(path.clone(), id)] }, op: Box.new(move op) }
+}
+
+fn fill(d: str, names: [str]) needs { satchel.Os } fails { satchel.fs.IoError } { for n in names { put(d, n, n)? } }
+
+/// A link inside goes without its target.
+test "a delete takes folders whole and can't be undone" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-del") { d =>
+            mkdir(d, "dir/sub")?
+            put(d, "dir/sub/x", "x")?
+            mkdir(d, "outside")?
+            put(d, "outside/keep", "keep")?
+            if !(std.os.target() is .Windows) { satchel.fs.symlink(at(d, "outside"), at(d, "dir/link"), true)? }
+            put(d, "a", "a")?
+            let o = go(.Delete(doomed(d, ["a", "dir"])))
+            assert o.errors == []
+            assert !o.cancelled
+            assert rel(d, o.removed) == ["a", "dir"]
+            assert o.undo is .None
+            assert o.results.is_empty()
+            assert !there(d, "a") && !there(d, "dir")
+            assert text(d, "outside/keep") == "keep"
+            assert o.folders.len() == 1 && o.folders[0].0 == at(d, "")
+        }?
+    }
+}
+
+test "a delete checks each item again right before it goes" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-del-race") { d =>
+            fill(d, ["a", "b", "c"])?
+            let once = false
+            let o = go_with(.Delete(doomed(d, ["a", "b", "c"])), Rig {}) { t, _ =>
+                // While "a" is being deleted, another app replaces "b" and removes "c".
+                if t is .BeforeAct(p) && is_called(p, "a") && !once {
+                    once = true
+                    swap_in(at(d, "b"), "replacement")
+                    gone(at(d, "c"))
+                }
+                .Go
+            }
+            assert rel(d, o.removed) == ["a"]
+            assert text(d, "b") == "replacement"
+            assert o.errors.len() == 2
+            assert o.errors[0].contains("“b” isn't the item you chose")
+            assert o.errors[1].contains("“c” was already gone")
+        }?
+    }
+}
+
+/// What's gone stays gone (nothing can bring it back), the folder it stopped in is said to be partly
+/// deleted, and later items are untouched.
+test "Esc midway through a delete keeps what's left" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-del-cancel") { d =>
+            mkdir(d, "big")?
+            for i in 0..20 { put(d, "big/$i", "x")? }
+            put(d, "first", "x")?
+            put(d, "later", "x")?
+            let n = 0u64
+            let o = go_with(.Delete(doomed(d, ["first", "big", "later"])), Rig {}) { t, stop =>
+                if t is .About(p) && p.starts_with_bytes(at(d, "big/").view_of()) {
+                    n += 1
+                    if n == 10 { stop.set() }
+                }
+                .Go
+            }
+            assert o.cancelled
+            assert rel(d, o.removed) == ["first"]
+            assert o.partly == .Some(at(d, "big"))
+            assert names(d, "big").len() == 11
+            assert there(d, "later") && !there(d, "first")
+        }?
+    }
+}
+
+/// Partly deleted, where it stopped and why, how many items went and how many are left.
+test "a delete that stops partway says what it left" {
+    provide { satchel.Live, std.Unsafe } {
+        if !permissions_hold() { return }
+        std.r#test.with_temp_dir("satchel-ops-del-partly") { d =>
+            // doomed/x/y/file: the file goes (y can be changed), then y can't (x can't be changed).
+            mkdir(d, "doomed/x/y")?
+            put(d, "doomed/x/y/file", "x")?
+            satchel.fs.set_mode(at(d, "doomed/x"), 0o555)?
+            let o = go(.Delete(doomed(d, ["doomed"])))
+            satchel.fs.set_mode(at(d, "doomed/x"), 0o755)?
+            assert o.removed.is_empty()
+            assert o.errors.len() == 1
+            assert o.errors[0].starts_with("Partly deleted “doomed”: stopped at “doomed/x/y” (Permission denied")
+            assert o.errors[0].ends_with("); 1 item deleted, 3 left")
+            assert !there(d, "doomed/x/y/file") && there(d, "doomed/x/y")
+        }?
+    }
+}
+
+test "what a stopped delete left is exact, or says it isn't" {
+    let item = std.path.OsPath.from_str("/x/doomed")
+    assert left_note(.Some(.Exactly(3)), item) == ", 3 left"
+    assert left_note(.Some(.Unknown(std.path.OsPath.from_str("/x/doomed/z"))), item) == ", some items left (count unknown: couldn't read “doomed/z”)"
+    assert left_note(.None, item) == ""
+}
+
+/// It names it, and leaves what's in it.
+test "a delete stops at a mount point" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-del-mount") { d =>
+            mkdir(d, "doomed/mnt")?
+            put(d, "doomed/mnt/precious", "keep")?
+            let mnt = satchel.fs.canonicalize(at(d, ""))?.join_str("doomed").join_str("mnt")
+            let o = go_with(.Delete(doomed(d, ["doomed"])), Rig { mounts: .Some(satchel.mounts.Mounts.of([mnt])) }, { _, _ => .Go })
+            assert o.removed.is_empty()
+            assert o.errors == ["Skipped “${satchel.fs.lossy(std.path.OsPath.from_str("doomed").join_str("mnt"))}”: another disk is mounted there"]
+            assert text(d, "doomed/mnt/precious") == "keep"
+        }?
+    }
+}
+
+/// The others go (and can be undone); the rest stay where they were, each with its identity.
+test "a trash leaves what its disk can't take for one question" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-no-trash") { d =>
+            let all = ["a", "notrash-b", "c", "notrash-d"]
+            fill(d, all)?
+            mkdir(d, "notrash-dir")?
+            let o = go(.Trash(paths(d, ["a", "notrash-b", "c", "notrash-d", "notrash-dir"])))
+            assert o.errors == []
+            assert rel(d, o.removed) == ["a", "c"]
+            assert o.no_trash == doomed(d, ["notrash-b", "notrash-d", "notrash-dir"])
+            assert o.no_trash.all { x => x.id is .Some(_) }
+            assert o.no_trash[2].dir && !o.no_trash[0].dir
+            assert o.no_trash_why == .Some("the test disk has no trash")
+            let u = the(o.undo)
+            assert u.steps.len() == 2
+            undo_ok(u)
+            assert there(d, "a") && there(d, "c")
+        }?
+    }
+}
+
+/// For search results (identities from the walk) and a plain selection (identities taken when the
+/// operation begins): "b", replaced while "a" is trashed, is left alone.
+test "a trash checks each item again right before it goes" {
+    provide { satchel.Live, std.Unsafe } {
+        for search in [true, false] {
+            std.r#test.with_temp_dir("satchel-ops-recheck") { d =>
+                fill(d, ["a", "b", "c"])?
+                let all = paths(d, ["a", "b", "c"])
+                let expect: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = [(p.clone(), satchel.fs.ident_at(p)) for p in all]
+                let op: Op = .Trash(all)
+                if search { op = .Checked { expect: Checks.new(.Search, expect), op: Box.new(.Trash(paths(d, ["a", "b", "c"]))) } }
+                let o = go_with(op, Rig {}) { t, _ =>
+                    if t is .Trashing(p) && is_called(p, "a") { swap_in(at(d, "b"), "replacement") }
+                    .Go
+                }
+                assert text(d, "b") == "replacement"
+                assert names(d, ".trash") == ["a", "c"]
+                assert rel(d, o.removed) == ["a", "c"]
+                let says = if search { "isn't the item the search found" } else { "was replaced while the operation ran" }
+                assert o.errors.len() == 1 && o.errors[0].contains("“b” $says")
+                assert the(o.undo).steps.len() == 2
+            }?
+        }
+    }
+}
+
+test "a move and a copy check each item again right before it goes" {
+    provide { satchel.Live, std.Unsafe } {
+        for moves in [true, false] {
+            std.r#test.with_temp_dir("satchel-ops-recheck-mv") { d =>
+                fill(d, ["a", "b"])?
+                mkdir(d, "into")?
+                let sources = paths(d, ["a", "b"])
+                let op: Op = if moves { .Move { sources, dest: at(d, "into") } } else { .Copy { sources, dest: at(d, "into") } }
+                let o = go_with(op, Rig {}) { t, _ =>
+                    if t is .BeforeAct(p) && p == at(d, "into/a") { swap_in(at(d, "b"), "replacement") }
+                    .Go
+                }
+                assert there(d, "into/a") && !there(d, "into/b")
+                assert text(d, "b") == "replacement"
+                assert o.errors == ["“b” was replaced while the operation ran, so it was left alone"]
+            }?
+        }
+    }
+}
+
+test "items that aren't the ones chosen are left out, and said" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-checked") { d =>
+            fill(d, ["a", "b", "c", "e"])?
+            let expect: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = [(p.clone(), satchel.fs.ident_at(p)) for p in paths(d, ["a", "b", "c", "e"])]
+            expect[3].1 = .None
+            swap_in(at(d, "b"), "replacement")
+            gone(at(d, "c"))
+            let o = go(.Checked { expect: Checks.new(.Listing, expect.clone()), op: Box.new(.Trash(paths(d, ["a", "b", "c", "e"]))) })
+            let key = if std.os.target() is .MacOs { "⌘R" } else { "Ctrl+R" }
+            assert rel(d, o.removed) == ["a"]
+            assert o.errors == [
+                "“b” was replaced since the folder was read, so it was left alone; press $key to read it again"
+                "“c” was moved or deleted since the folder was read, so it was left alone; press $key to read it again"
+                "Couldn't verify “e” when the folder was read, so it was left alone; press $key to read it again"
+            ]
+            // A copy leaves its source where it is, so one that couldn't be identified is copied as it is now.
+            mkdir(d, "into")?
+            let c = go(checked(.Search, at(d, "e"), .None, .Copy { sources: paths(d, ["e"]), dest: at(d, "into") }))
+            assert c.errors == []
+            assert text(d, "into/e") == "e"
+            // None left: nothing is done, and why.
+            let none = go(.Checked { expect: Checks.new(.Search, [(at(d, "b"), expect[1].1), (at(d, "c"), expect[2].1)]), op: Box.new(.Trash(paths(d, ["b", "c"]))) })
+            assert none.refused == .Some("Nothing was done: “b” isn't the item the search found (something else is at its path now), so it was left alone (and 1 more)")
+        }?
+    }
+}
+
+test "an item without an identity is never deleted" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-no-ident") { d =>
+            put(d, "b", "b")?
+            let o = go(.Delete([Doomed { path: at(d, "b"), id: .None, dir: false }]))
+            assert o.removed.is_empty()
+            assert there(d, "b")
+            assert o.errors == ["“b” couldn't be identified when it was chosen, so it was left alone"]
+        }?
+    }
+}
+
+/// What acts on an item, as a search or a dialog chose it: a delete, a trash, a move, a rename.
+fn act(d: str, n: u64, id: satchel.fs.Ident) -> Op {
+    let target = at(d, "t")
+    match n {
+        0 => .Delete([Doomed { path: target, id: .Some(id), dir: false }]),
+        1 => checked(.Search, target, .Some(id), .Trash([target.clone()])),
+        2 => checked(.Search, target, .Some(id), .Move { sources: [target.clone()], dest: at(d, "into") }),
+        _ => checked(.Search, target, .Some(id), .RenameOne { from: target.clone(), to: at(d, "renamed") }),
+    }
+}
+
+/// Device and inode alone can't tell an item from one that got its inode back: its birth time does.
+/// Each way of acting leaves it alone. Skipped where the file system keeps no birth time or doesn't
+/// reuse inodes at once.
+test "an item with a reused inode is never acted on" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-ops-inode-reuse") { d =>
+            if !satchel.fs.inode_reuse_shows(d) { return }
+            mkdir(d, "into")?
+            for n in 0..4 {
+                put(d, "t", "the item chosen")?
+                let id = satchel.fs.reuse_inode(at(d, "t"), "another item")
+                assert id is .Some(_)
+                if id is .Some(i) {
+                    let o = go(act(d, n, i))
+                    assert text(d, "t") == "another item"
+                    assert o.removed.is_empty() && o.moved.is_empty() && o.results.is_empty()
+                    assert o.refused is .Some(_) || !o.errors.is_empty()
+                }
+            }
+        }?
+    }
+}
+
+/// Acts by a delete and by a trash, with whatever identity the file system lets on.
+fn without_birth(d: str, by_ctime: bool) needs { satchel.Os } fails { satchel.fs.IoError } {
+    for n in 0..2 {
+        put(d, "t", "the item chosen")?
+        let old = satchel.fs.reuse_inode(at(d, "t"), "another item")
+        assert old is .Some(_)
+        if old is .Some(id) {
+            let o = go(act(d, n, id))
+            assert text(d, "t") == "another item"
+            assert o.removed.is_empty()
+            assert o.refused is .Some(_) || !o.errors.is_empty()
+        }
+        // Edited since it was chosen: by handle, still the item; by ctime, refused.
+        put(d, "t", "the item chosen")?
+        let same = satchel.fs.ident_at(at(d, "t"))
+        assert same is .Some(i) && i.by_ctime() == by_ctime
+        wait_ms(20)
+        put(d, "t", "edited since, and longer")?
+        if same is .Some(id) { let _ = go(act(d, n, id)) }
+        assert there(d, "t") == by_ctime
+    }
+}
+
+/// With no birth time (statx missing, or a file system that keeps none), Linux reads the file
+/// system's handle (inode and generation), which a reused inode doesn't share, and an edit still
+/// passes; without a handle either, the ctime stands in (so there an edit is refused too: it refuses
+/// rather than guesses).
+test "without birth times a reused inode is still refused" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-no-btime") { d =>
+            if !satchel.fs.inode_reuse_shows(d) { return }
+            // Handles only on Linux; elsewhere the ctime is all there is.
+            if std.os.target() is .Linux { provide { satchel.fs.Quirks.NoBirth } { without_birth(d, false)? } }
+            provide { satchel.fs.Quirks.Neither } { without_birth(d, true)? }
+        }?
+    }
+}
+
+/// Windows: a file made under a name within 15 s of one leaving it gets the old one's creation time
+/// (NTFS's tunnelling), so creation time alone took it for the item listed. The listing reads each
+/// entry's file id, which the newcomer doesn't share: trashing the listed row is refused, and the
+/// newcomer stays.
+test "Windows refuses a replacement that took over the creation time" {
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-tunnelled") { d =>
+            put(d, "a", "the item listed")?
+            let row = [e.id for e in satchel.fs.listed(d) if e.name == "a"]
+            assert row.len() == 1 && row[0] is .Some(_)
+            gone(at(d, "a"))
+            put(d, "a", "another item")?
+            let o = go(.Checked { expect: Checks.new(.Listing, [(at(d, "a"), row[0])]), op: Box.new(.Trash(paths(d, ["a"]))) })
+            assert text(d, "a") == "another item"
+            assert (o.refused ?? "").contains("was replaced since the folder was read")
+        }?
+    }
+}
+
+/// Where identity is told by ctime alone, Satchel's own change isn't a replacement: two hard links
+/// to one file trashed (or deleted) together, the first's trash changing their shared ctime; and the
+/// next action on an item Satchel had just renamed, before its folder is read again. Another app's
+/// change is still refused.
+fn own_changes(d: str) needs { satchel.Os } fails { satchel.fs.IoError } {
+    put(d, "a", "one file")?
+    satchel.fs.hard_link(at(d, "a"), at(d, "b"))?
+    wait_ms(20)
+    let expect: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = [(p.clone(), satchel.fs.ident_at(p)) for p in paths(d, ["a", "b"])]
+    assert expect[0].1 is .Some(i) && i.by_ctime()
+    let o = go(.Checked { expect: Checks.new(.Listing, expect), op: Box.new(.Trash(paths(d, ["a", "b"]))) })
+    assert o.refused == .None
+    assert o.errors == []
+    assert !there(d, "a") && !there(d, "b")
+    // And deleted together.
+    put(d, "c", "one file")?
+    satchel.fs.hard_link(at(d, "c"), at(d, "e"))?
+    wait_ms(20)
+    assert go(.Delete(doomed(d, ["c", "e"]))).errors == []
+    assert !there(d, "c") && !there(d, "e")
+    // Renamed, then trashed from the row as it was before its folder was read again.
+    put(d, "f", "x")?
+    wait_ms(20)
+    let .Some(row) = satchel.fs.ident_at(at(d, "f")) else { assert false; return }
+    let r = go(checked(.Listing, at(d, "f"), .Some(row), .RenameOne { from: at(d, "f"), to: at(d, "g") }))
+    assert r.refused == .None
+    let now = reidentified(row, r.reidentified)
+    let g = go(checked(.Listing, at(d, "g"), .Some(now), .Trash(paths(d, ["g"]))))
+    assert g.refused == .None
+    assert g.errors == []
+    assert !there(d, "g")
+    // Another app's change to it (a chmod changes the ctime) is still refused.
+    put(d, "h", "x")?
+    wait_ms(20)
+    let was = satchel.fs.ident_at(at(d, "h"))
+    wait_ms(20)
+    satchel.fs.set_mode(at(d, "h"), 0o600)?
+    assert go(checked(.Listing, at(d, "h"), was, .Trash(paths(d, ["h"])))).refused is .Some(_)
+    assert there(d, "h")
+}
+
+test "by ctime alone, Satchel's own changes aren't replacements" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-ctime-own") { d => provide { satchel.fs.Quirks.Neither } { own_changes(d)? } }?
+    }
+}
+
+/// Identity is the object, not its contents. Undo's fingerprint is the contents too, so it refuses
+/// once the item is edited again.
+test "an item edited since it was chosen is still acted on" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-edited-since") { d =>
+            mkdir(d, "into")?
+            let lands = ["", "", "into/t", "renamed"]
+            for n in 0..4 {
+                put(d, "t", "as listed")?
+                let .Some(id) = satchel.fs.ident_at(at(d, "t")) else { assert false; return }
+                // Another size, another time: an editor saving in place.
+                put(d, "t", "edited since, and longer")?
+                bump(d, "t")?
+                let o = go(act(d, n, id))
+                assert o.refused == .None
+                assert o.errors == []
+                assert !there(d, "t")
+                if lands[n].is_empty() { continue }
+                assert text(d, lands[n]) == "edited since, and longer"
+                // Edited again after the operation: its undo refuses, as before.
+                let u = the(o.undo)
+                edit(d, lands[n])?
+                assert undo_refused(u).contains("was edited")
+                assert there(d, lands[n]) && !there(d, "t")
+                gone(at(d, lands[n]))
+            }
+        }?
+    }
+}
+
+test "a new file or folder goes only into the folder it was asked for in" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-nfile-dest") { d =>
+            mkdir(d, "here")?
+            let here = at(d, "here")
+            let .Some(listed) = satchel.noclobber.dir_id(here) else { assert false; return }
+            satchel.fs.rename(here, at(d, "moved"))?
+            mkdir(d, "here")?
+            let ops: Vec<Op> = [.NewFile(here.clone()), .NewFolder(here.clone())]
+            for op in ops {
+                let o = go_into(op.clone(), .Some((.Folder(listed), "made")))
+                assert o.refused == .Some("Nothing was made: “here” is another folder now (the one there was moved or replaced)")
+            }
+            assert names(d, "here") == []
+            assert names(d, "moved") == []
+            let .Some(now) = satchel.noclobber.dir_id(here) else { assert false; return }
+            assert rel(d, go_into(.NewFile(here.clone()), .Some((.Folder(now), "made"))).results) == ["here/untitled.txt"]
+            gone(at(d, "here/untitled.txt"))
+            satchel.fs.remove_dir(here)?
+            assert go_into(.NewFile(here.clone()), .Some((.Folder(now), "made"))).refused == .Some("Nothing was made: “here” isn't there any more")
+        }?
+    }
+}
+
+/// Through the identity checks of the items too.
+test "a paste goes only into the folder it was asked for in" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-ops-paste-dest") { d =>
+            mkdir(d, "here")?
+            put(d, "a", "a")?
+            let row = satchel.fs.ident_at(at(d, "here"))
+            let .Some(id) = row else { assert false; return }
+            let op: Op = checked(.Listing, at(d, "a"), satchel.fs.ident_at(at(d, "a")), .Move { sources: paths(d, ["a"]), dest: at(d, "here") })
+            satchel.fs.rename(at(d, "here"), at(d, "moved"))?
+            mkdir(d, "here")?
+            assert (go_into(op.clone(), .Some((.Item(id), "dropped"))).refused ?? "").starts_with("Nothing was dropped: “here” is another folder now")
+            assert there(d, "a")
+            let .Some(now) = satchel.fs.ident_at(at(d, "here")) else { assert false; return }
+            assert rel(d, go_into(op, .Some((.Item(now), "dropped"))).results) == ["here/a"]
+        }?
+    }
+}
+

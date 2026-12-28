@@ -1,0 +1,270 @@
+namespace satchel.update
+
+priv fn v(s: str) -> SemVer { SemVer.parse(s) ?? SemVer { major: 99, minor: 0, patch: 0, pre: [] } }
+priv fn before(a: str, b: str) -> bool { v(a).cmp(v(b)) == .Less && v(b).cmp(v(a)) == .Greater }
+priv fn own(b: [u8]) -> Vec<u8> { let v: Vec<u8> = []; for x in b { v.push(x) }; v }
+priv fn path(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+priv fn at(d: str, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d).join_str(name) }
+priv fn put(p: std.path.OsPath, text: str) needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.write(p, own(text))? }
+/// What's in the file at `p`, or that it isn't there.
+priv fn held(p: std.path.OsPath) -> str needs { satchel.Os } { (try satchel.fs.read_to_string(p)).ok() ?? "(none)" }
+
+test "version ordering handles pre-releases and numeric ids" {
+    assert before("v0.1.0-alpha.8", "v0.1.0-alpha.9")
+    assert before("v0.1.0-alpha.9", "v0.1.0-alpha.10")
+    assert before("v0.1.0-alpha.10", "v0.1.0")
+    assert before("0.1.0", "0.1.1")
+    assert before("0.1.9", "0.2.0")
+    assert before("0.1.0-alpha", "0.1.0-alpha.1")
+    assert before("0.1.0-9", "0.1.0-alpha")
+    assert before("0.1.0-alpha.10", "0.1.0-beta.1")
+    assert v("v0.1.0+abc") == v("0.1.0")
+    assert v(" V0.2 ") == v("0.2.0")
+    for bad in ["coldstart-probe-2", "", "v", "1", "1.2.3.4", "1.x.0", "0.1.0-", "99999999999999999999.0.0"] { assert SemVer.parse(bad) is .None }
+    // What this build says it is can be compared.
+    assert SemVer.parse(current_version()) is .Some(_)
+}
+
+priv const ANSWER: str = """
+    [
+        {
+            "tag_name": "coldstart-probe-2", "name": "Probe", "draft": false, "prerelease": true,
+            "html_url": "https://github.com/smrdotgg/satchel/releases/tag/coldstart-probe-2",
+            "body": "", "published_at": "2026-11-12T00:00:00Z", "assets": []
+        },
+        {
+            "tag_name": "v0.2.0-beta.1", "name": "Satchel 0.2.0-beta.1", "draft": false, "prerelease": true,
+            "html_url": "https://github.com/smrdotgg/satchel/releases/tag/v0.2.0-beta.1",
+            "body": "- Added Drives view\\n- Added \\"in-app\\" updates \\u2713",
+            "published_at": "2026-12-21T19:00:00Z",
+            "assets": [
+                {"name": "satchel-0.2.0-windows-x86_64.zip", "browser_download_url": "https://github.com/smrdotgg/satchel/releases/download/v0.2.0-beta.1/satchel-0.2.0-windows-x86_64.zip", "size": 8400000},
+                {"name": "Satchel-0.2.0-macos-universal.zip", "browser_download_url": "https://github.com/smrdotgg/satchel/releases/download/v0.2.0-beta.1/Satchel-0.2.0-macos-universal.zip", "size": 12000000},
+                {"name": "satchel-0.2.0-linux-x86_64.tar.gz", "browser_download_url": "https://github.com/smrdotgg/satchel/releases/download/v0.2.0-beta.1/satchel-0.2.0-linux-x86_64.tar.gz", "size": 9100000}
+            ]
+        },
+        {
+            "tag_name": "v0.1.0-alpha.8", "name": "Satchel 0.1.0-alpha.8", "draft": false, "prerelease": true,
+            "html_url": "https://github.com/smrdotgg/satchel/releases/tag/v0.1.0-alpha.8",
+            "body": "Old release", "published_at": "2026-11-14T15:00:00Z", "assets": []
+        }
+    ]
+    """
+
+priv fn on(os: str, arch: str) -> Target { Target { os: os.clone(), arch: arch.clone() } }
+
+priv fn offered(rels: Vec<Release>, current: str, t: Target) -> Option<AvailableRelease> {
+    if pick_release(rels, current, true, t) is .Available(r) { .Some(r) } else { .None }
+}
+
+/// The package it picks: "-" for a release without one.
+priv fn picked(rels: Vec<Release>, t: Target) -> str {
+    let .Some(r) = offered(rels, "0.1.0", t) else { return "" }
+    match r.asset { .Some(a) => a.name.clone(), .None => "-" }
+}
+
+test "GitHub's releases are read, and each platform picks its own package" {
+    let rels = parse_releases(ANSWER)?
+    assert rels.len() == 3
+    let win = on("windows", "x86_64")
+    let .Some(r) = offered(rels, "0.1.0", win) else { fail refused("nothing offered") }
+    assert r.version == "0.2.0-beta.1" && r.prerelease && r.published == "2026-12-21"
+    assert r.notes.contains("in-app") && r.notes.contains("✓")
+    let .Some(a) = r.asset else { fail refused("no package") }
+    assert a.name == "satchel-0.2.0-windows-x86_64.zip" && a.size == 8_400_000
+    // Excluding pre-releases skips beta.1 and reports up to date.
+    assert pick_release(rels, "0.1.0", false, win) == .UpToDate { latest: .None, url: RELEASES_PAGE }
+    // The same version reports up to date, and so does a newer one.
+    assert pick_release(rels, "0.2.0-beta.1", true, win) is .UpToDate { .. }
+    assert pick_release(rels, "0.2.0", true, win) is .UpToDate { .. }
+    // macOS and Linux pick their own packages.
+    for (t, name) in [(on("macos", "arm64"), "Satchel-0.2.0-macos-universal.zip"), (on("linux", "x86_64"), "satchel-0.2.0-linux-x86_64.tar.gz")] {
+        assert picked(rels, t) == name
+    }
+    // One with no package for this computer is still offered, to be read about.
+    assert picked(rels, on("linux", "arm64")) == "-"
+}
+
+/// Why this isn't an answer.
+priv fn unread(json: str) -> str { try { let _ = parse_releases(json)?; "" } catch { satchel.Refused { say } => say } }
+
+test "what GitHub says instead of releases is passed on" {
+    assert unread("{\"message\": \"API rate limit exceeded\"}") == "GitHub API: API rate limit exceeded"
+    assert unread("{}") == "unexpected response from GitHub Releases"
+    assert unread("<html>").starts_with("couldn't read GitHub's answer: ")
+}
+
+test "a package from anywhere else isn't offered or fetched" {
+    for url in ["http://github.com/x", "https://github.com.evil.example/x", "https://example.com/", "file:///etc/passwd", "-o/tmp/x"] { assert !is_safe_download_url(url) }
+    let json = "[{\"tag_name\": \"v9.0.0\", \"html_url\": \"javascript:x\", \"assets\": [{\"name\": \"satchel-9.0.0-linux-x86_64.tar.gz\", \"browser_download_url\": \"https://example.com/satchel.tar.gz\"}]}]"
+    let .Some(r) = offered(parse_releases(json)?, "0.1.0", on("linux", "x86_64")) else { fail refused("nothing offered") }
+    assert r.asset is .None && r.html_url == RELEASES_PAGE && r.title == "v9.0.0"
+}
+
+test "release notes are cut to what fits" {
+    assert trim_notes("a  \r\n\r\n   \nb\n") == "a\nb"
+    assert trim_notes("x\n".repeat(30)) == "x\nx\nx\nx\nx\nx\nx\nx\nx\nx"
+    let long = trim_notes("é".repeat(1000))
+    assert long == "${"é".repeat(400)}…"
+    assert trim_notes("a${"é".repeat(1000)}") == "a${"é".repeat(399)}…"
+}
+
+/// A `.tar.gz` of these files.
+priv fn package(p: std.path.OsPath, files: Vec<(str, str)>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let t = std.bytes.Bytes.new()
+    for f in files { satchel.archive.made.tar_entry(mut t, f.0, '0', f.1, "") }
+    satchel.archive.made.tar_end(mut t)
+    satchel.fs.write(p, satchel.archive.made.gz(t.view_of()).view_of())?
+}
+
+priv const NEW_BIN: str = "\u{7f}ELF-new-satchel-linux-bin"
+
+/// Why `r` failed.
+priv fn failed(r: Result<(), satchel.Refused>) -> str { match r { .Ok(_) => "", .Err(e) => e.say.clone() } }
+
+test "extracts satchel.exe from a ZIP and swaps it in, keeping the old one" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_zip") { d =>
+        let payload = "MZ-new-satchel-binary-bytes"
+        let zip = at(d, "satchel-0.2.0-windows-x86_64.zip")
+        {
+            put(at(d, "src.exe"), payload)?
+            let src = satchel.fs.File.open(at(d, "src.exe"))?
+            defer satchel.fs.File.close(move src)
+            let f = satchel.fs.File.create_new(zip)?
+            defer satchel.fs.File.close(move f)
+            let w = satchel.archive.zip.Writer.new(3)
+            w.file(f, "satchel-0.2.0-windows-x86_64/satchel.exe", true, src, payload.len(), .None, 0o755, true, { _ => true })?
+            w.finish(f)?
+        }
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let (cur, staged) = (at(d, "satchel.exe"), at(d, "satchel.exe.new"))
+        put(cur, "old-binary")?
+        extract_exe_from_zip(zip, staged, stop)?
+        assert held(staged) == payload
+        swap_windows_exe(cur, staged)?
+        assert held(cur) == payload && held(old_exe_path(cur)) == "old-binary"
+        // With nothing to put in its place, the one that works stays.
+        assert failed(try swap_windows_exe(cur, staged)).starts_with("Couldn't place new executable: ")
+        assert held(cur) == payload
+    }? }
+}
+
+/// Why the package `p` is refused.
+priv fn unpacked(p: std.path.OsPath, d: str, stop: satchel.Stop) -> str needs { satchel.Os } {
+    match (try extract_bin_from_targz(p, at(d, "x"), stop)) { .Ok(_) => "", .Err(e) => e.say }
+}
+
+test "extracts the binary from a Linux package" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_targz") { d =>
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let bin = at(d, "bin")
+        let one = at(d, "one.tar.gz")
+        package(one, [("satchel-0.2.0/README.md", "readme"), ("satchel-0.2.0/satchel", NEW_BIN), ("satchel-0.2.0/icons/satchel", "not this one")])?
+        extract_bin_from_targz(one, bin, stop)?
+        assert held(bin) == NEW_BIN
+        // Without it, or damaged after it, the package is refused.
+        let none = at(d, "none.tar.gz")
+        package(none, [("s/README.md", "readme")])?
+        assert unpacked(none, d, stop) == "Update archive doesn't contain the satchel binary"
+        let whole = satchel.fs.read(one)?
+        let bytes = own(whole.view_of())
+        // The checksum at the end.
+        bytes[bytes.len() - 8] ^= 0xFF
+        let bad = at(d, "bad.tar.gz")
+        satchel.fs.write(bad, bytes)?
+        assert unpacked(bad, d, stop).starts_with("Update archive verification failed: ")
+    }? }
+}
+
+/// What's in the folder `d`, by name.
+priv fn names(d: str) -> str needs { satchel.Os } fails { satchel.fs.IoError } {
+    let v = [satchel.fs.lossy(n) for n in satchel.fs.names_in(std.path.OsPath.from_str(d))?]
+    v.sort()
+    std.text.join(v, " ")
+}
+
+test "puts the new binary in the old one's place, or leaves that" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_swap") { d =>
+        let (exe, staged) = (at(d, "satchel"), at(d, "new"))
+        put(exe, "old")?
+        put(staged, "new")?
+        swap_linux_bin(exe, staged)?
+        assert held(exe) == "new" && names(d)? == "satchel"
+        // Nothing to put there.
+        assert failed(try swap_linux_bin(exe, staged)).starts_with("Couldn't replace ")
+        assert held(exe) == "new" && names(d)? == "satchel"
+    }? }
+}
+
+test "finds the bundle on macOS, and swaps it whole" {
+    assert mac_app_bundle(path("/Applications/Satchel.app/Contents/MacOS/satchel")) == .Some(path("/Applications/Satchel.app"))
+    assert mac_app_bundle(path("/usr/local/bin/satchel")) is .None
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_app") { d =>
+        for (name, text) in [("Satchel.app", "old"), ("new", "new")] {
+            satchel.fs.create_dir_all(at(d, "$name/Contents/MacOS"))?
+            put(at(d, "$name/Contents/MacOS/satchel"), text)?
+        }
+        swap_bundle(at(d, "Satchel.app"), at(d, "new"), at(d, "old"))?
+        assert held(at(d, "Satchel.app/Contents/MacOS/satchel")) == "new"
+        assert satchel.fs.names_in(std.path.OsPath.from_str(d))?.len() == 1
+        // Nothing to put there: the one that works comes back.
+        assert failed(try swap_bundle(at(d, "Satchel.app"), at(d, "new"), at(d, "old"))).starts_with("Couldn't install new Satchel.app: ")
+        assert held(at(d, "Satchel.app/Contents/MacOS/satchel")) == "new"
+    }? }
+}
+
+test "a second update before restarting goes to the same place" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_twice") { d =>
+        assert before_update(at(d, "satchel (deleted)")) == at(d, "satchel")
+        assert before_update(at(d, "satchel")) == at(d, "satchel")
+        // One really named that.
+        put(at(d, "satchel (deleted)"), "x")?
+        assert before_update(at(d, "satchel (deleted)")) == at(d, "satchel (deleted)")
+        assert (try current_exe()) is .Ok(_)
+    }? }
+}
+
+priv fn release(move asset: Option<Asset>) -> AvailableRelease {
+    AvailableRelease { version: "9.0.0", tag: "v9.0.0", title: "Satchel 9", html_url: "https://github.com/r", notes: "", prerelease: false, published: "2026-12-23", asset }
+}
+
+test "the panel follows what the worker says" {
+    let asset = Asset { name: "a.zip", url: "https://github.com/a.zip", size: 10 }
+    let u = UpdateBox.new()
+    assert u.phase == .Checking && u.enter() == .Nothing
+    assert u.land(.Checked(.Ok(.UpToDate { latest: .Some("1.0.0"), url: "https://github.com/x" }))) && u.enter() == .Close
+    assert u.install() is .None && u.phase is .UpToDate { .. }
+    assert u.land(.Checked(.Err(refused("no network")))) && u.phase == .Error { message: "no network", url: RELEASES_PAGE } && u.enter() == .CheckAgain
+    assert u.land(.Checked(.Ok(.Available(release(.Some(asset.clone())))))) && u.enter() == .Install
+    assert u.install() is .Some(.Install { .. })
+    assert u.phase == .Downloading { release: release(.Some(asset.clone())), done: 0, total: 10 } && u.enter() == .Nothing
+    assert u.land(.Downloaded(4)) && !u.land(.Downloaded(4))
+    // A download that fails leads to its release; an install that does, to them all.
+    let half = u.clone()
+    assert half.land(.Installed(.Err(refused("cut off")))) && half.phase == .Error { message: "cut off", url: "https://github.com/r" }
+    assert u.land(.Installing("9.0.0")) && u.phase == .Installing { version: "9.0.0" } && !u.land(.Downloaded(9))
+    let bad = u.clone()
+    assert bad.land(.Installed(.Err(refused("read-only")))) && bad.phase == .Error { message: "read-only", url: RELEASES_PAGE }
+    let exe = std.path.OsPath.from_str("/x/satchel")
+    assert u.land(.Installed(.Ok(("9.0.0", exe.clone())))) && u.enter() == .Restart(exe)
+    u.not_restarted("no")
+    assert u.enter() == .CheckAgain
+    // A release with no package here is only read about.
+    let none = UpdateBox { phase: .Available(release(.None)) }
+    assert none.enter() == .OpenPage("https://github.com/r")
+    assert none.install() is .None && none.phase == .Error { message: NO_PACKAGE, url: "https://github.com/r" }
+}
+
+test "starts what was installed" {
+    provide { satchel.Live, std.Unsafe } { if !(std.os.target() is .Windows) { std.r#test.with_temp_dir("satchel_update_start") { d =>
+        put(at(d, "satchel"), "#!/bin/sh\necho started >'$d/part' && mv '$d/part' '$d/said'\n")?
+        satchel.fs.set_mode(at(d, "satchel"), 0o755)?
+        relaunch(at(d, "satchel"))?
+        let until = std.sys.Clock.now() + 20_000_000_000
+        while held(at(d, "said")) == "(none)" && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+        assert held(at(d, "said")) == "started\n"
+        assert failed(try relaunch(at(d, "not-there"))) != ""
+    }? } }
+}

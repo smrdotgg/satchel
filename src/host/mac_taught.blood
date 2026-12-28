@@ -1,0 +1,132 @@
+/// The methods Satchel adds to `ui`'s window and view, and to its own drag source. AppKit calls
+/// them on the main thread, from inside `ui`'s poll or the wait.
+namespace satchel.host
+
+/// Their addresses, to hand to AppKit.
+@target(os: "macos")
+pub shareable extern service Taught {
+    @c_symbol("satchel_right_down") fn right_down() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_right_up") fn right_up() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_other_down") fn other_down() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_other_up") fn other_up() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_in") fn drag_in() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_over") fn drag_over() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_out") fn drag_out() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_ready") fn drag_ready() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_drop") fn drag_drop() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_mask") fn drag_mask() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_began") fn drag_began() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_ended") fn drag_ended() -> std.ffi.CFn<u64>;
+}
+
+@target(os: "macos")
+@c_fn("satchel_right_down")
+pub fn right_down(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { knob(view, event, .Right, true) } }
+
+@target(os: "macos")
+@c_fn("satchel_right_up")
+pub fn right_up(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { knob(view, event, .Right, false) } }
+
+@target(os: "macos")
+@c_fn("satchel_other_down")
+pub fn other_down(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { other(view, event, true) } }
+
+@target(os: "macos")
+@c_fn("satchel_other_up")
+pub fn other_up(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { other(view, event, false) } }
+
+priv fn other(view: u64, event: u64, down: bool) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    match Cocoa.get(event, sel(c"buttonNumber")) {
+        2 => knob(view, event, .Middle, down)
+        3 => knob(view, event, .Back, down)
+        4 => knob(view, event, .Forward, down)
+        _ => ()
+    }
+}
+
+priv fn knob(view: u64, event: u64, knob: Knob, down: bool) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return }
+    let post = post_of(view)
+    if post == 0 { return }
+    let at = Cocoa.convert(view, sel(c"convertPoint:fromView:"), Cocoa.spot(event, sel(c"locationInWindow")), 0)
+    let press = Press { win: Cocoa.get(view, sel(c"window")), knob, down, x: at.x.to_f32(), y: at.y.to_f32(), mods: mac_mods(Cocoa.get(event, sel(c"modifierFlags"))) }
+    post_put(post, .Press(press))
+}
+
+@target(os: "macos")
+@c_fn("satchel_drag_in")
+pub fn drag_in(delegate: u64, cmd: u64, info: u64) -> u64 { provide { satchel.Live, std.Unsafe } { hovered(delegate, info, true) } }
+
+@target(os: "macos")
+@c_fn("satchel_drag_over")
+pub fn drag_over(delegate: u64, cmd: u64, info: u64) -> u64 { provide { satchel.Live, std.Unsafe } { hovered(delegate, info, false) } }
+
+/// Where a drag is over one of the windows.
+priv fn place(post: u64, info: u64) -> Option<Hover> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let win = Cocoa.get(info, sel(c"draggingDestinationWindow"))
+    let .Some(w) = post_seen(post, win) else { return .None }
+    let from = Cocoa.get(info, sel(c"draggingSource"))
+    let own = from != 0 && from == std.hot.with_box<Post, u64>(post, { p => p.source })
+    let at = Cocoa.convert(w.view, sel(c"convertPoint:fromView:"), Cocoa.spot(info, sel(c"draggingLocation")), 0)
+    let mods = mac_mods(Cocoa.get(class(c"NSEvent"), sel(c"modifierFlags")))
+    .Some(Hover { win, x: at.x.to_f32(), y: at.y.to_f32(), act: act_offered(Cocoa.get(info, sel(c"draggingSourceOperationMask"))), mods, own })
+}
+
+priv fn hovered(delegate: u64, info: u64, entered: bool) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let post = post_of(delegate)
+    if post == 0 { return 0 }
+    let .Some(now) = place(post, info) else { return 0 }
+    let (would, moved) = post_hover(post, now, entered)
+    // A drag is no event, so the wait doesn't end for it.
+    if moved { nudge() }
+    op_for(would, Cocoa.get(info, sel(c"draggingSourceOperationMask")))
+}
+
+@target(os: "macos")
+@c_fn("satchel_drag_out")
+pub fn drag_out(delegate: u64, cmd: u64, info: u64) { provide { satchel.Live, std.Unsafe } { let _ = went(post_of(delegate)) } }
+
+priv fn went(post: u64) -> Option<Act> needs { satchel.Os } {
+    if post == 0 { return .None }
+    let would = post_left(post)
+    nudge()
+    would
+}
+
+/// The files are let go: goes on to the drop, which is where they're turned away if they are.
+@target(os: "macos")
+@c_fn("satchel_drag_ready")
+pub fn drag_ready(delegate: u64, cmd: u64, info: u64) -> u8 { 1u8 }
+
+@target(os: "macos")
+@c_fn("satchel_drag_drop")
+pub fn drag_drop(delegate: u64, cmd: u64, info: u64) -> u8 { provide { satchel.Live, std.Unsafe } { if dropped(delegate, info) { 1u8 } else { 0u8 } } }
+
+priv fn dropped(delegate: u64, info: u64) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return false }
+    let post = post_of(delegate)
+    if post == 0 { return false }
+    let spot = place(post, info)
+    if went(post) is .None { return false }
+    let .Some(h) = spot else { return false }
+    let files = board_files(Cocoa.get(info, sel(c"draggingPasteboard")))
+    if files.len() == 0 { return false }
+    post_put(post, .Drop(Drop { win: h.win, files: move files, x: h.x, y: h.y, act: h.act, mods: h.mods, own: h.own }))
+    true
+}
+
+/// What Satchel's own drags allow: copying and moving, wherever the files go.
+@target(os: "macos")
+@c_fn("satchel_drag_mask")
+pub fn drag_mask(source: u64, cmd: u64, session: u64, context: i64) -> u64 { OP_COPY | OP_MOVE }
+
+@target(os: "macos")
+@c_fn("satchel_drag_began")
+pub fn drag_began(source: u64, cmd: u64, session: u64, x: f64, y: f64) { provide { satchel.Live, std.Unsafe } { drag_starts(post_of(source)) } }
+
+@target(os: "macos")
+@c_fn("satchel_drag_ended")
+pub fn drag_ended(source: u64, cmd: u64, session: u64, x: f64, y: f64, op: u64) { provide { satchel.Live, std.Unsafe } { post_ended(post_of(source), act_done(op)) } }

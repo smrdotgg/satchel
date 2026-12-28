@@ -1,7 +1,7 @@
 #!/bin/sh
 # Removes what install.sh installed. If Satchel is the default for folders, it first puts the old
 # default back (what "Restore the System Default for Folders…" does), with the installed Satchel,
-# or the one beside this script when that's gone; with neither, it puts back the D-Bus
+# or the one beside this script when that's gone or doesn't start; with neither, it puts back the D-Bus
 # activation file and folder default the backup Satchel saved recorded, itself (a damaged backup
 # stops it before anything changes, and stays). Your settings and Jump history
 # (~/.config/satchel) stay.
@@ -20,19 +20,23 @@ fi
 config=${XDG_CONFIG_HOME:-$HOME/.config}
 user_data=${XDG_DATA_HOME:-$HOME/.local/share}
 
-restorer=
-if [ -x "$bin/satchel" ]; then
-	restorer=$bin/satchel
-elif [ -x "$here/satchel" ]; then
-	restorer=$here/satchel
-fi
-
-if [ -n "$restorer" ]; then
-	"$restorer" --restore-folder-default || {
+restored=
+for satchel in "$bin/satchel" "$here/satchel"; do
+	if [ -n "$restored" ] || [ ! -x "$satchel" ]; then continue; fi
+	code=0
+	"$satchel" --restore-folder-default || code=$?
+	case $code in
+	0) restored=1 ;;
+	# It didn't even start (a library it needs is gone), so it's as good as gone itself.
+	126 | 127) ;;
+	*)
 		echo "Couldn't restore the folder default; nothing was removed." >&2
 		exit 1
-	}
-else
+		;;
+	esac
+done
+
+if [ -z "$restored" ]; then
 	# No Satchel to ask. What Satchel's Restore does, by hand, from the backup Satchel saved: its
 	# activation file goes back to what was there (or goes, if nothing was), and the folder
 	# default it wrote goes back to what the backup recorded. A backup that's damaged stops it

@@ -1,0 +1,223 @@
+/// What Satchel tells assistive technology of the whole window: each part's role, name and state, where the
+/// keyboard's focus is, and what's said as it happens. What opens over the panes is in
+/// `src/view_cards_tests.blood`, the panel beside them in `src/view_panels_tests.blood`.
+///
+/// `ui` has fewer roles than a reader could use: a row of a list is a list item, a sidebar place, a tab, a
+/// column header and a breadcrumb are buttons that say more, and a menu is a named group. `BLOOD-GAPS.md`
+/// says what's lost by that, on each system.
+namespace satchel.view
+
+/// A window on `~/d`: a folder and two files. Its sidebar has two places, the second that folder.
+priv fn on_folder(name: str) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let _ = rig.fill(["d/", "d/Photos/", "d/todo.md"]) ?? ()
+    let _ = rig.write("d/notes.txt", "hello") ?? ()
+    rig.start(rig.path("d"), 10_000)
+    rig.settle()
+    rig.s.places = [("Home", rig.home.clone()), ("Test", rig.path("d"))]
+    window(move rig)
+}
+
+/// The key of the first command `cmd`'s label, as the sidebar shows it.
+priv fn chord_of(d: Deck, cmd: satchel.commands.Cmd) -> str { plain(d.rig.s.keymap.label(cmd)) }
+
+test "the main view names every part" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-main")?
+        defer d.close()
+        // The sidebar: places, the one on screen selected, each with its key.
+        assert d.hears("places") == "scroll area, Places"
+        assert d.saying("Home, button, ${chord_of(d, .Place1)}") is .Some(home) && !d.w.a11y.speak(home).ends_with("selected")
+        assert d.saying("Test, button, ${chord_of(d, .Place2)}, selected") is .Some(_)
+        // The path bar: named buttons (Back can't go anywhere yet) and breadcrumbs.
+        assert d.saying("group, Navigation") is .Some(_)
+        assert d.saying("Go Back, button, dimmed") is .Some(_)
+        assert d.saying("Go to Parent Folder, button") is .Some(up) && !d.w.a11y.speak(up).ends_with("dimmed")
+        assert d.hears("crumbs") == "group, Path"
+        assert d.saying("d, button") is .Some(_)
+        // What's between them is only seen.
+        assert d.lines_with("", plain("›, text")) == ""
+        // Column headers, the sorted one saying how.
+        assert d.hears("sort-Name") == plain("Name ↑, button, sorted, ascending")
+        assert d.hears("sort-Size") == "Size, button"
+        assert d.saying("Size column width, button, ") is .Some(_)
+        // The list, named for its folder; a row says its cells, and its place among all of them.
+        assert d.hears("list-0") == "group, Files in d"
+        let first = d.saying("list item, ")
+        assert first is .Some(id) && d.w.a11y.speak(id).starts_with("list item, Photos, Folder, Today ") && d.w.a11y.speak(id).ends_with(", selected, 1 of 3")
+        assert d.saying("list item, notes.txt, txt, 5 B, Today ") is .Some(id) && d.w.a11y.speak(id).ends_with(", 2 of 3")
+        // Nothing drawn for the eye alone is said.
+        // (Only the list's items: a Mac's keys, "⌘1", would look the same as a dash here.)
+        assert d.lines_with("list item, ", plain(", —")) == ""
+        assert d.lines_with("", plain("▸, text")) == ""
+        assert d.hears("counts").starts_with("3 items")
+        // Nobody has moved yet, so nothing was said by itself. Then each item is, as the keys go to it.
+        assert d.told.is_empty()
+        d.key("down")
+        assert d.last() == "notes.txt, 2 of 3"
+        assert d.saying("list item, notes.txt") is .Some(id) && d.w.a11y.speak(id).ends_with(", selected, 2 of 3")
+        d.key("home")
+        assert d.last() == "Photos, folder, 1 of 3"
+        let shift = "shift+down"
+        d.key(shift)
+        assert d.last() == "notes.txt, selected, 2 of 3, 2 selected"
+        assert d.idle()
+    }
+}
+
+test "a narrow pane hides the Kind column, and a folder's row still says it's a folder" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-split")?
+        defer d.close()
+        d.run(.Split)
+        assert d.saying("group, Left pane") is .Some(_) && d.saying("group, Right pane") is .Some(_)
+        assert !d.outline().contains("Kind, button")
+        let rows: u64 = 0
+        for line in d.outline().split("\n") { if line.starts_with("list item, Photos, Folder") { rows += 1 } }
+        assert rows == 2
+    }
+}
+
+test "results are said when the reader is idle, and errors at once" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-announce")?
+        defer d.close()
+        d.rig.pick("notes.txt")
+        d.run(.Trash)
+        assert d.hears("note").starts_with("Moved 1 item to the ${satchel.trash.BIN}")
+        assert said(d, "Moved 1 item to the ${satchel.trash.BIN}") && !d.has("d/notes.txt")
+        // A refused undo can't wait.
+        let _ = d.rig.write("d/notes.txt", "back in the way") ?? ()
+        d.run(.Undo)
+        assert said(d, "!Can't undo") && d.hears("note").starts_with("Can't undo")
+        // Undone fine: it can again.
+        satchel.fs.remove_file(d.rig.path("d/notes.txt"))?
+        d.run(.Undo)
+        assert said(d, "Put back “notes.txt” from the ${satchel.trash.BIN}") && d.has("d/notes.txt")
+    }
+}
+
+/// Whether a reader was told something that starts so, as one of the last two things.
+priv fn said(d: Deck, text: str) -> bool {
+    let n = d.told.len()
+    for i in (if n > 3 { n - 3 } else { 0u64 })..n { if d.told[i].starts_with(text) { return true } }
+    false
+}
+
+test "a card takes the whole window out of reach, and gives it back" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-focus")?
+        defer d.close()
+        for (cmd, field) in [(satchel.commands.Cmd.Palette, "palette-field"), (.Jump, "jump-field"), (.SelectPattern, "pick-field")] {
+            d.run(cmd)
+            assert d.w.focused() == d.control(field)
+            assert d.hears("list-0") == "" && d.hears("places") == "" && d.saying("group, Navigation") is .None
+            for _ in 0..4 {
+                d.key("tab")
+                assert !d.w.focused().is_none() && d.w.a11y.speak(d.w.focused()).len > 0
+            }
+            d.key("escape")
+            assert d.w.focused().is_none() && d.hears("list-0") == "group, Files in d"
+            // The list has the keys again.
+            d.key("home")
+            d.key("down")
+            assert d.rig.cursor() == "notes.txt"
+            d.key("home")
+        }
+        assert d.idle()
+    }
+}
+
+test "Tab walks the window's controls, and Enter presses the one it's on" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-tab")?
+        defer d.close()
+        d.key("tab")
+        assert !d.w.focused().is_none() && d.w.focus_visible()
+        let first = d.w.a11y.speak(d.w.focused())
+        d.key("tab")
+        assert d.w.a11y.speak(d.w.focused()) != first
+        d.key("shift+tab")
+        assert d.w.a11y.speak(d.w.focused()) == first
+    }
+}
+
+test "the text preview is reached with Tab and scrolled with the keys, and the list stays where it is" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-preview")?
+        defer d.close()
+        let long = ""
+        for i in 0..400 { long.push("line $i\n") }
+        let _ = d.rig.write("d/notes.txt", long) ?? ()
+        d.run(.Reload)
+        d.rig.pick("notes.txt")
+        d.run(.TogglePreview)
+        assert d.hears("preview") == "group, Preview" && d.hears("title") == "notes.txt, text"
+        let steps: u64 = 0
+        while d.w.focused() != d.control("contents") && steps < 60 { d.key("tab"); steps += 1 }
+        assert d.w.focused() == d.control("contents") && d.hears("contents") == "Contents, button"
+        d.key("down")
+        assert d.rig.s.preview_scroll().1 > 0.0 && d.rig.cursor() == "notes.txt"
+        assert d.idle()
+    }
+}
+
+test "the header's menu says which columns show, and a search's results have the Folder column" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-header")?
+        defer d.close()
+        let at = middle_of(d.place("sort-Name"))
+        d.glide(at)
+        d.right(at)
+        assert d.saying("group, Actions") is .Some(_)
+        let marks = ""
+        for line in d.outline().split("\n") { if line.contains(", switch") { marks.push(line); marks.push("; ") } }
+        let last = if std.os.windows() { "Attributes" } else { "Permissions" }
+        assert marks == "Kind, switch, checked; Extension, switch; Size, switch, checked; Date Modified, switch, checked; Date Created, switch; $last, switch; Folders First, switch, checked; "
+        d.key("escape")
+        assert d.rig.s.menu is .None
+        d.run(.Search)
+        assert d.w.focused() == d.control(search_key(d.rig.s.panes[0].f.id))
+        d.type("notes")
+        d.settle()
+        assert d.saying("Search names, text field, notes") is .Some(_)
+        let out = d.outline()
+        assert out.contains("\nName, button\n") && out.contains("\nFolder, text\n")
+        assert d.saying("list item, notes.txt") is .Some(_)
+        d.key("escape")
+        d.key("escape")
+        d.settle()
+        // What's selected, how big it is, and what's free.
+        d.rig.s.panes[0].f.select_all()
+        d.settle()
+        let counts = d.hears("counts")
+        assert counts.starts_with(plain("3 selected · ")) && counts.contains(plain(" + 1 folder · 3 items"))
+    }
+}
+
+test "Column Options opens the header's menu from the keyboard, just under the header" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-columns-menu")?
+        defer d.close()
+        assert d.rig.s.unavailable(d.rig.app, .ColumnOptions) is .None
+        let list = d.place("list-0")
+        d.run(.ColumnOptions)
+        assert d.rig.s.menu is .Some(m) && m.x == list.x + 12.0 && m.y == list.y
+        d.key("down")
+        assert d.w.a11y.speak(d.w.focused()) == "Kind, switch, checked"
+        d.key("enter")
+        assert d.rig.s.menu is .None && !d.rig.app.cols.shown(.Kind)
+        assert d.saying("Kind, button") is .None
+    }
+}
+
+test "the version at the sidebar's foot opens the Updates card" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = on_folder("satchel-a11y-version")?
+        defer d.close()
+        let row = d.saying("v${satchel.update.current_version()}, button, Check for Updates")
+        assert row is .Some(id) && d.w.rect_of(id) is .Some(_)
+        assert d.saying("Settings, button, ${chord_of(d, .Settings)}") is .Some(_)
+    }
+}

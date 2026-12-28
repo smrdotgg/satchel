@@ -1,0 +1,245 @@
+/// The record of what an operation cut short by quitting left.
+namespace satchel.leftovers
+
+fn record(d: str) -> std.path.OsPath { satchel.ops.at(d, "leftovers.txt") }
+
+/// The next launch: the record read, its note shown, and forgotten.
+fn take(file: std.path.OsPath) -> Vec<Leftover> needs { satchel.Os } {
+    let .Some(seen) = look(file) else { return [] }
+    forget(seen)
+    seen.offered.clone()
+}
+
+fn paths(left: [Leftover]) -> Vec<std.path.OsPath> { [l.path.clone() for l in left] }
+
+/// A folder of 20 files copied into `into`, with Satchel quitting right after it made `02.txt`: the
+/// provisional record is written there and then. `unmaking` is asked as cleanup comes to `02.txt`,
+/// with what the operation would leave at that moment. What it would leave at the end, and the
+/// provisional record.
+fn quit_midway(d: str, unmaking: (Behind, Option<Change>) -> satchel.ops.Say) -> (Behind, Option<Change>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.ops.mkdir(d, "payload")?
+    for i in 1..21 { satchel.ops.put(d, "payload/${if i < 10 { "0" } else { "" }}$i.txt", "x")? }
+    satchel.ops.mkdir(d, "into")?
+    let made = satchel.ops.at(d, "into/payload/02.txt")
+    let behind = Behind.new()
+    let first: Option<Change> = .None
+    let o = satchel.ops.go_with(.Copy { sources: satchel.ops.paths(d, ["payload"]), dest: satchel.ops.at(d, "into") }, satchel.ops.Rig {}) { t, stop =>
+        behind.hear(t)
+        match t {
+            .AfterMade(p) => if p == made {
+                stop.set()
+                first = behind.first(record(d))
+                if first is .Some(c) { apply(c) }
+                .Go
+            } else { .Go },
+            .Unmaking(p) => if p == made { unmaking(behind, first) } else { .Go },
+            _ => .Go,
+        }
+    }
+    assert o.cancelled
+    (behind.clone(), first.clone())
+}
+
+/// Byte for byte: names with a tab, a line break or bytes that aren't UTF-8.
+test "any path goes through the record and comes back" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-names") { d =>
+            let names: Vec<std.path.OsPath> = [std.path.OsPath.from_str(n) for n in ["a\tb", "a\nb", "a\rb", "50% off", "%41", "é 💾"]]
+            // On Windows, half of a surrogate pair, which a name may hold.
+            names.push(if std.os.target() is .Windows { satchel.ffi.from_wide([0x61u16, 0xD800, 0x62]) } else { std.path.OsPath.from_bytes([0x61u8, 255, 0x62]) })
+            let all = [Leftover { path: satchel.ops.at(d, "").join_path(n), mark: "f:1:2:3:4", why: "it couldn't be removed\t(x)" } for n in names]
+            apply(Change { file: record(d), add: all.clone(), drop: [] })
+            let text = satchel.fs.read_to_string(record(d))?
+            let n = 0u64
+            for _ in text.lines() { n += 1 }
+            assert n == all.len()
+            assert read(record(d)) == all
+        }?
+    }
+}
+
+/// As every system writes them, whatever this one is.
+test "a line of the record" {
+    assert escape(std.bytes.of_str("50% é\t").view_of()) == "50%25 %C3%A9%09"
+    assert unescape("50%25 %C3%A9%09") is .Some(b) && b == std.bytes.of_str("50% é\t")
+    let half = satchel.ffi.from_wide([0x43u16, 0x3A, 0x5C, 0xE9, 0xD800, 0x25])
+    assert encode_units(half) == "C:\\%u00E9%uD800%u0025"
+    assert decode_units("C:\\%u00E9%uD800%u0025") == .Some(half)
+    // Cut short or misspelt.
+    for s in ["%", "%4", "%zz", "ab%4"] { assert unescape(s) is .None }
+    for s in ["%", "%u", "%u00", "%41", "%u00g0"] { assert decode_units(s) is .None }
+}
+
+test "a line that isn't an entry is passed over" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-left-lines") { d =>
+            satchel.ops.put(d, "leftovers.txt", "nonsense\n/x/a\tf:1\twhy not\n/x/%4\tf:1\tw\n\n/x/b\tf:2\n/x/c\tf:3\ta%09b\n")?
+            let got = read(record(d))
+            assert [satchel.fs.lossy(l.path) for l in got] == ["/x/a", "/x/c"]
+            assert [l.why.clone() for l in got] == ["why not", "a\tb"]
+            assert read(satchel.ops.at(d, "none.txt")).is_empty()
+            assert look(satchel.ops.at(d, "none.txt")) is .None
+        }?
+    }
+}
+
+/// And the cleanup's time running out leaves it there: the copy left partly there, and why.
+test "quitting midway through a copy records it at once" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-stall") { d =>
+            let partly = satchel.ops.at(d, "into/payload")
+            let asked = false
+            let _ = quit_midway(d) { behind, first =>
+                asked = true
+                // The provisional record was there before cleanup began: the copy being made, by its top.
+                let got = read(record(d))
+                assert paths(got) == [partly.clone()]
+                assert got[0].why == UNFINISHED
+                // Its time runs out here, the cleanup still stuck on this file: that stays, now for good.
+                apply(behind.last(record(d), first, false))
+                assert read(record(d)) == got
+                .Go
+            }?
+            assert asked
+        }?
+    }
+}
+
+/// Permission denied, say: that item only, not the copy the provisional record named.
+test "what the cleanup can't remove is recorded, and why" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-refused") { d =>
+            let (behind, first) = quit_midway(d, { _, _ => .Refuse })?
+            apply(behind.last(record(d), first, true))
+            let got = read(record(d))
+            assert paths(got) == satchel.ops.paths(d, ["into/payload/02.txt"])
+            assert got[0].why.starts_with("it couldn't be removed")
+            // The rest went.
+            assert !satchel.ops.there(d, "into/payload/01.txt")
+            // It's still what Satchel made: the next launch says so, once.
+            assert paths(take(record(d))) == satchel.ops.paths(d, ["into/payload/02.txt"])
+            assert take(record(d)).is_empty()
+            assert !satchel.ops.there(d, "leftovers.txt")
+        }?
+    }
+}
+
+test "a clean cancel at quit records nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-clean") { d =>
+            let (behind, first) = quit_midway(d, { _, _ => .Go })?
+            assert satchel.ops.there(d, "leftovers.txt")
+            apply(behind.last(record(d), first, true))
+            assert !satchel.ops.there(d, "into/payload")
+            // An empty record is removed, not left for the next launch.
+            assert !satchel.ops.there(d, "leftovers.txt")
+        }?
+    }
+}
+
+/// The record names only what the copy confirmed it made, as it made it: a file another app put in
+/// its place afterwards is never offered as Satchel's.
+test "a leftover replaced since isn't offered" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-replaced") { d =>
+            satchel.ops.mkdir(d, "src")?
+            satchel.ops.put(d, "src/original.txt", "original")?
+            satchel.ops.mkdir(d, "dst")?
+            let target = satchel.ops.at(d, "dst/original.txt")
+            let behind = Behind.new()
+            let _ = satchel.ops.go_with(.Copy { sources: satchel.ops.paths(d, ["src/original.txt"]), dest: satchel.ops.at(d, "dst") }, satchel.ops.Rig {}) { t, _ =>
+                behind.hear(t)
+                if t is .Copied(p) {
+                    assert (try satchel.fs.rename(p, satchel.ops.at(d, "saved-copy"))) is .Ok(_)
+                    assert (try satchel.fs.write(p, "the user's own data")) is .Ok(_)
+                    // The time runs out here: the record is what the copy knew it made.
+                    if behind.first(record(d)) is .Some(c) { apply(c) }
+                }
+                .Go
+            }
+            assert paths(read(record(d))) == [target]
+            assert take(record(d)).is_empty()
+            assert satchel.ops.text(d, "dst/original.txt") == "the user's own data"
+        }?
+    }
+}
+
+/// It's told of the moment it's created, by the identity read off the copy's handle.
+test "a file stalled mid-copy at quit is recorded" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        std.r#test.with_temp_dir("satchel-left-mid-file") { d =>
+            satchel.ops.mkdir(d, "src")?
+            satchel.ops.put(d, "src/big.bin", "7".repeat(8192))?
+            satchel.ops.mkdir(d, "dst")?
+            let target = satchel.ops.at(d, "dst/big.bin")
+            let behind = Behind.new()
+            let left: Vec<Leftover> = []
+            let _ = satchel.ops.go_with(.Copy { sources: satchel.ops.paths(d, ["src/big.bin"]), dest: satchel.ops.at(d, "dst") }, satchel.ops.Rig {}) { t, _ =>
+                behind.hear(t)
+                if t is .Created(p, _) {
+                    // Nothing is in it yet, unless a Mac cloned it: then it was whole from the start.
+                    assert (try satchel.fs.metadata(p)) is .Ok(m) && (m.len == 0 || std.os.target() is .MacOs && m.len == 8192)
+                    if behind.first(record(d)) is .Some(c) { apply(c) }
+                    // The next launch offers it: it's still the file Satchel made, though not yet filled.
+                    left = take(record(d))
+                }
+                .Go
+            }
+            assert paths(left) == [target]
+            assert left[0].why == UNFINISHED
+        }?
+    }
+}
+
+test "forgetting what was said keeps what another Satchel added" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-forget") { d =>
+            satchel.ops.put(d, "a", "a")?
+            satchel.ops.put(d, "b", "b")?
+            let of = [Leftover { path: p.clone(), mark: satchel.ops.mark_of(p) ?? "", why: UNFINISHED } for p in satchel.ops.paths(d, ["a", "b"])]
+            apply(Change { file: record(d), add: [of[0].clone()], drop: [] })
+            let .Some(seen) = look(record(d)) else { assert false; return }
+            assert seen.offered == [of[0].clone()]
+            apply(Change { file: record(d), add: [of[1].clone()], drop: [] })
+            forget(seen)
+            assert read(record(d)) == [of[1].clone()]
+            // Named again, an item's entry is replaced.
+            apply(Change { file: record(d), add: [Leftover { path: of[1].path.clone(), mark: of[1].mark.clone(), why: "another reason" }], drop: [] })
+            assert [l.why.clone() for l in read(record(d))] == ["another reason"]
+        }?
+    }
+}
+
+/// Only the top of what a copy made stands for it, and nothing once it's whole.
+test "what an operation would leave if it ended now" {
+    let file = std.path.OsPath.from_str("/r")
+    let b = Behind.new()
+    assert b.first(file) is .None
+    b.hear(.Created(std.path.OsPath.from_str("/d/x"), "1"))
+    b.hear(.Created(std.path.OsPath.from_str("/d/x/in"), "2"))
+    b.hear(.Created(std.path.OsPath.from_str("/d/xy"), "3"))
+    assert b.first(file) is .Some(c) && [satchel.fs.lossy(l.path) for l in c.add] == ["/d/x", "/d/xy"]
+    b.hear(.Uncreated(std.path.OsPath.from_str("/d/xy")))
+    let first = b.first(file)
+    assert first is .Some(c) && [l.mark.clone() for l in c.add] == ["1"]
+    b.hear(.Kept(std.path.OsPath.from_str("/d/x/in"), "2", "busy"))
+    b.hear(.Settled)
+    let last = b.last(file, first, true)
+    assert last.add == [Leftover { path: std.path.OsPath.from_str("/d/x/in"), mark: "2", why: "busy" }]
+    assert last.drop == [std.path.OsPath.from_str("/d/x")]
+}
+
+test "the first window's note" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-left-note") { d =>
+            let one = Leftover { path: satchel.ops.at(d, "big.iso"), mark: "", why: UNFINISHED }
+            let dir = satchel.fs.pretty(satchel.ops.at(d, ""))
+            assert note([]) == .None
+            assert note([one.clone()]) == .Some("Satchel quit during a file operation and left “big.iso” partly done in $dir: Satchel quit before it could remove it")
+            assert note([one.clone(), one.clone(), one.clone()]) == .Some("Satchel quit during a file operation and left “big.iso” partly done in $dir: Satchel quit before it could remove it (and 2 more)")
+        }?
+    }
+}
+

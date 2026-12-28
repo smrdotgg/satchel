@@ -1,0 +1,133 @@
+/// What a reader is told as it happens, though the focus hasn't moved: the row the arrows are on in a list
+/// whose field keeps the keys, a question, a count, the item the keys went to. Each is said once.
+namespace satchel.view
+
+/// A window on `~/d`, with a folder and three files in it.
+priv fn talking(name: str) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let _ = rig.fill(["d/", "d/Photos/", "d/Photos/one.txt", "d/a.txt", "d/b.txt", "d/c.md"]) ?? ()
+    rig.start(rig.path("d"), 10_000)
+    rig.settle()
+    rig.s.places = [("Test", rig.path("d"))]
+    window(move rig)
+}
+
+/// Everything said since this was last asked, one after the other.
+priv fn news(mut d: Deck) -> str {
+    let out = ""
+    for t in d.told {
+        if out.len > 0 { out.push(" / ") }
+        out.push(t)
+    }
+    d.told.clear()
+    out
+}
+
+test "a palette says what it is and the command its arrows are on, and typing says the new first one" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-palette")?
+        defer d.close()
+        assert news(mut d) == ""
+        d.run(.Palette)
+        let hits = d.rig.s.palette_hits(d.rig.app)
+        let n = hits.len()
+        let told = news(mut d)
+        assert told.starts_with("Command Palette, dialog / ${hits[0].title}") && told.ends_with(", 1 of $n")
+        d.key("down")
+        let told = news(mut d)
+        assert told.starts_with(hits[1].title) && told.ends_with(", 2 of $n") && d.w.focused() == d.control("palette-field")
+        d.type("go back")
+        assert news(mut d).contains(", can't run now, 1 of ")
+        d.key("enter")
+        // Why it can't, and nothing else again.
+        assert d.rig.s.palette is .Some(p) && p.why() is .Some(why) && news(mut d) == why
+        d.type(" zzz")
+        assert news(mut d) == "No matching commands"
+        d.key("escape")
+        // Back on the item that was there: nothing moved.
+        assert news(mut d) == ""
+    }
+}
+
+test "a question is said at once, all of it, and what became of it when the reader is idle" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-confirm")?
+        defer d.close()
+        d.run(.ClearJump)
+        assert d.rig.s.asking is .Some(a) && news(mut d) == "!${a.title} ${a.body}"
+        d.key("escape")
+        d.settle()
+        assert news(mut d) == ""
+    }
+}
+
+test "a pattern says how many match as it's typed" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-pattern")?
+        defer d.close()
+        d.run(.SelectPattern)
+        assert news(mut d).starts_with("Select by Pattern, dialog")
+        d.type("*.txt")
+        d.settle()
+        assert d.last().starts_with("2 ")
+    }
+}
+
+test "the keys say each item they go to, and another view or a new read of the same one says nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-items")?
+        defer d.close()
+        d.key("down")
+        assert news(mut d) == "a.txt, 2 of 4"
+        for cmd in [satchel.commands.Cmd.AsIcons, .AsTiles, .AsColumns, .AsList, .Reload] {
+            d.run(cmd)
+            assert news(mut d) == ""
+        }
+        d.key("shift+down")
+        assert news(mut d) == "b.txt, selected, 3 of 4, 2 selected"
+        d.key("home")
+        assert news(mut d) == "Photos, folder, 1 of 4"
+        // Into it, and out again.
+        d.key("enter")
+        d.settle()
+        assert news(mut d) == "one.txt, 1 of 1"
+        d.run(.Back)
+        assert news(mut d) == "Photos, folder, 1 of 4"
+        // A click says it as the keys do.
+        d.click(d.on_row("c.md").0)
+        assert news(mut d) == "c.md, 4 of 4"
+    }
+}
+
+test "a filter's first item, a search's result and an empty folder are said" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-filter")?
+        defer d.close()
+        d.type("b.t")
+        assert news(mut d).ends_with("b.txt, 1 of 1")
+        d.type("zz")
+        assert news(mut d) == "d, No matches"
+        d.key("escape")
+        // Nothing matched, so nothing was left selected.
+        d.key("home")
+        let _ = news(mut d)
+        d.run(.Search)
+        d.type("one")
+        d.settle()
+        d.key("enter")
+        d.settle()
+        assert d.last() == "one.txt, 1 of 1"
+    }
+}
+
+test "Get Info's total is said once, when it's counted" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-total")?
+        defer d.close()
+        d.run(.Info)
+        let told = news(mut d)
+        assert told.starts_with("Get Info") && told.contains("Size: ") && told.contains("1 item")
+        d.show()
+        assert news(mut d) == ""
+    }
+}

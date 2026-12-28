@@ -1,0 +1,251 @@
+namespace satchel.view
+
+priv fn near(x: f32, want: u64) -> bool { (steps(x) * 255.0 - (want & 255).to_f32()).abs() <= 1.0 }
+
+/// Within one step of a screen's 255 of `#rrggbb`.
+priv fn shows(c: ui.Color, rgb: u64) -> bool {
+    near(c.r, rgb >> 16) && near(c.g, rgb >> 8) && near(c.b, rgb)
+}
+
+test "the colours are the look's, to a screen's precision" {
+    let d = look(true, true, Faces.system())
+    let l = look(false, true, Faces.system())
+    assert shows(d.t.bg, 0x121314) && shows(d.t.card, 0x1c1d20) && shows(d.t.text, 0xeff0f2) && shows(d.t.text_secondary, 0xa2a5aa) && shows(d.t.knob, 0xfafafa)
+    assert shows(l.t.bg, 0xf0f1f4) && shows(l.t.card, 0xffffff) && shows(l.t.text, 0x1a1c1f) && shows(l.t.text_secondary, 0x606369)
+    assert shows(d.accent, 0x4392f7) && shows(l.accent, 0x2f7fe3) && shows(red(), 0xdb423c)
+    assert shows(kind_color(.Folder), 0x61a3e6) && shows(kind_color(.Image), 0x2fa465) && shows(kind_color(.Video), 0xd24c49) && shows(kind_color(.Audio), 0x9c63c2)
+    assert shows(kind_color(.Text), 0x7d8792) && shows(kind_color(.Code), 0x486fcc) && shows(kind_color(.Archive), 0xca933e) && shows(kind_color(.Document), 0xd86d38)
+    assert shows(kind_color(.App), 0x5552bb) && shows(kind_color(.Other), 0xa0a5ab)
+    assert shows(bar_blue(true), 0x0593e6) && shows(bar_blue(false), 0x0079d0) && shows(bar_red(true), 0xe24947) && shows(bar_red(false), 0xc9222b)
+    assert d.sidebar == d.t.card && l.sidebar == l.t.control_track
+}
+
+test "a see-through colour is laid over what's behind it as the web would" {
+    let l = look(true, true, Faces.system())
+    // As measured on the screen: every other row, a button that's on, a line.
+    assert shows(l.flat(l.stripe), 0x171819)
+    assert shows(l.flat(l.t.control_off), 0x262728)
+    assert shows(l.flat(l.t.separator), 0x1f2021)
+    assert l.flat(l.accent) == l.accent && l.flat(CLEAR) == CLEAR
+    // On a card it's over the card.
+    let card = l.over(l.t.card)
+    assert card.on == l.t.card && !shows(card.flat(l.t.control_off), 0x262728)
+    // Two layers are the same laid one by one or together.
+    let (a, b) = (l.over(l.t.control_off).flat(l.t.hover), l.flat(over(l.t.hover, l.t.control_off)))
+    assert (a.r - b.r).abs() < 0.0001 && (a.g - b.g).abs() < 0.0001 && (a.b - b.b).abs() < 0.0001 && a.a == 1.0
+    // What stays see-through is as strong over the window as it should be, blended the way `ui` does.
+    let v = l.veil(l.t.text.with_alpha(0.12))
+    let want = l.flat(l.t.text.with_alpha(0.12))
+    assert v.a > 0.0 && v.a < 0.12 && (v.g * v.a + l.on.g * (1.0 - v.a) - want.g).abs() < 0.001
+}
+
+test "sizes and text styles" {
+    assert ROW_H == 24.0 && BAR_H == 38.0 && SIDEBAR_W == 168.0 && TABS_H == 30.0 && STATUS_H == 28.0 && DRAG_START == 6.0
+    assert BODY.size == 13.0 && SMALL.size == 11.5 && NUM.size == 12.0 && BODY.line() == 16.25
+    let f = Faces { regular: 1, medium: 2, semibold: 3, tabular: 4, code: 5 }
+    assert f.slot(.Regular) == 1 && f.slot(.Medium) == 2 && f.slot(.SemiBold) == 3 && f.slot(.Tabular) == 4 && f.slot(.Code) == 5
+}
+
+/// Every character a point wide.
+priv fn one(_c: std.text.Char) -> f32 { 1.0 }
+
+test "long paths are cut to whole trailing folders" {
+    assert fit_path_with("~/a/bb/ccc", 100.0, one) == ("~/a/bb/ccc", 0)
+    // 9.28 × 0.97 = 9 of room, 7 after "…/": "bb/ccc" (6) fits, "a/bb/ccc" (8) doesn't.
+    assert fit_path_with("~/a/bb/ccc", 9.28, one) == ("…/bb/ccc", 4)
+    // The last folder at least.
+    assert fit_path_with("~/a/bb/ccc", 4.0, one) == ("…/ccc", 7)
+    assert fit_path_with("C:\\Users\\me\\Documents", 15.0, one) == ("…\\me\\Documents", 9)
+    // Left to whoever draws it.
+    assert fit_path_with("no-separators-at-all", 3.0, one).1 == 0
+    // Bytes, not characters.
+    assert fit_path_with("~/é/ü/naïve", 10.0, one) == ("…/ü/naïve", 5)
+    // Marks follow the cut: those in the cut part go, one across it keeps its rest.
+    let marks: [(u64, u64); 5] = [(0, 1), (2, 3), (4, 6), (7, 10), (2, 5)]
+    let moved = shift_marks(marks, 4)
+    assert moved.len() == 3 && moved[0] == (4, 6) && moved[1] == (7, 10) && moved[2] == (4, 5)
+    let same = shift_marks(marks, 0)
+    assert same.len() == 5 && same[4] == (2, 5)
+    let (shown, _) = fit_path_with("~/a/bb/ccc", 9.28, one)
+    assert shown[4..6] == "bb"
+}
+
+priv fn made(mut r: satchel.prop.Rng) -> str {
+    let among: [str; 14] = ["/", "\\", "a", "é", "e\u{301}", "👩\u{200d}👩\u{200d}👧", "\u{202e}", "ש", "ا", "\u{200b}", "\u{fe0f}", " ", "…", "中"]
+    let out = ""
+    for _ in 0..r.below(21) { out.push(r.pick(among)) }
+    out
+}
+
+priv fn wide(how: u64, c: std.text.Char) -> f32 {
+    match how { 0 => 1.0, 1 => (c.to_u64() % 7).to_f32(), _ => if c.to_u64() < 128 { 0.5 } else { 3.0 } }
+}
+
+test "any path is cut on a boundary" {
+    let r = satchel.prop.Rng.new(41)
+    for _ in 0..3000 {
+        let path = made(mut r)
+        let room = r.below(40).to_f32() - 2.0
+        let how = r.below(3)
+        let (shown, cut) = fit_path_with(path, room, { c => wide(how, c) })
+        if cut == 0 { assert shown == path; continue }
+        assert path.is_char_boundary(cut) && (path[cut - 1..cut] == "/" || path[cut - 1..cut] == "\\")
+        assert shown[CUT.len..shown.len] == path[cut..path.len]
+        let marks: Vec<(u64, u64)> = []
+        let at: u64 = 0
+        while at < path.len { let n = std.text.decode_char(path, at).len; marks.push((at, at + n)); at += n }
+        for (a, b) in shift_marks(marks, cut) { assert shown.is_char_boundary(a) && shown.is_char_boundary(b) && a <= b }
+    }
+}
+
+test "a name too long loses its middle" {
+    assert fit_middle_with("photo.jpg", 9.0, one) is .None
+    // Six characters fit beside the ellipsis: three from each end.
+    assert fit_middle_with("photo-of-us.jpg", 7.0, one) == .Some("pho…jpg")
+    assert fit_middle_with("abcdefghij", 7.0, one) == .Some("abc…hij")
+    assert fit_middle_with("abcdefghij", 6.0, one) == .Some("abc…ij")
+    // No space beside it.
+    assert fit_middle_with("ab cdefg hi", 6.0, one) == .Some("ab…hi")
+    // What a person sees as one character stays whole.
+    let r = satchel.prop.Rng.new(7)
+    for _ in 0..2000 {
+        let name = made(mut r)
+        let how = r.below(3)
+        let room = r.below(30).to_f32()
+        if fit_middle_with(name, room, { c => wide(how, c) }) is .Some(cut) {
+            let w: f32 = 0.0
+            for c in cut.chars() { w += wide(how, c) }
+            // The ellipsis alone may be wider than no room at all.
+            assert w <= room + 0.5 || cut == "…"
+            assert cut.contains("…")
+        }
+    }
+}
+
+priv fn lines(text: str, room: f32) -> str {
+    let out = ""
+    for (a, b) in wrap_with(text, room, one) { out.push("[${text[a..b]}]") }
+    out
+}
+
+test "text wraps between words, and inside one only when it must" {
+    assert lines("one two three", 7.0) == "[one two][three]"
+    assert lines("one\ntwo", 20.0) == "[one][two]"
+    assert lines("abcdefgh", 3.0) == "[abc][def][gh]"
+    assert lines("", 3.0) == "[]"
+    // After a hyphen between letters, but not before a number or in a dash.
+    assert lines("read-only disk", 6.0) == "[read-][only][disk]"
+    assert lines("v0.1.0-alpha.13", 9.0) == "[v0.1.0-][alpha.13]"
+    assert lines("on 2026-12-23", 11.0) == "[on][2026-12-23]"
+    assert lines("one -two", 6.0) == "[one][-two]"
+}
+
+test "a menu opens at the pointer, and turns at an edge" {
+    let win: Option<[f32; 2]> = .Some([1000.0, 700.0])
+    assert menu_origin(300.0, 200.0, 250.0, 300.0, win) == (300.0, 200.0)
+    assert menu_origin(900.0, 200.0, 250.0, 300.0, win) == (650.0, 200.0)
+    assert menu_origin(300.0, 600.0, 250.0, 300.0, win) == (300.0, 300.0)
+    // Too tall to turn: kept inside.
+    assert menu_origin(100.0, 650.0, 250.0, 680.0, win) == (100.0, 20.0)
+    // Before the first layout.
+    assert menu_origin(300.0, 200.0, 250.0, 300.0, .None) == (300.0, 200.0)
+}
+
+test "bars fill as far as they're full" {
+    assert filled_w(.None, 100.0) == 0.0 && filled_w(.Some(0.0), 100.0) == 0.0 && filled_w(.Some(0.001), 100.0) == 2.0
+    assert filled_w(.Some(0.5), 100.0) == 50.0 && filled_w(.Some(1.0), 100.0) == 100.0 && filled_w(.Some(7.0), 100.0) == 100.0
+}
+
+priv fn of(name: str, dir: bool) -> Kind { kind(satchel.fs.Entry.test(name, dir)) }
+
+test "an item's kind is its extension's" {
+    assert of("a.PNG", false) == .Image && of("a.tar.gz", false) == .Archive && of("a", false) == .Other && of("a.rs", false) == .Code
+    assert of("Photos", true) == .Folder && of("Photos.jpg", true) == .Folder && of("Satchel.app", true) == .App
+    assert tile_kind(satchel.fs.Entry.test("a.png", false)) == "Image · PNG" && tile_kind(satchel.fs.Entry.test("a", false)) == "File"
+    assert tile_kind(satchel.fs.Entry.test("x", true)) == "Folder" && tile_kind(satchel.fs.Entry.test("S.app", true)) == "Application"
+}
+
+test "rows are found from numbers alone, a million as well as ten" {
+    let r = Rows.new(1_000_000, 24.0, 480.0, 0.0)
+    assert r.shown() == (0, 20) && r.item(0.0) == .Some(0) && r.item(23.9) == .Some(0) && r.item(24.0) == .Some(1) && r.item(-1.0) is .None
+    let half = r.to(12.0)
+    assert half.shown() == (0, 21) && half.top(0) == -12.0 && half.item(12.0) == .Some(1)
+    // Far down, a slow turn of the wheel still counts.
+    let far = r.to(23_000_000.0 + 0.125)
+    assert far.at == 23_000_000.125
+    let end = r.to(1.0e12)
+    assert end.at == 24_000_000.0 - 480.0 && end.shown() == (999_980, 1_000_000)
+    assert r.to(-5.0).at == 0.0 && r.to(std.f64.NAN).at == 0.0
+    // A list shorter than its view doesn't scroll, and has nothing under its last row.
+    let short = Rows.new(3, 24.0, 480.0, 50.0)
+    assert short.at == 0.0 && short.shown() == (0, 3) && short.item(72.0) is .None && short.item(71.0) == .Some(2)
+    assert Rows.new(0, 24.0, 480.0, 0.0).shown() == (0, 0) && Rows.new(0, 24.0, 480.0, 0.0).item(1.0) is .None
+}
+
+test "a row is shown with as little scrolling as it takes" {
+    let r = Rows.new(100, 24.0, 240.0, 240.0)
+    assert r.reveal(12).at == 240.0 && r.reveal(10).at == 240.0 && r.reveal(19).at == 240.0
+    assert r.reveal(9).at == 216.0 && r.reveal(20).at == 264.0 && r.reveal(0).at == 0.0 && r.reveal(99).at == 2160.0
+    assert r.reveal(500).at == 240.0
+    // A view shorter than a row shows its top.
+    assert Rows.new(100, 24.0, 10.0, 0.0).reveal(5).at == 120.0
+}
+
+test "what the pointer is on is what a selection rectangle touches there" {
+    let r = satchel.prop.Rng.new(5)
+    for _ in 0..2000 {
+        let n = r.below(400)
+        let list = Rows.new(n, ROW_H, 100.0 + r.below(500).to_f32(), r.below(9000).to_f64())
+        let (x, y) = (r.below(1200).to_f32() + 0.5, r.below(700).to_f32() + 0.5)
+        let hits = satchel.band.Layout.List { row_h: ROW_H }.hits([x, y + list.at.to_f32(), x, y + list.at.to_f32()], n)
+        match list.item(y) {
+            .Some(i) => assert hits.rows.contains(i) && list.top(i) <= y && list.top(i) + ROW_H > y
+            .None => assert hits.is_empty()
+        }
+        let g = if r.one_in(2) { satchel.grid.Geom.tiles(1200.0) } else { satchel.grid.Geom.new(.Medium, 1200.0) }
+        let c = Cells { g, n, view: 600.0, at: 0.0 }
+        let c = Cells { at: c.rows().to(r.below(9000).to_f64()).at, ..c }
+        let hits = satchel.band.Layout.Grid(g).hits([x, y + c.at.to_f32(), x, y + c.at.to_f32()], n)
+        match c.item(x, y) {
+            .Some(i) => {
+                let b = c.rect(i)
+                assert hits.rows.contains(i / g.cols) && hits.cols.contains(i % g.cols) && x >= b.x && x < b.right() && y >= b.y && y < b.bottom()
+            }
+            // The rectangle takes in an item's far edge, and past the last item of a short row.
+            .None => if !hits.is_empty() {
+                let i = hits.rows.start * g.cols + hits.cols.start
+                assert i >= n || x >= c.rect(i).right() || y >= c.rect(i).bottom()
+            }
+        }
+    }
+}
+
+test "a grid shows whole rows of items, and shows one with the least scrolling" {
+    let g = satchel.grid.Geom { cols: 4, cell: [116.0, 120.0] }
+    let c = Cells { g, n: 10, view: 120.0, at: 0.0 }
+    assert c.shown() == (0, 4) && c.rows().reveal(2).at == 240.0 && Cells { at: 240.0, ..c }.shown() == (8, 10) && c.rows().reveal(1).reveal(1).at == 120.0
+    assert c.rect(5) == ui.Rect.new(8.0 + 116.0 + 6.0, 126.0, 104.0, 108.0)
+    // The gutter between two items is neither's.
+    assert c.item(8.0 + 115.0, 60.0) is .None && c.item(8.0 + 60.0, 60.0) == .Some(0) && c.item(3.0, 60.0) is .None
+}
+
+test "the part of a selection rectangle that's in view" {
+    assert band_shown([10.0, 100.0, 50.0, 200.0], 150.0, 400.0, 100.0) == .Some(ui.Rect.new(10.0, 0.0, 50.0, 100.0))
+    assert band_shown([-20.0, 10.0, 50.0, 20.0], 0.0, 400.0, 100.0) == .Some(ui.Rect.new(0.0, 10.0, 30.0, 20.0))
+    assert band_shown([10.0, 10.0, 50.0, 20.0], 100.0, 400.0, 100.0) is .None && band_shown([500.0, 10.0, 50.0, 20.0], 0.0, 400.0, 100.0) is .None
+}
+
+test "a row's colours say what it is" {
+    let l = look(true, true, Faces.system())
+    let m = Mark { focused: true }
+    assert row_shade(m, l).fill == CLEAR && row_shade(Mark { odd: true, ..m }, l).fill == l.stripe
+    let on = row_shade(Mark { selected: true, odd: true, hover: true, ..m }, l)
+    assert on.fill == l.accent && on.ink == WHITE && on.dim.a == 0.8
+    let grey = row_shade(Mark { selected: true }, l)
+    assert grey.fill == l.t.control_off && grey.ink == l.t.text
+    assert row_shade(Mark { cursor: true, ..m }, l).fill == l.accent.with_alpha(0.18)
+    let drop = row_shade(Mark { selected: true, drop: true, ..m }, l)
+    assert drop.fill == l.accent.with_alpha(0.25) && drop.edge_w == 1.5 && drop.edge == l.accent
+    let cell = cell_shade(Mark { cursor: true, ..m }, l)
+    assert cell.fill == CLEAR && cell.edge_w == 1.0 && cell_shade(Mark { selected: true, ..m }, l).fill == l.t.text.with_alpha(0.06)
+}

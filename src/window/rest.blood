@@ -1,0 +1,75 @@
+/// What rests on where the pointer is: its shape, and the words that come up beside a control it has been
+/// still on for half a second. One wait with an end, only while such a control is under it.
+namespace satchel.window
+
+priv const REST_NS: u64 = 500_000_000
+
+/// The pointer came to a control with something to say.
+struct Rest {
+    tip: satchel.view.Tip
+    due: u64
+    /// It has been said, or a press, a key or the wheel put it off until the pointer goes elsewhere.
+    done: bool = false
+}
+
+/// Something is under the pointer now: after it moved, and after what's under it was drawn again.
+fn Win.look_under(mut w: Win, app: satchel.app.App, host: satchel.host.Host) needs { ui.WindowHost, satchel.Os } {
+    let .Some(p) = w.state.pointer else { w.rest = .None; w.hush(); return }
+    let shape = satchel.view.shape_at(w.scene, w.state, app.cols, p[0], p[1])
+    if shape != w.shape {
+        w.shape = shape
+        let _ = w.sh.set_cursor(shape)
+        host.shape(w.native, shape)
+    }
+    let found: Option<satchel.view.Tip> = if w.state.held is .None && w.state.menu is .None { satchel.view.tip_at(w.scene, w.state, app.dirs.home, p[0], p[1]) } else { .None }
+    if w.rest is .Some(r) && found is .Some(t) && r.tip == t { return }
+    w.hush()
+    w.rest = if move found is .Some(t) { .Some(Rest { tip: move t, due: std.sys.Clock.now() + REST_NS }) } else { .None }
+}
+
+/// A press, a key or the wheel: nothing is said of this control until the pointer has been elsewhere.
+fn Win.put_off(mut w: Win) {
+    if std.mem.take(mut w.rest) is .Some(r) { w.rest = .Some(Rest { done: true, ..move r }) }
+    w.hush()
+}
+
+priv fn Win.hush(mut w: Win) { if std.mem.take(mut w.state.tip) is .Some(_) { w.scene.invalidate() } }
+
+/// What's to be said at `now`, once.
+fn come_due(mut rest: Option<Rest>, now: u64) -> Option<satchel.view.Tip> {
+    if !(rest is .Some(r) && !r.done && now >= r.due) { return .None }
+    let .Some(r) = std.mem.take(mut rest) else { return .None }
+    let says = r.tip.clone()
+    rest = .Some(Rest { done: true, ..move r })
+    .Some(says)
+}
+
+/// How long there is to wait for `rest` at `now`, in milliseconds, with `ms` what others leave; -1: until
+/// something happens.
+fn wait_for(rest: Option<Rest>, now: u64, ms: i32) -> i32 {
+    let .Some(r) = rest else { return ms }
+    if r.done { return ms }
+    let left = if r.due > now { ((r.due - now + 999_999) / 1_000_000).to_i32() } else { 0i32 }
+    if ms < 0 || left < ms { left } else { ms }
+}
+
+/// Says what's due. True when something was.
+fn Shell.tips_due(mut s: Shell) -> bool needs { satchel.Os } {
+    let any = false
+    for w in mut s.wins {
+        if w.rest is .None { continue }
+        if come_due(mut w.rest, std.sys.Clock.now()) is .Some(t) {
+            w.state.tip = .Some(t)
+            w.scene.invalidate()
+            any = true
+        }
+    }
+    any
+}
+
+/// How long the loop may wait, with `ms` what others leave it.
+fn Shell.rests(s: Shell, ms: i32) -> i32 needs { satchel.Os } {
+    let least = ms
+    for w in s.wins { if w.rest is .Some(_) { least = wait_for(w.rest, std.sys.Clock.now(), least) } }
+    least
+}

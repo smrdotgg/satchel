@@ -1,0 +1,626 @@
+/// What a regular expression typed into batch rename may say, and how much work it may be. The
+/// engine itself is Blood's (`pkg/regex`); this reads the pattern first, for three things:
+///
+/// - **One language, documented in one place**: Perl's, with classes and case folding over ASCII
+///   only. What the engine would take but can't do that way (`\p{L}`, which would quietly miss "é"),
+///   and what it does its own way (`[a&&b]`, `(?!…)`), is refused by name.
+/// - **A size limit** ([`REGEX_SIZE`]): matching takes time in proportion to what a pattern compiles
+///   to, for each character of each name, and `(a{100}){100}` compiles to a lot. Counted here,
+///   before anything that big is built.
+/// - **Messages** that say what's wrong in a line.
+namespace satchel.rename
+
+/// Bytes the count gives each step of a compiled pattern, each group, each range of a class and each
+/// way out of a fork.
+priv const STEP: u64 = 32
+priv const GROUP: u64 = 16
+priv const RANGE: u64 = 8
+priv const WAY: u64 = 4
+
+/// How deep groups and repeats may sit in one another.
+priv const MAX_NEST: u64 = 50
+
+/// How many repeats like `a*` a pattern may hold, copies counted. The engine walks a row of them once
+/// for each place it could be in the row, so their time goes up with their square: the most the size
+/// limit lets through, `(?:(?:a*)+){510}`, took 650 ms a name. 256 take about 40.
+priv const MAX_STARS: u64 = 256
+
+/// What a piece of a pattern compiles to.
+@derive(Copy)
+priv struct Size {
+    steps: u64
+    /// Bytes besides its steps'.
+    extra: u64
+    /// It can match nothing at all.
+    empty: bool
+    /// How deep the pieces inside it go.
+    tall: u64
+    /// Repeats without an end that can match nothing (`a*`), counting every copy.
+    stars: u64 = 0
+}
+
+/// An empty piece, and one that looks around without taking a character.
+priv const NOTHING: Size = Size { steps: 1, extra: 0, empty: true, tall: 0 }
+
+/// The characters `lo..=hi`.
+@derive(Copy)
+priv struct Span { lo: u32, hi: u32 }
+
+/// One thing that isn't a group or a repeat.
+priv enum Atom {
+    Char(u32)
+    Class(Vec<Span>)
+    /// `^`, `\b` and their like.
+    Look
+}
+
+/// `i`, `x`, `s` and `R` as they are here (the other flags don't change what's counted).
+@derive(Copy)
+priv struct Flags { fold: bool, space: bool, any: bool, crlf: bool }
+
+priv struct Reader {
+    text: Vec<u32>
+    at: u64
+    deep: u64
+    flags: Flags
+    names: Vec<str>
+    /// Bytes for the groups.
+    groups: u64
+}
+
+/// No character: past the end of the pattern.
+priv const END: u32 = 0xffff_ffff
+
+/// Checks `pattern`, or says what's wrong with it. `fold`: capitals don't count.
+priv fn check_regex(pattern: str, fold: bool) fails { satchel.Refused } {
+    let r = Reader {
+        text: [code(c) for c in pattern.chars()]
+        at: 0
+        deep: 0
+        flags: Flags { fold: fold, space: false, any: false, crlf: false }
+        names: []
+        groups: GROUP
+    }
+    let whole = r.inner()?
+    if whole.tall > MAX_NEST { fail wrong("pattern has too much nesting") }
+    // The whole match is a group too, and there's a last step that says it matched.
+    let bytes = more(more(times(more(whole.steps, 3), STEP), whole.extra), r.groups)
+    if bytes > REGEX_SIZE || whole.stars > MAX_STARS { fail wrong("too big (it would take too long on each name)") }
+}
+
+priv fn wrong(why: str) -> satchel.Refused { satchel.Refused { say: "Regex: $why" } }
+
+priv fn code(c: std.text.Char) -> u32 { c }
+
+priv fn more(a: u64, b: u64) -> u64 { std.u64.saturating_add(a, b) }
+priv fn times(a: u64, b: u64) -> u64 { std.u64.saturating_mul(a, b) }
+
+priv fn Reader.char(r: Reader) -> u32 { if r.at < r.text.len() { r.text[r.at] } else { END } }
+
+/// On to the next character. False at the end.
+priv fn Reader.bump(mut r: Reader) -> bool {
+    if r.at < r.text.len() { r.at += 1 }
+    r.at < r.text.len()
+}
+
+priv fn Reader.bump_if(mut r: Reader, next: str) -> bool {
+    let i = r.at
+    for c in next.chars() {
+        if i >= r.text.len() || r.text[i] != code(c) { return false }
+        i += 1
+    }
+    r.at = i
+    true
+}
+
+/// On to the next character that counts: with `x`, past spaces and comments. False at the end.
+priv fn Reader.bump_on(mut r: Reader) -> bool {
+    if !r.bump() { return false }
+    r.skip_space()
+    r.at < r.text.len()
+}
+
+priv fn Reader.skip_space(mut r: Reader) {
+    if !r.flags.space { return }
+    while r.at < r.text.len() {
+        if blank(r.char()) {
+            r.at += 1
+        } else if r.char() == '#' {
+            while r.at < r.text.len() {
+                let c = r.char()
+                r.at += 1
+                if c == '\n' { break }
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn blank(c: u32) -> bool { c != END && std.text.is_whitespace(std.text.Char(c)) }
+
+/// The character after this one, past spaces and comments with `x`.
+priv fn Reader.peek_on(r: Reader) -> u32 {
+    let from = r.at + 1
+    if from >= r.text.len() { return END }
+    if !r.flags.space { return r.text[from] }
+    let comment = false
+    for i in from..r.text.len() {
+        let c = r.text[i]
+        if blank(c) { continue }
+        if !comment && c == '#' { comment = true } else if comment && c == '\n' { comment = false } else { return c }
+    }
+    r.text[from]
+}
+
+/// Everything up to the end of the group it's in, or of the pattern.
+priv fn Reader.inner(mut r: Reader) -> Size fails { satchel.Refused } {
+    let deep = r.deep
+    if deep > MAX_NEST { fail wrong("pattern has too much nesting") }
+    r.deep += 1
+    let ways: Vec<Size> = []
+    let row: Vec<Size> = []
+    while true {
+        r.skip_space()
+        let c = r.char()
+        if c == END { break }
+        if c == '(' {
+            let was = r.flags
+            // Flags alone (`(?i)`) last to the end of the group they're in.
+            if r.group()? is .Some(sub) {
+                row.push(sub)
+                r.flags = was
+            }
+            if r.char() != ')' { fail wrong("found open group without closing ')'") }
+            let _ = r.bump()
+        } else if c == ')' {
+            if deep == 0 { fail wrong("found closing ')' without matching '('") }
+            break
+        } else if c == '|' {
+            ways.push(in_a_row(row))
+            row.clear()
+            let _ = r.bump()
+        } else if c == '[' {
+            row.push(sized(r.class()?))
+        } else if c == '?' || c == '*' || c == '+' {
+            let sub = try { row.pop()? } catch { std.NotFound => fail wrong("uncounted repetition operator must be applied to a sub-expression") }
+            if r.bump() && r.char() == '?' { let _ = r.bump() }
+            row.push(repeated(sub, if c == '+' { 1 } else { 0 }, if c == '?' { .Some(1) } else { .None }))
+        } else if c == '{' {
+            let sub = try { row.pop()? } catch { std.NotFound => fail wrong("counted repetition operator must be applied to a sub-expression") }
+            row.push(r.counted(sub)?)
+        } else {
+            let _ = r.bump()
+            row.push(sized(r.primitive(c)?))
+        }
+    }
+    r.deep -= 1
+    ways.push(in_a_row(row))
+    one_of(ways)
+}
+
+priv fn Reader.primitive(mut r: Reader, c: u32) -> Atom fails { satchel.Refused } {
+    if c == '\\' { return r.escape()? }
+    if c == '^' || c == '$' { return .Look }
+    if c != '.' { return r.letter(c) }
+    // Anything, but a line's end without `s`.
+    if r.flags.any { return .Class([Span { lo: 0, hi: 0x10ffff }]) }
+    if r.flags.crlf { return .Class([Span { lo: 0, hi: 9 }, Span { lo: 11, hi: 12 }, Span { lo: 14, hi: 0x10ffff }]) }
+    .Class([Span { lo: 0, hi: 9 }, Span { lo: 11, hi: 0x10ffff }])
+}
+
+/// The character `c` itself, or either of its cases.
+priv fn Reader.letter(r: Reader, c: u32) -> Atom {
+    if r.flags.fold && other_case(Span { lo: c, hi: c }) is .Some(o) { return .Class(joined([Span { lo: c, hi: c }, o])) }
+    .Char(c)
+}
+
+/// What follows a `\`.
+priv fn Reader.escape(mut r: Reader) -> Atom fails { satchel.Refused } {
+    let c = r.char()
+    if c == END { fail wrong("saw start of escape sequence, but saw end of pattern before it finished") }
+    if c >= '0' && c <= '9' { fail wrong("backreferences are not supported") }
+    if c == 'p' || c == 'P' { fail wrong("Unicode character classes are not supported") }
+    if c == 'x' || c == 'u' || c == 'U' { return r.hex(if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 })? }
+    let _ = r.bump()
+    match c {
+        'd' => return .Class(named_class("digit"))
+        's' => return .Class(joined(named_class("space")))
+        'w' => return .Class(named_class("word"))
+        'D' => return .Class(all_but(named_class("digit")))
+        'S' => return .Class(all_but(joined(named_class("space"))))
+        'W' => return .Class(all_but(named_class("word")))
+        _ => {}
+    }
+    let word = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+    if c < 128 && !word && c != '<' && c != '>' { return r.letter(c) }
+    match c {
+        'a' => .Char(7)
+        'f' => .Char(12)
+        't' => .Char(9)
+        'n' => .Char(10)
+        'r' => .Char(13)
+        'v' => .Char(11)
+        'A' | 'z' | 'B' | '<' | '>' => .Look
+        'b' => {
+            if r.char() == '{' { r.word_edge()? }
+            .Look
+        }
+        _ => fail wrong("unrecognized escape sequence")
+    }
+}
+
+/// `\b{start}` and the rest. A `{` with a number after it is a repeat.
+priv fn Reader.word_edge(mut r: Reader) fails { satchel.Refused } {
+    let from = r.at
+    if !r.bump_on() { fail wrong("found start of special word boundary or repetition without an end") }
+    if !edge_letter(r.char()) {
+        r.at = from
+        return
+    }
+    let name = ""
+    while edge_letter(r.char()) {
+        name.push(std.text.from_scalar(r.char()))
+        let _ = r.bump_on()
+    }
+    if r.char() != '}' { fail wrong("special word boundary assertion is unclosed or has an invalid character") }
+    let _ = r.bump()
+    if name != "start" && name != "end" && name != "start-half" && name != "end-half" {
+        fail wrong("special word boundary assertion is unrecognized")
+    }
+}
+
+priv fn edge_letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' }
+
+/// A character by its number: `\x41`, `\u0041`, `\U00000041` (`digits` of them), or in braces.
+priv fn Reader.hex(mut r: Reader, digits: u64) -> Atom fails { satchel.Refused } {
+    if !r.bump_on() { fail wrong("expected hexadecimal number, but saw end of pattern first") }
+    let braces = r.char() == '{'
+    let n: u64 = 0
+    let count: u64 = 0
+    if braces {
+        while r.bump_on() && r.char() != '}' {
+            let d = hex_digit(r.char())
+            if d > 15 { fail wrong("expected hexadecimal number in braces, but got non-hex digit") }
+            n = more(times(n, 16), d)
+            count += 1
+        }
+        if r.char() == END { fail wrong("expected hexadecimal number, but saw end of pattern before closing brace") }
+        if count == 0 {
+            let _ = r.bump_on()
+            fail wrong("expected hexadecimal number in braces, but got no digits")
+        }
+    } else {
+        for i in 0..digits {
+            if i > 0 && !r.bump_on() { fail wrong("expected fixed length hexadecimal number, but saw end of pattern first") }
+            let d = hex_digit(r.char())
+            if d > 15 { fail wrong("expected fixed length hexadecimal number, but got non-hex digit") }
+            n = n * 16 + d
+        }
+    }
+    let _ = r.bump_on()
+    if n > 0x10ffff || n >= 0xd800 && n < 0xe000 {
+        fail wrong(if braces { "got invalid hexadecimal number in braces" } else { "got invalid fixed length hexadecimal number" })
+    }
+    r.letter(n.to_u32())
+}
+
+/// `c`'s value as a hexadecimal digit, past 15 when it isn't one.
+priv fn hex_digit(c: u32) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 16 }
+}
+
+/// `{3}`, `{3,}` or `{3,5}`, after what it repeats.
+priv fn Reader.counted(mut r: Reader, sub: Size) -> Size fails { satchel.Refused } {
+    if !r.bump_on() { fail wrong("found unclosed counted repetition operator") }
+    let min = r.decimal()?
+    let max: Option<u64> = .Some(min)
+    if r.char() == END { fail wrong("found incomplete and unclosed counted repetition operator") }
+    if r.char() == ',' {
+        if !r.bump_on() { fail wrong("found counted repetition operator with a comma that is unclosed") }
+        max = if r.char() == '}' { .None } else { .Some(r.decimal()?) }
+        if r.char() == END { fail wrong("found counted repetition with min and max that is unclosed") }
+    }
+    if r.char() != '}' { fail wrong("expected closing brace for counted repetition, but got something else") }
+    if r.bump_on() && r.char() == '?' { let _ = r.bump() }
+    if max is .Some(m) && min > m { fail wrong("found counted repetition with a min bigger than its max") }
+    repeated(sub, min, max)
+}
+
+priv fn Reader.decimal(mut r: Reader) -> u64 fails { satchel.Refused } {
+    while blank(r.char()) { let _ = r.bump() }
+    let n: u64 = 0
+    let any = false
+    while r.char() >= '0' && r.char() <= '9' {
+        n = more(times(n, 10), (r.char() - '0').to_u64())
+        any = true
+        let _ = r.bump_on()
+    }
+    while blank(r.char()) { let _ = r.bump_on() }
+    if !any { fail wrong("expected decimal number, but found no digits") }
+    if n > 0xffff_ffff { fail wrong("got invalid decimal number") }
+    n
+}
+
+/// What's in parentheses, up to the `)`. `None`: flags alone, now on.
+priv fn Reader.group(mut r: Reader) -> Option<Size> fails { satchel.Refused } {
+    let _ = r.bump_on()
+    if r.bump_if("?=") || r.bump_if("?!") || r.bump_if("?<=") || r.bump_if("?<!") { fail wrong("look-around is not supported") }
+    if r.bump_if("?P<") || r.bump_if("?<") {
+        r.group_name()?
+        r.groups = more(r.groups, GROUP)
+        return .Some(captured(r.inner()?))
+    }
+    if !r.bump_if("?") {
+        r.groups = more(r.groups, GROUP)
+        return .Some(captured(r.inner()?))
+    }
+    if r.char() == END { fail wrong("expected closing ')', but got end of pattern") }
+    let from = r.at
+    r.read_flags()?
+    if r.char() == ')' {
+        if r.at == from { fail wrong("empty flag directive '(?)' is not allowed") }
+        return .None
+    }
+    let _ = r.bump()
+    .Some(r.inner()?)
+}
+
+priv fn Reader.group_name(mut r: Reader) fails { satchel.Refused } {
+    if r.char() == END { fail wrong("expected capture group name, but got end of pattern") }
+    let name = ""
+    while r.char() != '>' {
+        let c = std.text.Char(r.char())
+        let fits = code(c) == '_' || (if name == "" { std.text.is_alphabetic(c) } else { std.text.is_alphanumeric(c) || r.char() == '.' || r.char() == '[' || r.char() == ']' })
+        if !fits { fail wrong("invalid group name") }
+        name.push_char(c)
+        if !r.bump() { fail wrong("expected end of capture group name, but got end of pattern") }
+    }
+    let _ = r.bump()
+    if name == "" { fail wrong("empty capture group names are not allowed") }
+    for known in r.names { if known == name { fail wrong("duplicate capture group name") } }
+    r.groups = more(r.groups, name.len + WAY)
+    r.names.push(name)
+}
+
+/// The letters after `(?`, up to the `:` or `)`.
+priv fn Reader.read_flags(mut r: Reader) fails { satchel.Refused } {
+    let on = true
+    let last = END
+    let seen: Vec<u32> = []
+    while r.char() != ':' && r.char() != ')' {
+        let c = r.char()
+        if c == '-' {
+            if !on { fail wrong("inline flag negation cannot be repeated") }
+            on = false
+        } else {
+            match c {
+                'i' => r.flags.fold = on
+                's' => r.flags.any = on
+                'R' => r.flags.crlf = on
+                'x' => r.flags.space = on
+                'm' | 'U' | 'u' => {}
+                _ => fail wrong("unrecognized inline flag")
+            }
+            for s in seen { if s == c { fail wrong("duplicate inline flag is not allowed") } }
+            seen.push(c)
+        }
+        last = c
+        if !r.bump() { fail wrong("expected ':' or ')' to end inline flags, but got end of pattern") }
+    }
+    if last == '-' { fail wrong("inline flags cannot end with negation directive") }
+}
+
+/// `[…]`.
+priv fn Reader.class(mut r: Reader) -> Atom fails { satchel.Refused } {
+    let set: Vec<Span> = []
+    if !r.bump_on() { fail wrong("found unclosed character class") }
+    let negate = r.char() == '^'
+    if negate && !r.bump_on() { fail wrong("negated character class has no closing bracket") }
+    while r.char() == '-' {
+        set.push(Span { lo: '-', hi: '-' })
+        if !r.bump_on() { fail wrong("non-empty character class has no closing bracket after dash") }
+    }
+    if set.is_empty() && r.char() == ']' {
+        set.push(Span { lo: ']', hi: ']' })
+        if !r.bump_on() { fail wrong("character class begins with literal ']' but has no closing bracket") }
+    }
+    while true {
+        r.skip_space()
+        let c = r.char()
+        let next = if r.at + 1 < r.text.len() { r.text[r.at + 1] } else { END }
+        if c == END { fail wrong("found unclosed character class") }
+        if c == ']' { break }
+        if c == '[' {
+            if !r.posix(mut set) { fail wrong("nested character classes are not supported") }
+        } else if c == '&' && next == '&' {
+            fail wrong("character class intersection is not supported")
+        } else if c == '-' && next == '-' {
+            fail wrong("character class difference is not supported")
+        } else if c == '~' && next == '~' {
+            fail wrong("character class symmetric difference is not supported")
+        } else {
+            r.class_item(mut set)?
+        }
+    }
+    let _ = r.bump()
+    if r.flags.fold {
+        for i in 0..set.len() { if other_case(set[i]) is .Some(o) { set.push(o) } }
+    }
+    .Class(if negate { all_but(joined(set)) } else { joined(set) })
+}
+
+/// One character, class or range (`a-z`) of a `[…]`.
+priv fn Reader.class_item(mut r: Reader, mut set: Vec<Span>) fails { satchel.Refused } {
+    let first = r.class_atom()?
+    r.skip_space()
+    if r.char() == END { fail wrong("non-empty character class has no closing bracket") }
+    if r.char() != '-' || r.peek_on() == ']' || r.peek_on() == '-' {
+        match first {
+            .Char(c) => set.push(Span { lo: c, hi: c })
+            .Class(some) => { for s in some { set.push(s) } }
+            .Look => fail wrong("invalid escape sequence in character class")
+        }
+        return
+    }
+    if !r.bump_on() { fail wrong("non-empty character class has no closing bracket after dash") }
+    let last = r.class_atom()?
+    if first is .Char(lo) && last is .Char(hi) {
+        if lo > hi { fail wrong("invalid range in character class") }
+        set.push(Span { lo: lo, hi: hi })
+    } else {
+        fail wrong("character class ranges must start and end with a single character")
+    }
+}
+
+priv fn Reader.class_atom(mut r: Reader) -> Atom fails { satchel.Refused } {
+    let c = r.char()
+    let _ = r.bump()
+    if c == '\\' { r.escape()? } else { .Char(c) }
+}
+
+/// `[:alpha:]` and the rest, inside a `[…]`: false, nothing read, when it isn't one.
+priv fn Reader.posix(mut r: Reader, mut set: Vec<Span>) -> bool {
+    let from = r.at
+    let _ = r.bump()
+    if r.char() == ':' {
+        let _ = r.bump()
+        let negate = r.char() == '^'
+        if negate { let _ = r.bump() }
+        let name = ""
+        while r.char() != ':' && r.char() != END {
+            name.push(std.text.from_scalar(r.char()))
+            let _ = r.bump()
+        }
+        let some = named_class(name)
+        if r.bump_if(":]") && some.len() > 0 {
+            for s in if negate { all_but(some) } else { some } { set.push(s) }
+            return true
+        }
+    }
+    r.at = from
+    false
+}
+
+/// What the class called `name` holds, in order. Nothing for a name there isn't.
+priv fn named_class(name: str) -> Vec<Span> {
+    match name {
+        "alnum" => [Span { lo: '0', hi: '9' }, Span { lo: 'A', hi: 'Z' }, Span { lo: 'a', hi: 'z' }]
+        "alpha" => [Span { lo: 'A', hi: 'Z' }, Span { lo: 'a', hi: 'z' }]
+        "ascii" => [Span { lo: 0, hi: 127 }]
+        "blank" => [Span { lo: 9, hi: 9 }, Span { lo: 32, hi: 32 }]
+        "cntrl" => [Span { lo: 0, hi: 31 }, Span { lo: 127, hi: 127 }]
+        "digit" => [Span { lo: '0', hi: '9' }]
+        "graph" => [Span { lo: '!', hi: '~' }]
+        "lower" => [Span { lo: 'a', hi: 'z' }]
+        "print" => [Span { lo: ' ', hi: '~' }]
+        "punct" => [Span { lo: '!', hi: '/' }, Span { lo: ':', hi: '@' }, Span { lo: '[', hi: '`' }, Span { lo: '{', hi: '~' }]
+        "space" => [Span { lo: 9, hi: 13 }, Span { lo: 32, hi: 32 }]
+        "upper" => [Span { lo: 'A', hi: 'Z' }]
+        "word" => [Span { lo: '0', hi: '9' }, Span { lo: 'A', hi: 'Z' }, Span { lo: '_', hi: '_' }, Span { lo: 'a', hi: 'z' }]
+        "xdigit" => [Span { lo: '0', hi: '9' }, Span { lo: 'A', hi: 'F' }, Span { lo: 'a', hi: 'f' }]
+        _ => []
+    }
+}
+
+/// The letters of `s` in the other case, if it has any (over ASCII; its small ones, if both).
+priv fn other_case(s: Span) -> Option<Span> {
+    if s.lo <= 'z' && s.hi >= 'a' {
+        return .Some(Span { lo: std.num.max(s.lo, 'a') - 32, hi: std.num.min(s.hi, 'z') - 32 })
+    }
+    if s.lo <= 'Z' && s.hi >= 'A' {
+        return .Some(Span { lo: std.num.max(s.lo, 'A') + 32, hi: std.num.min(s.hi, 'Z') + 32 })
+    }
+    .None
+}
+
+/// `set` in order, those that meet made one.
+priv fn joined(set: [Span]) -> Vec<Span> {
+    let v = [s for s in set]
+    v.sort_by_key { s => s.lo }
+    let out: Vec<Span> = []
+    for s in v {
+        let n = out.len()
+        if n > 0 && s.lo <= out[n - 1].hi + 1 {
+            out[n - 1].hi = std.num.max(out[n - 1].hi, s.hi)
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Every character that isn't in `set`, which is in order with none that meet.
+priv fn all_but(set: [Span]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u32 = 0
+    for s in set {
+        if s.lo > from { out.push(Span { lo: from, hi: s.lo - 1 }) }
+        from = s.hi + 1
+    }
+    if from <= 0x10ffff { out.push(Span { lo: from, hi: 0x10ffff }) }
+    out
+}
+
+priv fn sized(a: Atom) -> Size {
+    match a {
+        .Char(_) => Size { steps: 1, extra: 0, empty: false, tall: 0 }
+        .Class(set) => Size { steps: 1, extra: set.len() * RANGE, empty: false, tall: 0 }
+        .Look => NOTHING
+    }
+}
+
+/// `sub` in parentheses: a step to note where it starts and one for where it ends.
+priv fn captured(sub: Size) -> Size { Size { steps: more(sub.steps, 2), extra: sub.extra, empty: sub.empty, tall: sub.tall + 1, stars: sub.stars } }
+
+/// The pieces one after another.
+priv fn in_a_row(row: [Size]) -> Size {
+    if row.len() == 0 { return NOTHING }
+    if row.len() == 1 { return row[0] }
+    let all = Size { steps: 0, extra: 0, empty: true, tall: 0 }
+    for s in row {
+        all.steps = more(all.steps, s.steps)
+        all.extra = more(all.extra, s.extra)
+        all.empty = all.empty && s.empty
+        all.tall = std.num.max(all.tall, s.tall + 1)
+        all.stars = more(all.stars, s.stars)
+    }
+    all
+}
+
+/// Any one of the pieces: a fork to them, and a step where they meet again.
+priv fn one_of(ways: [Size]) -> Size {
+    if ways.len() == 1 { return ways[0] }
+    let all = Size { steps: 2, extra: ways.len() * WAY, empty: false, tall: 0 }
+    for s in ways {
+        all.steps = more(all.steps, s.steps)
+        all.extra = more(all.extra, s.extra)
+        all.empty = all.empty || s.empty
+        all.tall = std.num.max(all.tall, s.tall + 1)
+        all.stars = more(all.stars, s.stars)
+    }
+    all
+}
+
+/// `sub` from `min` times to `max` (no limit when `None`): a copy of it for each time that has to be
+/// told from the others, with a fork wherever it may stop.
+priv fn repeated(sub: Size, min: u64, max: Option<u64>) -> Size {
+    if max == .Some(0) { return NOTHING }
+    if min == 1 && max == .Some(1) { return sub }
+    let (steps, extra) = (sub.steps, sub.extra)
+    let stars = times(max ?? std.num.max(min, 1), sub.stars)
+    if max is .Some(most) {
+        // One copy after another, each past `min` with a way round it to the end.
+        let spare = most - min
+        steps = times(most, sub.steps)
+        extra = more(times(most, sub.extra), times(spare, 2 * WAY))
+        if spare > 0 { steps = more(more(steps, spare), if min == 0 && most > 1 { 2 } else { 1 }) }
+    } else {
+        if min == 0 || sub.empty { stars = more(stars, 1) }
+        // The last copy goes round again. One that can match nothing gets a way past it too.
+        let around = min == 0 && sub.empty
+        steps = more(times(std.num.max(min, 1), sub.steps), if around { 3 } else { 1 })
+        extra = more(times(std.num.max(min, 1), sub.extra), if around { 4 * WAY } else { 2 * WAY })
+    }
+    Size { steps: steps, extra: extra, empty: min == 0 || sub.empty, tall: sub.tall + 1, stars: stars }
+}

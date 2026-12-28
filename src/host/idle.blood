@@ -1,0 +1,85 @@
+/// The wait between events, with no timeout: an idle Satchel doesn't wake at all.
+///
+/// `ui`'s own wait ends every two seconds, and with a second window open every 16 ms, because on
+/// Linux each of its windows has a connection of its own. So Satchel waits here, on all of them at
+/// once, and then asks `ui` for what came with a wait of zero.
+namespace satchel.host
+
+/// `EFD_CLOEXEC | EFD_NONBLOCK`.
+priv const EVENTFD_FLAGS: i32 = 0x80800
+
+/// How any thread ends the wait.
+@derive(Copy)
+pub struct Bell { priv fd: i32 = -1, priv at: u64 = 0 }
+
+pub fn Bell.new() -> Bell needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        return Bell { fd: Posix.eventfd(0, EVENTFD_FLAGS) ?? -1 }
+    }
+    if std.os.target() is .MacOs { return Bell { at: Dispatch.semaphore(0) } }
+    if std.os.target() is .Windows { return Bell { at: Win32.event(0, 0i32, 0i32, 0) } }
+    Bell {}
+}
+
+/// Ends the current wait, or the next one if nothing waits now.
+pub fn Bell.ring(b: Bell, host: u64) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let _ = Posix.write(b.fd, one) ?? 0
+    }
+    if std.os.target() is .MacOs {
+        // The count first: whoever the event wakes looks at it.
+        let _ = Dispatch.signal(b.at)
+        nudge()
+    }
+    if std.os.target() is .Windows { let _ = Win32.set_event(b.at) }
+}
+
+/// Takes back every ring so far; `false` if there were none.
+fn Bell.hush(b: Bell) -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let into: [u8; 8] = [0u8; 8]
+        return (Posix.read(b.fd, mut into) ?? 0) > 0
+    }
+    let rang = false
+    if std.os.target() is .MacOs { while b.at != 0 && Dispatch.wait(b.at, NOW) == 0 { rang = true } }
+    // The event resets itself for whoever it let through.
+    if std.os.target() is .Windows { rang = b.at != 0 && Win32.wait_one(b.at, 0u32) == 0u32 }
+    rang
+}
+
+/// The sockets this process has open, lowest first.
+pub fn sockets() -> Vec<i32> needs { satchel.Os } {
+    let out: Vec<i32> = []
+    if std.os.target() is .Linux {
+        let names = std.sys.Fs.list("/proc/self/fd") ?? []
+        for n in names {
+            let to = std.sys.Fs.read_link("/proc/self/fd/${n.name}") ?? ""
+            if to.starts_with("socket:") { out.push((n.name.parse_i64() ?? -1).to_i32()) }
+        }
+        out.sort_by { a, b => a.cmp(b) }
+    }
+    out
+}
+
+/// The connection `ui` opened for a new window: the first socket that wasn't there `before`. The
+/// graphics driver may open more after it, which nobody here would read.
+pub fn connection(before: Vec<i32>) -> i32 needs { satchel.Os } {
+    for fd in sockets() { if !before.contains(fd) { return fd } }
+    -1
+}
+
+/// Waits until one of `fds` can be read or `bell` rings, for at most `limit_ms` (-1 is forever).
+pub fn wait(bell: Bell, fds: Vec<i32>, limit_ms: i32) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let all: Vec<PollFd> = [PollFd { fd } for fd in fds]
+        all.push(PollFd { fd: bell.fd })
+        let _ = Posix.poll(mut all, limit_ms) ?? 0
+        if all[all.len() - 1].revents != 0 { let _ = bell.hush() }
+    }
+    if std.os.target() is .MacOs {
+        let until = if limit_ms < 0 { EVER } else { Dispatch.time(NOW, limit_ms.to_i64() * 1_000_000) }
+        if Dispatch.wait(bell.at, until) == 0 { let _ = bell.hush() }
+    }
+    if std.os.target() is .Windows { let _ = Win32.wait_one(bell.at, if limit_ms < 0 { FOREVER } else { limit_ms.to_u32() }) }
+}

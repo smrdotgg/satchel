@@ -1,0 +1,217 @@
+/// What a listing is filtered and sorted by, side by side.
+///
+/// Looking through the entries themselves means going to a few places in memory for each, which for 100,000 of
+/// them takes longer than a frame. So the worker that read a listing also puts what a filter and a sort look at
+/// next to each other: the names, lowercased, one after another; the sizes; what's hidden or a folder; and the
+/// order the names come in, so that sorting by anything else compares numbers only. It belongs to one listing, and
+/// goes with it: an entry renamed in place, or a search's results, are looked through one by one.
+namespace satchel.folder
+
+pub struct Index {
+    /// One: a column with all of it inside is more than Blood lets a function give a view of.
+    priv parts: Vec<Parts>
+}
+
+priv struct Parts {
+    /// Every entry's lowercased name, each followed by a zero byte (which no name has): a run of characters found
+    /// in here is always inside one name.
+    priv names: std.bytes.Bytes
+    /// Where each name ends in `names`.
+    priv ends: Vec<u32>
+    priv sizes: Vec<u64>
+    /// [`HIDDEN`] and [`DIR`].
+    priv flags: Vec<u8>
+    /// The entries by name, folders among files, A→Z.
+    priv named: Vec<u32>
+    /// Where each entry's kind comes among the kinds there are (even numbers), and where "folder" does (odd, or a
+    /// kind of that name's own).
+    priv kinds: Vec<u32>
+    priv folder_kind: u32
+}
+
+const HIDDEN: u8 = 1
+const DIR: u8 = 2
+
+/// The index of `entries`, which `sort` has sorted. On a worker.
+pub fn Index.of(entries: [satchel.fs.Entry], sort: satchel.fs.Sort) -> Option<Index> needs { satchel.Os } {
+    let n = entries.len
+    let bytes: u64 = 0
+    for e in entries { bytes += e.lower.len() + 1 }
+    // Its places are 32-bit numbers.
+    if bytes > 0xFFFF_FFFF { return .None }
+    let ix = Parts { names: std.bytes.Bytes.new(), ends: Vec.with_capacity(n), sizes: Vec.with_capacity(n), flags: Vec.with_capacity(n), named: [], kinds: [], folder_kind: 1 }
+    ix.names.grow(bytes)
+    for e in entries {
+        // A name with a zero byte in it (no file system has one) can't be told from two.
+        if std.bytes.find_byte(e.lower, 0, e.lower.len(), 0) < e.lower.len() { return .None }
+        ix.names.push_str(e.lower)
+        ix.names.push_byte(0)
+        ix.ends.push((ix.names.len() - 1).to_u32())
+        ix.sizes.push(e.size)
+        ix.flags.push((if e.hidden { HIDDEN } else { 0u8 }) | (if e.is_dir { DIR } else { 0u8 }))
+    }
+    ix.named = by_names(entries, sort)
+    ix.rank_kinds(entries)
+    .Some(Index { parts: [move ix] })
+}
+
+/// The entries by name, folders among files. When that's how they're sorted already, but for the folders being on
+/// top or the names going Z→A, the two runs are only merged.
+priv fn by_names(entries: [satchel.fs.Entry], sort: satchel.fs.Sort) -> Vec<u32> {
+    let plain = satchel.fs.Sort { key: .Name, desc: false, dirs_first: false }
+    if !(sort.key is .Name) { return satchel.fs.sort_perm(entries, plain) }
+    let runs: [Vec<u32>; 2] = [[], []]
+    for i in 0..entries.len {
+        let run: u64 = if sort.dirs_first && entries[i].is_dir { 1 } else { 0 }
+        runs[run].push(i.to_u32())
+    }
+    if sort.desc { runs[0].reverse(); runs[1].reverse() }
+    let out: Vec<u32> = Vec.with_capacity(entries.len)
+    let (a, b) = (0u64, 0u64)
+    while a < runs[0].len() && b < runs[1].len() {
+        let (x, y) = (runs[0][a], runs[1][b])
+        if satchel.fs.compare(entries[x.to_u64()], entries[y.to_u64()], plain) is .Greater { out.push(y); b += 1 } else { out.push(x); a += 1 }
+    }
+    for i in a..runs[0].len() { out.push(runs[0][i]) }
+    for i in b..runs[1].len() { out.push(runs[1][i]) }
+    out
+}
+
+/// Numbers the kinds in the order their names come in.
+priv fn Parts.rank_kinds(mut ix: Parts, entries: [satchel.fs.Entry]) needs { satchel.Os } {
+    let seen = names_for(64)
+    let kinds: Vec<(str, u64)> = []
+    let of: Vec<u64> = Vec.with_capacity(entries.len)
+    for e in entries {
+        let kind = satchel.fs.ext(e.lower)
+        if seen.at.index_of_slice_opt(kind) is .Some(k) {
+            of.push(k)
+        } else {
+            of.push(kinds.len())
+            seen.at.insert(std.slice.to_vec(kind), kinds.len())
+            kinds.push(("$kind", kinds.len()))
+        }
+    }
+    kinds.sort_by { a, b => a.0.cmp(b.0) }
+    let place: Vec<u32> = [0u32 for _ in 0..kinds.len()]
+    let below: u32 = 0
+    for k in 0..kinds.len() {
+        let at = (k * 2 + 2).to_u32()
+        place[kinds[k].1] = at
+        if kinds[k].0 == "folder" { ix.folder_kind = at; below = std.u32.MAX } else if below != std.u32.MAX && kinds[k].0.cmp("folder") is .Less { below = at }
+    }
+    if below != std.u32.MAX { ix.folder_kind = below + 1 }
+    ix.kinds = [place[k] for k in of]
+}
+
+pub fn Index.len(ix: Index) -> u64 { ix.parts[0].ends.len() }
+
+/// The rows for the entries with `q` in their names, the hidden ones only when `hidden`, in the order `order` says
+/// (their own when it's empty).
+pub fn Index.rows(ix: Index, q: str, hidden: bool, order: [u32]) -> satchel.marked.Rows { ix.parts[0].rows(q, hidden, order) }
+
+priv fn Parts.rows(ix: Parts, q: str, hidden: bool, order: [u32]) -> satchel.marked.Rows {
+    let n = ix.ends.len()
+    let off: u8 = if hidden { 0 } else { HIDDEN }
+    let rows = satchel.marked.Rows.new()
+    if q.is_empty() {
+        if order.len == 0 { for i in 0..n { if ix.flags[i] & off == 0 { rows.push(i, ix.weight(i)) } } }
+        for o in order { if ix.flags[o.to_u64()] & off == 0 { rows.push(o.to_u64(), ix.weight(o.to_u64())) } }
+        return rows
+    }
+    if order.len == 0 {
+        ix.each_with(q) { i => if ix.flags[i] & off == 0 { rows.push(i, ix.weight(i)) } }
+        return rows
+    }
+    let hit: Vec<bool> = [false for _ in 0..n]
+    ix.each_with(q) { i => hit[i] = ix.flags[i] & off == 0 }
+    for o in order { if hit[o.to_u64()] { rows.push(o.to_u64(), ix.weight(o.to_u64())) } }
+    rows
+}
+
+priv fn Parts.weight(ix: Parts, i: u64) -> satchel.marked.Weight { satchel.marked.Weight { size: ix.sizes[i], is_dir: ix.flags[i] & DIR != 0 } }
+
+/// Every entry with `q` in its name, in the entries' own order.
+priv fn Parts.each_with(ix: Parts, q: str, f: (u64) -> ()) {
+    let all: [u8] = ix.names
+    if std.bytes.find_byte(q, 0, q.len(), 0) < q.len() { return }
+    let from: u64 = 0
+    let i: u64 = 0
+    while from < all.len {
+        let at = std.bytes.find(all, from, all.len, q)
+        if at >= all.len { return }
+        while ix.ends[i].to_u64() < at { i += 1 }
+        f(i)
+        from = ix.ends[i].to_u64() + 1
+        i += 1
+    }
+}
+
+/// The first row whose name starts with `q`.
+pub fn Index.first_named(ix: Index, rows: satchel.marked.Rows, q: str) -> Option<u64> { ix.parts[0].first_named(rows, q) }
+
+priv fn Parts.first_named(ix: Parts, rows: satchel.marked.Rows, q: str) -> Option<u64> {
+    let all: [u8] = ix.names
+    let want: [u8] = q
+    let row: u64 = 0
+    for o in rows.entries() {
+        let i = o.to_u64()
+        let start = if i == 0 { 0 } else { ix.ends[i - 1].to_u64() + 1 }
+        if ix.ends[i].to_u64() - start >= want.len && all[start..start + want.len] == want { return .Some(row) }
+        row += 1
+    }
+    .None
+}
+
+/// The entries in the order `sort` puts them: numbers compared, never names. Empty when they're in it already.
+pub fn Index.order(ix: Index, entries: [satchel.fs.Entry], sort: satchel.fs.Sort) -> Vec<u32> { ix.parts[0].order(entries, sort) }
+
+priv fn Parts.order(ix: Parts, entries: [satchel.fs.Entry], sort: satchel.fs.Sort) -> Vec<u32> {
+    let at = ix.named.clone()
+    match sort.key {
+        .Name => {}
+        .Size => by_keys(mut at, ix.sizes)
+        .Modified => by_keys(mut at, [above_zero(e.mtime_ms) for e in entries])
+        .Created => by_keys(mut at, [above_zero(e.born_ms()) for e in entries])
+        // Mixed with files, a folder's kind is "folder" (as the Kind column says).
+        .Kind => by_keys(mut at, [(if !sort.dirs_first && ix.flags[i] & DIR != 0 { ix.folder_kind } else { ix.kinds[i] }).to_u64() for i in 0..entries.len])
+    }
+    if sort.desc { at.reverse() }
+    if sort.dirs_first {
+        let out: Vec<u32> = Vec.with_capacity(at.len())
+        for o in at { if ix.flags[o.to_u64()] & DIR != 0 { out.push(o) } }
+        for o in at { if ix.flags[o.to_u64()] & DIR == 0 { out.push(o) } }
+        at = out
+    }
+    for p in 0..at.len() { if at[p].to_u64() != p { return at } }
+    []
+}
+
+/// A signed number as one that's never below zero, in the same order.
+priv fn above_zero(x: i64) -> u64 { x.to_u64() ^ 0x8000_0000_0000_0000 }
+
+/// Sorts `at` (places in `keys`) by their keys, those with the same one staying in the order they're in: eleven
+/// bits at a time, lowest first, leaving out the bits every key has the same.
+@overflow(wrap)
+priv fn by_keys(mut at: Vec<u32>, keys: Vec<u64>) {
+    if at.len() < 2 { return }
+    let vary: u64 = 0
+    for k in keys { vary |= k ^ keys[0] }
+    let shift: u32 = 0
+    let next: Vec<u32> = at.clone()
+    while shift < 64 {
+        if (vary >> shift) & 2047 != 0 {
+            let start: Vec<u32> = [0u32 for _ in 0..2048u64]
+            for k in keys { start[(k >> shift) & 2047] += 1 }
+            let sum: u32 = 0
+            for i in 0..2048u64 { let c = start[i]; start[i] = sum; sum += c }
+            for o in at {
+                let d = (keys[o.to_u64()] >> shift) & 2047
+                next[start[d].to_u64()] = o
+                start[d] += 1
+            }
+            std.mem.swap(mut at, mut next)
+        }
+        shift += 11
+    }
+}

@@ -1,0 +1,299 @@
+/// Reading tar archives (`.tar`, and gzipped: `.tar.gz`, `.tgz`): POSIX ustar, pax extended
+/// headers (path, link path, size, modification time) and GNU long names. Files, folders and
+/// symbolic links are extracted; hard links, devices, FIFOs and sparse files are left out with a
+/// note. Every header's checksum is checked.
+///
+/// A tar is a stream: Extract reads it twice, once for the list (headers only, the data skipped
+/// or, gzipped, decompressed and dropped) so the whole archive is checked before anything is
+/// written, then again to write it, each entry matched against the list.
+namespace satchel.archive.tar
+
+priv const BLOCK: u64 = 512
+/// What a skip reads at a time between asking whether to stop.
+priv const SKIP_STEP: u64 = 1_048_576
+/// What's read at a time: for a header in a plain tar, and for data.
+priv const NEAR: u64 = 8192
+priv const CHUNK: u64 = 262_144
+
+/// An archive being read: the next header comes after the data of the one before. The file is
+/// handed to each call.
+pub struct Reader {
+    priv src: Gz
+    /// Data of the current entry not read yet, and the padding after it.
+    priv left: u64
+    priv pad: u64
+    priv done: bool
+    /// For a tar read straight from a file: its length, so skipping an entry's data reads nothing
+    /// (and a file cut short is still seen).
+    priv plain: Option<u64>
+}
+
+/// The pax and GNU headers that apply to the next entry.
+priv struct Pending {
+    path: Option<Vec<u8>> = .None
+    link: Option<Vec<u8>> = .None
+    size: Option<u64> = .None
+    mtime: Option<i64> = .None
+}
+
+priv fn corrupt(s: str) -> satchel.archive.Error { satchel.archive.Error.Corrupt(s.clone()) }
+priv fn short() -> satchel.archive.Error { corrupt("it ends too soon") }
+
+/// `v * by + add`, unless it's more than a number holds.
+priv fn step(v: u64, by: u64, add: u64) -> Option<u64> {
+    if v > (std.u64.MAX - add) / by { .None } else { .Some(v * by + add) }
+}
+
+/// A number field: octal digits (space or NUL ends it), or base-256 when the top bit is set.
+priv fn number(f: [u8]) -> u64 fails { satchel.archive.Error } {
+    if f.len() > 0 && f[0] & 0x80 != 0 {
+        let v = (f[0] & 0x7F).to_u64()
+        for b in f[1..] {
+            let .Some(n) = step(v, 256, b.to_u64()) else { fail corrupt("a size is too large") }
+            v = n
+        }
+        return v
+    }
+    let i: u64 = 0
+    while i < f.len() && f[i] == ' ' { i += 1 }
+    let v: u64 = 0
+    while i < f.len() && f[i] != 0 && f[i] != ' ' {
+        if f[i] < '0' || f[i] > '7' { fail corrupt("a header has a bad number") }
+        let .Some(n) = step(v, 8, (f[i] - '0').to_u64()) else { fail corrupt("a number is too large") }
+        v = n
+        i += 1
+    }
+    v
+}
+
+/// A NUL-terminated text field.
+priv fn text(f: [u8]) -> [u8] { f[0..std.bytes.find_byte(f, 0, f.len(), 0)] }
+
+priv fn own(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(b.len())
+    v.push_bytes(b)
+    v
+}
+
+/// A reader of a tar file `len` bytes long, from its start, that seeks past entries' data.
+pub fn Reader.seeking(len: u64) -> Reader {
+    Reader { src: Gz.over(satchel.archive.Feed.new(0, len)), left: 0, pad: 0, done: false, plain: .Some(len) }
+}
+
+/// A reader of a gzipped tar, from its start.
+pub fn Reader.new(move gz: Gz) -> Reader { Reader { src: gz, left: 0, pad: 0, done: false, plain: .None } }
+
+/// How much of the file has been read: for progress through a gzipped tar.
+pub fn Reader.total(r: Reader) -> u64 { r.src.feed.total() }
+
+/// Says the tar's end has been read: a gzipped stream then ends with the member it's in, which
+/// [`Reader.drain`] reads to its end so its CRC and length are still checked.
+pub fn Reader.last(mut r: Reader) { r.src.last = true }
+
+/// Appends up to `most` bytes of the tar to `out`; 0 at the end.
+priv fn Reader.pull(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, most: u64, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    if r.plain is .None { return r.src.read(fd, stop, most, mut out)? }
+    if most < NEAR && r.src.feed.have() == 0 { r.src.feed.more(fd, NEAR)? }
+    r.src.feed.take(fd, most, mut out)?
+}
+
+/// Skips what's left of the current entry (its data and padding): by seeking when it can,
+/// else reading it a step at a time, asking `stop` and telling how much of the file is read
+/// between steps.
+priv fn Reader.skip(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
+    let n = r.left.saturating_add(r.pad)
+    r.left = 0
+    r.pad = 0
+    if r.plain is .Some(len) {
+        if n > len - std.num.min<u64>(len, r.src.feed.place()) { fail corrupt("it ends in the middle of an entry") }
+        r.src.feed.skip(n)
+        return
+    }
+    while n > 0 {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        let step = std.num.min<u64>(n, SKIP_STEP)
+        n -= step
+        while step > 0 {
+            let got = r.src.pass(fd, stop, step)?
+            if got == 0 { fail corrupt("it ends in the middle of an entry") }
+            step -= got
+        }
+        tell(r.total())
+    }
+}
+
+/// Reads a whole small entry (a pax header, a GNU long name).
+priv fn Reader.small(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop) -> std.bytes.Bytes needs { satchel.Os } fails { satchel.archive.Error } {
+    if r.left > satchel.archive.limits.META { fail satchel.archive.Error.Refused("an extended header is too large to be real") }
+    let v = std.bytes.Bytes.new()
+    while r.left > 0 {
+        let n = r.pull(fd, stop, r.left, mut v)?
+        if n == 0 { fail short() }
+        r.left -= n
+    }
+    v
+}
+
+/// The next entry; `None` at the end. Skips the rest of the one before, asking `stop` and telling
+/// how much of the file is read as it goes.
+pub fn Reader.next(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, tell: (u64) -> ()) -> Option<satchel.archive.Entry> needs { satchel.Os } fails { satchel.archive.Error } {
+    if r.done { return .None }
+    r.skip(fd, stop, tell)?
+    let pending = Pending {}
+    let buf = std.bytes.Bytes.with_capacity(BLOCK)
+    for _ in 0..16 {
+        buf.clear()
+        while buf.len() < BLOCK { if r.pull(fd, stop, BLOCK - buf.len(), mut buf)? == 0 { break } }
+        let h = buf.view_of()
+        if h.len() == 0 {
+            // No end blocks: tolerated, as GNU tar does.
+            r.done = true
+            return .None
+        }
+        if h.len() < BLOCK { fail corrupt("it ends in the middle of a header") }
+        let (sum, signed, zero): (u64, i64, bool) = (0, 0, true)
+        for i in 0..BLOCK {
+            let b = h[i]
+            if b != 0 { zero = false }
+            let b: u8 = if i >= 148 && i < 156 { ' ' } else { b }
+            sum += b.to_u64()
+            signed += if b < 128 { b.to_i64() } else { b.to_i64() - 256 }
+        }
+        if zero { r.done = true; return .None }
+        let want = number(h[148..156])?
+        if want != sum && (signed < 0 || want != signed.to_u64()) { fail corrupt("a header's checksum doesn't match") }
+        let size = if pending.size is .Some(n) { n } else { number(h[124..136])? }
+        pending.size = .None
+        r.left = size
+        r.pad = (BLOCK - size % BLOCK) % BLOCK
+        match h[156] {
+            'x' => pax(r.small(fd, stop)?, mut pending)?
+            // Global pax headers set defaults for every entry; nothing Satchel uses.
+            'g' => ()
+            'L' => pending.path = .Some(own(text(r.small(fd, stop)?)))
+            'K' => pending.link = .Some(own(text(r.small(fd, stop)?)))
+            _ => return .Some(entry(h, size, move pending))
+        }
+        r.skip(fd, stop, tell)?
+    }
+    fail corrupt("too many extended headers in a row")
+}
+
+/// The entry of header `h`, with what the headers before it said.
+priv fn entry(h: [u8], size: u64, move pending: Pending) -> satchel.archive.Entry {
+    let Pending { path, link, size: _, mtime } = move pending
+    let raw = if move path is .Some(p) { p } else {
+        let n = text(h[0..100])
+        let prefix: [u8] = if std.bytes.eq(h[257..262], "ustar") { text(h[345..500]) } else { h[0..0] }
+        let v: Vec<u8> = []
+        if prefix.len() > 0 {
+            v.push_bytes(prefix)
+            v.push_byte('/')
+        }
+        v.push_bytes(n)
+        v
+    }
+    let target = if move link is .Some(l) { l } else { own(text(h[157..257])) }
+    let mode: Option<u32> = try { .Some((number(h[100..108])? & 0xFFF).to_u32()) } catch { _ => .None }
+    let time: Option<i64> = if mtime is .Some(_) { mtime } else {
+        // A time past what's signed wraps to one before 1970, as it's written by some tools.
+        try { .Some(number(h[136..148])?.to_i64()) } catch { _ => .None }
+    }
+    let name = std.text.from_utf8_lossy(raw)
+    let lossy = !std.bytes.eq(name, raw)
+    let kind: satchel.archive.Kind = match h[156] {
+        '0' | 0 | '7' => if name.ends_with("/") { .Dir } else { .File { size } }
+        '5' => .Dir
+        '2' => .Link(std.text.from_utf8_lossy(target))
+        '1' => .Skip("hard links aren't extracted")
+        'S' => .Skip("sparse files aren't extracted")
+        '3' | '4' | '6' => .Skip("devices and FIFOs aren't extracted")
+        _ => .Skip("it's a kind of entry Satchel doesn't know")
+    }
+    satchel.archive.Entry { name, kind, mode, mtime: time, lossy }
+}
+
+/// Reads what's left of the stream after the tar's end, asking `stop` and telling how much of the
+/// file is read between reads: for a gzipped tar, so the gzip member holding the end is read to
+/// its end and its CRC and length are checked (damage there is an error, not a quiet success).
+/// Call [`Reader.last`] first.
+pub fn Reader.drain(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.archive.Error } {
+    if r.plain is .Some(_) { return }
+    loop {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        if r.src.pass(fd, stop, CHUNK)? == 0 { return }
+        tell(r.total())
+    }
+}
+
+/// Appends the next piece of the current entry's data to `out` (256 KB at most); how much, 0 once
+/// all of it is read.
+pub fn Reader.read_data(mut r: Reader, fd: satchel.fs.File, stop: satchel.Stop, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    if r.left == 0 { return 0 }
+    if stop.now() { fail satchel.archive.Error.Cancelled }
+    let n = r.pull(fd, stop, std.num.min<u64>(r.left, CHUNK), mut out)?
+    if n == 0 { fail corrupt("it ends in the middle of an entry") }
+    r.left -= n
+    n
+}
+
+/// A number written in digits, with a sign or not; `None` when it's anything else.
+priv fn digits(s: [u8], signed: bool) -> Option<(u64, bool)> {
+    let minus = signed && s.len() > 0 && s[0] == '-'
+    let i: u64 = if minus || (s.len() > 0 && s[0] == '+') { 1 } else { 0 }
+    if i == s.len() { return .None }
+    let v: u64 = 0
+    while i < s.len() {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        let .Some(n) = step(v, 10, (s[i] - '0').to_u64()) else { return .None }
+        v = n
+        i += 1
+    }
+    .Some((v, minus))
+}
+
+/// The records of a pax extended header ("<length> <key>=<value>\n") Satchel uses.
+priv fn pax(d: [u8], mut p: Pending) fails { satchel.archive.Error } {
+    let rest = d
+    while rest.len() > 0 {
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        let .Some((len, _)) = digits(rest[0..sp], false) else { fail corrupt("an extended header is damaged") }
+        if sp == rest.len() || len <= sp + 1 || len > rest.len() { fail corrupt("an extended header is damaged") }
+        let rec = rest[sp + 1..if rest[len - 1] == '\n' { len - 1 } else { len }]
+        rest = rest[len..]
+        let eq = std.bytes.find_byte(rec, 0, rec.len(), '=')
+        if eq == rec.len() { continue }
+        let (k, v) = (rec[0..eq], rec[eq + 1..])
+        if std.bytes.eq(k, "path") { p.path = .Some(own(v)) }
+        if std.bytes.eq(k, "linkpath") { p.link = .Some(own(v)) }
+        if std.bytes.eq(k, "size") { p.size = if digits(v, false) is .Some((n, _)) { .Some(n) } else { .None } }
+        if std.bytes.eq(k, "mtime") {
+            // Whole seconds: what's after the point is dropped.
+            let whole = v[0..std.bytes.find_byte(v, 0, v.len(), '.')]
+            p.mtime = if digits(whole, true) is .Some((n, minus)) && n <= 0x7FFF_FFFF_FFFF_FFFF { .Some(if minus { -n.to_i64() } else { n.to_i64() }) } else { .None }
+        }
+    }
+}
+
+/// Reads every entry of the tar, checking the running total against the limits as it goes; `rd`
+/// then has the rest of the stream after the tar's end. `free`: the bytes free on the disk it goes
+/// to, when known: the running total is held to the room there ([`satchel.archive.room`]) as it
+/// goes, so a gzipped tar too big to extract is refused at the entry that makes it so, not after
+/// decompressing all of it.
+pub fn list_from(fd: satchel.fs.File, mut rd: Reader, stop: satchel.Stop, free: Option<u64>, tell: (u64) -> ()) -> Vec<satchel.archive.Entry> needs { satchel.Os } fails { satchel.archive.Error } {
+    let v: Vec<satchel.archive.Entry> = []
+    let total: u64 = 0
+    while rd.next(fd, stop, tell)? is .Some(e) {
+        if stop.now() { fail satchel.archive.Error.Cancelled }
+        if e.kind is .File { size } {
+            total = total.saturating_add(size)
+            satchel.archive.check_size(total)?
+            if free is .Some(left) {
+                try { satchel.archive.room(total, left)? } catch { satchel.Refused { say } => fail satchel.archive.Error.Refused(say) }
+            }
+        }
+        v.push(e)
+        if v.len() > satchel.archive.limits.ENTRIES { fail satchel.archive.too_many() }
+    }
+    v
+}

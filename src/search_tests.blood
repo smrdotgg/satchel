@@ -1,0 +1,359 @@
+namespace satchel.search
+
+/// Makes these `files` in the folder `d`, each saying `contents of <its path>`; one ending in `/` is
+/// a folder.
+priv fn make(d: str, files: Vec<str>) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let root = std.path.OsPath.from_str(d)
+    for f in files {
+        if f.ends_with("/") { satchel.fs.create_dir_all(root.join_str(f[0..f.len() - 1]))?; continue }
+        if satchel.fs.parent(root.join_str(f)) is .Some(p) { satchel.fs.create_dir_all(p)? }
+        satchel.fs.write(root.join_str(f), "contents of $f")?
+    }
+}
+
+priv fn q(s: str) -> Query fails { satchel.Refused, std.NotFound } {
+    match Query.parse(s)? { .Some(q) => q, .None => fail std.NotFound {} }
+}
+
+test "a word is a case-insensitive substring" {
+    let m = q("read")?
+    assert m.matches_name("README.md") && m.matches_name("unread.txt") && m.matches_name("Readme")
+    assert !m.matches_name("rea.d")
+    assert q("ÉTÉ")?.matches_name("ÉTÉ.txt") && q("été")?.matches_name("ÉTÉ.txt")
+}
+
+test "a capital makes a word case sensitive" {
+    let m = q("README")?
+    assert m.matches_name("README.md")
+    assert !m.matches_name("readme.md") && !m.matches_name("Readme.md")
+    assert !q("ÉTÉ")?.matches_name("été.txt")
+    // Per word: the other word still ignores case.
+    let two = q("Cargo lock")?
+    assert two.matches_name("Cargo.LOCK") && !two.matches_name("cargo.lock")
+}
+
+test "star, question mark or bracket make a whole-name glob" {
+    let m = q("*.rs")?
+    assert m.matches_name("main.rs") && m.matches_name("MAIN.RS")
+    assert !m.matches_name("main.rsx") && !m.matches_name("rs.txt")
+    assert q("file?.txt")?.matches_name("file1.txt") && !q("file?.txt")?.matches_name("file10.txt")
+    assert q("[ab]*")?.matches_name("apple") && !q("[ab]*")?.matches_name("cherry")
+    // Smart case applies to globs too.
+    assert q("*.RS")?.matches_name("x.RS") && !q("*.RS")?.matches_name("x.rs")
+    // `{…}` alone isn't a glob: it's searched for as typed.
+    assert q("{a}")?.matches_name("x{a}y")
+}
+
+test "every word must match" {
+    let m = q("foo bar")?
+    assert m.matches_name("bar_foo.txt") && m.matches_name("foobar")
+    assert !m.matches_name("foo.txt") && !m.matches_name("bar.txt")
+    let year = q("*.jpg  2024")?
+    assert year.matches_name("IMG_2024_01.jpg") && !year.matches_name("IMG_2023.jpg") && !year.matches_name("2024.png")
+}
+
+test "an empty query is none, and a bad glob says why" {
+    assert Query.parse("   ")? is .None
+    let huge: str = "*"
+    for _ in 0..5 { huge.push("{1,2,3,4}") }
+    assert (try Query.parse(huge)) is .Err(e) && !e.say.is_empty()
+}
+
+test "a name matches the same as it lies in a folder's record" {
+    let low: Vec<u8> = Vec.filled(256, 0)
+    for query in ["read", "README", "été", "ÉTÉ", "*.md", "*.MD", "read .md", "a", "[r]*"] {
+        let m = q(query)?
+        for name in ["README.md", "readme.MD", "unread", "ÉTÉ.md", "été.md", "a", "x"] {
+            assert m.matches_raw(name, mut low) == m.matches_name(name)
+        }
+    }
+    // Not text: matched as it's shown.
+    assert q("photo")?.matches_raw(b"\xffPhoto.jpg", mut low) && !q("*.png")?.matches_raw(b"\xffPhoto.jpg", mut low)
+}
+
+/// Everything a walk finds (paths relative to the root, sorted) and its last counts.
+priv fn walk_all(root: std.path.OsPath, query: str, show_hidden: bool, cross_devices: bool, max: u64) -> (Vec<str>, Drained) needs { satchel.Os } fails { satchel.Refused, std.NotFound } {
+    let query = q(query)?
+    let desk = satchel.Desk.new()
+    let r = start(desk, [0, 1, 2, 3], 1, Spec { root: root.clone(), query: move query, show_hidden, cross_devices, max })
+    let names: Vec<str> = []
+    let last = Drained {}
+    while !last.done {
+        let _ = desk.take_within(5000)
+        last = r.take(desk)
+        for e in last.batch { names.push(satchel.fs.slashed(e.os)) }
+    }
+    satchel.Desk.release(move desk)
+    names.sort()
+    (names, last)
+}
+
+test "a walk finds names at every depth with their relative paths" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["notes.txt", "a/notes.md", "a/b/c/notes", "a/b/other", "notes-dir/", "x/y/"])?
+            let (found, out) = walk_all(std.path.OsPath.from_str(d), "notes", false, false, MAX_RESULTS)?
+            assert found == ["a/b/c/notes", "a/notes.md", "notes-dir", "notes.txt"]
+            assert out.visited == 10
+            assert out.unreadable == 0 && !out.capped && out.error is .None
+        }?
+    }
+}
+
+/// The entries a walk of `root` finds.
+priv fn found_in(root: std.path.OsPath, query: str) -> Vec<satchel.fs.Entry> needs { satchel.Os } fails { satchel.Refused, std.NotFound } {
+    let query = q(query)?
+    let desk = satchel.Desk.by_hand()
+    let r = start(desk, [0], 1, Spec { root: root.clone(), query: move query, show_hidden: false, cross_devices: false, max: 10 })
+    while desk.work() {}
+    let d = r.take(desk)
+    satchel.Desk.release(move desk)
+    assert d.done
+    std.mem.take(mut d.batch)
+}
+
+test "results carry what a listing shows" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["dir/file.txt", "dir/sub/"])?
+            let all = found_in(std.path.OsPath.from_str(d), "i")?
+            let (files, folders) = (0u64, 0u64)
+            let keys: Set<str> = Set.new()
+            for e in all {
+                assert keys.insert(e.key.clone())
+                if e.name == "file.txt" {
+                    files += 1
+                    assert e.os == std.path.OsPath.from_str("dir").join_str("file.txt")
+                    assert !e.is_dir && e.size == "contents of dir/file.txt".len() && e.lower == "file.txt"
+                    assert e.mtime_ms > 0 && e.key.starts_with("r") && !e.key.contains("/")
+                    assert e.id is .Some(_)
+                }
+                if e.name == "dir" {
+                    folders += 1
+                    assert e.is_dir && e.size == 0
+                }
+            }
+            assert files == 1 && folders == 1
+        }?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "linked folders are found but never entered" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["a/x.txt"])?
+            let root = std.path.OsPath.from_str(d)
+            satchel.fs.symlink(root, root.join_str("a/loop"), true)?
+            satchel.fs.symlink(root.join_str("a"), root.join_str("alias"), true)?
+            // No loop, no second path to the same file.
+            assert walk_all(root, "x", false, false, MAX_RESULTS)?.0 == ["a/x.txt"]
+            assert walk_all(root, "loop", false, false, MAX_RESULTS)?.0 == ["a/loop"]
+            // It shows as what it leads to.
+            let link = found_in(root, "loop")?
+            assert link.len() == 1 && link[0].is_link && link[0].is_dir
+        }?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "unreadable folders are skipped and counted" {
+    provide { satchel.Live, std.Unsafe } {
+        // Root reads everything: nothing to check there.
+        if satchel.ffi.Unix.geteuid() == 0 { return }
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["open/hit.txt", "locked/hit.txt", "locked2/deeper/hit.txt"])?
+            let root = std.path.OsPath.from_str(d)
+            for l in ["locked", "locked2"] { satchel.fs.set_mode(root.join_str(l), 0)? }
+            let got: Option<(Vec<str>, Drained)> = try { .Some(walk_all(root, "hit", false, false, MAX_RESULTS)?) } catch { _ => .None }
+            for l in ["locked", "locked2"] { satchel.fs.set_mode(root.join_str(l), 0o755)? }
+            assert got is .Some(_)
+            if got is .Some((found, out)) {
+                assert found == ["open/hit.txt"]
+                assert out.unreadable == 2 && out.error is .None
+            }
+        }?
+    }
+}
+
+test "an unreadable root says so" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            let (found, out) = walk_all(std.path.OsPath.from_str(d).join_str("missing"), "x", false, false, MAX_RESULTS)?
+            assert found.is_empty() && out.error is .Some(_) && out.unreadable == 0
+        }?
+    }
+}
+
+/// `/dev` holds `ptmx` itself, and `/dev/pts` (another file system) holds another.
+@target(os: "linux")
+test "other file systems are searched only when asked" {
+    provide { satchel.Live, std.Unsafe } {
+        let dev = std.path.OsPath.from_str("/dev")
+        let (a, b) = ((try satchel.fs.metadata(dev)).ok(), (try satchel.fs.metadata(dev.join_str("pts"))).ok())
+        let ready = a is .Some(a) && b is .Some(b) && a.dev != b.dev && satchel.fs.exists(dev.join_str("pts/ptmx"))
+        if !ready { return }
+        let here = walk_all(dev, "ptmx", false, false, MAX_RESULTS)?.0
+        assert here.contains("ptmx") && !here.contains("pts/ptmx")
+        assert walk_all(dev, "ptmx", false, true, MAX_RESULTS)?.0.contains("pts/ptmx")
+    }
+}
+
+test "pseudo file systems are skipped from the root" {
+    let all = never_entered(std.path.OsPath.from_str("/"))
+    if std.os.target() is .Linux { assert all == [std.path.OsPath.from_str(p) for p in ["/proc", "/sys", "/dev"]] }
+    // Searching inside one searches it.
+    assert !never_entered(std.path.OsPath.from_str("/proc/self")).contains(std.path.OsPath.from_str("/proc"))
+    if std.os.target() is .Linux {
+        assert skips_in(std.path.OsPath.from_str("/"), std.path.OsPath.from_str("/")).len() == 3
+        assert skips_in(std.path.OsPath.from_str("/"), std.path.OsPath.from_str("/usr")).is_empty()
+    }
+}
+
+test "hidden items, and everything in hidden folders, follow the toggle" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["hit.txt", ".hit-dot", ".cache/hit-inside", "seen/.hit-deep", "seen/hit"])?
+            let root = std.path.OsPath.from_str(d)
+            assert walk_all(root, "hit", false, false, MAX_RESULTS)?.0 == ["hit.txt", "seen/hit"]
+            assert walk_all(root, "hit", true, false, MAX_RESULTS)?.0 == [".cache/hit-inside", ".hit-dot", "hit.txt", "seen/.hit-deep", "seen/hit"]
+        }?
+    }
+}
+
+test "a walk stops at the result cap" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["d${i % 4}/hit$i" for i in 0..40])?
+            let (found, out) = walk_all(std.path.OsPath.from_str(d), "hit", false, false, 7)?
+            assert found.len() == 7 && out.found == 7 && out.capped
+        }?
+    }
+}
+
+/// One folder with far more matches than the cap: the walk stops reading it once the cap is reached.
+test "the cap holds inside one big folder" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["hit-$i" for i in 0..2500])?
+            let root = std.path.OsPath.from_str(d)
+            let (few, out) = walk_all(root, "hit", false, false, 7)?
+            assert few.len() == 7 && out.capped
+            assert out.visited < 100
+            // Under the cap, everything still comes, in chunks.
+            let (all, rest) = walk_all(root, "hit", false, false, 100_000)?
+            assert all.len() == 2500 && rest.visited == 2500 && !rest.capped
+        }?
+    }
+}
+
+/// Everything but the folder's first item goes unread when the walk is stopped there, as when its
+/// thread is told by the walk itself (`by_flag`) or by its lane.
+priv fn stopped_at_first(root: std.path.OsPath, by_flag: bool) needs { satchel.Os } fails { satchel.Refused, std.NotFound } {
+    let query = q("f")?
+    let w = new_walk(1, Spec { root: root.clone(), query: move query, show_hidden: false, cross_devices: false, max: 100 })
+    let stop = satchel.Stop.new()
+    let looks = 0u64
+    work_on(w, stop, { => () }) { _ =>
+        looks += 1
+        if by_flag { halt(w) } else { stop.set() }
+    }
+    let d = drain(w)
+    stop.release()
+    release_walk(move w)
+    assert d.done
+    if by_flag { assert looks == 1 && d.visited == 0 && d.found == 0 }
+    // A lane that wants something else is noticed at the next folder: the root's five, no more.
+    if !by_flag { assert looks == 5 && d.visited == 5 && d.found == 0 }
+}
+
+test "a stopped walk looks at nothing more" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["sub${i % 5}/f$i" for i in 0..50])?
+            stopped_at_first(std.path.OsPath.from_str(d), true)?
+            stopped_at_first(std.path.OsPath.from_str(d), false)?
+        }?
+    }
+}
+
+test "the window takes one batch a frame, and is told once for it" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-search") { d =>
+            make(d, ["d${i % 12}/e${i % 5}/hit$i" for i in 0..600])?
+            let query = q("hit")?
+            let desk = satchel.Desk.new()
+            let r = start(desk, [0, 1, 2, 3], 1, Spec { root: std.path.OsPath.from_str(d), query: move query, show_hidden: false, cross_devices: false, max: 10_000 })
+            let (frames, told, total, biggest) = (0u64, 0u64, 0u64, 0u64)
+            let done = false
+            while !done {
+                satchel.host.wait(desk.bell, [], 2)
+                while desk.take() is .Some(got) { if !got.last { told += 1 } }
+                let b = r.take(desk)
+                frames += 1
+                total += b.batch.len()
+                biggest = std.num.max(biggest, b.batch.len())
+                done = b.done
+                // Once for each batch taken, and once for the one to come.
+                assert told <= frames + 1
+            }
+            satchel.Desk.release(move desk)
+            assert total == 600
+            // Found in batches, not one by one.
+            assert frames < 600 && biggest > 5
+        }?
+    }
+}
+
+priv fn reached(p: str, id: Option<(u64, u64)>) -> Folder { Folder { rel: std.path.OsPath.from_str(p), id } }
+
+/// A folder reached by two paths (a bind mount of a folder on the same disk has its identity) is
+/// walked once.
+test "a folder found twice is queued once" {
+    let queue: std.VecDeque<std.path.OsPath> = std.VecDeque.new()
+    let b = Board { queue: move queue, pending: 0, asleep: 0, devices: [], entered: Set.new(), out: Drained {}, told: false, told_at: 0 }
+    let first: Vec<Folder> = [reached("photos", .Some((1, 7))), reached("mirror", .Some((1, 7))), reached("other", .Some((2, 7)))]
+    queue_folders(mut b, mut first)
+    assert b.queue.len() == 2 && b.pending == 2
+    // By another thread, later; and what has no identity is always read.
+    let more: Vec<Folder> = [reached("again", .Some((2, 7))), reached("a", .None), reached("b", .None)]
+    queue_folders(mut b, mut more)
+    assert b.queue.len() == 4 && b.pending == 4
+}
+
+/// Time to the first result and to the end, by thread count, over `SATCHEL_SEARCH_TREE` (or
+/// `/usr/share`), only read. Warm cache, median of 7.
+@tag("bench")
+test "search speed" {
+    provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } {
+        let root = std.path.OsPath.from_str(std.sys.Env.var("SATCHEL_SEARCH_TREE") ?? "/usr/share")
+        for query in ["mod.rs", "zzqx-none"] {
+            for threads in [1u64, 2, 4] {
+                let runs: Vec<(u64, u64, u64, u64)> = []
+                for _ in 0..7 { runs.push(timed(root, query, threads)?) }
+                runs.sort_by({ a, b => a.1.cmp(b.1) })
+                let (first, total, found, visited) = runs[3]
+                std.sys.Stdio.write_out("$query threads $threads: first result ${first / 1000} µs, total ${total / 1000} µs, $found found in $visited items\n")?
+            }
+        }
+    }
+}
+
+/// The first result, the end (both in nanoseconds), what was found, and the items looked at.
+priv fn timed(root: std.path.OsPath, query: str, threads: u64) -> (u64, u64, u64, u64) needs { satchel.Os } fails { satchel.Refused, std.NotFound } {
+    let query = q(query)?
+    let desk = satchel.Desk.new()
+    let from = std.sys.Clock.now()
+    let lanes: Vec<u64> = [i for i in 0..threads]
+    let r = start(desk, lanes, 1, Spec { root: root.clone(), query: move query, show_hidden: false, cross_devices: false, max: MAX_RESULTS })
+    let first = 0u64
+    let last = Drained {}
+    while !last.done {
+        let _ = desk.take_within(5000)
+        last = r.take(desk)
+        if first == 0 && !last.batch.is_empty() { first = std.sys.Clock.now() - from }
+    }
+    let total = std.sys.Clock.now() - from
+    satchel.Desk.release(move desk)
+    (first, total, last.found, last.visited)
+}

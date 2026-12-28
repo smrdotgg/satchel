@@ -1,0 +1,489 @@
+/// Opt-in measurement of the speed budgets in NORTHSTAR.md.
+///
+/// `SATCHEL_TIMING=1` logs to stderr, one line per event:
+///
+/// ```text
+/// satchel-timing first-frame main_ms=41.2 init_at_ms=3.1 init_ms=12.0 epoch_us=1762591234567890 entries=10000
+/// satchel-timing key ms=1.9 update_ms=1.1 encode_ms=0.6 refresh_hz=120
+/// satchel-timing nav ms=9.4 update_ms=3.2 encode_ms=0.7 entries=10000
+/// satchel-timing tab ms=12.1 update_ms=3.0 encode_ms=0.7 entries=10000 same_frame=1
+/// ```
+///
+/// - `first-frame`: from the top of `main` to the first frame submitted. `epoch_us` is that
+///   moment on the wall clock, so a launcher can measure from before `exec` (`scripts/bench.sh`).
+///   `init_ms` is the part spent making the first window's state, which waits a bounded time for
+///   the first folder; `init_at_ms` is when that started.
+/// - `key`: from the key's arrival (the OS event's own timestamp) to the frame it changed being
+///   submitted.
+/// - `nav`: from the request (the key or click that asked) to the frame showing the new listing.
+/// - `tab`: a key that showed a hidden tab, to the frame showing its fresh listing.
+///   `same_frame=1` when the read landed within the key's bounded wait, so the key's own frame
+///   shows it.
+/// - `preview`: a key that started a quick preview read (Space opening it, or moving the
+///   selection while it's open), to the frame showing what it read. `from=open` or `from=move`,
+///   and `kind=text|image|card|error`. A `key` line has `preview=1` when the preview was open.
+/// - `jump`: the key that opened Jump to Folder, to the frame showing its ranked folders.
+///   `cold=1` when that open read the history log (the first of a session), `folders=N` the
+///   history's size, `same_frame=1` when the load landed within the open's bounded wait.
+/// - `search-first` and `search-done`: the key that started a search walk (⌘F's first letter,
+///   or any change to the query), to the frame showing its first results, and to the frame
+///   after it finished (`stopped=1` when Esc ended it), with `found=N` and `visited=N`. A `key`
+///   line has `search=1` when a walk was streaming into the frame it drew.
+/// - `rename`: a key that changed Batch Rename's rule, to the frame showing the preview for it,
+///   with `items=N`, `same_frame=1` when it was worked out inside the key (small batches) rather
+///   than on a worker, and `regex=1` in regex mode.
+/// - `thumb-first` and `thumb-screen`: As Icons, to the frame showing the first thumbnail, and to
+///   the frame showing the last one the screen asked for (`thumbs=N` of them). A `key` line has
+///   `thumbs=N` when N thumbnails were waiting or decoding as it was handled.
+/// - `first-listing`: only when the first folder was too slow for the first frame: from the top of
+///   `main` to the frame showing it. `SATCHEL_SLOW_FIRST_READ_MS=N` (read only when timing is on)
+///   slows that read by N ms to try it.
+///
+/// "Submitted" is when the frame was handed to the GPU ([`Frame.at`]): a proxy for "pixels on
+/// screen", which come at least one refresh later.
+///
+/// `SATCHEL_BENCH=N` (implies timing) drives the app itself (`timing/bench.blood`).
+///
+/// `SATCHEL_TIMING_FILE=<path>` (implies timing) appends the lines to that file instead of
+/// stderr, for a release build on Windows, which has no console; at the first frame it also
+/// appends `satchel <ms> from=process|main epoch_us=<µs>`, the cold-start probes' line
+/// (`coldstart.blood`: on Windows from the process's creation, so it counts the loader too).
+/// `SATCHEL_EXIT_AFTER_FIRST_FRAME=1` (read only when timing is on) quits right after that frame;
+/// `SATCHEL_EXIT_AFTER_MS=N` instead quits N ms after it.
+/// The `first-frame` line splits the launch: `before_main_ms` (Windows: process creation to
+/// `main`), `init_at_ms`, `setup_at_ms` (the state is made, before the native window),
+/// `window_at_ms` (the native window exists), `frame_start_ms` (the first frame starts), then
+/// `update_ms` and `encode_ms` up to `main_ms` (submitted), all but the first from the top of
+/// `main`. `uncloaked_at_ms` (the window came on screen), `gpu_starting_at_ms`, `gpu_drew_at_ms`
+/// and `drawn_by=cpu|gpu` come from the marks `window.uncloaked`, `gpu.starting`, `gpu.drew` and
+/// `frame.first.cpu` ([`Timing.mark`]); a mark nobody made is `NaN`. When Satchel quits,
+/// `satchel-timing launch-marks` lists every mark, in ms from `main`.
+///
+/// # Off, it costs nothing
+///
+/// The main loop calls [`init`] once and keeps what it gives. Unless one of the variables is set
+/// that's `None`, and the loop asks for no [`Seen`], reads no clock and calls nothing here. The
+/// windows' own code doesn't know that it's timed.
+///
+/// On, the loop says what the first window looks like before and after whatever may change it
+/// ([`Timing.handled`] for a key, [`Timing.polled`] for answers), and each frame's times
+/// ([`Timing.frame`]).
+namespace satchel.timing
+
+/// What a window looks like, as far as timing goes. Cheap to make, and made only when timing is on.
+pub struct Seen {
+    /// The folder on screen is being read.
+    pub loading: bool = false
+    /// The folder being read, when it isn't the one shown yet.
+    pub pending: Option<std.path.OsPath> = .None
+    pub entries: u64 = 0
+    /// Counts listings landed.
+    pub lands: u64 = 0
+    /// The active pane, and its visible tab.
+    pub pane: u64 = 0
+    pub tab: u64 = 0
+    pub view: satchel.grid.ViewMode = .List
+    pub preview: Option<Preview> = .None
+    /// Count previews asked for and landed.
+    pub preview_reads: u64 = 0
+    pub preview_lands: u64 = 0
+    /// Jump is open; true while its history loads.
+    pub jump: Option<bool> = .None
+    /// Counts reads of the history, and how many folders it has.
+    pub history_loads: u64 = 0
+    pub folders: u64 = 0
+    pub search: Option<Search> = .None
+    pub batch: Option<Batch> = .None
+    /// Counts Batch Rename's plans.
+    pub batch_plans: u64 = 0
+    /// The column view is on; true while one of its columns is read.
+    pub columns: Option<bool> = .None
+    /// Count the column view's reads asked for and landed.
+    pub col_reads: u64 = 0
+    pub col_lands: u64 = 0
+    pub tiles: Option<Tiles> = .None
+}
+
+/// `kind`: `text`, `image`, `card` or `error`.
+pub struct Preview { pub loading: bool, pub kind: str }
+
+pub struct Search { pub generation: u64, pub walking: bool, pub visited: u64 = 0, pub stopped: bool = false }
+
+/// `known`: the folder's names are read. `stale`: the plan for the rule is being worked out.
+pub struct Batch { pub known: bool, pub stale: bool, pub items: u64, pub regex: bool = false }
+
+/// The thumbnails on screen, and those still waiting or decoding.
+pub struct Tiles { pub shown: u64, pub waiting: u64 }
+
+/// A frame, as the main loop measured it. Times are readings of `std.sys.Clock.now`.
+pub struct Frame {
+    /// It reached the GPU: one that didn't (the window is covered, nothing changed) shows nothing.
+    pub drawn: bool
+    /// When it started, and when it was submitted.
+    pub started: u64
+    pub at: u64
+    /// Building it, then turning it into what the GPU draws.
+    pub update_ms: f64
+    pub encode_ms: f64
+    /// The screen's rate, when known.
+    pub refresh_hz: Option<f64> = .None
+}
+
+/// What asked for a listing.
+@derive(Copy, Eq)
+priv enum Kind { Nav, Tab }
+
+@derive(Copy)
+priv struct Asked { at: u64, kind: Kind }
+
+@derive(Copy)
+priv struct Landed { at: u64, entries: u64, kind: Kind, same_frame: bool }
+
+@derive(Copy)
+priv struct KeyMade { at: u64, preview: bool, search: bool, thumbs: u64, reads: bool }
+
+@derive(Copy)
+priv struct Jumped { at: u64, cold: bool, folders: u64, same_frame: bool }
+
+@derive(Copy)
+priv struct Renamed { at: u64, items: u64, same_frame: bool, regex: bool }
+
+@derive(Copy)
+priv struct Searched { at: u64, found: u64, visited: u64, stopped: bool }
+
+priv struct Previewed { at: u64, opened: bool, kind: str }
+
+/// What was asked for and hasn't landed yet: when, and whether a part of it did.
+priv struct Waiting {
+    nav: Option<Asked> = .None
+    /// Whether that key opened the preview.
+    preview: Option<(u64, bool)> = .None
+    /// Whether that open reads the log.
+    jump: Option<(u64, bool)> = .None
+    /// Whether its first results showed.
+    search: Option<(u64, bool)> = .None
+    rename: Option<u64> = .None
+    /// Whether the first thumbnail showed.
+    tiles: Option<(u64, bool)> = .None
+}
+
+/// What keys and answers marked for the frame that shows it.
+@derive(Default)
+priv struct Marked {
+    key: Option<KeyMade>
+    landed: Option<Landed>
+    preview: Option<Previewed>
+    jump: Option<Jumped>
+    search_first: Option<Searched>
+    search_done: Option<Searched>
+    rename: Option<Renamed>
+    tile_first: Option<u64>
+    tile_done: Option<(u64, u64)>
+}
+
+/// The first frame's part: where the launch spent its time.
+priv struct Launched {
+    /// When `main` started, on both clocks (the wall's in microseconds).
+    main: u64
+    wall_us: u64
+    /// How long the process had existed when `main` started (Windows: the loader, DLL imports and
+    /// static initialisers before it), where the OS says.
+    before_main_ms: Option<f64>
+    init_at: Option<u64> = .None
+    init_done: Option<u64> = .None
+    setup_at: Option<u64> = .None
+    window_at: Option<u64> = .None
+    /// Entries in the first listing.
+    entries: u64 = 0
+    /// The first listing missed the first frame and is still on its way.
+    late: bool = false
+}
+
+/// Everything timing remembers. The main loop's.
+pub struct Timing {
+    /// `SATCHEL_TIMING_FILE`: the file the lines are appended to instead of stderr (a release build
+    /// on Windows has no console).
+    priv file: Option<std.path.OsPath>
+    /// How much later than it could the first folder is read, in milliseconds.
+    pub slow_first_read_ms: u64
+    priv start: Launched
+    /// The steps marked on the way, in the order they were first reached.
+    priv marks: Vec<(str, u64)> = []
+    /// No frame was drawn yet.
+    priv first: bool = true
+    priv waiting: Waiting = Waiting {}
+    priv marked: Marked = Marked { key: .None, landed: .None, preview: .None, jump: .None, search_first: .None, search_done: .None, rename: .None, tile_first: .None, tile_done: .None }
+    /// How long after the first frame to quit, and when that is, in nanoseconds.
+    priv exit_after: Option<u64>
+    priv exit_at: Option<u64> = .None
+    priv bench: Bench
+    priv opening: Opening = Opening {}
+}
+
+/// Whether `v` turns a switch on.
+priv fn set(name: str) -> bool needs { satchel.Os } { std.sys.Env.var_bytes(name) is .Some(v) && v.len() > 0 && !std.bytes.eq(v, "0") }
+
+priv fn number(name: str) -> Option<u64> needs { satchel.Os } {
+    if std.sys.Env.var(name) is .Some(v) { (try std.text.parse_u64(v.trim())).ok() } else { .None }
+}
+
+/// Reads `SATCHEL_TIMING` and `SATCHEL_BENCH`, at the top of `main`. `None` when timing is off.
+pub fn init() -> Option<Timing> needs { satchel.Os } {
+    let file: Option<std.path.OsPath> = if std.sys.Env.var_bytes("SATCHEL_TIMING_FILE") is .Some(p) && p.len() > 0 { .Some(std.path.OsPath.from_bytes(p)) } else { .None }
+    let rounds = std.num.min(number("SATCHEL_BENCH") ?? 0, 1_000_000)
+    if !set("SATCHEL_TIMING") && rounds == 0 && file is .None { return .None }
+    let after = number("SATCHEL_EXIT_AFTER_MS")
+    if after is .None && set("SATCHEL_EXIT_AFTER_FIRST_FRAME") { after = .Some(0) }
+    .Some(Timing {
+        file
+        slow_first_read_ms: number("SATCHEL_SLOW_FIRST_READ_MS") ?? 0
+        start: Launched { main: std.sys.Clock.now(), wall_us: satchel.coldstart.epoch_us(), before_main_ms: satchel.coldstart.since_process_created() }
+        exit_after: if after is .Some(ms) { .Some(std.num.min(ms, 1_000_000_000) * 1_000_000) } else { .None }
+        bench: read_bench(rounds)
+    })
+}
+
+/// One line of the log, to `SATCHEL_TIMING_FILE` or stderr.
+priv fn say(t: Timing, line: str) needs { satchel.Os } {
+    if t.file is .Some(p) { satchel.coldstart.append(p, line) } else { satchel.coldstart.err(line) }
+}
+
+/// `n` with `places` digits after the point.
+pub fn fixed(n: f64, places: u64) -> str { if n.is_nan() { "NaN" } else { std.text.fmt_f64_fixed_ties_even(n, places) } }
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// From `from` to `to`, in milliseconds; 0 when `to` came first.
+priv fn ms_between(from: u64, to: u64) -> f64 { if to > from { (to - from).to_f64() / 1e6 } else { 0.0 } }
+
+/// From the top of `main` to `at`, as text: `NaN` when it never came.
+priv fn since_main(t: Timing, at: Option<u64>) -> str { if at is .Some(n) { fixed(ms_between(t.start.main, n), 2) } else { "NaN" } }
+
+// ---- the launch ---------------------------------------------------------------------------------
+
+/// The first window's state is about to be made.
+pub fn Timing.init_starts(mut t: Timing) needs { satchel.Os } { t.start.init_at = .Some(std.sys.Clock.now()) }
+
+/// It's made, and looks like `now`; the native window comes next. `dir` is the folder it's on.
+pub fn Timing.setup(mut t: Timing, now: Seen, dir: std.path.OsPath) needs { satchel.Os } {
+    let at = std.sys.Clock.now()
+    t.start.init_done = .Some(at)
+    t.start.setup_at = .Some(at)
+    t.start.entries = now.entries
+    if now.loading {
+        // Timed from `main`, and reported as `first-listing` rather than as a navigation.
+        t.start.late = true
+        t.waiting.nav = .Some(Asked { at: t.start.main, kind: .Nav })
+    }
+    t.bench.target = dir.clone()
+}
+
+/// The first window's native window was just created.
+pub fn Timing.window_created(mut t: Timing) needs { satchel.Os } { if t.start.window_at is .None { t.start.window_at = .Some(std.sys.Clock.now()) } }
+
+/// The launch reached the step `name` (`window.uncloaked`, `gpu.drew`); only the first time counts.
+/// No spaces in it.
+pub fn Timing.mark(mut t: Timing, name: str) needs { satchel.Os } {
+    if marked_at(t, name) is .None { t.marks.push((name.clone(), std.sys.Clock.now())) }
+}
+
+/// When it did.
+priv fn marked_at(t: Timing, name: str) -> Option<u64> {
+    for (n, at) in t.marks { if n == name { return .Some(at) } }
+    .None
+}
+
+/// When Satchel quits: every step marked on the way, in ms from the top of `main`, as
+/// `satchel-timing launch-marks name=ms …`.
+pub fn Timing.launch_marks(t: Timing) needs { satchel.Os } {
+    let line: str = "satchel-timing launch-marks"
+    for (name, at) in t.marks {
+        let ms = if at >= t.start.main { ms_between(t.start.main, at) } else { -ms_between(at, t.start.main) }
+        line.push(" $name=${fixed(ms, 2)}")
+    }
+    say(t, line)
+}
+
+/// Whether it's time to quit, as `SATCHEL_EXIT_AFTER_FIRST_FRAME` or `SATCHEL_EXIT_AFTER_MS` asked.
+pub fn Timing.over(t: Timing) -> bool needs { satchel.Os } { t.exit_at is .Some(at) && std.sys.Clock.now() >= at }
+
+/// How many milliseconds the main loop may sleep at most, when timing has something to do later;
+/// `None`: until something happens. Nothing polls: it's one wait, with an end.
+pub fn Timing.sleep_ms(t: Timing) -> Option<u64> needs { satchel.Os } {
+    let until = t.exit_at
+    if t.bench.wakes_at is .Some(at) { until = .Some(if until is .Some(u) && u < at { u } else { at }) }
+    let end = until?
+    let now = std.sys.Clock.now()
+    .Some(if end > now { (end - now + 999_999) / 1_000_000 } else { 0 })
+}
+
+// ---- keys and answers ---------------------------------------------------------------------------
+
+/// A key that came at `at` (the OS event's own time) was handled: what it asked for is noted, a
+/// frame, and a listing that landed inside it or is now on its way. `was` is what the window
+/// looked like before it, `now` after.
+pub fn Timing.handled(mut t: Timing, at: u64, was: Seen, now: Seen) {
+    if was.batch is .Some(_) && now.batch is .Some(b) {
+        if b.stale {
+            t.waiting.rename = .Some(at)
+        } else if now.batch_plans != was.batch_plans {
+            t.marked.rename = .Some(Renamed { at, items: b.items, same_frame: true, regex: b.regex })
+        }
+    }
+    let walking = now.search is .Some(x) && x.walking
+    if walking && generation(now) != generation(was) { t.waiting.search = .Some((at, false)) }
+    if was.jump is .None && now.jump is .Some(loading) {
+        let cold = was.history_loads == 0
+        if loading { t.waiting.jump = .Some((at, cold)) } else { t.marked.jump = .Some(Jumped { at, cold, folders: now.folders, same_frame: true }) }
+    }
+    t.marked.key = .Some(KeyMade {
+        at
+        preview: now.preview is .Some(_)
+        search: walking
+        thumbs: if now.tiles is .Some(x) { x.waiting } else { 0 }
+        reads: now.col_reads != was.col_reads || (now.columns is .Some(_) && now.loading)
+    })
+    if now.preview_reads != was.preview_reads { t.waiting.preview = .Some((at, was.preview is .None)) }
+    let kind: Kind = if (now.pane, now.tab) != (was.pane, was.tab) { .Tab } else { .Nav }
+    if now.lands != was.lands && !now.loading {
+        t.marked.landed = .Some(Landed { at, entries: now.entries, kind, same_frame: true })
+    } else if now.pending is .Some(_) && now.pending != was.pending {
+        t.waiting.nav = .Some(Asked { at, kind })
+    }
+}
+
+/// The active pane's search walk, if any.
+priv fn generation(s: Seen) -> Option<u64> { if s.search is .Some(x) { .Some(x.generation) } else { .None } }
+
+/// The answers that had come were handed out: what landed is noted for the frame that shows it.
+/// `input` is when the last input came, for a navigation a click asked for. Called each time round
+/// the main loop, with what the bench does next, if it's its turn: do that, then say so
+/// ([`Timing.stepped`]).
+pub fn Timing.polled(mut t: Timing, input: Option<u64>, was: Seen, now: Seen) -> Option<Step> needs { satchel.Os } {
+    // A navigation a click (or anything but a key) asked for: the input that caused it.
+    if was.loading && t.waiting.nav is .None { t.waiting.nav = .Some(Asked { at: input ?? std.sys.Clock.now(), kind: .Nav }) }
+    if t.waiting.tiles is .Some((at, seen)) && now.tiles is .Some(x) && x.shown > 0 {
+        if !seen {
+            t.marked.tile_first = .Some(at)
+            t.waiting.tiles = .Some((at, true))
+        }
+        if x.waiting == 0 {
+            t.marked.tile_done = .Some((at, x.shown))
+            t.waiting.tiles = .None
+        }
+    }
+    if now.batch_plans != was.batch_plans && now.batch is .Some(b) && !b.stale && t.waiting.rename is .Some(at) {
+        t.marked.rename = .Some(Renamed { at, items: b.items, same_frame: false, regex: b.regex })
+        t.waiting.rename = .None
+    }
+    if t.waiting.search is .Some((at, seen)) {
+        if now.search is .Some(x) {
+            if !seen && now.entries > 0 {
+                t.marked.search_first = .Some(Searched { at, found: now.entries, visited: x.visited, stopped: false })
+                t.waiting.search = .Some((at, true))
+            }
+            if !x.walking {
+                t.marked.search_done = .Some(Searched { at, found: now.entries, visited: x.visited, stopped: x.stopped })
+                t.waiting.search = .None
+            }
+        } else {
+            t.waiting.search = .None
+        }
+    }
+    if now.history_loads != was.history_loads && t.waiting.jump is .Some((at, cold)) {
+        t.marked.jump = .Some(Jumped { at, cold, folders: now.folders, same_frame: false })
+        t.waiting.jump = .None
+    }
+    if was.loading && !now.loading && t.waiting.nav is .Some(asked) {
+        t.marked.landed = .Some(Landed { at: asked.at, entries: now.entries, kind: asked.kind, same_frame: false })
+        t.waiting.nav = .None
+    }
+    if now.preview_lands != was.preview_lands && t.waiting.preview is .Some((at, opened)) {
+        t.marked.preview = .Some(Previewed { at, opened, kind: if now.preview is .Some(p) { p.kind.clone() } else { "none" } })
+        t.waiting.preview = .None
+    }
+    // One step per drawn frame: a frame that landed a listing, a preview, a column's listing or
+    // Jump's history is that step's frame, and a step whose frame wasn't drawn yet waits for it.
+    let quiet = !was.loading && now.preview_lands == was.preview_lands && now.history_loads == was.history_loads && now.col_lands == was.col_lands
+    if t.first || !quiet { return .None }
+    next_step(mut t, now)
+}
+
+// ---- frames -------------------------------------------------------------------------------------
+
+/// What was marked since the last drawn frame, taken only if this frame was `drawn`. What keys and
+/// answers marked shows in this frame if it's drawn; one that isn't shows nothing, so what it
+/// marked waits for the next drawn frame, which is the one that shows it. (Taking it anyway lost
+/// the event: a preview that landed in a skipped frame was never logged, and the bench counted one
+/// fewer.)
+priv fn take_marked(mut t: Timing, drawn: bool) -> Option<Marked> { if drawn { .Some(std.mem.take(mut t.marked)) } else { .None } }
+
+/// A frame of the first window is over. True when the main loop must go round again rather than
+/// sleep: the bench's next step may start.
+pub fn Timing.frame(mut t: Timing, f: Frame) -> bool needs { satchel.Os } {
+    let wake = shown(mut t, f.drawn)
+    let .Some(m) = take_marked(mut t, f.drawn) else { return wake }
+    if t.first {
+        t.first = false
+        say_first(mut t, f, m)
+        if t.exit_after is .Some(ns) { t.exit_at = .Some(f.at + ns) }
+        return wake
+    }
+    let split = split_of(f)
+    if m.key is .Some(k) {
+        say(t, "satchel-timing key ms=${after(k.at, f)} $split preview=${flag(k.preview)} search=${flag(k.search)} thumbs=${k.thumbs} reads=${flag(k.reads)}")
+    }
+    if m.tile_first is .Some(at) { say(t, "satchel-timing thumb-first ms=${after(at, f)} $split") }
+    if m.tile_done is .Some((at, n)) { say(t, "satchel-timing thumb-screen ms=${after(at, f)} thumbs=$n $split") }
+    if m.search_first is .Some(x) { say(t, "satchel-timing search-first ms=${after(x.at, f)} found=${x.found} $split") }
+    if m.search_done is .Some(x) { say(t, "satchel-timing search-done ms=${after(x.at, f)} found=${x.found} visited=${x.visited} stopped=${flag(x.stopped)} $split") }
+    if m.jump is .Some(j) { say(t, "satchel-timing jump ms=${after(j.at, f)} cold=${flag(j.cold)} folders=${j.folders} same_frame=${flag(j.same_frame)} $split") }
+    if m.rename is .Some(r) { say(t, "satchel-timing rename ms=${after(r.at, f)} items=${r.items} same_frame=${flag(r.same_frame)} regex=${flag(r.regex)} $split") }
+    if m.preview is .Some(p) {
+        let from = if p.opened { "open" } else { "move" }
+        say(t, "satchel-timing preview ms=${after(p.at, f)} from=$from kind=${p.kind} $split")
+    }
+    if m.landed is .Some(l) {
+        let (ms, n) = (after(l.at, f), l.entries)
+        if t.start.late {
+            t.start.late = false
+            say(t, "satchel-timing first-listing main_ms=$ms entries=$n $split")
+        } else if l.kind is .Tab {
+            say(t, "satchel-timing tab ms=$ms entries=$n $split same_frame=${flag(l.same_frame)}")
+        } else {
+            say(t, "satchel-timing nav ms=$ms entries=$n $split")
+        }
+    }
+    wake
+}
+
+/// From `at` to `f` submitted, as text.
+priv fn after(at: u64, f: Frame) -> str { fixed(ms_between(at, f.at), 2) }
+
+priv fn split_of(f: Frame) -> str {
+    let hz = if f.refresh_hz is .Some(hz) { fixed(hz, 0) } else { "?" }
+    "update_ms=${fixed(f.update_ms, 2)} encode_ms=${fixed(f.encode_ms, 2)} refresh_hz=$hz"
+}
+
+priv fn say_first(mut t: Timing, f: Frame, m: Marked) needs { satchel.Os } {
+    let epoch = t.start.wall_us + (if f.at > t.start.main { (f.at - t.start.main) / 1000 } else { 0 })
+    let init: str = if t.start.init_at is .Some(a) && t.start.init_done is .Some(b) { fixed(ms_between(a, b), 2) } else { "0.00" }
+    let init_at: str = if t.start.init_at is .Some(_) { since_main(t, t.start.init_at) } else { "0.00" }
+    // A late first listing can still land in time for the first frame.
+    let entries = t.start.entries
+    if m.landed is .Some(l) && t.start.late {
+        t.start.late = false
+        entries = l.entries
+    }
+    let before = if t.start.before_main_ms is .Some(ms) { fixed(ms, 2) } else { "NaN" }
+    let line = "satchel-timing first-frame main_ms=${after(t.start.main, f)} before_main_ms=$before init_at_ms=$init_at init_ms=$init setup_at_ms=${since_main(t, t.start.setup_at)}"
+    line.push(" window_at_ms=${since_main(t, t.start.window_at)} frame_start_ms=${since_main(t, .Some(f.started))} uncloaked_at_ms=${since_main(t, marked_at(t, "window.uncloaked"))}")
+    line.push(" gpu_starting_at_ms=${since_main(t, marked_at(t, "gpu.starting"))} gpu_drew_at_ms=${since_main(t, marked_at(t, "gpu.drew"))}")
+    let by = if marked_at(t, "frame.first.cpu") is .Some(_) { "cpu" } else { "gpu" }
+    line.push(" drawn_by=$by epoch_us=$epoch entries=$entries ${split_of(f)}")
+    say(t, line)
+    // The cold-start probes' line: from the process's creation where known.
+    let ms = ms_between(t.start.main, f.at)
+    let total = if t.start.before_main_ms is .Some(b) { "${fixed(b + ms, 2)} from=process" } else { "${fixed(ms, 2)} from=main" }
+    say(t, "satchel $total epoch_us=$epoch")
+}

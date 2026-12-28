@@ -1,0 +1,272 @@
+/// What's selected in a folder ([`Selection`]), and Select by Pattern, Invert Selection and Select
+/// All of This Kind.
+///
+/// ⌘S opens a small box over the window: type a glob (`*.jpg`, `IMG_*`, `*.{png,jpg}`; see
+/// `pattern.blood`) and it counts the matches live ("12 of 340 match") without touching the
+/// selection. Enter replaces the selection with the matches, ⇧Enter adds them, ⌥Enter takes them
+/// out.
+///
+/// It matches the rows on screen: hidden files only while they're shown, and only what the filter
+/// lets through. Case follows the platform's usual file system (insensitive on macOS and Windows,
+/// sensitive on Linux) unless `select.case_sensitive` says otherwise.
+///
+/// Taking out every selected item leaves nothing selected, the cursor on the nearest row that
+/// isn't one of them.
+namespace satchel.select
+
+/// A folder's cursor and selection. Every function takes the rows on screen it's about.
+pub struct Selection {
+    /// The rows selected. Empty with only the cursor's row selected, or with nothing (`none`).
+    pub marked: satchel.marked.Marked
+    /// The cursor's row.
+    pub sel: u64
+    /// Where a ⇧ range starts.
+    pub anchor: u64
+    /// Nothing is selected, not even the cursor's row.
+    pub none: bool
+    /// Goes up whenever the selection is changed by hand, so a slow answer that would set it can
+    /// tell it's out of date.
+    pub picks: u64
+}
+
+pub fn Selection.new() -> Selection { Selection { marked: satchel.marked.Marked.new(), sel: 0, anchor: 0, none: false, picks: 0 } }
+
+impl std.Default for Selection { fn default() -> Selection { Selection.new() } }
+
+/// The row a command on "the item" acts on: the cursor's while it's selected, else the first
+/// selected one (the cursor may have been ⌘-clicked off); `None` with nothing selected. Never a row
+/// that isn't selected.
+pub fn Selection.selected_row(s: Selection, rows: satchel.marked.Rows) -> Option<u64> {
+    if s.marked.is_empty() { return if !s.none && s.sel < rows.len() { .Some(s.sel) } else { .None } }
+    if s.marked.contains(s.sel) { .Some(s.sel) } else { s.marked.next(0) }
+}
+
+/// Whether row `i` is part of the selection.
+pub fn Selection.is_selected(s: Selection, i: u64) -> bool {
+    if s.marked.is_empty() { !s.none && i == s.sel } else { s.marked.contains(i) }
+}
+
+/// Every selected row, in order: what's marked, or the cursor's row while it's selected.
+pub fn Selection.each(s: Selection, rows: satchel.marked.Rows, f: (u64) -> ()) {
+    if s.marked.is_empty() {
+        if s.selected_row(rows) is .Some(r) { f(r) }
+        return
+    }
+    s.marked.each(f)
+}
+
+/// How many rows are selected.
+pub fn Selection.count(s: Selection, rows: satchel.marked.Rows) -> u64 {
+    if s.marked.is_empty() { if s.selected_row(rows) is .Some(_) { 1 } else { 0 } } else { s.marked.len() }
+}
+
+/// What the selection holds, for the status bar, while two or more items are selected: how many,
+/// the files' total size, and how many folders (whose size isn't known: nothing walks them). Kept
+/// as the selection changes (`marked.blood`): no work here.
+pub fn Selection.picked_size(s: Selection) -> Option<satchel.marked.Picked> {
+    if s.marked.len() >= 2 { .Some(s.marked.picked()) } else { .None }
+}
+
+/// A plain click: just this row.
+pub fn Selection.select(mut s: Selection, i: u64, rows: satchel.marked.Rows) {
+    s.picks += 1
+    s.none = false
+    if rows.is_empty() { return }
+    s.sel = std.num.min(i, rows.len() - 1)
+    s.anchor = s.sel
+    s.marked.clear()
+}
+
+/// ⌘-click: add or remove this row.
+pub fn Selection.toggle_mark(mut s: Selection, i: u64, rows: satchel.marked.Rows) {
+    s.picks += 1
+    if i >= rows.len() { return }
+    // The cursor alone counts as selected (unless nothing is): ⌘ adds to it.
+    if s.marked.is_empty() && !s.none { let _ = s.marked.set(s.sel, true, rows) }
+    s.marked.toggle(i, rows)
+    // Toggled down to nothing: nothing selected (the cursor's row was just deselected).
+    s.none = s.marked.is_empty()
+    s.sel = i
+    s.anchor = i
+}
+
+/// ⇧-click or ⇧-arrow: everything from the anchor to row `i`.
+pub fn Selection.extend_to(mut s: Selection, i: u64, rows: satchel.marked.Rows) {
+    s.picks += 1
+    if rows.is_empty() { return }
+    let to = std.num.min(i, rows.len() - 1)
+    s.none = false
+    // Grown or shrunk from the range it was: only the rows between change.
+    s.marked.select_range(s.anchor, to, rows)
+    s.sel = to
+}
+
+pub fn Selection.select_all(mut s: Selection, rows: satchel.marked.Rows) {
+    s.picks += 1
+    s.none = rows.is_empty()
+    s.marked.select_range(0, if rows.is_empty() { 0 } else { rows.len() - 1 }, rows)
+}
+
+/// The cursor `by` rows on (back, below 0), stopping at either end; `extend` takes the selection
+/// with it.
+pub fn Selection.step(mut s: Selection, by: i64, extend: bool, rows: satchel.marked.Rows) {
+    if rows.is_empty() { return }
+    let last = rows.len() - 1
+    let at = std.num.min(s.sel, last)
+    let far = std.i64.unsigned_abs(by)
+    let to = if by < 0 { at - std.num.min(far, at) } else { at + std.num.min(far, last - at) }
+    if extend { s.extend_to(to, rows) } else { s.select(to, rows) }
+}
+
+/// Esc, or a click in empty space: no multiple selection. The cursor stays, a folder always has
+/// one.
+pub fn Selection.clear(mut s: Selection) {
+    if s.marked.is_empty() { return }
+    s.picks += 1
+    s.marked.clear()
+}
+
+/// Makes `want` the selection, moving the cursor onto it if it's off it. An empty one selects
+/// nothing, the cursor moving to the nearest row not in `avoid` (it isn't selected). False when
+/// every row is in `avoid`.
+pub fn Selection.set_selection(mut s: Selection, move want: satchel.marked.Marked, avoid: satchel.marked.Marked, rows: satchel.marked.Rows) -> bool {
+    s.picks += 1
+    s.none = want.is_empty()
+    s.marked = want
+    if s.none {
+        let n = rows.len()
+        let near: Option<u64> = .None
+        for i in s.sel..n {
+            if !avoid.contains(i) {
+                near = .Some(i)
+                break
+            }
+        }
+        let i = std.num.min(s.sel, n)
+        while near is .None && i > 0 {
+            i -= 1
+            if !avoid.contains(i) { near = .Some(i) }
+        }
+        if near is .Some(to) {
+            s.sel = to
+            s.anchor = to
+            return true
+        }
+        return n == 0
+    }
+    if !s.marked.contains(s.sel) && s.marked.next(0) is .Some(r) { s.sel = r }
+    s.anchor = s.sel
+    true
+}
+
+/// What Enter does with the matches.
+@derive(Copy, Eq, Show)
+pub enum How { Replace, Add, Remove }
+
+/// What Enter does with these keys held: ⌥ takes the matches out, ⇧ adds them.
+pub fn How.of(alt: bool, shift: bool) -> How { if alt { .Remove } else if shift { .Add } else { .Replace } }
+
+/// The rows on screen whose entry `hit` says yes to.
+pub fn matching(rows: satchel.marked.Rows, hit: (u64) -> bool) -> satchel.marked.Marked {
+    let m = satchel.marked.Marked.new()
+    for r in 0..rows.len() { if hit(rows.at(r)) { let _ = m.set(r, true, rows) } }
+    m
+}
+
+/// How many rows on screen `hit` says yes to: what the box counts on every key.
+pub fn count_matching(rows: satchel.marked.Rows, hit: (u64) -> bool) -> u64 {
+    let n: u64 = 0
+    for i in rows.entries() { if hit(i.to_u64()) { n += 1 } }
+    n
+}
+
+/// Applies the matches as `how` says. The new selection's size (0: none could be left).
+pub fn Selection.apply_matches(mut s: Selection, matches: satchel.marked.Marked, how: How, rows: satchel.marked.Rows) -> u64 {
+    let want = if how is .Replace { matches.clone() } else { s.marked.clone() }
+    if how is .Add | .Remove && want.is_empty() && !s.none { let _ = want.set(s.sel, true, rows) }
+    if how is .Add | .Remove { matches.each { r => { let _ = want.set(r, how is .Add, rows) } } }
+    let n = want.len()
+    let _ = s.set_selection(want, matches, rows)
+    n
+}
+
+/// Selects every row on screen that isn't selected, and unselects the rest: a word per 64 rows.
+/// With nothing left (everything was selected) the cursor stays where it is. How many it selected.
+pub fn Selection.invert_selection(mut s: Selection, rows: satchel.marked.Rows) -> u64 {
+    s.picks += 1
+    if s.marked.is_empty() && !s.none { let _ = s.marked.set(s.sel, true, rows) }
+    s.marked.invert(rows)
+    s.none = s.marked.is_empty()
+    if !s.marked.contains(s.sel) && s.marked.next(0) is .Some(r) { s.sel = r }
+    s.anchor = s.sel
+    s.marked.len()
+}
+
+/// The status bar's words after Invert Selection left `n` items selected.
+pub fn invert_note(n: u64) -> str {
+    if n == 0 { "Everything was selected, so the cursor's row stays" } else { "$n selected" }
+}
+
+/// Selects every row on screen of [`Selection.selected_row`]'s kind: folders for a folder (`dir`),
+/// else files with the same extension (`ext`, lower case, any case matching), or with none.
+/// `same` says whether an entry is that kind. What it selected, for the status bar.
+pub fn Selection.select_kind(mut s: Selection, dir: bool, ext: str, rows: satchel.marked.Rows, same: (u64) -> bool) -> str {
+    let of_kind = matching(rows, same)
+    let n = of_kind.len()
+    let _ = s.set_selection(of_kind, satchel.marked.Marked.new(), rows)
+    let what = if dir { "folder" } else if ext == "" { "file without an extension" } else { ".$ext file" }
+    "Selected $n $what${plural(n)}"
+}
+
+/// Select by Pattern's box, while it's open.
+pub struct PickBox {
+    /// What's in the field.
+    pub edit: ui.TextField
+    /// The live count for `counted_for`: matches and rows, or why the pattern can't be used.
+    pub count: Result<(u64, u64), str>
+    /// What it was counted for. `None` counts again at the next [`PickBox.refresh`].
+    pub counted_for: Option<Counted>
+}
+
+/// The pattern, the rows (the folder's `version`, which changes whenever they're replaced: a
+/// listing landing, hidden files shown, a filter; and how many there are, which changes when search
+/// results are appended without a new version) and the case.
+@derive(Eq)
+pub struct Counted { pub text: str, pub version: u64, pub rows: u64, pub case: satchel.pattern.Case }
+
+pub fn PickBox.new() -> PickBox { PickBox { edit: ui.TextField {}, count: .Ok((0, 0)), counted_for: .None } }
+
+/// Counts again (`count`: how many rows on screen the pattern matches) if the pattern, the rows or
+/// the case changed since: never touches the selection. True when it counted.
+pub fn PickBox.refresh(mut p: PickBox, version: u64, rows: u64, case: satchel.pattern.Case, count: (satchel.pattern.Glob) -> u64) -> bool {
+    let now = Counted { text: p.edit.value.clone(), version: version, rows: rows, case: case }
+    if p.counted_for is .Some(was) && was == now { return false }
+    p.counted_for = .Some(now)
+    let q = p.edit.value.trim()
+    p.count = if q == "" {
+        .Ok((0, rows))
+    } else {
+        try { .Ok((count(satchel.pattern.Glob.name(q, case)?), rows)) } catch { satchel.Refused { say } => .Err(say) }
+    }
+    true
+}
+
+/// Enter: the matches (the entries `hit` says yes to) replace, join or leave the selection, and the
+/// box closes. What the status bar says then; `None` with no pattern, one that can't be used, or one
+/// that finds nothing to select: the box stays open.
+pub fn PickBox.apply(p: PickBox, how: How, case: satchel.pattern.Case, mut s: Selection, rows: satchel.marked.Rows, hit: (satchel.pattern.Glob, u64) -> bool) -> Option<str> {
+    let q = p.edit.value.trim()
+    if q == "" { return .None }
+    let g = try { satchel.pattern.Glob.name(q, case)? } catch { satchel.Refused { .. } => return .None }
+    let matches = matching(rows) { i => hit(g, i) }
+    let found = matches.len()
+    if found == 0 && how != .Remove { return .None }
+    let n = s.apply_matches(matches, how, rows)
+    .Some(match how {
+        .Replace => "Selected $found item${plural(found)} matching $q"
+        .Add => "Added $found item${plural(found)} matching $q · $n selected"
+        .Remove => if n == 0 { "Unselected everything matching $q" } else { "Unselected what matches $q · $n selected" }
+    })
+}
+
+priv fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }

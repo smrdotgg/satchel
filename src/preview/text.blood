@@ -1,0 +1,233 @@
+/// Text: telling text from binary by its bytes, the encoding, and the lines the panel shows.
+namespace satchel.preview
+
+/// How a file's bytes read as text.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    Utf8
+    /// After a UTF-8 byte order mark.
+    Utf8Bom
+    Utf16Le
+    Utf16Be
+    /// Mostly UTF-8 with some invalid bytes (a broken file): shown with U+FFFD.
+    Lossy
+    /// 8-bit text that isn't UTF-8 (Latin-1, Windows' own code page): read as Windows-1252,
+    /// which is Latin-1 with printable characters where Latin-1 has control codes.
+    Windows1252
+}
+
+/// Whether `b` (a file's first bytes) is text, and how to read it. `cut` says the read stopped at
+/// its limit before the end of the file, so its last character may be cut short; at the real end of
+/// a file, trailing bytes that aren't UTF-8 count against it like any others. Not text: NUL bytes
+/// (beyond one in a thousand), or control characters (over 2%, counting the five bytes Windows-1252
+/// leaves undefined when it isn't UTF-8). Valid UTF-8 is UTF-8; UTF-8 with a few invalid bytes (up
+/// to 10%) is shown with U+FFFD, but only if it has real multi-byte characters too; anything else
+/// 8-bit is Windows-1252 (Latin-1 text has no valid multi-byte sequences: "Café" is `43 61 66 E9`).
+/// A UTF-16 byte order mark reads as UTF-16 (it's full of NULs).
+pub fn sniff_text(b: [u8], cut: bool) -> Option<Encoding> {
+    if starts(b, b"\xEF\xBB\xBF") { return .Some(.Utf8Bom) }
+    if starts(b, b"\xFF\xFE") { return .Some(.Utf16Le) }
+    if starts(b, b"\xFE\xFF") { return .Some(.Utf16Be) }
+    let (nul, ctrl, undefined) = (0u64, 0u64, 0u64)
+    for c in b {
+        if c == 0 { nul += 1 }
+        // Control characters other than tab, line breaks, form feed and escape.
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != 0x0C && c != 0x1B) || c == 0x7F { ctrl += 1 }
+        if c == 0x81 || c == 0x8D || c == 0x8F || c == 0x90 || c == 0x9D { undefined += 1 }
+    }
+    if nul * 1000 > b.len() || ctrl * 50 > b.len() { return .None }
+    let (bad, multi, at) = (0u64, 0u64, 0u64)
+    while at < b.len() {
+        let (n, valid) = utf8_step(b, at)
+        at += n
+        if valid {
+            if n > 1 { multi += 1 }
+        } else if !(cut && at == b.len()) {
+            // An incomplete sequence at the very end of a read that stopped at its limit is a
+            // character cut short, not a bad byte. ("Caf\xE9" at the end of a file is Latin-1.)
+            bad += n
+        }
+    }
+    if bad == 0 { return .Some(.Utf8) }
+    if multi > 0 && bad * 10 <= b.len() { return .Some(.Lossy) }
+    if (ctrl + undefined) * 50 <= b.len() { .Some(.Windows1252) } else { .None }
+}
+
+priv fn starts(b: [u8], with: [u8]) -> bool { b.len() >= with.len() && std.bytes.eq(b[0..with.len()], with) }
+
+/// The character at `at`: its length and true, or, where the bytes aren't UTF-8, how many of them
+/// one U+FFFD stands for (the longest start of a character there, at least one byte) and false.
+priv fn utf8_step(b: [u8], at: u64) -> (u64, bool) {
+    let c = b[at]
+    if c < 0x80 { return (1, true) }
+    // How many bytes follow, and what the first of them may be: this is what refuses overlong
+    // forms, surrogates and anything past U+10FFFF.
+    if c < 0xC2 || c > 0xF4 { return (1, false) }
+    let more: u64 = if c < 0xE0 { 1 } else if c < 0xF0 { 2 } else { 3 }
+    let lo: u8 = if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 }
+    let hi: u8 = if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF }
+    for i in 1..=more {
+        if at + i >= b.len() { return (i, false) }
+        let x = b[at + i]
+        let ok = if i == 1 { x >= lo && x <= hi } else { x >= 0x80 && x <= 0xBF }
+        if !ok { return (i, false) }
+    }
+    (more + 1, true)
+}
+
+/// Windows-1252's characters for bytes 0x80–0x9F (where Latin-1 has control codes); its five
+/// undefined bytes show as U+FFFD. 0xA0–0xFF are Latin-1's, the same code points.
+priv const CP1252_HIGH: [u32; 32] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+]
+
+priv fn cp1252(b: u8) -> u32 { if b >= 0x80 && b <= 0x9F { CP1252_HIGH[b - 0x80] } else { b.to_u32() } }
+
+priv const REPLACEMENT: u32 = 0xFFFD
+
+/// `bytes` (after their byte order mark) read as UTF-16; a lone surrogate shows as U+FFFD, and an
+/// odd byte at the end is dropped.
+priv fn utf16(bytes: [u8], little: bool) -> str {
+    let out = std.text.with_capacity(bytes.len())
+    let unit = 0u32
+    let high = 0u32
+    for i in 0..bytes.len() / 2 {
+        let (a, b) = (bytes[i * 2].to_u32(), bytes[i * 2 + 1].to_u32())
+        unit = if little { a | (b << 8) } else { b | (a << 8) }
+        let low = unit >= 0xDC00 && unit <= 0xDFFF
+        if high != 0 {
+            if low {
+                out.push_scalar(0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00))
+                high = 0
+                continue
+            }
+            out.push_scalar(REPLACEMENT)
+            high = 0
+        }
+        if unit >= 0xD800 && unit <= 0xDBFF { high = unit } else { out.push_scalar(if low { REPLACEMENT } else { unit }) }
+    }
+    if high != 0 { out.push_scalar(REPLACEMENT) }
+    out
+}
+
+/// The length of `b` without the U+FFFD characters at its end.
+priv fn without_replacement(b: [u8]) -> u64 {
+    let end = b.len()
+    while end >= 3 && b[end - 3] == 0xEF && b[end - 2] == 0xBF && b[end - 1] == 0xBD { end -= 3 }
+    end
+}
+
+/// The bytes as text, before it is laid out.
+priv fn decoded(bytes: [u8], enc: Encoding, truncated: bool) -> str {
+    match enc {
+        .Utf8 => {
+            let out = std.text.from_utf8_lossy(bytes)
+            // A character cut by the bounded read shows as U+FFFD at the end: drop it.
+            if !truncated { return out }
+            let end = without_replacement(out)
+            let kept: view str = out[0..end]
+            kept.to_owned()
+        }
+        .Utf8Bom => std.text.from_utf8_lossy(bytes[3..])
+        .Lossy => std.text.from_utf8_lossy(bytes)
+        .Windows1252 => {
+            let out = std.text.with_capacity(bytes.len() + bytes.len() / 8)
+            for b in bytes { out.push_scalar(cp1252(b)) }
+            out
+        }
+        .Utf16Le => utf16(bytes[2..], true)
+        .Utf16Be => utf16(bytes[2..], false)
+    }
+}
+
+/// The head of a text file, ready to show line by line.
+@derive(Eq, Show)
+pub struct Text {
+    /// Tabs expanded and control characters replaced.
+    pub text: str
+    /// Each line's byte range in `text`, without its line break.
+    pub lines: Vec<Line>
+    /// The longest line, in characters, for the panel's scroll width.
+    pub cols: u64
+    /// What the panel should say about it: truncated, not UTF-8, lines cut.
+    pub note: Option<str>
+}
+
+/// Where a line is in [`Text`]'s `text`.
+@derive(Copy, Eq, Show)
+pub struct Line { pub start: u32, pub end: u32 }
+
+pub fn Text.line(t: Text, i: u64) -> view str {
+    let empty: view str = ""
+    if i >= t.lines.len() { return empty }
+    let l = t.lines[i]
+    t.text[l.start.to_u64()..l.end.to_u64()]
+}
+
+/// Lays out the head of a text file for the panel: decoded, tabs expanded, control characters shown
+/// as U+FFFD, lines over [`MAX_COLS`] cut. `total` is the file's size, for the note when `truncated`.
+pub fn text(bytes: [u8], truncated: bool, total: u64) -> Option<Text> {
+    let .Some(enc) = sniff_text(bytes, truncated) else { return .None }
+    let all = decoded(bytes, enc, truncated)
+    let out = std.text.with_capacity(all.len() + all.len() / 16)
+    let lines: Vec<Line> = []
+    let (cols, cut) = (0u64, false)
+    let end = if all.len() > 0 && all.byte(all.len() - 1) == '\n' { all.len() - 1 } else { all.len() }
+    let at = 0u64
+    // A file that is one line break is no lines; so is an empty one.
+    while end > 0 && at <= end {
+        let stop = std.bytes.find_byte(all, at, end, '\n')
+        let to = if stop > at && all.byte(stop - 1) == '\r' { stop - 1 } else { stop }
+        let start = out.len().to_u32()
+        let (col, over) = lay(all[at..to], mut out)
+        cut = cut || over
+        cols = std.num.max<u64>(cols, col)
+        lines.push(Line { start, end: out.len().to_u32() })
+        at = stop + 1
+    }
+    let notes: Vec<str> = []
+    if truncated { notes.push("Showing the first ${satchel.fs.fmt_size(TEXT_MAX)} of ${satchel.fs.fmt_size(total)}") }
+    match enc {
+        .Lossy => notes.push("Not valid UTF-8: invalid bytes show as �")
+        .Windows1252 => notes.push("Shown as Windows-1252")
+        .Utf16Le | .Utf16Be => notes.push("UTF-16")
+        _ => {}
+    }
+    if cut { notes.push("Lines over $MAX_COLS characters are cut") }
+    let note: Option<str> = if notes.is_empty() { .None } else { .Some(std.text.join(notes, " · ")) }
+    .Some(Text { text: out, lines, cols, note })
+}
+
+/// Adds one line to `out`: how many columns it takes, and whether it was cut.
+priv fn lay(line: [u8], mut out: str) -> (u64, bool) {
+    let (col, at) = (0u64, 0u64)
+    while at < line.len() {
+        if col >= MAX_COLS {
+            out.push("…")
+            return (col + 1, true)
+        }
+        let c = line[at]
+        if c == '\t' {
+            let to = (col / TAB + 1) * TAB
+            for _ in col..to { out.push_byte(' ') }
+            col = to
+            at += 1
+            continue
+        }
+        if c >= 0x20 && c < 0x7F {
+            out.push_byte(c)
+            at += 1
+        } else {
+            let (n, valid) = utf8_step(line, at)
+            // U+0080 to U+009F are control characters too: C2 80 to C2 9F.
+            if n == 1 || !valid || (c == 0xC2 && line[at + 1] < 0xA0) { out.push_scalar(REPLACEMENT) } else { push_bytes(mut out, line[at..at + n]) }
+            at += n
+        }
+        col += 1
+    }
+    (col, false)
+}
+
+/// Adds bytes known to be whole characters.
+priv fn push_bytes(mut out: str, b: [u8]) { if (try std.text.push_utf8(mut out, b)) is .Err(_) { out.push_scalar(REPLACEMENT) } }

@@ -1,0 +1,311 @@
+/// The commands that act on files: starting an operation, taking what it came to (the note, the question
+/// it raised, the rename that follows New File and New Folder), and showing what changed on disk. The
+/// operations are `satchel.ops`, and the one running is the app's (`src/app/job.blood`).
+///
+/// Every action carries the identities its items had when they were listed or found ([`checked`]), and the
+/// folder it goes into as it was listed: the worker leaves alone whatever isn't that any more.
+namespace satchel.app
+
+/// `op`, checked against `expect` first when there's anything to check.
+fn checked(move op: satchel.ops.Op, move expect: satchel.ops.Checks) -> satchel.ops.Op {
+    if expect.items.is_empty() { op } else { .Checked { expect: move expect, op: Box.new(move op) } }
+}
+
+fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// The trash operations use: with no screen (tests), never the user's own.
+fn App.bin(app: App) -> satchel.ops.Bin { if app.opened is .Some(_) { .Beside } else { .System } }
+
+/// The trashes counted and emptied, likewise.
+fn App.trashes(app: App) -> satchel.trash.Trashes { if app.opened is .Some(_) { .Only(app.bins.clone()) } else { .System } }
+
+// ---- starting -----------------------------------------------------------------------------------
+
+/// Starts a file operation on a worker. One at a time: false when one is still running, saying so.
+pub fn State.start(mut s: State, mut app: App, move op: satchel.ops.Op) -> bool needs { satchel.Os } { s.start_job(mut app, move op, .None, .None) }
+
+/// [`State.start`], for one that goes into a folder that must still be `dest_id` when the worker starts
+/// (with the verb its refusal says).
+pub fn State.start_into(mut s: State, mut app: App, move op: satchel.ops.Op, dest_id: Option<(satchel.ops.DestId, str)>) -> bool needs { satchel.Os } {
+    s.start_job(mut app, move op, dest_id, .None)
+}
+
+/// [`State.start_into`]; `undoing`: the outcome an undo or redo takes back.
+priv fn State.start_job(mut s: State, mut app: App, move op: satchel.ops.Op, dest_id: Option<(satchel.ops.DestId, str)>, undoing: Option<u64>) -> bool needs { satchel.Os } {
+    if app.busy() {
+        s.note = .Some(s.busy_note(app))
+        return false
+    }
+    s.forget_leftovers(mut app)
+    s.note = .None
+    let bin = app.bin()
+    app.start_op(s.win, satchel.ops.Ask { op: move op, dest_id: dest_id.clone(), bin }, undoing)
+}
+
+/// Why a command that starts a file operation can't run: one is running, here or in another window.
+fn State.busy_why(s: State, app: App) -> str { if app.owns_op(s.win) { BUSY } else { BUSY_ELSEWHERE } }
+
+/// Why a new operation can't start while one runs: Esc cancels it here; in another window, it's there to
+/// cancel.
+priv fn State.busy_note(s: State, app: App) -> str { if app.owns_op(s.win) { "Still working on the last operation (Esc cancels it)" } else { BUSY_ELSEWHERE } }
+
+/// What every copy or move into a folder the user chose on screen goes through (a drop, F5 and F6 into the
+/// other pane): into `dest` as it was listed, the worker refusing a folder put in its place since, and one
+/// whose identity wasn't known taking nothing, each item checked against `expect`. `verb` is what its
+/// refusal says wasn't done.
+fn State.send_into(mut s: State, mut app: App, move files: Vec<std.path.OsPath>, dest: satchel.ops.Dest, move expect: satchel.ops.Checks, mv: bool, verb: str) needs { satchel.Os } {
+    let .Some(id) = dest.id else {
+        s.note = .Some("Nothing was $verb: “${satchel.ops.name_of(dest.path)}” isn't read yet, so Satchel can't tell it's the folder shown")
+        return
+    }
+    let into = dest.path.clone()
+    let op: satchel.ops.Op = if mv { .Move { sources: move files, dest: into } } else { .Copy { sources: move files, dest: into } }
+    let _ = s.start_into(mut app, checked(move op, move expect), .Some((id, verb.clone())))
+}
+
+/// F5 / F6: copies or moves the selection into the other pane's folder, as a paste would (on a worker,
+/// never over anything, undoable), into that folder as its pane listed it.
+pub fn State.send_to_other_pane(mut s: State, mut app: App, mv: bool) needs { satchel.Os } {
+    let dest: Option<satchel.ops.Dest> = if s.other() is .Some(o) { .Some(o.dest()) } else { .None }
+    let .Some(into) = dest else { s.note = .Some(NOT_SPLIT); return }
+    let sources = s.target_paths()
+    if sources.is_empty() { return }
+    let expect = s.panes[s.active].f.target_checks()
+    s.send_into(mut app, move sources, into, move expect, mv, if mv { "moved" } else { "copied" })
+}
+
+/// The one folder all of `paths` are in.
+fn one_folder(paths: Vec<std.path.OsPath>) -> Option<std.path.OsPath> {
+    if paths.is_empty() { return .None }
+    let dir = satchel.fs.parent(paths[0])
+    if dir is .None || paths.any({ p => satchel.fs.parent(p) != dir }) { return .None }
+    dir
+}
+
+/// Copies of the selection beside it ("name copy"). In a search the items are in their own folder, not the
+/// root's ([`State.unavailable`] makes sure there's one).
+pub fn State.duplicate(mut s: State, mut app: App) needs { satchel.Os } {
+    let sources = s.target_paths()
+    let .Some(dest) = one_folder(sources) else { return }
+    let expect = s.panes[s.active].f.target_checks()
+    let _ = s.start(mut app, checked(.Copy { sources: move sources, dest: dest }, move expect))
+}
+
+/// Compress: the selection into one `.zip` beside it ("Photos.zip", or "Archive.zip" for several). In a
+/// search the items are in their own folder, likewise.
+pub fn State.compress_selected(mut s: State, mut app: App) needs { satchel.Os } {
+    let sources = s.target_paths()
+    let .Some(dir) = one_folder(sources) else { return }
+    let expect = s.panes[s.active].f.target_checks()
+    let _ = s.start(mut app, checked(.Compress { sources: move sources, dir: dir }, move expect))
+}
+
+/// What the commands that take the selection as it is do with it.
+@derive(Copy)
+priv enum Plain { Extract, Trash, PutBack, Link }
+
+priv fn State.act_on_selected(mut s: State, mut app: App, what: Plain) needs { satchel.Os } {
+    let paths = s.target_paths()
+    if paths.is_empty() { return }
+    let expect = s.panes[s.active].f.target_checks()
+    let op: satchel.ops.Op = match what {
+        .Extract => .Extract { archives: move paths }
+        .Trash => .Trash { sources: move paths }
+        .PutBack => .PutBack { items: move paths }
+        .Link => .MakeLinks { items: move paths }
+    }
+    let _ = s.start(mut app, checked(move op, move expect))
+}
+
+/// Extract Here: each selected archive into a folder beside it.
+pub fn State.extract_selected(mut s: State, mut app: App) needs { satchel.Os } { s.act_on_selected(mut app, .Extract) }
+
+pub fn State.trash_selected(mut s: State, mut app: App) needs { satchel.Os } { s.act_on_selected(mut app, .Trash) }
+
+/// "Put Back": the selected items in a Trash go back where they came from.
+pub fn State.put_back_selected(mut s: State, mut app: App) needs { satchel.Os } { s.act_on_selected(mut app, .PutBack) }
+
+/// Make Symbolic Link: a link beside each selected item. They're selected once listed.
+pub fn State.make_links(mut s: State, mut app: App) needs { satchel.Os } { s.act_on_selected(mut app, .Link) }
+
+/// "Empty Trash…", confirmed: the items the dialog's count found, each deleted only while it's still that
+/// item (on Windows the shell empties the Recycle Bin it counted). Never without a count: the dialog offers
+/// no button before one lands, and nothing here lists the Trash afresh.
+fn State.empty_trash(mut s: State, mut app: App) needs { satchel.Os } {
+    let sum = std.mem.take(mut s.trash_count) ?? satchel.trash.Summary {}
+    app.cancel(s.lanes.count)
+    let .Some(n) = sum.count else {
+        s.note = .Some("Empty the ${satchel.trash.BIN} once it's counted")
+        return
+    }
+    if n == 0 || (sum.items is .Some(v) && v.is_empty()) {
+        s.note = .Some("Nothing in the ${satchel.trash.BIN} to empty")
+        return
+    }
+    let _ = s.start(mut app, .EmptyTrash { items: sum.items.clone() })
+}
+
+/// Undoes the last operation on a worker, which checks the disk first. The record comes off the stack only
+/// while the undo runs: if it's refused, fails or is cancelled, the worker hands back what's left and
+/// [`App.finished_op`] puts it back (undoing isn't itself undoable).
+pub fn State.undo_last(mut s: State, mut app: App) needs { satchel.Os } { s.take_back(mut app, false) }
+
+/// Redoes the last undone operation: the undo's own reverse, checked against the disk as the undo left it,
+/// so it refuses (and stays on the redo stack) when anything changed since. A redone operation goes back on
+/// the undo stack.
+pub fn State.redo_last(mut s: State, mut app: App) needs { satchel.Os } { s.take_back(mut app, true) }
+
+priv fn State.take_back(mut s: State, mut app: App, redo: bool) needs { satchel.Os } {
+    if app.busy() {
+        s.note = .Some(s.busy_note(app))
+        return
+    }
+    let last = if redo { app.redo.try_pop() } else { app.undo.try_pop() }
+    let .Some((n, u)) = move last else {
+        s.note = .Some(if redo { "Nothing to redo" } else { "Nothing to undo" })
+        return
+    }
+    let _ = s.start_job(mut app, .Undo(move u), .None, .Some(n))
+}
+
+/// Esc or Cancel File Operation: stops the running operation, if it can be stopped, and says so.
+fn State.cancel_job(mut s: State, mut app: App) {
+    let .Some(j) = app.job else { return }
+    let can = j.cancellable
+    s.note = .Some(if can { "Cancelling…" } else { "${j.verb} can't be stopped once it has started" })
+    if can { app.cancel_op() }
+}
+
+// ---- what it came to ----------------------------------------------------------------------------
+
+/// "Copying… 3 of 12 · 1.2 GB of 4 GB" for the status bar, in the window whose operation it is.
+pub fn State.job_status(s: State, app: App) -> Option<str> {
+    let .Some(j) = app.job else { return .None }
+    if j.owner != s.win { return .None }
+    let p = j.progress
+    let total = std.num.max(p.items_total, 1)
+    let say = "${j.verb}… ${std.num.min(p.items_done + 1, total)} of $total"
+    if p.bytes_total > 0 { say.push(" · ${satchel.fs.fmt_size(p.bytes_done)} of ${satchel.fs.fmt_size(p.bytes_total)}") }
+    .Some(say)
+}
+
+/// Takes the operation this window owns once it's done: says how it went, asks what it raised, and shows
+/// what changed, here and in every other window.
+fn State.take_outcome(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(got) = app.finished_op(s.win) else { return }
+    let Finished { out: came, number, verb, total, mine } = move got
+    let out = move came
+    // What changed on disk, for every window: this one's panes below, the others' through their mail (each
+    // reads the folders it shows that changed, keeping its selection).
+    let changed = Changed {
+        moved: std.mem.take(mut out.moved), removed: std.mem.take(mut out.removed), canon: std.mem.take(mut out.canon)
+        reidentified: std.mem.take(mut out.reidentified), folders: std.mem.take(mut out.folders)
+    }
+    app.tell_others(s.win, .Changed(changed.clone()))
+    // Items the trash left because their disk has none: one question for all of them.
+    let asks = !out.no_trash.is_empty()
+    let left = std.mem.take(mut out.no_trash)
+    // A trash and a delete have no results to select: what they did is what's gone.
+    let n = if verb == "Moving to Trash" || verb == "Deleting" || verb == satchel.ops.EMPTYING { changed.removed.len() } else { out.results.len() }
+    let failed = out.refused is .Some(_) || !out.errors.is_empty()
+    let note = outcome_note(out, verb, n, total, asks)
+    // What it adds (an item Put Back gave a free name).
+    if !out.notes.is_empty() { note.push(". ${out.notes[0]}${and_more(out.notes.len())}") }
+    // The inline rename, New Folder and New File have nothing to say when they go well.
+    let silent = out.quiet && !failed && out.said is .None
+    s.note = if silent { .None } else { .Some(note.clone()) }
+    s.alert = if failed { .Some(note.clone()) } else { .None }
+    // This outcome's note, so an undo of it from any window takes it away.
+    s.note_of = if silent { .None } else { .Some((number, note)) }
+    s.end_rename()
+    s.changed_on_disk(mut app, changed, out.results)
+    s.made = .None
+    if mine && (verb == satchel.ops.NEW_FOLDER || verb == satchel.ops.NEW_FILE) && !out.results.is_empty() { s.expect_made(mut app, out.results[0], out.made) }
+    if asks { s.ask_with(mut app, satchel.confirm.Ask.delete(move left, .Some(out.no_trash_why ?? ""))) }
+}
+
+/// " (+2 more)", for all but the first of `n`.
+priv fn and_more(n: u64) -> str { if n > 1 { " (+${n - 1} more)" } else { "" } }
+
+/// What an operation says when it's over: `n` items done of `total`; `asks`: a question about the rest
+/// follows.
+priv fn outcome_note(out: satchel.ops.Outcome, verb: str, n: u64, total: u64, asks: bool) -> str {
+    let bin = satchel.trash.BIN
+    if out.refused is .Some(why) { return why.clone() }
+    if out.said is .Some(said) { return said.clone() }
+    if verb == "Deleting" { return deleted_note(out, n, total, "") }
+    if verb == satchel.ops.EMPTYING {
+        if !out.cancelled && out.errors.is_empty() && n == total { return "Emptied the $bin: deleted $n item${plural(n)} permanently" }
+        return deleted_note(out, n, total, " in the $bin")
+    }
+    if !out.errors.is_empty() { return "${out.errors[0]}${and_more(out.errors.len())}" }
+    if out.cancelled { return "Cancelled after $n item${plural(n)}" }
+    if verb == "Moving to Trash" { return if n == 0 && asks { "Nothing was moved to the $bin" } else { "Moved $n item${plural(n)} to the $bin" } }
+    if out.undid is .Some((what, redo)) { return satchel.ops.undone_note(what, redo, out.results) }
+    if verb == satchel.ops.MAKING_LINKS { return "Made $n link${plural(n)}" }
+    let done = if verb == "Copying" { "Copied" } else if verb == "Moving" { "Moved" } else if verb == "Renaming" { "Renamed" }
+        else if verb == "Redoing" { "Redid" } else if verb == "Putting Back" { "Put back" } else { "Restored" }
+    "$done $n item${plural(n)}"
+}
+
+/// What a permanent delete did, in words: how many items are gone (they stay gone, even after a cancel),
+/// what it left and why. `place` says where they were (" in the Trash"), or is empty.
+fn deleted_note(out: satchel.ops.Outcome, n: u64, total: u64, place: str) -> str {
+    let gone = if n == total { "Deleted $n item${plural(n)}$place permanently" } else { "Deleted $n of $total item${plural(total)}$place permanently" }
+    if out.cancelled {
+        let partly = if out.partly is .Some(p) { "; “${satchel.ops.name_of(p)}” was partly deleted" } else { "" }
+        return "Cancelled: $gone$partly"
+    }
+    if out.errors.is_empty() { return gone }
+    "$gone. ${out.errors[0]}${and_more(out.errors.len())}"
+}
+
+/// What a file operation changed (`c`), in this window: renamed and moved items show where they are now at
+/// once (a fresh read or a recheck follows; a search still walking remembers them for the batches still to
+/// come), an inline rename's label goes, rows whose identity Satchel's action changed take the new one, and
+/// every pane on a changed folder reads it again, selecting those of `select` that landed there.
+fn State.changed_on_disk(mut s: State, mut app: App, c: Changed, select: Vec<std.path.OsPath>) needs { satchel.Os } {
+    for ix in 0..s.panes.len() {
+        if s.panes[ix].f.searching() { s.search_moved(ix, c) } else {
+            // An inline rename's label goes (its row renamed, or back to its own name), or stays while the
+            // listing is too big to look through; the other renames after.
+            let done = s.panes[ix].f.land_pending(c.moved)
+            let rest = [(m.0.clone(), m.1.clone()) for m in c.moved if satchel.fs.parent(m.0) == satchel.fs.parent(m.1) && !done.any({ d => d.0 == m.0 && d.1 == m.1 })]
+            s.panes[ix].f.renamed_paths(rest)
+        }
+        s.panes[ix].f.reidentify(c.reidentified)
+    }
+    s.refresh(mut app, c, select)
+    // The space an operation freed or took: each pane's volume read again, once (a pane reading its folder
+    // again asked already; a newer request replaces an older one).
+    for p in mut s.panes { if p.f.pending is .None && !p.f.searching() { p.f.ask_free(mut app.spaces) } }
+}
+
+/// Pane `ix`'s search shows what moved where it is now.
+priv fn State.search_moved(mut s: State, ix: u64, c: Changed) needs { satchel.Os } {
+    if c.moved.is_empty() && c.removed.is_empty() { return }
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.search) else { return }
+    let q = move took
+    let pairs = q.note_moves(s.panes[ix].f.cwd, c.moved, c.removed, c.canon)
+    s.panes[ix].f.search = .Some(move q)
+    s.panes[ix].f.renamed_paths(pairs)
+}
+
+/// After folders changed on disk: every pane whose visible tab shows one of them reads it again (a hidden
+/// tab reads when it's shown), as `satchel.folder.Folder.refresh` says. A search looks again at the results
+/// the change could touch (through the folders' canonical paths, also when it reached them another way),
+/// and doesn't walk again.
+priv fn State.refresh(mut s: State, mut app: App, c: Changed, select: Vec<std.path.OsPath>) needs { satchel.Os } {
+    for ix in 0..s.panes.len() {
+        if s.panes[ix].f.search is .Some(q) {
+            let root = s.panes[ix].f.cwd
+            let (folders, landed): (Vec<std.path.OsPath>, Vec<std.path.OsPath>) = ([], [])
+            for f in c.folders { if q.root_based(root, f.0, c.canon) is .Some(p) { folders.push(p) } }
+            for p in select { if q.root_based(root, p, c.canon) is .Some(p) { landed.push(p) } }
+            s.recheck_search(mut app, ix, folders, landed)
+            continue
+        }
+        let req = app.next_request()
+        if s.panes[ix].f.refresh(req, c.folders, select) { s.send(mut app, ix) }
+    }
+}

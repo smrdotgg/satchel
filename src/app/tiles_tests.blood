@@ -1,0 +1,184 @@
+/// The icon view's thumbnails in the window: only the cells on screen, two at once, and gone with their grid.
+namespace satchel.app
+
+/// The active pane's grid is laid out: 4 cells across, rows `a` to `b` on screen.
+priv fn see(mut r: Rig, a: u64, b: u64) needs { satchel.Os } { see_in(mut r, r.s.active, a, b) }
+
+priv fn see_in(mut r: Rig, ix: u64, a: u64, b: u64) needs { satchel.Os } {
+    r.s.panes[ix].f.grid_cols = 4
+    r.s.panes[ix].f.grid_rows = .Some(satchel.band.Range { start: a, end: b })
+    let _ = r.s.sync_tiles(mut r.app)
+    r.carry()
+}
+
+/// How many thumbnails the active pane shows, and how many it waits for.
+priv fn counts(r: Rig) -> (u64, u64) { r.s.thumbs.counts(r.s.panes[r.s.active].f.id) }
+
+/// The rows of the active pane that show one.
+priv fn thumbed(r: Rig) -> Vec<u64> {
+    let id = r.s.panes[r.s.active].f.id
+    [i for i in 0..r.s.panes[r.s.active].f.visible.len() if r.s.thumbs.shown(id, i) is .Some(_)]
+}
+
+/// A window on the icons of a folder of `n` images.
+priv fn icons(name: str, n: u64) -> Rig needs { satchel.Os } fails { std.sys.IoError, satchel.fs.IoError } {
+    let rig = Rig.new(name)?
+    let png = satchel.preview.a_png(8, 8, Vec.filled(256, 200u8))
+    let made = try {
+        satchel.fs.create_dir(rig.path("d"))?
+        for i in 0..n { satchel.fs.write(rig.path("d").join_str("i${i / 100}${i / 10 % 10}${i % 10}.png"), png)? }
+    }
+    if made is .Err(e) { rig.close(); fail e }
+    rig.go(rig.path("d"))
+    rig
+}
+
+test "only the cells on screen are thumbnailed, two at once" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = icons("satchel-tiles-visible", 40)?
+        defer rig.close()
+        // The list decodes nothing.
+        see(mut rig, 0, 3)
+        assert counts(rig) == (0, 0) && rig.s.thumbs.busy() == 0
+        rig.run(.AsIcons)
+        rig.app.desk.hold(true)
+        see(mut rig, 0, 3)
+        assert counts(rig) == (0, 12) && rig.s.thumbs.busy() == 2
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert counts(rig) == (12, 0) && thumbed(rig) == [i for i in 0..12]
+        assert rig.s.thumbs.busy() == 0 && rig.s.pictures.len() == 12
+        // Said again, nothing is asked for.
+        see(mut rig, 0, 3)
+        assert rig.s.thumbs.busy() == 0 && counts(rig) == (12, 0)
+        // Back to the list: they go.
+        rig.run(.AsList)
+        assert counts(rig) == (0, 0) && rig.s.pictures.len() == 0
+        // Nothing to thumbnail, nothing kept.
+        rig.fill(["plain/", "plain/a.txt", "plain/b/"])?
+        rig.go(rig.path("plain"))
+        rig.run(.AsIcons)
+        see(mut rig, 0, 1)
+        assert counts(rig) == (0, 0) && rig.s.thumbs.busy() == 0
+    }
+}
+
+test "scrolling stops and drops what left the screen" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = icons("satchel-tiles-scroll", 40)?
+        defer rig.close()
+        rig.run(.AsIcons)
+        rig.app.desk.hold(true)
+        see(mut rig, 0, 2)
+        assert rig.s.thumbs.busy() == 2
+        // The two decoding are told to stop, the rest never start, and the places are free when those end.
+        see(mut rig, 6, 8)
+        assert counts(rig) == (0, 8) && rig.s.thumbs.busy() == 2
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert thumbed(rig) == [i for i in 24..32] && rig.s.pictures.len() == 8
+        // Half a screen on: what stays on screen is kept, and the rest goes.
+        let id = rig.s.panes[0].f.id
+        let kept = rig.s.thumbs.shown(id, 28)
+        see(mut rig, 7, 9)
+        assert counts(rig) == (4, 4) && rig.s.pictures.len() == 4
+        rig.settle()
+        assert thumbed(rig) == [i for i in 28..36] && rig.s.thumbs.shown(id, 28) == kept
+        // Scrolled back, they're decoded again.
+        see(mut rig, 0, 2)
+        assert counts(rig) == (0, 8) && rig.s.pictures.len() == 0
+        rig.settle()
+        assert thumbed(rig) == [i for i in 0..8]
+        // Leaving the folder drops them all.
+        rig.go(rig.home.clone())
+        assert counts(rig) == (0, 0) && rig.s.pictures.len() == 0
+    }
+}
+
+/// Another tab, a filter that leaves nothing, and the preview over the pane each drop every thumbnail and stop
+/// what's decoding, without waiting for the grid that goes to say so.
+test "thumbnails go with their grid, whatever hides it" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = icons("satchel-tiles-hidden", 12)?
+        defer rig.close()
+        rig.run(.AsIcons)
+        rig.app.desk.hold(true)
+        see(mut rig, 0, 3)
+        assert rig.s.thumbs.busy() == 2
+        rig.run(.NewTab)
+        assert counts(rig) == (0, 0)
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.thumbs.busy() == 0 && rig.s.pictures.len() == 0
+        // The grid's tab again asks afresh; the other tab drops them again.
+        rig.run(.PrevTab)
+        rig.settle()
+        see(mut rig, 0, 3)
+        rig.settle()
+        assert counts(rig) == (12, 0)
+        rig.run(.NextTab)
+        rig.settle()
+        assert counts(rig) == (0, 0) && rig.s.pictures.len() == 0
+        rig.run(.PrevTab)
+        rig.settle()
+        see(mut rig, 0, 3)
+        rig.settle()
+        rig.type("zzz")
+        assert rig.names() == "" && counts(rig) == (0, 0) && rig.s.pictures.len() == 0
+        let _ = rig.key("escape")
+        see(mut rig, 0, 3)
+        rig.settle()
+        assert counts(rig) == (12, 0)
+        // The preview takes the other pane's place.
+        rig.run(.Split)
+        rig.settle()
+        let grid = rig.s.panes[1 - rig.s.active].f.id
+        see_in(mut rig, 1 - rig.s.active, 0, 3)
+        rig.settle()
+        assert rig.s.thumbs.counts(grid) == (12, 0)
+        rig.run(.TogglePreview)
+        assert rig.s.preview is .Some(_) && rig.s.thumbs.counts(grid) == (0, 0)
+        rig.settle()
+    }
+}
+
+/// A reload or another icon size leaves the rows on screen as they were, so nobody says they changed: the
+/// thumbnails are asked for again all the same.
+test "thumbnails come back after a reload and follow the icon size" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = icons("satchel-tiles-again", 12)?
+        defer rig.close()
+        rig.run(.AsIcons)
+        rig.type("i007")
+        see(mut rig, 0, 1)
+        rig.settle()
+        assert counts(rig) == (1, 0)
+        rig.run(.Reload)
+        rig.settle()
+        assert counts(rig) == (1, 0) && rig.s.pictures.len() == 1
+        let (fit, was) = (rig.s.tile_fit(0), rig.s.thumbs.shown(rig.s.panes[0].f.id, 0))
+        rig.can(.LargerIcons)
+        assert rig.s.tile_fit(0) > fit && counts(rig) == (0, 1)
+        rig.settle()
+        assert counts(rig) == (1, 0) && rig.s.thumbs.shown(rig.s.panes[0].f.id, 0) != was && rig.s.pictures.len() == 1
+    }
+}
+
+test "a window that closes stops its decodes" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = icons("satchel-tiles-close", 12)?
+        defer rig.close()
+        rig.run(.AsIcons)
+        let first = rig.s.win
+        rig.run(.NewWindow)
+        rig.settle()
+        rig.app.desk.hold(true)
+        see(mut rig, 0, 3)
+        assert rig.s.thumbs.busy() == 2
+        rig.turn_to(rig.more[0].win)
+        rig.shut(first)
+        rig.app.desk.hold(false)
+        rig.settle()
+        assert rig.s.thumbs.busy() == 0
+    }
+}

@@ -1,0 +1,93 @@
+/// The window: the sidebar, then one or two panes over the status bar, and over them all whatever is
+/// open. Everything lies where [`placed`] says.
+namespace satchel.view
+
+/// Draws the window of `s`.
+pub fn window_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App) {
+    let l = look(s.dark, s.settings.click_on_press, s.faces).at_scale(s.ui_scale)
+    let at = placed(s)
+    let fill = v.style(filled(ui.Style { clip_children: true, ..ui.Style {} }, l, l.t.bg))
+    let root = v.open_stack("window", ui.Box { w: .Fill, h: .Fill, style: fill })
+    let row = v.open_row("parts", ui.Box { w: .Fill, h: .Fill })
+    sidebar(mut v, s, app.dirs.home, l)
+    vr(mut v, "side-line", l)
+    let main = v.open_col("main", ui.Box { w: .Fixed(at.main.w), h: .Fill })
+    let tall = std.f32.max(at.main.h - STATUS_H - 1.0, 0.0)
+    let panes = v.open_row("panes", ui.Box { w: .Fill, h: .Fixed(tall) })
+    for ix in 0..s.panes.len() {
+        if ix > 0 { vr(mut v, "split-line", l) }
+        match at.pane(s.panes[ix].f.id) {
+            .Some(p) => pane_view(mut v, s, app, ix, p, l)
+            // In a split window an open panel takes the other pane's place.
+            .None => if at.panel is .Some(r) { side_panel(mut v, s, app, r.w, r.h, l) }
+        }
+    }
+    if !s.split() && at.panel is .Some(r) {
+        vr(mut v, "panel-line", l)
+        side_panel(mut v, s, app, r.w, r.h, l)
+    }
+    v.end(move panes)
+    hr(mut v, "status-line", l)
+    status_bar(mut v, s, app.dirs.home, s.job_status(app), at.main.w, l)
+    v.end(move main)
+    v.end(move row)
+    if s.band is .Some(b) && b.moved { band_over(mut v, b, l) }
+    overlays(mut v, s, app, s.size, l)
+    if s.tip is .Some(t) { tip(mut v, "tip", t.says, t.of, s.size, l) }
+    v.end(move root)
+}
+
+/// The rectangle being dragged out over a list, cut to what of it is on screen.
+priv fn band_over(mut v: ui.View<satchel.app.Msg>, b: satchel.band.Band, l: Look) {
+    let .Some(r) = band_shown(b.rect(), b.scroll, b.view[2], b.view[3]) else { return }
+    band_mark(mut v, ui.Rect.new(b.view[0] + r.x, b.view[1] + r.y, r.w, r.h), l)
+}
+
+/// Pane `ix`. A press in it that nothing there takes makes it the active one; every control in it does
+/// that first, so a command acts on the pane that was clicked.
+priv fn pane_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satchel.app.App, ix: u64, at: PaneAt, l: Look) {
+    let p = s.panes[ix]
+    let id = p.f.id
+    let clip = v.style(still(ui.Style { clip_children: true, ..ui.Style {} }))
+    let all = v.open_stack_at("pane", id, ui.Box { w: .Fixed(at.r.w), h: .Fill, style: clip })
+    v.describe(0, if !s.split() { "Files" } else if ix == 0 { "Left pane" } else { "Right pane" })
+    let col = v.open_col("parts", ui.Box { w: .Fill, h: .Fill })
+    path_bar(mut v, p.f, at.r.w, l)
+    if at.tabs is .Some(_) {
+        hr(mut v, "tabs-line", l)
+        tab_bar(mut v, s, p, at.r.w, l)
+    }
+    if at.search is .Some(_) && p.f.search is .Some(q) {
+        hr(mut v, "search-line", l)
+        search_bar(mut v, p.f, q, l)
+    }
+    let fit = app.cols.fit(at.r.w, p.f.searching())
+    if at.head is .Some(_) {
+        hr(mut v, "head-line", l)
+        list_head(mut v, p.f, fit, at.r.w, l)
+    }
+    hr(mut v, "body-line", l)
+    // The selection is in the accent colour in the active pane, or the only one that shows.
+    let focused = ix == s.active || !s.split() || s.panel_docked()
+    let body = v.open_stack("body", ui.Box { w: .Fill, h: .Fixed(at.body.h) })
+    if p.f.is_drives() { drives_view(mut v, s, p.f, at.body, focused, l) }
+    else if has_columns(p.f) { columns_view(mut v, s, app, p.f, fit, at.body, focused, l) }
+    else if grid_cells(p.f, s.icon_size, at.body) is .Some(c) { grid_cells_view(mut v, s, p.f, c, focused, l) }
+    else { list_rows_view(mut v, s, p.f, fit, at.body, focused, false, l) }
+    v.end(move body)
+    v.end(move col)
+    if s.split() && !s.panel_docked() { pane_marks(mut v, at.r, ix == s.active, s.pane_drop == .Some(id), l) }
+    v.end(move all)
+    v.on_input({ move e => if e.kind is .Down { .. } { .Send(.Pane(.Activate(id))) } else { .Pass } })
+}
+
+/// Which of two panes is the active one, by a line along its top, and which one a row from the other is
+/// being dragged over.
+priv fn pane_marks(mut v: ui.View<satchel.app.Msg>, r: ui.Rect, active: bool, drop: bool, l: Look) {
+    if !active && !drop { return }
+    let g = v.open_stack("marks", ui.Box { w: .Fill, h: .Fill })
+    if active { mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, r.w, 2.0), fill: l.accent }) }
+    if drop { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, r.w, r.h), fill: l.veil(l.accent.with_alpha(0.06)), border_w: 2.0, border_color: l.accent }) }
+    v.end(move g)
+    v.decorative()
+}

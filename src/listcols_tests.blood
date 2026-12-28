@@ -1,0 +1,244 @@
+namespace satchel.listcols
+
+/// Tests: the columns with every one shown.
+priv fn all_shown() -> ListCols {
+    let c = ListCols.defaults()
+    for f in Field.ALL { c.set_shown(f, true) }
+    c
+}
+
+/// The columns `c` shows in a pane `w` wide.
+priv fn order(c: ListCols, w: f32, folder: bool = false) -> Vec<Field> { [f for (f, _) in c.fit(w, folder).columns()] }
+
+test "the defaults are kind, size and modified" {
+    let c = ListCols.defaults()
+    assert [f for f in Field.ALL if c.shown(f)] == [Field.Kind, Field.Size, Field.Modified]
+    // As the list's columns were before they could change.
+    assert c.width(.Kind) == 72.0 && c.width(.Size) == 80.0 && c.width(.Modified) == 132.0
+}
+
+test "the file round trips" {
+    let c = ListCols.defaults()
+    c.set_shown(.Kind, false)
+    c.set_shown(.Created, true)
+    c.set_shown(.Permissions, true)
+    c.set_width(.Created, 150.4)
+    c.set_width(.Size, 64.0)
+    assert parse(serialize(c))? == c
+    // Whole points.
+    assert c.width(.Created) == 150.0
+    // Everything hidden is a valid choice too (the name stays).
+    let none = ListCols.defaults()
+    for f in Field.ALL { none.set_shown(f, false) }
+    assert parse(serialize(none))? == none
+}
+
+/// The file as people have it, character for character.
+test "the file's text" {
+    if std.os.windows() { return }
+    assert serialize(ListCols.defaults()) == """
+        # Satchel's list columns: which are shown, and how wide they are (points). Satchel rewrites this
+        # file when you show, hide or resize a column. Delete it to go back to the defaults.
+        shown = ["kind", "size", "modified"]
+
+        [width]
+        kind = 72
+        extension = 56
+        size = 80
+        modified = 132
+        created = 132
+        permissions = 88
+
+        """
+}
+
+test "widths stay within limits and unknown names are left out" {
+    let c = parse("shown = [\"size\", \"colour\"]\n[width]\nsize = 5\nkind = 9000\nmodified = 140.4\nfuture = 3\n")?
+    assert c.shown(.Size) && !c.shown(.Kind) && !c.shown(.Modified)
+    assert c.width(.Size) == Field.Size.min_w() && c.width(.Kind) == MAX_W
+    // Rounded, and one that's no number at all is the column's own.
+    assert c.width(.Modified) == 140.0
+    assert parse("width = {size = inf, kind = nan, created = 99.5}")?.width(.Size) == 80.0
+    assert parse("width.created = 99.5")?.width(.Created) == 100.0
+    // A file with neither is the defaults.
+    assert parse("# nothing\n")? == ListCols.defaults()
+}
+
+priv fn refusal(text: str) -> str { match (try parse(text)) { .Ok(_) => "fine", .Err(e) => e.say.clone() } }
+
+test "a bad file is an error, not a guess" {
+    assert refusal("shown = \"kind\"\n") == "shown isn't a list"
+    assert refusal("[shown]\n") == "shown isn't a list"
+    assert refusal("shown = [1]\n") == "shown has something that isn't a column's name"
+    assert refusal("width = 3\n") == "width isn't a table"
+    assert refusal("[[width]]\n") == "width isn't a table"
+    assert refusal("[width]\nkind = \"wide\"\n") == "the width of kind isn't a number"
+    // A syntax error names its line.
+    assert refusal("shown = [\n").starts_with("line ")
+    assert refusal("\n\nshown =\n").starts_with("line 3: ")
+}
+
+priv fn within(d: std.r#test.TempDir, name: str) -> std.path.OsPath { satchel.fs.inside(std.path.OsPath.from_str(d.path()), name) }
+
+/// A corrupt or unreadable file means the defaults, and a note saying the next change replaces it; no
+/// file means the defaults and nothing to say.
+test "a corrupt file means the defaults and a note" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cols")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home = std.path.OsPath.from_str(d.path())
+        let p = within(d, FILE)
+        let fine = Loaded { cols: ListCols.defaults(), error: .None }
+        assert load(.Some(p.clone()), home) == fine && load(.None, home) == fine
+        assert file_path(satchel.config.Dirs { home: home.clone(), config: .Some(home.clone()) }) == .Some(p.clone())
+        satchel.fs.write(p, "shown = [\"kind\"\n")?
+        let l = load(.Some(p.clone()), home)
+        assert l.cols == ListCols.defaults()
+        let say = l.error ?? ""
+        assert say.starts_with("Columns: couldn't use ${satchel.fs.pretty_in(p, home)} (line ")
+        assert say.ends_with("); showing the default columns. Your next change to them replaces it")
+        // Not text.
+        satchel.fs.write(p, b"\xff\xfe")?
+        assert load(.Some(p.clone()), home).error is .Some(_)
+        satchel.fs.write(p, serialize(ListCols.defaults()))?
+        assert load(.Some(p), home) == fine
+    }
+}
+
+/// A save writes the whole file and leaves no temporary file; one over a corrupt file replaces it.
+test "a save writes the whole file" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-cols")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home = std.path.OsPath.from_str(d.path())
+        let p = within(d, "sub/columns.toml")
+        let c = ListCols.defaults()
+        save(p, c, home)?
+        satchel.fs.write(p, "corrupt [")?
+        c.set_width(.Kind, 120.0)
+        save(p, c, home)?
+        assert load(.Some(p.clone()), home) == Loaded { cols: c, error: .None }
+        assert satchel.fs.listed("${d.path()}/sub").len() == 1
+        // A folder where the file goes: it can't be renamed over.
+        satchel.fs.create_dir_all(within(d, "blocked/x"))?
+        let said = match (try save(within(d, "blocked"), c, home)) { .Ok(_) => "saved", .Err(e) => e.say.clone() }
+        assert said.starts_with("Couldn't save the columns (${satchel.fs.pretty_in(within(d, "blocked"), home)}): ")
+        assert satchel.fs.listed(d.path()).len() == 2
+    }
+}
+
+/// A narrow pane leaves out the least needed columns first, Size last; the name always keeps its room
+/// once something was left out.
+test "a narrow pane leaves out the least needed first" {
+    let c = all_shown()
+    // Before the first layout.
+    assert order(c, std.f32.MAX).len() == 6
+    let full: f32 = 2.0 * PAD + NAME_MIN
+    for f in Field.ALL { full += c.width(f) + GAP }
+    assert order(c, full).len() == 6
+    assert order(c, full - 1.0) == [.Kind, .Extension, .Size, .Modified, .Created]
+    assert order(c, full - c.width(.Permissions) - GAP - 1.0) == [.Kind, .Extension, .Size, .Modified]
+    // Size stays last, and goes when even it leaves the name too little.
+    assert order(c, 300.0) == [.Size] && order(c, 200.0) == []
+    let panes: [f32; 7] = [200.0, 300.0, 400.0, 500.0, 700.0, full - 1.0, full]
+    for w in panes {
+        let fit = c.fit(w, false)
+        assert fit.slack(w) >= 0.0 || fit.columns().is_empty()
+    }
+    // The defaults as the list had them: Kind goes first, then the date.
+    let d = ListCols.defaults()
+    let base: f32 = 2.0 * PAD + NAME_MIN + GAP + 80.0
+    assert order(d, base + GAP + 132.0) == [.Size, .Modified] && order(d, base + GAP + 131.0) == [.Size]
+    assert order(d, base + 2.0 * GAP + 132.0 + 72.0).len() == 3
+    // A search's Folder column needs its room too.
+    assert order(d, base + 2.0 * GAP + 132.0 + 72.0, true).len() < 3
+}
+
+/// However narrow the pane, the name keeps its 180 pt while there's room for it at all: Size narrows,
+/// then goes, for display only (the width kept stays), and a search's Folder column takes only what's
+/// past the name's least.
+test "the name keeps its least in any pane" {
+    let c = all_shown()
+    c.set_width(.Size, 200.0)
+    for folder in [false, true] {
+        let i: u64 = 100
+        while i < 1400 {
+            let w = i.to_f32()
+            i += 7
+            let fit = c.fit(w, folder)
+            let room = w - fit.fixed()
+            let name = if folder { room - fit.folder_w(w, 0.6 / 1.6) } else { room }
+            if w >= 2.0 * PAD + NAME_MIN + if folder { GAP } else { 0.0 } { assert name >= NAME_MIN } else { assert fit.columns().is_empty() }
+        }
+    }
+    // 2 × 12 + 180 + 12 + 100: Size narrows to 100 rather than squeezing the name, then goes.
+    assert c.fit(316.0, false).columns() == [(Field.Size, 100.0f32)]
+    assert order(c, 2.0 * PAD + NAME_MIN + GAP + Field.Size.min_w() - 1.0) == []
+    // The width kept doesn't change.
+    assert c.width(.Size) == 200.0
+}
+
+/// A drag keeps a column within its limits and never takes the name below its least.
+test "resizing stays within limits" {
+    // Left widens, right narrows.
+    assert dragged(.Kind, 72.0, -20.0, 100.0) == 92.0 && dragged(.Kind, 72.0, 20.0, 100.0) == 52.0
+    assert dragged(.Kind, 72.0, 500.0, 100.0) == Field.Kind.min_w() && dragged(.Kind, 72.0, -500.0, 10_000.0) == MAX_W
+    // Only what the name can give: with nothing to give it stays, and narrowing always works.
+    assert dragged(.Kind, 72.0, -50.0, 30.0) == 102.0 && dragged(.Kind, 72.0, -50.0, -5.0) == 72.0 && dragged(.Kind, 72.0, 10.0, -5.0) == 62.0
+    let bad = satchel.prop.check("column_drag", 2000) { mut r =>
+        let f = Field.ALL[r.below(6)]
+        let start = std.f32.min(f.min_w() + r.below(400).to_f32(), MAX_W)
+        let (dx, slack) = (r.below(1200).to_f32() - 600.0, r.below(800).to_f32() - 100.0)
+        let w = dragged(f, start, dx, slack)
+        w >= f.min_w() && w <= MAX_W && w == std.f32.round(w) && w <= start + std.f32.max(slack, 0.0)
+    }
+    assert bad is .None
+}
+
+test "a header's drag follows, ends and is put back" {
+    let c = ListCols.defaults()
+    let d = HeadDrag.new(.Kind, c, 30.0)
+    d.moved(mut c, -10.0)
+    assert c.width(.Kind) == 82.0 && d.ended(c)
+    // From where the button went down, not from the last move.
+    d.moved(mut c, -50.0)
+    assert c.width(.Kind) == 102.0
+    d.cancel(mut c)
+    assert c.width(.Kind) == 72.0 && !d.ended(c)
+}
+
+test "showing and hiding a column says which" {
+    let c = ListCols.defaults()
+    assert c.toggle(.Created) == "Date Created column shown" && c.shown(.Created)
+    assert c.toggle(.Kind) == "Kind column hidden" && !c.shown(.Kind)
+}
+
+test "every column has a command and an id" {
+    for f in Field.ALL {
+        assert Field.from_id(f.id()) == .Some(f) && Field.of_cmd(f.cmd()) == .Some(f)
+        assert f.min_w() <= f.default_w() && f.default_w() <= MAX_W
+        assert !f.title().is_empty() && !f.header().is_empty()
+    }
+    assert Field.of_cmd(.Copy) is .None && Field.from_id("name") is .None
+    // Every one but Size can be left out for want of room, once.
+    for f in Field.ALL { assert (for g in FIRST_TO_GO { if g == f { break true } } else { false }) == !(f is .Size) }
+}
+
+/// What column `f` shows for `e`.
+priv fn cell(f: Field, e: satchel.fs.Entry, now: satchel.fs.LocalTime) -> str needs { satchel.Os } {
+    f.cell_at(e, match f.moment(e) { .Some(ms) => .Some(satchel.fs.LocalTime.at(ms)), .None => .None }, now)
+}
+
+test "the cells" {
+    provide { satchel.Live, std.Unsafe } {
+        let now = satchel.fs.LocalTime.at(1_700_000_000_000)
+        let file = satchel.fs.Entry.test("Photo.JPG", false)
+        file.size = 1_234_567
+        assert cell(.Kind, file, now) == "jpg" && cell(.Extension, file, now) == "JPG" && cell(.Size, file, now) == "1.2 MB"
+        assert cell(.Modified, file, now) == "—" && cell(.Created, file, now) == "—"
+        let dir = satchel.fs.Entry.test("Photos.old", true)
+        assert cell(.Kind, dir, now) == "Folder" && cell(.Extension, dir, now) == "—" && cell(.Size, dir, now) == "—"
+        file.mtime_ms = 1_700_000_000_000
+        assert cell(.Modified, file, now).starts_with("Today ")
+    }
+}

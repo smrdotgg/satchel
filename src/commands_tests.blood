@@ -1,0 +1,257 @@
+namespace satchel.commands
+
+priv const PLATFORMS: [KeyPlatform; 3] = [.Mac, .Windows, .Linux]
+
+priv fn chord(s: str) -> Chord fails { satchel.Refused } { parse_chord(s)? }
+
+/// The command table as Markdown, for `docs/GUIDE.md` (kept in sync by a test).
+priv fn markdown_table() -> str {
+    let s = "| Command | macOS | Windows, Linux | Id |\n| --- | --- | --- | --- |\n"
+    for cmd in Cmd.ALL {
+        match cmd.place() {
+            .Some(0) => s.push("| Go to sidebar place 1…9 | ⌘1 … ⌘9 | Ctrl+1 … Ctrl+9 | `place.1` … `place.9` |\n")
+            .Some(_) => {}
+            .None => s.push("| ${shared_title(cmd)} | ${keys_shown(cmd, .Mac)} | ${keys_shown(cmd, .Windows)} | `${cmd.id()}` |\n")
+        }
+    }
+    s
+}
+
+/// Titles that name each platform's own thing, written for all of them.
+priv fn shared_title(c: Cmd) -> str {
+    match c {
+        .Reveal => "Show in Finder / Explorer / file manager"
+        .GoTrash => "Go to the Trash / Recycle Bin"
+        .GoDrives => "Go to Drives / This PC"
+        .EmptyTrash => "Empty the Trash / Recycle Bin…"
+        .ColumnPermissions => "Show or Hide the Permissions (Windows: Attributes) Column"
+        _ => c.title()
+    }
+}
+
+priv fn keys_shown(c: Cmd, p: KeyPlatform) -> str {
+    let out: Vec<str> = []
+    for k in c.default_keys_on(p) { if (try parse_chord(k)) is .Ok(ch) { out.push(ch.label_on(p)) } }
+    std.text.join(out, ", ")
+}
+
+test "ids are unique and well formed" {
+    for i in 0..Cmd.ALL.len() {
+        let cmd = Cmd.ALL[i]
+        let id = cmd.id()
+        for j in 0..i { assert Cmd.ALL[j] != cmd && Cmd.ALL[j].id() != id }
+        let dot = std.text.find(id, ".")?
+        assert dot > 0 && dot + 1 < id.len()
+        assert std.text.find_byte_from(id, 0, |b| !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '.' || b == '_')) is .None
+        assert !cmd.title().is_empty()
+        assert Cmd.from_id(id) == .Some(cmd)
+    }
+    assert Cmd.from_id("nav.nope") is .None
+}
+
+test "every command is in the list" {
+    // Drawn from the type itself, one after another, and one draw past the last of the list: a
+    // command the list leaves out would turn up there.
+    let n = Cmd.ALL.len()
+    for i in 0..n + 1 {
+        let tape = std.Tape.replaying([i])
+        let c = tape.draw<Cmd>()
+        if i < n { assert c == Cmd.ALL[i] } else { assert Cmd.from_id(c.id()) == .Some(c) }
+    }
+}
+
+test "default keys parse and never conflict" {
+    let wrong: Vec<str> = []
+    for platform in PLATFORMS {
+        let all: Vec<Bind> = []
+        for cmd in Cmd.ALL {
+            for k in cmd.default_keys_on(platform) {
+                let c = chord(k)?
+                if chord(chord_spec(c))? != c { wrong.push("$k reads back as something else") }
+                for b in all { if b.chord.same_keys(c, platform) { wrong.push("$k is bound to both ${b.cmd.id()} and ${cmd.id()}") } }
+                all.push(Bind { chord: c, cmd })
+            }
+        }
+    }
+    assert wrong == []
+}
+
+test "cmd means the primary modifier" {
+    let c = chord("cmd+shift+n")?
+    let ctrl = chord("ctrl+shift+n")?
+    let sup = chord("super+shift+n")?
+    assert c.same_keys(ctrl, .Linux) && c.same_keys(ctrl, .Windows)
+    assert !c.same_keys(ctrl, .Mac)
+    assert c.same_keys(sup, .Mac) && !c.same_keys(sup, .Linux)
+    assert c.label_on(.Mac) == "⇧⌘N"
+    assert c.label_on(.Linux) == "Ctrl+Shift+N"
+    assert sup.label_on(.Windows) == "Shift+Win+N" && sup.label_on(.Linux) == "Shift+Super+N"
+    assert chord(" Cmd + Backspace ")?.label_on(.Mac) == "⌘⌫"
+    assert chord("delete")?.label_on(.Windows) == "Delete"
+    assert chord("delete")? != chord("backspace")?
+    assert chord("option+left")? == chord("alt+left")?
+    for bad in ["cmd+", "hyper+x", "", "cmd+cmd+x", "a+b", "f0", "f25", "f01", "f+1"] { assert (try parse_chord(bad)) is .Err(_) }
+    let said = match (try parse_chord("cmd+nope")) { .Err(e) => e.say.clone(), .Ok(_) => "" }
+    assert said == "'cmd+nope' isn't a key chord (try \"cmd+shift+n\", \"delete\" or \"f2\")"
+    assert chord_spec(chord("Command+Option+{")?) == "cmd+alt+shift+["
+    assert chord_spec(chord("cmd+plus")?) == "cmd+plus" && (try parse_chord("cmd++")) is .Err(_)
+    assert chord("++")? == chord("plus")? && (try chord("+++")) is .Err(_)
+    assert chord("+")? == chord("plus")? && chord("f24")?.label_on(.Mac) == "F24"
+}
+
+priv fn pressed(km: Keymap, key: ui.KeyIn, mods: ui.Mods, on: KeyPlatform = KeyPlatform.current()) -> Option<Cmd> {
+    km.find { c => c.matches_on(key, mods, on) }
+}
+
+test "keymap finds keys" {
+    let km = Keymap.defaults()
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    assert pressed(km, .Down, none) == .Some(.Down)
+    assert pressed(km, .Down, shift) == .Some(.ExtendDown)
+    assert pressed(km, .Down, cmd) == .Some(.Open)
+    assert pressed(km, .Delete, none) == .Some(.Trash)
+    assert pressed(km, .Backspace, cmd) == .Some(.Trash)
+    assert pressed(km, .Backspace, none) == .Some(.Parent)
+    assert pressed(km, .Char('k'), cmd) == .Some(.Palette)
+    assert pressed(km, .Char('p'), ui.Mods { cmd: true, shift: true }) == .Some(.Palette)
+    assert pressed(km, .Char('3'), cmd) == .Some(.Place3)
+    assert pressed(km, .F(2), none) == .Some(.Rename)
+    assert pressed(km, .Space, none) == .Some(.TogglePreview)
+    assert pressed(km, .Char('j'), none) is .None
+    assert km.label(.Trash) == chord("cmd+backspace")?.label()
+    assert km.label(.ReloadSettings) == ""
+    assert km.chords(.Open).len() == 4 && km.shortcut(.ReloadSettings) is .None
+}
+
+test "a chord is the keys held, no more and no fewer" {
+    for p in PLATFORMS {
+        let n = chord("cmd+shift+n")?
+        assert n.matches_on(.Char('n'), ui.Mods { cmd: true, shift: true }, p)
+        assert !n.matches_on(.Char('n'), ui.Mods { cmd: true }, p)
+        assert !n.matches_on(.Char('n'), ui.Mods { cmd: true, shift: true, opt: true }, p)
+        assert !n.matches_on(.Char('m'), ui.Mods { cmd: true, shift: true }, p)
+        assert !n.matches_on(.Hotkey(1), ui.Mods { cmd: true, shift: true }, p)
+        // Control is a key of its own on macOS, and what `cmd` means elsewhere.
+        let tab = chord("ctrl+tab")?
+        let mac = p is .Mac
+        assert tab.matches_on(.Tab, ui.Mods { ctrl: true }, p) == mac && tab.matches_on(.Tab, ui.Mods { cmd: true }, p) != mac
+        let logo = chord("super+k")?
+        assert logo.matches_on(.Char('k'), ui.Mods { cmd: true }, p) == mac && logo.matches_on(.Char('k'), ui.Mods { ctrl: true }, p) != mac
+        // Shift+Space isn't Space, nor Shift+Enter Enter.
+        assert !chord("space")?.matches_on(.Space, ui.Mods { shift: true }, p)
+        assert chord("shift+space")?.matches_on(.Space, ui.Mods { shift: true }, p)
+        assert !chord("enter")?.matches_on(.Enter, ui.Mods { shift: true }, p)
+    }
+}
+
+/// What a US keyboard's key sends with Shift and Ctrl or ⌘ held: the character Shift types on Linux,
+/// the key's own elsewhere.
+priv fn us_key(p: KeyPlatform, plain: u32, shifted: u32) -> ui.KeyIn { .Char(if p is .Linux { shifted } else { plain }) }
+
+test "punctuation with shift, as each platform reports it" {
+    let both = ui.Mods { cmd: true, shift: true }
+    let one = ui.Mods { cmd: true }
+    for p in PLATFORMS {
+        assert chord("cmd+shift+[")?.matches_on(us_key(p, '[', '{'), both, p)
+        assert chord("cmd+shift+backslash")?.matches_on(us_key(p, '\\', '|'), both, p)
+        assert chord("cmd+shift+.")?.matches_on(us_key(p, '.', '>'), both, p)
+        assert !chord("cmd+.")?.matches_on(us_key(p, '.', '>'), both, p)
+        assert !chord("cmd+[")?.matches_on(us_key(p, '[', '{'), both, p)
+        // "plus" with the Shift that types it, and on a key of its own.
+        assert chord("cmd+plus")?.matches_on(us_key(p, '=', '+'), both, p)
+        assert chord("cmd+plus")?.matches_on(.Char('+'), one, p)
+        assert !chord("cmd+plus")?.matches_on(.Char('='), one, p)
+        assert chord("cmd+equal")?.matches_on(.Char('='), one, p)
+        // Letters and digits do count their Shift.
+        assert !chord("cmd+a")?.matches_on(.Char('a'), both, p)
+        assert !chord("cmd+1")?.matches_on(us_key(p, '1', '!'), both, p)
+        assert chord("cmd+shift+1")?.matches_on(us_key(p, '1', '!'), both, p)
+        // With nothing else held, a key is what it types.
+        assert chord("?")?.matches_on(.Char('?'), ui.Mods { shift: true }, p)
+        assert chord("shift+/")?.matches_on(.Char('?'), ui.Mods { shift: true }, p)
+        assert chord("a")?.matches_on(.Char('A'), ui.Mods {}, p)
+    }
+}
+
+/// Delete Permanently follows each platform: ⌥⌘⌫ on macOS (Finder), Shift+Delete on Windows and Linux
+/// (Explorer, Files, Dolphin), and nothing else on either.
+test "delete permanently has each platform's key" {
+    assert keys_shown(.Delete, .Mac) == "⌥⌘⌫"
+    assert keys_shown(.Delete, .Windows) == "Shift+Delete"
+    assert keys_shown(.Delete, .Linux) == "Shift+Delete"
+    assert keys_shown(.Redo, .Windows) == "Ctrl+Shift+Z, Ctrl+Y" && keys_shown(.Redo, .Linux) == "Ctrl+Shift+Z"
+    assert Cmd.Trash.default_keys_on(.Mac) == Cmd.Trash.default_keys_on(.Linux)
+    assert Cmd.Delete.permanent() && Cmd.Delete.asks() && Cmd.Delete.title().ends_with("…")
+    assert Cmd.MakeDefault.asks() && !Cmd.MakeDefault.permanent() && !Cmd.Trash.asks()
+    let km = Keymap.defaults()
+    if std.os.target() is .MacOs {
+        assert pressed(km, .Backspace, ui.Mods { cmd: true, opt: true }) == .Some(.Delete)
+    } else {
+        assert pressed(km, .Delete, ui.Mods { shift: true }) == .Some(.Delete)
+    }
+}
+
+/// The titles `q` finds, the best first.
+priv fn rank(q: str) -> Vec<str> {
+    let hits: Vec<(i32, str)> = []
+    for c in Cmd.ALL { if score(q, c.title()) is .Some(n) { hits.push((n, c.title())) } }
+    hits.sort_by { a, b => b.0.cmp(a.0) }
+    [h.1.clone() for h in hits]
+}
+
+priv fn top(q: str, n: u64) -> Vec<str> {
+    let v = rank(q)
+    v.truncate(n)
+    v.sort()
+    v
+}
+
+test "ranking prefers prefixes and word starts" {
+    assert rank("ren")[0] == "Rename…"
+    assert top("new", 4) == ["New File", "New Folder", "New Tab", "New Window"]
+    // A word start beats a scatter.
+    assert rank("folder")[0] == "New Folder"
+    // Initials.
+    assert top("nf", 2) == ["New File", "New Folder"]
+    assert rank("nfo")[0] == "New Folder"
+    assert rank("link")[0] == "Make Symbolic Link"
+    // The everyday command first; "Go to the Trash" and "Empty the Trash…" follow.
+    let trash = rank("trash")
+    assert trash[0] == "Move to Trash"
+    if !(std.os.target() is .Windows) { assert trash[1] == "Go to the Trash" && trash[2] == "Empty the Trash…" }
+    assert top("settings", 3) == ["Open Settings File", "Reload Settings", "Settings…"]
+    assert rank("zzz").is_empty()
+    // The first letter starts a word.
+    for t in rank("ren") { assert t != "Move Here (Paste and Move)" }
+    assert score("", "Anything") == .Some(0)
+    // Shorter wins a tie, and ids match too.
+    assert (score("Open", "Open") ?? 0) > (score("Open", "Open Folder") ?? 0)
+    assert score("dup", "file.duplicate") is .Some(_)
+    assert score("İ", "İstanbul") is .Some(_) && score("ist", "İstanbul") is .Some(_) && score("i\u{307}s", "İstanbul") is .Some(_)
+}
+
+test "closest id suggests typos" {
+    assert closest_id("file.trahs") == .Some("file.trash")
+    assert closest_id("totally.wrong") is .None
+}
+
+/// The key table in `docs/GUIDE.md` is generated from the table here. To refresh it after changing a command:
+/// `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood`.
+test "the guide's key table matches the table" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let guide = std.text.replace(std.sys.Fs.read_text("docs/GUIDE.md")?, "\r\n", "\n")
+        let (start, end) = ("<!-- commands:start -->\n", "<!-- commands:end -->")
+        let a = std.text.find(guide, start)? + start.len()
+        let b = std.text.find(guide, end)?
+        let table = markdown_table()
+        let now: view str = guide[a..b]
+        if now != table && std.sys.Env.var_non_empty("SATCHEL_WRITE_GUIDE") is .Some(_) {
+            let (before, after): (view str, view str) = (guide[0..a], guide[b..])
+            std.sys.Fs.write("docs/GUIDE.md", std.bytes.of_str("$before$table$after"))?
+            return
+        }
+        assert now == table
+    }
+}

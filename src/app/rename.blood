@@ -1,0 +1,119 @@
+/// The inline rename, and New File and New Folder, which one follows.
+namespace satchel.app
+
+/// Makes "untitled folder" here, on a worker, and starts renaming it once it's listed: every pane showing
+/// this folder reads it again, selecting the new folder. Only into the folder as it was listed.
+pub fn State.new_folder(mut s: State, mut app: App) needs { satchel.Os } { s.make_here(mut app, .NewFolder { dir: s.panes[s.active].f.cwd.clone() }) }
+
+/// New File: an empty "untitled.txt" here (the active column's folder in the column view), made and
+/// renamed as New Folder's folder is.
+pub fn State.new_file(mut s: State, mut app: App) needs { satchel.Os } { s.make_here(mut app, .NewFile { dir: s.panes[s.active].f.cwd.clone() }) }
+
+/// Starts `op` in the active folder, for the worker to check that it's still the one that was listed: one
+/// put at its path since is refused ("Nothing was made"). One whose identity isn't known yet (still being
+/// read) is used as it is.
+priv fn State.make_here(mut s: State, mut app: App, move op: satchel.ops.Op) needs { satchel.Os } {
+    let into: Option<(satchel.ops.DestId, str)> = if s.panes[s.active].f.dir_id is .Some(d) { .Some((.Folder(d), "made")) } else { .None }
+    let _ = s.start_into(mut app, move op, into)
+}
+
+/// New File or New Folder made `made` (`id`: what it is): renamed once it's listed in the active pane,
+/// unless the user picks something else before then, and only that item ([`State.rename_made`]). A filter
+/// that would hide it is cleared, so it shows.
+fn State.expect_made(mut s: State, mut app: App, made: std.path.OsPath, id: Option<satchel.fs.Ident>) needs { satchel.Os } {
+    let ix = s.active
+    let .Some(took) = std.mem.take(mut s.panes[ix].f.pending) else { return }
+    let p = move took
+    let ours = satchel.fs.parent(made) == .Some(p.path.clone()) && p.nav is .Reload
+    if ours { p.rename = true }
+    s.panes[ix].f.pending = .Some(move p)
+    if !ours { return }
+    if !s.panes[ix].f.filter.is_empty() {
+        s.panes[ix].f.filter = ""
+        s.panes[ix].f.goto = false
+    }
+    s.made = .Some((made.clone(), id))
+}
+
+/// Starts the inline rename of what New File or New Folder made, now that a reload has listed it: only when
+/// the selected row is that item, by name and identity. Nothing else is ever renamed in its place (it was
+/// moved away, or something else took its name).
+fn State.rename_made(mut s: State) {
+    let .Some((path, id)) = std.mem.take(mut s.made) else { return }
+    let f = s.panes[s.active].f
+    let ours = f.selected() is .Some(e) && f.cwd.join_path(e.os) == path && (id is .None || e.id is .None || e.id == id)
+    if ours { s.start_rename() }
+}
+
+/// Starts an inline rename of the cursor's entry, with the name before its extension selected.
+pub fn State.start_rename(mut s: State) {
+    if s.refuse_updating() { return }
+    let ix = s.active
+    let .Some(row) = s.panes[ix].f.selected_row() else { return }
+    let at = s.panes[ix].f.visible.at(row)
+    let e = s.panes[ix].f.entries[at].clone()
+    let edit = ui.TextField {}
+    edit.set(e.name)
+    let stem = edit.value.len()
+    if !e.is_dir && std.bytes.rfind_byte(edit.value, '.') is .Some(i) && i > 0 { stem = i }
+    edit.select(0, stem)
+    // The item renamed is the selection, the cursor on it: what was selected (it, alone), so cancelling
+    // leaves exactly that, never a cursor the user had deselected.
+    if !(s.panes[ix].f.selection.marked.is_empty() && s.panes[ix].f.selection.sel == row) { s.panes[ix].f.select(row) }
+    s.rename = .Some(Rename { os: e.os.clone(), was: edit.value.clone(), edit: move edit, at: .Some(at) })
+    s.fx.push(.Focus("rename"))
+}
+
+/// Esc: the inline rename ends with nothing renamed.
+pub fn State.cancel_rename(mut s: State) { s.end_rename() }
+
+/// What happens in the rename's field.
+fn State.on_rename(mut s: State, mut app: App, move m: RenameMsg) needs { satchel.Os } {
+    match move m {
+        .Edit(change) => if std.mem.take(mut s.rename) is .Some(took) {
+            let r = move took
+            let _ = r.edit.apply_change(change)
+            s.rename = .Some(move r)
+        }
+        .Done => s.commit_rename(mut app)
+        .Cancel => s.cancel_rename()
+    }
+}
+
+/// Return in the rename field. Renames on a worker (the window never touches the disk, which may be slow),
+/// never over an existing name. Each pane showing the folder shows the item under its new name at once, its
+/// selection following it, and reads the folder again when the rename lands (which puts it right if the
+/// rename was refused).
+pub fn State.commit_rename(mut s: State, mut app: App) needs { satchel.Os } {
+    // One operation at a time: the field stays open until it can go.
+    if app.busy() { s.note = .Some(BUSY); return }
+    let .Some(r) = s.rename.clone() else { return }
+    s.end_rename()
+    let ix = s.active
+    let new = satchel.words.trim(r.edit.value).clone()
+    // The item's own name (in a search, `os` is a path below the root).
+    let from = s.panes[ix].f.cwd.join_path(r.os)
+    let (.Some(old), .Some(dir)) = (satchel.fs.file_name(from), satchel.fs.parent(from)) else { return }
+    // Untouched, it renames nothing, even where the field can't show the name as it is (a line break in it).
+    if new.is_empty() || new == satchel.fs.lossy(old) || r.edit.value == r.was { return }
+    if !can_name(new) { s.note = .Some("“$new” isn't a valid name"); return }
+    // It must still be the item its listing (or the search's walk) found there, edited or not (checked on the
+    // worker).
+    let at = s.panes[ix].f.entry_at(r.os, r.at)
+    let known: Vec<(std.path.OsPath, Option<satchel.fs.Ident>)> = if at is .Some(i) { [(from.clone(), s.panes[ix].f.entries[i].id)] } else { [] }
+    let expect = satchel.ops.Checks.new(s.panes[ix].f.chosen(), move known)
+    // Beside it, in its own folder: never "the folder on screen + the new name".
+    let to = dir.join_str(new)
+    if !s.start(mut app, checked(.RenameOne { from, to }, move expect)) { return }
+    // At once, before the worker answers: the panes on this folder show the new name, as a label only; the
+    // row is still the item it was (and actions on it wait) until it lands.
+    let id: Option<satchel.noclobber.DirId> = if dir == s.panes[ix].f.cwd && !s.panes[ix].f.searching() { s.panes[ix].f.dir_id } else { .None }
+    for p in mut s.panes { if !p.f.searching() && p.f.shows(dir, id) { p.f.rename_pending(old, new, at) } }
+}
+
+/// Whether an item can be called `new` at all: one name, with nothing in it this system doesn't take.
+priv fn can_name(new: str) -> bool {
+    if new.contains("/") || new == "." || new == ".." { return false }
+    if std.os.target() is .Windows { for bad in ["\\", ":", "*", "?", "\"", "<", ">", "|"] { if new.contains(bad) { return false } } }
+    true
+}

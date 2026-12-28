@@ -1,0 +1,299 @@
+/// JPEG's compressed data: the bits, the Huffman codes, and the blocks of 8 × 8 coefficients they
+/// spell. Arithmetic on what a file says wraps here, and every lookup is masked to its table, so
+/// broken data gives wrong pixels or a message, whatever it holds.
+namespace satchel.preview
+
+/// Codes up to this long are looked up in one go; longer ones are rare.
+priv const LOOK: u32 = 10
+
+/// One Huffman table.
+struct Huff {
+    /// Whether the file gave it.
+    priv ready: bool
+    /// By the next [`LOOK`] bits: the code's length and, in the low byte, what it stands for. 0 where
+    /// the code is longer, or there is none.
+    priv look: Vec<u16>
+    /// By length: the last code that long (none is -1), and what to add to a code to get its place in
+    /// `values`.
+    priv last: [i32; 17]
+    priv delta: [i32; 17]
+    priv values: Vec<u8>
+}
+
+fn Huff.none() -> Huff { Huff { ready: false, look: [], last: [0 - 1; 17], delta: [0; 17], values: [] } }
+
+/// From how many codes there are of each length from 1 to 16, and what they stand for, in order.
+fn Huff.new(counts: [u8], values: [u8]) -> Huff fails { Halt } {
+    let h = Huff { ready: true, look: Vec.filled(1u64 << LOOK, 0u16), last: [0 - 1; 17], delta: [0; 17], values: Vec.zeroed_u8(256) }
+    let (code, at) = (0u32, 0u32)
+    for len in 1..17u32 {
+        let n = if len.to_u64() <= counts.len() { counts[len - 1].to_u32() } else { 0 }
+        if code + n > 1u32 << len || at + n > 256 { fail Halt.Bad("a Huffman table has more codes than fit") }
+        if n > 0 {
+            h.delta[len] = at.to_i32() - code.to_i32()
+            h.last[len] = (code + n).to_i32() - 1
+        }
+        for _ in 0..n {
+            let v = if at.to_u64() < values.len() { values[at] } else { 0 }
+            h.values[at] = v
+            if len <= LOOK {
+                let from = code << (LOOK - len)
+                for i in from..from + (1u32 << (LOOK - len)) { h.look[i] = ((len << 8) | v.to_u32()).to_u16() }
+            }
+            code += 1
+            at += 1
+        }
+        code <<= 1
+    }
+    h
+}
+
+/// The compressed data as bits, up to the marker that ends it. After that marker come zeros, as many
+/// as are asked for: a scan that ends early shows what it had.
+struct Bits {
+    /// The next `have` bits, from the top; zeros below them.
+    priv acc: u64
+    priv have: u32
+    /// The marker reached, or 0.
+    priv marker: u8
+    /// Blocks still to come that have nothing in this band (progressive).
+    priv empty: u32
+}
+
+fn Bits.new() -> Bits { Bits { acc: 0, have: 0, marker: 0, empty: 0 } }
+
+/// Tops up to at least 57 bits.
+@overflow(wrap)
+priv fn Bits.fill(mut b: Bits, mut s: Source) needs { std.sys.Fs } fails { Halt } {
+    if b.marker == 0 && b.have <= 56 {
+        if s.ahead() is .Some(w) {
+            // No byte of the eight is 0xFF, which would be a marker or stand for something else.
+            if ((w ^ 0xFFFF_FFFF_FFFF_FFFF) - 0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080 == 0 {
+                let n = (64 - b.have) / 8
+                b.acc |= (w & (0xFFFF_FFFF_FFFF_FFFFu64 << (64 - n * 8))) >> b.have
+                b.have += n * 8
+                s.skip(n.to_u64())
+                return
+            }
+        }
+    }
+    while b.have <= 56 {
+        if b.marker != 0 {
+            b.have = 64
+            return
+        }
+        let v = s.byte()?
+        if v == 0xFF {
+            let next = s.byte()?
+            if next != 0 {
+                while next == 0xFF { next = s.byte()? }
+                if next == 0 { fail Halt.Bad("its pixel data is corrupt") }
+                b.marker = next
+                continue
+            }
+        }
+        b.acc |= v.to_u64() << (56 - b.have)
+        b.have += 8
+    }
+}
+
+/// The next `n` bits (at most 16) as a number.
+@inline
+@overflow(wrap)
+priv fn Bits.take(mut b: Bits, mut s: Source, n: u32) -> i32 needs { std.sys.Fs } fails { Halt } {
+    if n == 0 { return 0 }
+    if b.have < 16 { b.fill(mut s)? }
+    b.drop(n)
+}
+
+/// The next `n` bits (1 to 16) as a number, which are there.
+@inline
+@overflow(wrap)
+priv fn Bits.drop(mut b: Bits, n: u32) -> i32 {
+    let v = (b.acc >> (64 - n)).to_i32()
+    b.acc <<= n
+    b.have -= n
+    v
+}
+
+/// What the next code stands for. Leaves at least 16 bits after it.
+@inline
+@overflow(wrap)
+priv fn Bits.code(mut b: Bits, mut s: Source, h: Huff) -> u32 needs { std.sys.Fs } fails { Halt } {
+    if b.have < 32 { b.fill(mut s)? }
+    let e = h.look[(b.acc >> (64 - LOOK)) & ((1u64 << LOOK) - 1)].to_u32()
+    if e != 0 {
+        b.acc <<= e >> 8
+        b.have -= e >> 8
+        return e & 255
+    }
+    b.long_code(h)?
+}
+
+@overflow(wrap)
+priv fn Bits.long_code(mut b: Bits, h: Huff) -> u32 fails { Halt } {
+    let v = (b.acc >> 48).to_i32()
+    for len in LOOK + 1..17 {
+        let code = v >> (16 - len).to_i32()
+        if code <= h.last[len] {
+            b.acc <<= len
+            b.have -= len
+            return h.values[(code + h.delta[len]).to_u32() & 255].to_u32()
+        }
+    }
+    fail Halt.Bad("its pixel data is corrupt")
+}
+
+/// The next `n` bits (1 to 15) as a difference: numbers with a leading 0 bit are the negative ones.
+/// They are there: [`Bits.code`] left them.
+@inline
+@overflow(wrap)
+priv fn Bits.signed(mut b: Bits, n: u32) -> i32 {
+    let v = b.drop(n)
+    if v < 1i32 << (n - 1).to_i32() { v - (1i32 << n.to_i32()) + 1 } else { v }
+}
+
+/// The marker that ended the data, if it was reached, with the bits before it dropped.
+fn Bits.end(mut b: Bits, mut s: Source) -> Option<u8> needs { std.sys.Fs } fails { Halt } {
+    b.fill(mut s)?
+    if b.marker == 0 { return .None }
+    let m = b.marker
+    b.marker = 0
+    .Some(m)
+}
+
+/// Goes past restart marker `n` (0 to 7), which has to be next.
+fn Bits.restart(mut b: Bits, mut s: Source, n: u8) needs { std.sys.Fs } fails { Halt } {
+    if !(b.end(mut s)? is .Some(m) && m == 0xD0 + n) { fail Halt.Bad("restart marker $n is missing") }
+    b.acc = 0
+    b.have = 0
+    b.empty = 0
+}
+
+/// The part of each block a scan has: coefficients `from` to before `to`, their bits from `low` up,
+/// and `high` is 0 the first time.
+@derive(Copy)
+struct Band { from: u64, to: u64, high: u32, low: u32 }
+
+/// The next block, into the 64 coefficients at `base`. Only what isn't zero is written.
+@overflow(wrap)
+fn Bits.block(mut b: Bits, mut s: Source, mut out: Vec<i16>, base: u64, band: Band, dc: Huff, ac: Huff, mut before: i32) needs { std.sys.Fs } fails { Halt } {
+    let k = band.from
+    if k == 0 {
+        let n = b.code(mut s, dc)?
+        if n > 11 { fail Halt.Bad("its pixel data is corrupt") }
+        if n > 0 { before += b.signed(n) }
+        out[base] = (before << band.low.to_i32()).to_i16()
+        k = 1
+    }
+    if k >= band.to { return }
+    if b.empty > 0 {
+        b.empty -= 1
+        return
+    }
+    // The bits are kept at hand here: this loop is most of the work of a picture.
+    let (acc, have) = (b.acc, b.have)
+    while k < band.to {
+        if have < 32 {
+            b.acc = acc
+            b.have = have
+            b.fill(mut s)?
+            acc = b.acc
+            have = b.have
+        }
+        let sym = ac.look[(acc >> (64 - LOOK)) & ((1u64 << LOOK) - 1)].to_u32()
+        if sym != 0 {
+            acc <<= sym >> 8
+            have -= sym >> 8
+        } else {
+            b.acc = acc
+            b.have = have
+            sym = b.long_code(ac)?
+            acc = b.acc
+            have = b.have
+        }
+        let (run, n) = ((sym >> 4) & 15, sym & 15)
+        if n == 0 {
+            if run == 15 {
+                k += 16
+                continue
+            }
+            b.empty = (1u32 << run) - 1
+            if run > 0 {
+                b.empty += (acc >> (64 - run)).to_u32()
+                acc <<= run
+                have -= run
+            }
+            break
+        }
+        k += run.to_u64()
+        if k >= band.to { break }
+        let v = (acc >> (64 - n)).to_i32()
+        acc <<= n
+        have -= n
+        if v < 1i32 << (n - 1).to_i32() { v += 1 - (1i32 << n.to_i32()) }
+        out[base + image.jpeg.ZIGZAG[k & 63].to_u64()] = (v << band.low.to_i32()).to_i16()
+        k += 1
+    }
+    b.acc = acc
+    b.have = have
+}
+
+/// One more bit for the coefficients of a block a scan before this one gave.
+@overflow(wrap)
+fn Bits.refine(mut b: Bits, mut s: Source, mut out: Vec<i16>, base: u64, band: Band, ac: Huff) needs { std.sys.Fs } fails { Halt } {
+    let bit = 1i32 << band.low.to_i32()
+    if band.from == 0 {
+        if b.take(mut s, 1)? == 1 { out[base] = (out[base].to_i32() | bit).to_i16() }
+        return
+    }
+    if b.empty > 0 {
+        b.empty -= 1
+        let _ = b.refine_set(mut s, mut out, base, band.from, band.to, 64, bit)?
+        return
+    }
+    let k = band.from
+    while k < band.to {
+        let sym = b.code(mut s, ac)?
+        let (run, n, new) = (sym >> 4, sym & 15, 0i32)
+        if n > 1 { fail Halt.Bad("its pixel data is corrupt") }
+        if n == 1 { new = if b.drop(1) == 1 { bit } else { 0 - bit } } else if run < 15 {
+            b.empty = (1u32 << run) - 1
+            if run > 0 { b.empty += b.drop(run).to_u32() }
+            run = 64
+        }
+        k = b.refine_set(mut s, mut out, base, k, band.to, run, bit)?
+        if new != 0 { out[base + image.jpeg.ZIGZAG[k & 63].to_u64()] = new.to_i16() }
+        k += 1
+    }
+}
+
+/// Reads a bit for each coefficient that isn't zero from `k` on, going past `zeros` that are: the
+/// place of the zero after those, or the last place before `to`.
+@overflow(wrap)
+priv fn Bits.refine_set(mut b: Bits, mut s: Source, mut out: Vec<i16>, base: u64, k: u64, to: u64, zeros: u32, bit: i32) -> u64 needs { std.sys.Fs } fails { Halt } {
+    let left = zeros
+    for i in k..to {
+        let at = base + image.jpeg.ZIGZAG[i & 63].to_u64()
+        let c = out[at].to_i32()
+        if c == 0 {
+            if left == 0 { return i }
+            left -= 1
+        } else if b.take(mut s, 1)? == 1 && c & bit == 0 {
+            let v = if c > 0 { c + bit } else { c - bit }
+            if v > 32767 || v < 0 - 32768 { fail Halt.Bad("its pixel data is corrupt") }
+            out[at] = v.to_i16()
+        }
+    }
+    to - 1
+}
+
+/// The next difference of a lossless scan.
+@overflow(wrap)
+fn Bits.difference(mut b: Bits, mut s: Source, h: Huff) -> i32 needs { std.sys.Fs } fails { Halt } {
+    let n = b.code(mut s, h)?
+    if n == 0 { return 0 }
+    if n == 16 { return 32768 }
+    if n > 16 { fail Halt.Bad("its pixel data is corrupt") }
+    b.signed(n)
+}

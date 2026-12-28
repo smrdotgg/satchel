@@ -1,0 +1,313 @@
+/// ZIP, the subset Satchel reads and writes: stored and deflate entries, ZIP64 (over 4 GB or
+/// 65,535 entries), UTF-8 names, Unix modes and links, and the extended timestamp. Reading
+/// goes by the central directory, so entries with data descriptors (sizes after the data) read
+/// too; encrypted entries and other compression methods are refused by name. Writing
+/// (`writer.blood`) streams each file and then writes its sizes into the header it left room for
+/// (the archive is a temporary file of Satchel's own), so no data descriptors are written.
+///
+/// Against bombs: entries may not overlap (one compressed stream counted many times is how the
+/// big non-recursive bombs work), each entry's output is cut off at the size the directory
+/// declares (and must reach it, with a matching CRC), and [`satchel.archive.plan`] bounds the
+/// total.
+namespace satchel.archive.zip
+
+priv const LOCAL: u32 = 0x04034b50
+priv const CENTRAL: u32 = 0x02014b50
+priv const END: u32 = 0x06054b50
+priv const END64: u32 = 0x06064b50
+priv const LOCATOR64: u32 = 0x07064b50
+/// A 16- or 32-bit field that says "see the ZIP64 extra field".
+priv const FF16: u64 = 0xFFFF
+priv const FF32: u64 = 0xFFFF_FFFF
+
+priv const S_IFMT: u32 = 0xF000
+priv const S_IFDIR: u32 = 0x4000
+priv const S_IFREG: u32 = 0x8000
+priv const S_IFLNK: u32 = 0xA000
+
+/// What an entry's data is handed over in, at most.
+priv const CHUNK: u64 = 262_144
+
+/// Where one entry's data is, and how to check it.
+@derive(Copy)
+pub struct Item {
+    /// Offset of its local header.
+    priv offset: u64
+    priv method: u16
+    priv crc: u32
+    priv csize: u64
+    pub size: u64
+    /// The least its local header and data take: the fixed part, its name (the local header
+    /// repeats the directory's) and its compressed size.
+    priv span: u64
+}
+
+/// An archive's list: the entries, and where each one's data is (same order).
+pub struct Listing {
+    pub entries: Vec<satchel.archive.Entry>
+    pub items: Vec<Item>
+    /// Where the central directory starts: no entry's data goes past it.
+    priv end: u64
+}
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { std.bytes.load_u16_le(b, i).to_u64() }
+priv fn u32_at(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i) }
+priv fn u64_at(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, i) }
+
+priv fn corrupt(s: str) -> satchel.archive.Error { satchel.archive.Error.Corrupt(s.clone()) }
+priv fn refused(s: str) -> satchel.archive.Error { satchel.archive.Error.Refused(s.clone()) }
+priv fn unsupported(s: str) -> satchel.archive.Error { satchel.archive.Error.Unsupported(s.clone()) }
+priv fn short() -> satchel.archive.Error { corrupt("it ends too soon") }
+
+/// `a + b`, when that's at most `most`.
+priv fn within(a: u64, b: u64, most: u64) -> bool { a <= most && b <= most - a }
+
+priv fn method_name(m: u64) -> str {
+    match m {
+        1 | 2 | 3 | 4 | 5 | 6 => "an old compression method (shrink, reduce or implode)"
+        9 => "Deflate64 compression"
+        12 => "bzip2 compression"
+        14 => "LZMA compression"
+        93 => "Zstandard compression"
+        95 => "XZ compression"
+        98 => "PPMd compression"
+        99 => "AES encryption"
+        _ => "compression method $m"
+    }
+}
+
+/// `n` bytes of the file at `at`, all of them.
+priv fn piece(fd: satchel.fs.File, at: u64, n: u64) -> std.bytes.Bytes needs { satchel.Os } fails { satchel.archive.Error } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    if satchel.archive.read_at(fd, at, n, mut b)? < n { fail short() }
+    b
+}
+
+/// Where the directory is: how many entries, where it starts, its size, and how far everything is
+/// from where it says.
+@derive(Copy)
+priv struct Directory { count: u64, start: u64, size: u64, shift: u64 }
+
+priv fn directory(fd: satchel.fs.File, len: u64) -> Directory needs { satchel.Os } fails { satchel.archive.Error } {
+    // The end record: in the last 22 bytes, or before a comment of up to 64 KB.
+    let tail = std.num.min<u64>(len, 22 + 65_535)
+    if tail < 22 { fail corrupt("it's too short to be a ZIP archive") }
+    let buf = piece(fd, len - tail, tail)?
+    // The last one whose comment ends with the file, else the last one.
+    let found: Option<u64> = .None
+    let i = tail - 22
+    loop {
+        if u32_at(buf, i) == END {
+            if i + 22 + u16_at(buf, i + 20) == tail { found = .Some(i); break }
+            if found is .None { found = .Some(i) }
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    let .Some(at) = found else { fail corrupt("it isn't a ZIP archive, or it was cut short") }
+    let end_pos = len - tail + at
+    if u16_at(buf, at + 4) != 0 || u16_at(buf, at + 6) != 0 {
+        fail unsupported("it's split across several files, which Satchel can't extract")
+    }
+    let d = Directory { count: u16_at(buf, at + 10), size: u32_at(buf, at + 12).to_u64(), start: u32_at(buf, at + 16).to_u64(), shift: 0 }
+    if d.count == FF16 || d.size == FF32 || d.start == FF32 {
+        // ZIP64: the locator just before the end record says where its own end record is.
+        if end_pos < 20 { fail corrupt("its ZIP64 end record is missing") }
+        let loc = piece(fd, end_pos - 20, 20)?
+        if u32_at(loc, 0) != LOCATOR64 { fail corrupt("its ZIP64 end record is missing") }
+        let at64 = u64_at(loc, 8)
+        if !within(at64, 56, end_pos) { fail corrupt("its ZIP64 end record is out of place") }
+        let e64 = piece(fd, at64, 56)?
+        if u32_at(e64, 0) != END64 { fail corrupt("its ZIP64 end record is missing") }
+        d = Directory { count: u64_at(e64, 32), size: u64_at(e64, 40), start: u64_at(e64, 48), shift: 0 }
+        if !within(d.start, d.size, at64) { fail corrupt("its directory is out of place") }
+    } else {
+        // Data in front of the archive (a self-extracting one): everything is that much later.
+        if !within(d.start, d.size, end_pos) { fail corrupt("its directory is out of place") }
+        d.shift = end_pos - (d.start + d.size)
+        d.start += d.shift
+    }
+    if d.count > satchel.archive.limits.ENTRIES { fail satchel.archive.too_many() }
+    if d.count * 46 > d.size { fail corrupt("its directory is shorter than its entries") }
+    d
+}
+
+/// What an entry's extra fields say.
+priv struct Extra { size: u64, csize: u64, offset: u64, mtime: Option<i64>, name: Option<str> }
+
+/// Reads extra fields `x`: ZIP64 sizes and offset, times, a UTF-8 name (of the entry whose name is
+/// `name`).
+priv fn extras(x: [u8], name: [u8], mut e: Extra) {
+    let i: u64 = 0
+    while i + 4 <= x.len() {
+        let (id, size) = (u16_at(x, i), u16_at(x, i + 2))
+        i += 4
+        if size > x.len() - i { break }
+        let d = x[i..i + size]
+        i += size
+        match id {
+            0x0001 => {
+                // Only the fields that didn't fit are here, in this order.
+                let j: u64 = 0
+                if e.size == FF32 && j + 8 <= size { e.size = u64_at(d, j); j += 8 }
+                if e.csize == FF32 && j + 8 <= size { e.csize = u64_at(d, j); j += 8 }
+                if e.offset == FF32 && j + 8 <= size { e.offset = u64_at(d, j) }
+            }
+            0x5455 => if size >= 5 && d[0] & 1 != 0 { e.mtime = .Some(std.bytes.load_i32_le(d, 1).to_i64()) }
+            0x000a => if e.mtime is .None && size >= 32 && u16_at(d, 4) == 1 && u16_at(d, 6) >= 24 {
+                e.mtime = .Some((u64_at(d, 8) / 10_000_000).to_i64() - 11_644_473_600)
+            }
+            0x7075 => if size > 5 && d[0] == 1 && u32_at(d, 1) == std.hash.crc32(name) {
+                e.name = try { .Some(std.text.from_utf8_slice(d[5..])?) } catch { std.Malformed { .. } => .None }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Reads the list of the ZIP archive in `fd` (`len` bytes long), checking it as it goes. The
+/// targets of links are read too (they're small, and [`satchel.archive.plan`] needs them).
+pub fn list(fd: satchel.fs.File, len: u64, stop: satchel.Stop) -> Listing needs { satchel.Os } fails { satchel.archive.Error } {
+    let dir = directory(fd, len)?
+    let l = Listing { entries: Vec.with_capacity(dir.count), items: Vec.with_capacity(dir.count), end: dir.start }
+    let links: Vec<u64> = []
+    let feed = satchel.archive.Feed.new(dir.start, len)
+    for n in 0..dir.count {
+        if n % 4096 == 0 && stop.now() { fail satchel.archive.Error.Cancelled }
+        if !feed.fill(fd, 46, CHUNK)? { fail short() }
+        let head = feed.view_of()
+        if u32_at(head, 0) != CENTRAL { fail corrupt("its directory is damaged") }
+        let (name, extra) = (46 + u16_at(head, 28), u16_at(head, 30))
+        let comment = u16_at(head, 32)
+        if !feed.fill(fd, name + extra, CHUNK)? { fail short() }
+        let all = feed.view_of()
+        if l.add(all[0..46], all[46..name], all[name..name + extra], dir.shift)? { links.push(n) }
+        feed.skip(name + extra + comment)
+    }
+    l.apart()?
+    let data = Data.new()
+    for i in links {
+        let it = l.items[i]
+        if it.size > satchel.archive.limits.META || it.csize > satchel.archive.limits.META {
+            fail refused("the link “${l.entries[i].name}” has a target too long to be real")
+        }
+        let target = std.bytes.Bytes.new()
+        l.reopen(fd, i, mut data)?
+        while data.read(fd, stop, mut target)? > 0 {}
+        data.finish(fd, stop)?
+        l.entries[i].kind = .Link(std.text.from_utf8_lossy(target))
+    }
+    l
+}
+
+/// Adds the entry whose directory record is `head`, with its name and extra fields: whether it's a
+/// link (its target is read later).
+priv fn Listing.add(mut l: Listing, head: [u8], raw: [u8], extra: [u8], shift: u64) -> bool needs { std.sys.Clock } fails { satchel.archive.Error } {
+    let flags = u16_at(head, 8)
+    let method = u16_at(head, 10)
+    let e = Extra { size: u32_at(head, 24).to_u64(), csize: u32_at(head, 20).to_u64(), offset: u32_at(head, 42).to_u64(), mtime: .None, name: .None }
+    extras(extra, raw, mut e)
+    let (nlen, csize, size) = (raw.len(), e.csize, e.size)
+    let name = if move e.name is .Some(u) { u } else if flags & 0x800 != 0 {
+        std.text.from_utf8_slice(raw) catch { _ => fail corrupt("an entry's UTF-8 name isn't UTF-8") }
+    } else { satchel.archive.decode_cp437(raw) }
+    if flags & 1 != 0 { fail unsupported("“${satchel.archive.shown(name)}” is encrypted, and Satchel can't extract encrypted archives") }
+    if method != 0 && method != 8 { fail unsupported("“${satchel.archive.shown(name)}” uses ${method_name(method)}, which Satchel can't extract") }
+    if method == 0 && csize != size { fail corrupt("a stored entry's sizes don't match") }
+    let offset = e.offset.checked_add(shift) catch { _ => fail corrupt("an entry is out of place") }
+    // Unix hosts (3, and 19 for old macOS) keep the mode in the high half.
+    let host = u16_at(head, 4) >> 8
+    let mode = u32_at(head, 38) >> 16
+    let known = (host == 3 || host == 19) && mode != 0
+    let format = if known { mode & S_IFMT } else { 0 }
+    let folder = format == S_IFDIR || name.ends_with("/") || name.ends_with("\\")
+    let kind: satchel.archive.Kind = if format == S_IFLNK { .Link("") } else if folder { .Dir }
+        else if format == 0 || format == S_IFREG { .File { size } }
+        else { .Skip("devices, sockets and FIFOs aren't extracted") }
+    let mtime = if e.mtime is .Some(_) { e.mtime } else { satchel.archive.from_dos(u16_at(head, 14).to_u16(), u16_at(head, 12).to_u16()) }
+    l.entries.push(satchel.archive.Entry { name, kind, mode: if known { .Some(mode & 0xFFF) } else { .None }, mtime, lossy: false })
+    l.items.push(Item { offset, method: method.to_u16(), crc: u32_at(head, 16), csize, size, span: csize.saturating_add(30 + nlen) })
+    format == S_IFLNK
+}
+
+/// No two entries' data may overlap, and none may run into the directory.
+priv fn Listing.apart(l: Listing) fails { satchel.archive.Error } {
+    let order: Vec<u64> = Vec.from_fn(l.items.len()) { i => i }
+    order.sort_unstable_by { a, b => l.items[a].offset.cmp(l.items[b].offset) }
+    for w in 1..order.len() {
+        let a = l.items[order[w - 1]]
+        if a.offset.saturating_add(a.span) > l.items[order[w]].offset { fail refused("its entries overlap, as in a decompression bomb") }
+    }
+    if order.len() > 0 {
+        let last = l.items[order[order.len() - 1]]
+        if last.offset.saturating_add(last.span) > l.end { fail corrupt("an entry runs into the directory") }
+    }
+}
+
+/// A reader of entry `i`'s data, decompressed, which [`Data.finish`] checks.
+pub fn Listing.open(l: Listing, fd: satchel.fs.File, i: u64) -> Data needs { satchel.Os } fails { satchel.archive.Error } {
+    let d = Data.new()
+    l.reopen(fd, i, mut d)?
+    d
+}
+
+/// [`Listing.open`] with a reader used before, keeping its memory.
+pub fn Listing.reopen(l: Listing, fd: satchel.fs.File, i: u64, mut d: Data) needs { satchel.Os } fails { satchel.archive.Error } {
+    let it = l.items[i]
+    d.feed.restart(it.offset, l.end)
+    let ahead = std.num.max<u64>(8192, std.num.min<u64>(CHUNK, it.csize.saturating_add(4096)))
+    if !d.feed.fill(fd, 30, ahead)? { fail short() }
+    let h = d.feed.view_of()
+    if u32_at(h, 0) != LOCAL { fail corrupt("an entry's header is missing") }
+    let skip = 30 + u16_at(h, 26) + u16_at(h, 28)
+    if !within(it.offset + skip, it.csize, l.end) { fail corrupt("an entry runs into the directory") }
+    d.feed.skip(skip)
+    d.feed.limit(it.offset + skip + it.csize)
+    d.packed = it.method == 8
+    if d.packed { d.z.reset() }
+    d.left = it.size
+    d.crc = 0
+    d.want = it.crc
+}
+
+/// One entry's data: never more than the size it declared (more is an error), and checked
+/// against its size and CRC once read ([`Data.finish`]).
+pub struct Data {
+    priv feed: satchel.archive.Feed
+    priv z: satchel.archive.Inflate
+    priv packed: bool
+    priv left: u64
+    priv crc: u32
+    priv want: u32
+}
+
+priv fn Data.new() -> Data {
+    Data { feed: satchel.archive.Feed.new(0, 0), z: satchel.archive.Inflate.new(), packed: false, left: 0, crc: 0, want: 0 }
+}
+
+/// Appends the next piece to `out` (256 KB at most); how much, 0 once all of it is read.
+pub fn Data.read(mut d: Data, fd: satchel.fs.File, stop: satchel.Stop, mut out: std.bytes.Bytes) -> u64 needs { satchel.Os } fails { satchel.archive.Error } {
+    if d.left == 0 { return 0 }
+    if stop.now() { fail satchel.archive.Error.Cancelled }
+    let most = std.num.min<u64>(d.left, CHUNK)
+    let from = out.len()
+    if d.packed {
+        if d.z.more(mut d.feed, fd, stop)? {
+            let v = d.z.view_of(most)
+            out.push_bytes(v)
+            d.z.take(v.len())
+        }
+    } else { let _ = d.feed.take(fd, most, mut out)? }
+    let n = out.len() - from
+    if n == 0 { fail short() }
+    d.left -= n
+    d.crc = std.hash.crc32_from(d.crc, out.view_of()[from..])
+    n
+}
+
+/// Checks that the entry ended where it said and its CRC matches.
+pub fn Data.finish(mut d: Data, fd: satchel.fs.File, stop: satchel.Stop) needs { satchel.Os } fails { satchel.archive.Error } {
+    if d.left > 0 { fail corrupt("an entry ends before its size") }
+    if d.packed && d.z.more(mut d.feed, fd, stop)? { fail refused("an entry is bigger than it says, as in a decompression bomb") }
+    if d.crc != d.want { fail corrupt("an entry's CRC doesn't match its contents") }
+}

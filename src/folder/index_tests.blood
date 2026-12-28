@@ -1,0 +1,85 @@
+namespace satchel.folder
+
+/// Up to 40 entries with names that share letters, kinds and dates, and some hidden or folders.
+@overflow(wrap)
+fn mixed(mut r: satchel.prop.Rng) -> Vec<satchel.fs.Entry> {
+    let out: Vec<satchel.fs.Entry> = []
+    let stems = ["a", "A", "ab", "Ba", "b10", "b9", "é", ".hid", "folder", "Zz"]
+    let exts = ["", ".txt", ".TXT", ".folder", ".fold", ".zip", ".a"]
+    let n = r.below(40)
+    for i in 0..n {
+        let name = "${stems[r.below(10)]}$i${exts[r.below(7)]}"
+        let e = satchel.fs.Entry.test(name, r.one_in(3))
+        e.hidden = name.starts_with(".") || r.one_in(8)
+        e.size = if r.one_in(4) { std.u64.MAX - r.below(3) } else { r.below(4) * 3000 }
+        e.mtime_ms = r.below(5).to_i64() * 1_000_000_007 - 2_000_000_000
+        out.push(e)
+    }
+    out
+}
+
+fn any_sort(mut r: satchel.prop.Rng) -> satchel.fs.Sort {
+    let keys: [satchel.fs.SortKey; 5] = [.Name, .Size, .Modified, .Created, .Kind]
+    let s = satchel.fs.Sort.new(keys[r.below(5)], r.one_in(2))
+    s.dirs_first = r.one_in(2)
+    s
+}
+
+test "an index sorts and filters as looking through the entries does" {
+    provide { satchel.Live, std.Unsafe } {
+        let bad = satchel.prop.check("index", 400) { mut r =>
+            let entries = mixed(mut r)
+            let was = any_sort(mut r)
+            satchel.fs.sort_entries(mut entries, was)
+            let .Some(ix) = Index.of(entries, was) else { return false }
+            let sort = any_sort(mut r)
+            let order = ix.order(entries, sort)
+            let want = satchel.fs.sort_perm(entries, sort)
+            let in_place = true
+            for i in 0..want.len() { if want[i].to_u64() != i { in_place = false } }
+            if in_place != order.is_empty() || (!in_place && order != want) { return false }
+            let none: Option<Index> = .None
+            let ok = true
+            for q in ["", "a", "b", "1", "ba", ".t", "é", "zip", "0.a", "nothing"] {
+                for hidden in [false, true] {
+                    let rows = ix.rows(q, hidden, order)
+                    if rows != rows_of(entries, none, order, entries.len(), q, hidden) { ok = false }
+                    if ix.first_named(rows, q) != first_named(entries, rows, q) { ok = false }
+                }
+            }
+            ok
+        }
+        assert bad is .None
+    }
+}
+
+test "a listing sorted again keeps its entries where they are, and its selection" {
+    provide { satchel.Live, std.Unsafe } {
+        let entries: Vec<satchel.fs.Entry> = []
+        for (name, size) in [("a.txt", 3u64), ("b.rs", 1), ("c.txt", 2), (".d", 9)] {
+            let e = satchel.fs.Entry.test(name, false)
+            e.size = size
+            entries.push(e)
+        }
+        let f = Folder.new(1, 0, os("/x"), by_name(), false)
+        satchel.fs.sort_entries(mut entries, f.sort)
+        f.index = Index.of(entries, f.sort)
+        f.entries = entries
+        f.refilter(.None)
+        f.select(1)
+        f.toggle_mark(2)
+        f.set_sort(.Size)
+        let shown: Vec<str> = [f.entries[f.visible.at(r)].name.clone() for r in 0..f.visible.len()]
+        assert shown == ["a.txt", "c.txt", "b.rs"]
+        assert f.entries[1].name == "a.txt"
+        let picked: Vec<str> = [f.entries[i].name.clone() for i in f.targets()]
+        assert picked == ["c.txt", "b.rs"]
+        assert f.cursor_name() == .Some(os("c.txt"))
+        // A name changed in place: the rows are looked through again, in the same order.
+        f.rename_pending(os("b.rs"), "zzz", .None)
+        let _ = f.land_pending([(os("/x/b.rs"), os("/x/zzz"))])
+        assert f.index is .None
+        f.type_filter("z")
+        assert f.visible.len() == 1 && f.cursor_name() == .Some(os("zzz"))
+    }
+}

@@ -1,0 +1,140 @@
+/// The user's own folders, how paths are typed and shown, and room on a disk.
+namespace satchel.fs
+
+/// Total and user-available space on a volume, in bytes.
+@derive(Copy, Eq, Show)
+pub struct DiskSpace {
+    /// Total capacity of the volume in bytes.
+    pub total: u64
+    /// Space available to this user in bytes.
+    pub free: u64
+}
+
+/// Bytes used, never below zero.
+pub fn DiskSpace.used(s: DiskSpace) -> u64 { if s.total > s.free { s.total - s.free } else { 0 } }
+
+/// Fraction of the volume used, from 0 to 1.
+pub fn DiskSpace.used_fraction(s: DiskSpace) -> f32 {
+    if s.total == 0 { 0.0 } else { (s.used().to_f64() / s.total.to_f64()).to_f32() }
+}
+
+/// The total and user-available space on the volume holding `path`: one call. `None` when it can't
+/// be read. Not on the UI thread: a dead network volume can hold it up.
+pub fn volume_space(path: std.path.OsPath) -> Option<DiskSpace> needs { satchel.Os } {
+    if std.os.target() is .Windows {
+        let w = (try satchel.ffi.wide_path(path)).ok()?
+        let (free, total, all) = (0u64, 0u64, 0u64)
+        return if satchel.ffi.Win.disk_space(w.view_of(), mut free, mut total, mut all) != 0 { .Some(DiskSpace { total, free }) } else { .None }
+    }
+    let c = (try satchel.ffi.cstr(path)).ok()?
+    if std.os.target() is .Linux {
+        let v = satchel.ffi.StatVfs { bsize: 0, frsize: 0, blocks: 0, bfree: 0, bavail: 0, files: 0, ffree: 0, favail: 0, fsid: 0, flag: 0, namemax: 0, spare: [0; 8] }
+        let _ = (try satchel.ffi.Unix.statvfs(c.view_of(), mut v)).ok()?
+        return .Some(DiskSpace { total: times(v.blocks, v.frsize), free: times(v.bavail, v.frsize) })
+    }
+    if std.os.target() is .MacOs {
+        // `statfs`: `statvfs` counts blocks in 32 bits there, too few for a big disk.
+        let b: Vec<u8> = Vec.filled(STATFS, 0)
+        let _ = (try satchel.ffi.Unix.statfs(c.view_of(), mut b)).ok()?
+        let size = std.bytes.load_u32_le(b.view_of(), 0).to_u64()
+        return .Some(DiskSpace { total: times(std.bytes.load_u64_le(b.view_of(), 8), size), free: times(std.bytes.load_u64_le(b.view_of(), 24), size) })
+    }
+    .None
+}
+
+/// macOS: how big a `struct statfs` is.
+pub const STATFS: u64 = 2168
+
+/// `a * b`, the most there is when that's more.
+priv fn times(a: u64, b: u64) -> u64 { if b != 0 && a > std.u64.MAX / b { std.u64.MAX } else { a * b } }
+
+/// The user's own folder.
+pub fn home() -> std.path.OsPath needs { satchel.Os } {
+    match std.sys.Env.var_bytes(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) {
+        .Some(b) => std.path.OsPath.from_bytes(b),
+        .None => std.path.OsPath.from_str("/"),
+    }
+}
+
+/// The sidebar's default favorites that exist on this machine: home and its usual folders,
+/// Applications on macOS, the root elsewhere but Windows. Volumes and drives are the sidebar's
+/// Locations (`volumes`).
+pub fn places() -> Vec<(str, std.path.OsPath)> needs { satchel.Os } { places_in(home()) }
+
+/// [`places`] with `h` as the user's folder.
+pub fn places_in(h: std.path.OsPath) -> Vec<(str, std.path.OsPath)> needs { satchel.Os } {
+    let v: Vec<(str, std.path.OsPath)> = [("Home", h.clone())]
+    for d in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Movies", "Videos"] {
+        let p = h.join_str(d)
+        if is_dir(p) { v.push((d.clone(), p)) }
+    }
+    if std.os.target() is .MacOs { v.push(("Applications", std.path.OsPath.from_str("/Applications"))) }
+    if !(std.os.target() is .Windows) { v.push(("Root", std.path.OsPath.from_str("/"))) }
+    v
+}
+
+/// `p` with Windows' own separator between its names, where `/` works too: paths are told apart by
+/// their bytes, so one typed with `/` would be another folder than the same one gone to by a click.
+/// No name on Windows holds a `/`. As it is everywhere else.
+pub fn native(p: std.path.OsPath) -> std.path.OsPath {
+    if !std.os.windows() { return p.clone() }
+    let out: Vec<u8> = Vec.with_capacity(p.len())
+    for b in p.view_of() { out.push(if b == '/' { '\\' } else { b }) }
+    std.path.OsPath.from_bytes(out.view_of())
+}
+
+/// Expands a leading `~`.
+pub fn expand(input: str) -> std.path.OsPath needs { satchel.Os } { expand_in(input, home()) }
+
+/// [`expand`] with `h` as the user's folder.
+pub fn expand_in(input: str, h: std.path.OsPath) -> std.path.OsPath {
+    if input == "~" { return h.clone() }
+    // `~\` only on Windows: elsewhere a backslash is part of a name.
+    if input.starts_with("~/") || (std.os.target() is .Windows && input.starts_with("~\\")) { return native(h.join_str(input[2..])) }
+    native(std.path.OsPath.from_str(input))
+}
+
+/// What stands for the Drives view where a folder's path would be (`drives.SENTINEL`), and its
+/// title (`drives.TITLE`).
+priv const DRIVES: str = "\0satchel:drives"
+priv const DRIVES_TITLE: str = if std.os.target() is .Windows { "This PC" } else { "Drives" }
+
+/// Shows `p` with the user's folder as `~` (or the Drives title for the Drives view).
+pub fn pretty(p: std.path.OsPath) -> str needs { satchel.Os } { pretty_in(p, home()) }
+
+/// [`pretty`] with `h` as the user's folder.
+pub fn pretty_in(p: std.path.OsPath, h: std.path.OsPath) -> str {
+    if p.eq_bytes(DRIVES) { return DRIVES_TITLE }
+    let .Some(rest) = strip_prefix(p, h) else { return lossy(p) }
+    if rest.is_empty() { return "~" }
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    "~$sep${lossy(rest)}"
+}
+
+/// `p` from inside the folder `dir`: empty for `dir` itself, `None` when it isn't in it. By whole
+/// names (`/home/ann` isn't in `/home/an`), exactly as they're written.
+pub fn strip_prefix(p: std.path.OsPath, dir: std.path.OsPath) -> Option<std.path.OsPath> {
+    let (a, b) = (p.view_of(), dir.view_of())
+    let n = b.len
+    while n > 0 && is_sep(b[n - 1]) { n -= 1 }
+    if b.len == 0 { return .Some(p.clone()) }
+    // The root: what comes after it, for any whole path.
+    if a.len < n || !same_path_bytes(a[0..n], b[0..n]) { return .None }
+    if a.len > n && !is_sep(a[n]) { return .None }
+    if n == 0 && a.len == 0 { return .None }
+    let i = n
+    while i < a.len && is_sep(a[i]) { i += 1 }
+    let end = a.len
+    while end > i && is_sep(a[end - 1]) { end -= 1 }
+    .Some(std.path.OsPath.from_bytes(a[i..end]))
+}
+
+/// `p` is `dir` or inside it, going by their names.
+pub fn is_under(p: std.path.OsPath, dir: std.path.OsPath) -> bool { strip_prefix(p, dir) is .Some(_) }
+
+priv fn is_sep(c: u8) -> bool { c == '/' || (std.os.target() is .Windows && c == '\\') }
+
+priv fn same_path_bytes(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len { if a[i] != b[i] && !(is_sep(a[i]) && is_sep(b[i])) { return false } }
+    true
+}

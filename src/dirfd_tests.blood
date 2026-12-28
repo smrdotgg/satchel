@@ -1,0 +1,108 @@
+namespace satchel.dirfd
+
+priv fn p(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+/// The kind of the error `r` failed with.
+priv fn why<T>(r: Result<T, satchel.fs.IoError>) -> Option<satchel.fs.ErrorKind> { match r { .Ok(_) => .None, .Err(e) => .Some(e.kind) } }
+
+/// A buffer at a time: taking two names doesn't read the whole folder; an error is an error, never
+/// a quiet end of the folder.
+test "names stream, and an error isn't the end" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-dirfd-names") { d =>
+            // Enough for several buffers.
+            let long = "n".repeat(200)
+            for i in 0..1000 { satchel.fs.write(p(d).join_str("$long$i"), "")? }
+            let dir = open_dir(CWD, p(d), false)?
+            defer satchel.fs.File.close(move dir)
+            assert names(dir)?.len() == 1000
+            // Read again from the start.
+            assert names(dir)?.len() == 1000
+
+            let two = Names.open(dir)?
+            assert two.next(dir)? is .Some(_) && two.next(dir)? is .Some(_)
+            // What the folder has left after the one buffer those two took.
+            let rest = Names.new()
+            let left = 0u64
+            while rest.next(dir)? is .Some(_) { left += 1 }
+            assert left > 500 && left < 1000
+
+            let broken = Names.open(dir)?
+            let got = 0u64
+            let e: Option<i32> = .None
+            // From the second buffer on, the folder can't be read any more.
+            loop {
+                match (try broken.step(if got == 0 { dir.fd() } else { -1 })) {
+                    .Ok(true) => got += 1,
+                    .Ok(false) => break,
+                    .Err(x) => { e = .Some(x.code); break },
+                }
+            }
+            assert got > 100 && got < 500
+            assert e == .Some(9)
+        }?
+    }
+}
+
+test "a tree is reached through its open folders" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-dirfd") { d =>
+            let root = p(d)
+            satchel.fs.create_dir(root.join_str("in"))?
+            satchel.fs.write(root.join_str("in/file"), "abc")?
+            satchel.fs.symlink(p("in"), root.join_str("link"), true)?
+            let dir = open_dir(CWD, root, false)?
+            defer satchel.fs.File.close(move dir)
+
+            // A link to a folder is opened only when that's asked for.
+            assert why(try open_link(dir, false)) is .Some(.NotADirectory) | .Some(.FilesystemLoop)
+            assert open_link(dir, true)? == satchel.fs.metadata(root.join_str("in"))?.ino
+            assert stat_at(dir, p("link"))?.is_symlink()
+            assert read_link_at(dir, p("link"))? == p("in")
+            assert why(try read_link_at(dir, p("in"))) is .Some(.InvalidInput)
+
+            let sub = open_dir(dir.fd(), p("in"), false)?
+            defer satchel.fs.File.close(move sub)
+            assert same(fstat(sub)?, stat_at(dir, p("in"))?)
+            assert !same(fstat(sub)?, fstat(dir)?)
+            assert names(sub)? == [p("file")]
+            assert stat_at(sub, p("file"))?.len == 3
+
+            // The same identity whichever way it's reached.
+            let path = root.join_str("in/file")
+            let by_path = satchel.fs.ident_at(path)
+            assert by_path == .Some(ident_at(sub, p("file"))?)
+            provide { satchel.fs.Quirks.NoBirth } {
+                let old = satchel.fs.ident_at(path)
+                assert old == .Some(ident_at(sub, p("file"))?)
+                assert satchel.fs.ident_at(root.join_str("in")) == .Some(ident_of_fd(sub)?)
+            }
+            let h = handle_at(sub, p("file"))
+            if std.os.target() is .Linux {
+                assert h is .Some(b) && b.len() > 4
+                assert handle_at(sub, p("file")) == h && handle_at(dir, p("in")) != h
+            } else {
+                assert h == .None
+            }
+
+            // Removing never takes the other kind.
+            assert why(try unlink_at(dir, p("in"))) is .Some(.IsADirectory) | .Some(.PermissionDenied)
+            assert why(try rmdir_at(dir, p("in"))) is .Some(.DirectoryNotEmpty)
+            assert why(try rmdir_at(dir, p("link"))) is .Some(.NotADirectory)
+            unlink_at(dir, p("link"))?
+            unlink_at(sub, p("file"))?
+            rmdir_at(dir, p("in"))?
+            assert names(dir)?.is_empty()
+            assert why(try stat_at(dir, p("in"))) is .Some(.NotFound)
+        }?
+    }
+}
+
+/// The inode of `link` in `dir`, opened as a folder.
+priv fn open_link(dir: satchel.fs.File, follow: bool) -> u64 needs { satchel.Os } fails { satchel.fs.IoError } {
+    let f = open_dir(dir.fd(), p("link"), follow)?
+    defer satchel.fs.File.close(move f)
+    fstat(f)?.ino
+}

@@ -1,0 +1,154 @@
+/// Compress and Extract Here on the operation worker: progress in bytes, Esc to cancel, never
+/// overwriting, undone by trashing what they made (only while it's unchanged) and redone by
+/// taking it back out of the Trash, as a copy is. The formats and the safety rules for what an
+/// archive may make are in [`satchel.archive`].
+///
+/// - **Compress** (here and in `ops/archive/add.blood`) writes the `.zip` under a hidden temporary
+///   name beside the items, then renames it into place with the no-replace rename under a free
+///   name ("Photos.zip", "Photos 2.zip"). Folders are walked without following links (Unix:
+///   through open folders, [`satchel.dirfd`]; a link is stored as a link) and never into another
+///   disk ([`satchel.mounts.Fence`]), which is left out and said. A cancelled or failed archive's
+///   temporary file is removed only while it's still the file Satchel made (by identity).
+/// - **Extract Here** (`ops/archive/extract.blood`) makes a folder named after the archive (or
+///   after the one folder it holds) beside it, under a free name, and writes into it
+///   ([`satchel.archive.out`]). Cancelled or failed, it removes exactly what it made, each item
+///   only while it's still what it made ([`Worker.unmake`]), so a damaged archive leaves nothing
+///   half-extracted.
+namespace satchel.ops
+
+/// Deflate's level for Compress (see DECISIONS.md, 2026-11-11, for the measurements).
+priv const LEVEL: u32 = 3
+
+/// The name a compressed archive of `sources` gets: "Photos.zip" for one item, else
+/// "Archive.zip".
+pub fn archive_name(sources: Vec<std.path.OsPath>) -> str { if sources.len() == 1 { "${name_of(sources[0])}.zip" } else { "Archive.zip" } }
+
+/// What Compress left out, gathered for one note each.
+pub struct Left {
+    pub mounts: Vec<std.path.OsPath> = []
+    pub special: Vec<std.path.OsPath> = []
+    pub links: Vec<std.path.OsPath> = []
+    pub changed: Vec<std.path.OsPath> = []
+}
+
+priv fn Left.notes(l: Left, mut into: Vec<str>) {
+    left_out(l.mounts, "another disk is mounted there", mut into)
+    left_out(l.special, "devices, sockets and FIFOs aren't archived", mut into)
+    left_out(l.links, "links aren't archived on Windows", mut into)
+    left_out(l.changed, "it changed while it was being read", mut into)
+}
+
+priv fn left_out(v: Vec<std.path.OsPath>, why: str, mut into: Vec<str>) {
+    if v.is_empty() { return }
+    let more = if v.len() > 1 { " (and ${v.len() - 1} more)" } else { "" }
+    into.push("“${name_of(v[0])}” was left out: $why$more")
+}
+
+/// [`Op`]'s `Compress`: `sources` (all in `dir`) into one `.zip` in `dir`.
+pub fn Worker.compress(mut w: Worker, move sources: Vec<std.path.OsPath>, dir: std.path.OsPath, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = sources.len()
+    let keep: Vec<std.path.OsPath> = []
+    for s in sources { if w.changed(s) is .Some(why) { out.errors.push(why) } else { keep.push(s.clone()) } }
+    if keep.is_empty() { return }
+    let name = archive_name(keep)
+    let mounts = w.mounts()
+    let total = 0u64
+    for s in keep { total += size_of(s, satchel.mounts.Fence.below(s, mounts), stop) }
+    if stop.now() {
+        out.said = .Some("Cancelled: “$name” wasn't made")
+        return
+    }
+    w.p.bytes_total = total
+    let temp = make_temp(dir, name) catch { e => {
+        out.errors.push("Couldn't make “$name”: ${e.say}")
+        return
+    } }
+    // Told of at once, for the leftovers record (quitting mid-compress).
+    created(temp.path, temp.mark, on)
+    let left = Left {}
+    let written = try w.write_zip(temp.file, keep, mounts, mut left, stop, on)
+    // Closed before it's renamed or removed.
+    let (path, id, mark) = temp.close()
+    if written is .Err(e) {
+        let kept = remove_temp(path, id, mark, on)
+        if e is .Cancelled {
+            out.said = .Some(with_kept("Cancelled: “$name” wasn't made", kept))
+        } else { out.errors.push(with_kept("Couldn't compress into “$name”: ${e.say()}", kept)) }
+        return
+    }
+    // Into place, under a free name, never over anything.
+    let placed: Option<std.path.OsPath> = .None
+    let why = "every free name was taken before it could be used"
+    for _ in 0..TRIES {
+        let to = free_name(dir, std.path.OsPath.from_str(name), false)
+        w.before_act(to, on)
+        match (try satchel.noclobber.rename(path, to)) {
+            .Ok(_) => { placed = .Some(to); break }
+            .Err(e) => if e.kind != .AlreadyExists { why = e.say.clone(); break }
+        }
+    }
+    let .Some(to) = placed else {
+        out.errors.push(with_kept("Couldn't name “$name”: $why", remove_temp(path, id, mark, on)))
+        return
+    }
+    made_whole(on)
+    w.p.items_done = keep.len()
+    left.notes(mut out.notes)
+    out.undo = Undo.record_or_say(.Compress, [(to.clone(), .None)], mut out.errors)
+    if out.errors.is_empty() {
+        let what = if keep.len() == 1 { "“${name_of(keep[0])}”" } else { "${keep.len()} items" }
+        out.said = .Some("Compressed $what into “${name_of(to)}”")
+    }
+    out.results.push(to)
+}
+
+/// Compress's temporary file, open to write, and what tells it from another's.
+priv linear struct Temp {
+    file: satchel.fs.File
+    path: std.path.OsPath
+    id: Option<(u64, u64)>
+    mark: Option<str>
+}
+
+priv fn Temp.close(move t: Temp) -> (std.path.OsPath, Option<(u64, u64)>, Option<str>) needs { satchel.Os } {
+    let Temp { file, path, id, mark } = move t
+    file.close()
+    (path, id, mark)
+}
+
+/// A new, hidden file beside where the archive goes, made exclusively.
+priv fn make_temp(dir: std.path.OsPath, name: str) -> Temp needs { satchel.Os } fails { satchel.fs.IoError } {
+    for n in 0..TRIES {
+        let path = dir.join_str(".$name.satchel-${std.sys.Process.pid()}-$n.part")
+        let file = satchel.fs.File.open_how(path, satchel.fs.How { read: true, write: true, create_new: true, no_follow: true }) catch { e => {
+            if e.kind == .AlreadyExists { continue }
+            fail e
+        } }
+        let id: Option<(u64, u64)> = .None
+        let mark: Option<str> = .None
+        if (try file.metadata()) is .Ok(m) {
+            id = satchel.noclobber.file_id(m)
+            mark = creation_mark(m, id)
+        }
+        return Temp { file: move file, path, id, mark }
+    }
+    fail satchel.fs.IoError.of(.AlreadyExists, "every free name for it was taken")
+}
+
+/// Removes Compress's temporary file, only while it's still the one it made (`id`); what was
+/// left and why otherwise. One it couldn't remove is told of with its `mark`, for the leftovers
+/// record.
+priv fn remove_temp(temp: std.path.OsPath, id: Option<(u64, u64)>, mark: Option<str>, on: (move Told) -> Say) -> Option<str> needs { satchel.Os } {
+    let left: Option<str> = .None
+    if (try satchel.fs.symlink_metadata(temp)) is .Ok(m) {
+        if id is .Some(_) && satchel.noclobber.file_id(m) == id {
+            if (try satchel.fs.remove_file(temp)) is .Err(e) {
+                let why = "it couldn't be removed (${e.say})"
+                if mark is .Some(m) { let _ = on(.Kept(temp.clone(), m.clone(), why.clone())) }
+                left = .Some("kept “${name_of(temp)}”: $why")
+            }
+        } else { left = .Some("kept “${name_of(temp)}”: it changed after Satchel made it") }
+    }
+    made_whole(on)
+    left
+}

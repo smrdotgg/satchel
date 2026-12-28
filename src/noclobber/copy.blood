@@ -1,0 +1,279 @@
+/// Copying one file to a name nothing has, in pieces, so a big one tells how far it is and stops
+/// when it's asked to, and with what belongs to the file besides its bytes: its permissions, when
+/// it was changed, and its extended attributes (tags, comments, where it was downloaded from, ACLs).
+namespace satchel.noclobber
+
+/// The file a copy made, read from a handle on it rather than by its name, so it's the file
+/// Satchel made even if another app has replaced the name since (a copy can stall for as long as
+/// its source does). `id` is [`file_id`]'s identity. `lost` names what the source had and the new
+/// file's disk wouldn't take: extended attributes by their names, or the modification time.
+pub struct Made {
+    pub meta: satchel.fs.Meta
+    pub id: Option<(u64, u64)>
+    pub lost: Vec<str>
+}
+
+/// What a copy tells while it runs.
+pub enum Copying {
+    /// The new file is there, read off its handle, and none of its bytes yet: a copy cut short
+    /// mid-file (the app quitting) still knows what it made.
+    Opened(Made),
+    /// This many more bytes are over: at most a [`PIECE`] at a time, unless the disk cloned them
+    /// all at once.
+    Bytes(u64),
+}
+
+/// How much is copied between two looks at `stop`: a fraction of a second even on a slow disk.
+pub const PIECE: u64 = 4 * 1024 * 1024
+
+/// How the bytes go over: the quickest way the disks allow, or (tests) read and written here.
+@derive(Copy, Eq)
+pub enum Way { Quickest, Plain }
+
+/// Copies the file at `from` (or clones it, where the disk can) to a new file `to`, with its
+/// permissions, modification time and extended attributes, and says what it made ([`Made`]). Fails
+/// with `AlreadyExists` if anything is at `to`, and with `Cancelled` once `stop` says so; a
+/// destination it made itself is removed on failure. `tell` hears of the new file the moment it's
+/// there, then of its bytes ([`Copying`]).
+pub fn copy_file(from: std.path.OsPath, to: std.path.OsPath, stop: satchel.Stop, tell: (Copying) -> ()) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    copy_file_by(from, to, .Quickest, stop, tell)?
+}
+
+/// [`copy_file`], by one way.
+pub fn copy_file_by(from: std.path.OsPath, to: std.path.OsPath, way: Way, stop: satchel.Stop, tell: (Copying) -> ()) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    if stop.now() { fail satchel.fs.IoError.cancelled() }
+    if std.os.target() is .Windows { return copy_win(from, to, stop, tell)? }
+    if std.os.target() is .MacOs && way == .Quickest && clone_mac(from, to)? {
+        // The clone is made whole in that one call; open it at once to know it by handle.
+        // O_EVTONLY needs no read permission (a clone keeps the source's mode).
+        let c = satchel.ffi.cstr(to)?
+        let f = satchel.fs.File.open_at(std.os.AT_FDCWD, c.view_of(), 0x8000 | std.os.o_nofollow(), 0)?
+        defer satchel.fs.File.close(move f)
+        tell(.Opened(made(f)?))
+        let m = made(f)?
+        tell(.Bytes(m.meta.len))
+        return m
+    }
+    copy_bytes(from, to, way, stop, tell)?
+}
+
+/// What the open file `f` is: its metadata and identity, from the handle.
+priv fn made(f: satchel.fs.File) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    let meta = f.metadata()?
+    Made { meta, id: file_id(meta), lost: [] }
+}
+
+/// macOS: on APFS a clone, instant and without extra space; it fails if `to` exists. False when
+/// this isn't APFS or `to` is on another volume, so the bytes have to be copied.
+priv fn clone_mac(from: std.path.OsPath, to: std.path.OsPath) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .MacOs {
+        let (f, t) = (satchel.ffi.cstr(from)?, satchel.ffi.cstr(to)?)
+        loop {
+            // CLONE_NOFOLLOW
+            match (try satchel.ffi.Unix.clonefile(f.view_of(), t.view_of(), 1)) {
+                .Ok(_) => return true,
+                .Err(e) => if e.code == std.os.ENOTSUP || e.code == std.os.EXDEV || e.code == std.os.EINVAL { return false } else { satchel.fs.retry(e)? },
+            }
+        }
+    }
+    false
+}
+
+/// Unix: `O_CREAT | O_EXCL`, then the bytes, then what belongs to it.
+priv fn copy_bytes(from: std.path.OsPath, to: std.path.OsPath, way: Way, stop: satchel.Stop, tell: (Copying) -> ()) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    // Not waiting: opening a pipe nobody writes to would wait for good.
+    let src = satchel.fs.File.open_how(from, satchel.fs.How { read: true, no_wait: true })?
+    defer satchel.fs.File.close(move src)
+    let was = src.metadata()?
+    if !was.is_file() { fail satchel.fs.IoError.of(.Unsupported, "it isn't a file, a folder or a link, so it can't be copied") }
+    // Only its owner's until its own permissions are on.
+    let dst = satchel.fs.File.open_how(to, satchel.fs.How { write: true, create_new: true, mode: 0o600 })?
+    defer satchel.fs.File.close(move dst)
+    try {
+        // Before any byte: what it made, by handle.
+        tell(.Opened(made(dst)?))
+        copy_all(src, dst, was.len, way, stop, tell)?
+        let lost = carry(src, dst, was)?
+        let m = made(dst)?
+        m.lost = lost
+        m
+    } catch { e => {
+        remove_ours(dst, to)
+        fail e
+    } }
+}
+
+/// Removes the file at `to` if it's still the one open as `dst`: if another app replaced it
+/// meanwhile, that stays.
+priv fn remove_ours(dst: satchel.fs.File, to: std.path.OsPath) needs { satchel.Os } {
+    if (try dst.metadata()) is .Ok(ours) && (try satchel.fs.symlink_metadata(to)) is .Ok(there) && satchel.dirfd.same(ours, there) {
+        let _ = try satchel.fs.remove_file(to)
+    }
+}
+
+/// The bytes of `src`, `len` of them when it was opened, to the empty file `dst`.
+priv fn copy_all(src: satchel.fs.File, dst: satchel.fs.File, len: u64, way: Way, stop: satchel.Stop, tell: (Copying) -> ()) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let over = 0u64
+    if std.os.target() is .Linux && way == .Quickest {
+        // A clone (Btrfs, XFS and others): instant and without extra space. FICLONE.
+        if len > 0 && (try satchel.ffi.Unix.ioctl(dst.fd(), 0x4004_9409, src.fd().to_i64())) is .Ok(_) {
+            tell(.Bytes(len))
+            return
+        }
+        // Without the bytes passing through here; a network disk may copy them by itself.
+        loop {
+            if stop.now() { fail satchel.fs.IoError.cancelled() }
+            match (try satchel.ffi.Unix.copy_file_range(satchel.ffi.nr_copy_file_range(), src.fd().to_i64(), 0, dst.fd().to_i64(), 0, PIECE, 0)) {
+                .Ok(0) => break,
+                .Ok(n) => {
+                    over += n.to_u64()
+                    tell(.Bytes(n.to_u64()))
+                },
+                // Not between these disks, or not for this file: the rest is read and written.
+                .Err(e) => if cant_range(e.code) { break } else { satchel.fs.retry(e)? },
+            }
+        }
+        if len > 0 && over >= len { return }
+    }
+    // Some file systems say a file is empty that isn't (`/proc`), so even then it's read to its end.
+    let left = if len > over { len - over } else { 0 }
+    let buf: Vec<u8> = Vec.filled(if left >= PIECE { PIECE } else if left < 64 * 1024 { 64 * 1024 } else { left }, 0)
+    loop {
+        if stop.now() { fail satchel.fs.IoError.cancelled() }
+        let n = src.read(mut buf)?
+        if n == 0 { return }
+        dst.write_all(buf.view_of()[0..n])?
+        tell(.Bytes(n))
+    }
+}
+
+/// Whether `copy_file_range` refused the files rather than failed on them.
+priv fn cant_range(code: i32) -> bool {
+    // EOVERFLOW, which `std.os` doesn't name, comes from some older network file systems.
+    code == std.os.EXDEV || code == std.os.EINVAL || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EPERM || code == std.os.EBADF || code == 75
+}
+
+/// Puts on `to` what belongs to `from` besides its bytes: extended attributes, permissions and the
+/// modification time (`m`, read before any of it was copied). For files and folders alike: a
+/// folder's once what's in it is there, since adding to it changes its time. Says what `to`'s disk
+/// wouldn't take ([`Made`]'s `lost`); only permissions that can't be set are a failure.
+pub fn carry(from: satchel.fs.File, to: satchel.fs.File, m: satchel.fs.Meta) -> Vec<str> needs { satchel.Os } fails { satchel.fs.IoError } {
+    let lost: Vec<str> = []
+    if std.os.target() is .Linux {
+        // Before the permissions: a file its owner may not write takes no attributes.
+        lost = carry_xattrs(from, to)
+    }
+    if std.os.target() is .MacOs {
+        // COPYFILE_METADATA: extended attributes, ACLs, flags, permissions and times.
+        loop {
+            match (try satchel.ffi.Unix.fcopyfile(from.fd(), to.fd(), .None, 7)) {
+                .Ok(_) => break,
+                .Err(e) => if e.code != std.os.EINTR {
+                    lost.push("extended attributes")
+                    break
+                },
+            }
+        }
+    }
+    to.set_mode(m.mode)?
+    // Last: any later write would change it again.
+    if (try to.set_times(m.modified, .None)) is .Err(_) { lost.push("modification time") }
+    lost
+}
+
+/// Linux: the extended attributes of `from`, put on `to`. The names of those it wouldn't take.
+priv fn carry_xattrs(from: satchel.fs.File, to: satchel.fs.File) -> Vec<str> needs { satchel.Os } {
+    let lost: Vec<str> = []
+    if std.os.target() is .Linux {
+        let names: Vec<u8> = Vec.filled(1024, 0)
+        let got = 0u64
+        loop {
+            match (try satchel.ffi.Unix.flistxattr(from.fd(), mut names)) {
+                .Ok(n) => { got = n.to_u64(); break },
+                // More names than that: there are never more than 64 KiB of them.
+                .Err(e) => if e.code == std.os.ERANGE && names.len() < XATTR_MAX { names = Vec.filled(XATTR_MAX, 0) } else {
+                    // Without any (a disk that keeps none) there's nothing to lose.
+                    if e.code != std.os.ENOTSUP && e.code != std.os.ENOSYS { lost.push("extended attributes") }
+                    return lost
+                },
+            }
+        }
+        let at = 0u64
+        while at < got {
+            let end = at
+            while end < got && names[end] != 0 { end += 1 }
+            let name = names.view_of()[at..end + 1]
+            at = end + 1
+            if !travels(name) || carry_xattr(from, to, name) { continue }
+            lost.push(satchel.fs.lossy_of(name[0..name.len - 1]))
+        }
+    }
+    lost
+}
+
+/// The most a list of names, or a value, can hold.
+priv const XATTR_MAX: u64 = 64 * 1024
+
+/// Whether the attribute `name` belongs to the file: what the system labels files with for where
+/// they are, or signs them with, doesn't.
+priv fn travels(name: [u8]) -> bool { !(std.bytes.eq(name, "security.selinux\0") || std.bytes.eq(name, "security.ima\0") || std.bytes.eq(name, "security.evm\0")) }
+
+/// The attribute `name` (NUL-ended) of `from`, put on `to`. False when it couldn't be.
+priv fn carry_xattr(from: satchel.fs.File, to: satchel.fs.File, name: [u8]) -> bool needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let value: Vec<u8> = Vec.filled(1024, 0)
+        loop {
+            match (try satchel.ffi.Unix.fgetxattr(from.fd(), name, mut value)) {
+                .Ok(n) => return (try satchel.ffi.Unix.fsetxattr(to.fd(), name, value.view_of()[0..n.to_u64()], 0)) is .Ok(_),
+                .Err(e) => if e.code == std.os.ERANGE && value.len() < XATTR_MAX { value = Vec.filled(XATTR_MAX, 0) } else {
+                    // Gone since the names were read: nothing to carry. ENODATA.
+                    return e.code == 61
+                },
+            }
+        }
+    }
+    true
+}
+
+/// Windows: `CopyFileExW`, failing with ERROR_FILE_EXISTS rather than replacing. It copies
+/// attributes, times and alternate streams like Explorer, holds the new file open while it
+/// writes, so the name can't be taken over meanwhile, and removes it when it fails or is stopped.
+priv fn copy_win(from: std.path.OsPath, to: std.path.OsPath, stop: satchel.Stop, tell: (Copying) -> ()) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    if std.os.target() is .Windows {
+        let (f, t) = (satchel.ffi.wide_path(from)?, satchel.ffi.wide_path(to)?)
+        // It would make what a link at `to` points at, when nothing's there. ERROR_FILE_EXISTS.
+        if (try satchel.fs.symlink_metadata(to)) is .Ok(_) { fail satchel.fs.IoError.from_raw(80) }
+        let told = false
+        let last = 0i64
+        let done = satchel.ffi.Win.copy_file(f.view_of(), t.view_of(), |_total: i64, over: i64, _stream: i64, _stream_over: i64, _number: u32, why: u32, _src: Option<satchel.ffi.Null>, dst: Option<satchel.ffi.Null>, _ctx: std.ffi.Ctx| -> u32 {
+            // CALLBACK_STREAM_SWITCH: at the first one, before that stream's bytes, the new file is
+            // read off the handle it's written through.
+            if why == 1 && !told {
+                told = true
+                if (try made_handle(dst)) is .Ok(m) { tell(.Opened(m)) }
+            }
+            if over > last {
+                tell(.Bytes((over - last).to_u64()))
+                last = over
+            }
+            // PROGRESS_CANCEL, or PROGRESS_CONTINUE.
+            if stop.now() { 1u32 } else { 0u32 }
+        }, std.ffi.Ctx.null(), .None, 1)
+        if done == 0 {
+            let e = satchel.fs.IoError.last_win()
+            fail if e.kind == .Cancelled { satchel.fs.IoError.cancelled() } else { e }
+        }
+        // Opened again at once, with no access rights, to know it by handle.
+        let n = satchel.fs.File.open_how(to, satchel.fs.How { no_follow: true })?
+        defer satchel.fs.File.close(move n)
+        return made(n)?
+    }
+    fail satchel.fs.IoError.of(.Unsupported, "not Windows")
+}
+
+/// [`made`], for a handle someone else owns (`CopyFileExW`'s), left open.
+priv fn made_handle(h: Option<satchel.ffi.Null>) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    let addr = match h { .Some(p) => p.addr(), .None => satchel.ffi.NO_HANDLE }
+    let meta = satchel.fs.win_handle_meta(addr)?
+    Made { meta, id: file_id(meta), lost: [] }
+}

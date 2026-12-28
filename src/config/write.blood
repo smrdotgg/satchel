@@ -1,0 +1,152 @@
+/// Writing the settings file: one setting at a time, in place, and making it when there's none.
+namespace satchel.config
+
+/// One setting to change: its section, its name and its value, as JSON.
+@derive(Eq, Show)
+pub struct Change { pub section: str, pub name: str, pub value: str }
+
+/// The settings file as it should be.
+@derive(Eq, Show)
+pub struct Edited {
+    pub text: str
+    /// It was made from a `config.toml`, which isn't read any more.
+    pub took_over: bool
+}
+
+/// The settings file's text with `changes` made. `was` is what it says now: `None` when there's no
+/// file. One that isn't there, or is empty, is made with what `old`, a `config.toml`'s text, says. A
+/// file with a mistake in it is refused, with the line.
+pub fn edit(was: Option<str>, old: Option<str>, changes: Vec<Change>) -> Edited fails { satchel.Refused } {
+    let took_over = false
+    let text = ""
+    if was is .Some(t) && !is_blank(t) {
+        text = t.clone()
+    } else {
+        let none: Vec<str> = []
+        let from: Option<Old> = if old is .Some(o) { read_toml(o, mut none) } else { .None }
+        took_over = from is .Some(_)
+        text = match from { .Some(o) => new_file(.Some(o.root)), .None => new_file(.None) }
+    }
+    for c in changes {
+        let next = match (try satchel.json.set(text, c.section, c.name, c.value)) {
+            .Ok(t) => t
+            .Err(p) => fail satchel.Refused { say: "has a mistake on line ${satchel.words.line_of(text, p.at)}: ${p.say}" }
+        }
+        text = move next
+    }
+    Edited { text, took_over }
+}
+
+/// Makes `changes` in the settings file at `path`, which is made if there's none (or it's empty),
+/// with what a `config.toml` beside it says. True when that was so: `config.toml` isn't read any
+/// more. It waits for another Satchel that's writing it, so never on the window's thread.
+pub fn write(path: std.path.OsPath, changes: Vec<Change>, home: std.path.OsPath) -> bool needs { satchel.Os } fails { satchel.Refused } {
+    // A link stays a link: what it points to is written.
+    let target = match (try satchel.fs.canonicalize(path)) { .Ok(p) => p, .Err(_) => path.clone() }
+    let name = satchel.fs.pretty_in(path, home)
+    let made = try satchel.persist.locked<Result<bool, satchel.Refused>>(path, { =>
+        let r: Result<bool, satchel.Refused> = try rewrite(path, target, name, changes, home)
+        Result.Ok(move r)
+    })
+    match move made {
+        .Ok(r) => (move r)?
+        .Err(e) => fail satchel.Refused { say: "can't write $name: ${e.say}" }
+    }
+}
+
+/// [`write`], once nothing else is writing it.
+priv fn rewrite(path: std.path.OsPath, target: std.path.OsPath, name: str, changes: Vec<Change>, home: std.path.OsPath) -> bool needs { satchel.Os } fails { satchel.Refused } {
+    let was = read_text(path, home)?
+    let fresh = match was { .Some(t) => is_blank(t), .None => true }
+    let old: Option<str> = if fresh { read_text(beside(path, OLD_FILE), home)? } else { .None }
+    let made = match (try edit(was, old, changes)) { .Ok(e) => e, .Err(e) => fail satchel.Refused { say: "$name ${e.say}" } }
+    if was is .Some(t) && t == made.text { return made.took_over }
+    match (try satchel.persist.replace(target, made.text, .Plain)) {
+        .Ok(_) => made.took_over
+        .Err(e) => fail satchel.Refused { say: "can't write $name: ${e.say}" }
+    }
+}
+
+/// What to say in the status bar.
+@derive(Eq, Show)
+pub struct Note { pub say: str, pub failed: bool }
+
+/// [`write`], and what to say about it: that `config.toml` was taken over, or why it failed. Every
+/// failure is said: each is a change that won't be there next time.
+pub fn save(path: std.path.OsPath, changes: Vec<Change>, home: std.path.OsPath) -> Option<Note> needs { satchel.Os } {
+    match (try write(path, changes, home)) {
+        .Ok(false) => .None
+        .Ok(true) => .Some(Note { say: "Your settings are now in ${satchel.fs.pretty_in(path, home)}; $OLD_FILE isn't read any more", failed: false })
+        .Err(e) => .Some(Note { say: "Applied, but not saved: ${e.say}", failed: true })
+    }
+}
+
+/// Makes the settings file if there's none, for "Open Settings File". Its path, and whether it took
+/// over a `config.toml`.
+pub fn ensure_file(dirs: Dirs) -> (std.path.OsPath, bool) needs { satchel.Os } fails { satchel.Refused } {
+    let .Some(p) = path(dirs) else { fail satchel.Refused { say: "no home folder to keep settings in" } }
+    // One that's there opens as it is, whatever is in it.
+    let took_over = if satchel.fs.exists(p) { false } else { write(p, [], dirs.home)? }
+    (p, took_over)
+}
+
+/// A setting and what it's set to, as JSON.
+priv struct Said { name: str, value: str }
+
+priv struct Section { name: str, settings: Vec<Said> }
+
+/// Every setting at its default: `null` is "not set", so what Satchel does depends on the platform or
+/// on the setting above it.
+priv fn known() -> Vec<Section> {
+    let d = Settings {}
+    [
+        Section { name: "general", settings: [
+            Said { name: "show_hidden", value: "${d.show_hidden}" }
+            Said { name: "sort", value: satchel.json.quote("name") }
+            Said { name: "sort_descending", value: "null" }
+            Said { name: "folders_first", value: "${d.sort.dirs_first}" }
+            Said { name: "start_folder", value: "null" }
+            Said { name: "places", value: "null" }
+        ] }
+        Section { name: "mouse", settings: [Said { name: "click_on_press", value: "${d.click_on_press}" }] }
+        Section { name: "view", settings: [
+            Said { name: "default", value: satchel.json.quote(d.view_default.id()) }
+            Said { name: "icon_size", value: satchel.json.quote(d.icon_size.id()) }
+        ] }
+        Section { name: "jump", settings: [Said { name: "enabled", value: "${d.jump_enabled}" }, Said { name: "exclude", value: "[]" }] }
+        Section { name: "search", settings: [Said { name: "cross_devices", value: "${d.search_cross_devices}" }] }
+        Section { name: "select", settings: [Said { name: "case_sensitive", value: "null" }] }
+        Section { name: "updates", settings: [Said { name: "include_prereleases", value: "${d.updates_include_prereleases}" }] }
+        Section { name: "keys", settings: [] }
+    ]
+}
+
+/// The settings file Satchel makes: every setting, at its default or at what `old`, a `config.toml`,
+/// says, with whatever else `old` has. Plain JSON, for whatever reads your dotfiles.
+priv fn new_file(old: Option<satchel.json.Node>) -> str {
+    let out: Vec<str> = []
+    for s in known() {
+        let was: Option<view satchel.json.Node> = if old is .Some(o) { o.get(s.name) } else { .None }
+        let lines: Vec<str> = []
+        for k in s.settings {
+            let value = if was is .Some(w) && w.get(k.name) is .Some(v) { v.write() } else { k.value.clone() }
+            lines.push("\n    ${satchel.json.quote(k.name)}: $value")
+        }
+        if was is .Some(w) && w.as_table() is .Some(t) {
+            for i in 0..t.len() {
+                let f = t[i]
+                let ours = for k in s.settings { if k.name == f.name { break true } } else { false }
+                if !ours { lines.push("\n    ${satchel.json.quote(f.name)}: ${f.value.write()}") }
+            }
+        }
+        let body = if lines.is_empty() { "{}" } else { "{${std.text.join(lines, ",")}\n  }" }
+        out.push("  ${satchel.json.quote(s.name)}: $body")
+    }
+    if old is .Some(o) && o.as_table() is .Some(t) {
+        for i in 0..t.len() {
+            let f = t[i]
+            if !has(SECTIONS, f.name) { out.push("  ${satchel.json.quote(f.name)}: ${f.value.write()}") }
+        }
+    }
+    "{\n${std.text.join(out, ",\n")}\n}\n"
+}

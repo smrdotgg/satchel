@@ -1,0 +1,352 @@
+/// The pointer over a whole window: a press that selects, a double-click, the rectangle, rows dragged to a
+/// folder, and controls that act as the button goes down, or as it comes up when that's the setting.
+namespace satchel.view
+
+/// A window on `~/d` with `n` files in it, `f00.txt` and on.
+priv fn many(name: str, n: u64) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
+    let rig = satchel.app.Rig.new(name)?
+    let files: Vec<str> = ["d/"]
+    for i in 0..n { files.push("d/${numbered(i)}") }
+    let _ = rig.fill(files) ?? ()
+    rig.start(rig.path("d"), 10_000)
+    rig.settle()
+    window(move rig)
+}
+
+priv fn numbered(i: u64) -> str { "f${i / 10}${i % 10}.txt" }
+
+/// Files `a` to `b`, as [`Deck.picked`] has them.
+priv fn numbers(a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..b + 1 { out.push(" "); out.push(numbered(i)) }
+    out
+}
+
+priv fn down_by(p: (f32, f32), dx: f32, dy: f32) -> (f32, f32) { (p.0 + dx, p.1 + dy) }
+
+test "a rectangle from an empty part selects the rows it touches, and a click there selects one" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-band", 12)?
+        defer d.close()
+        let h = d.row("f03.txt").h
+        let from = d.on_row("f03.txt").1
+        d.down(from)
+        for k in 1..5 { d.glide(down_by(from, -10.0 * k.to_f32(), h * k.to_f32())) }
+        // As it moves.
+        assert d.picked() == numbers(3, 7) && d.rig.cursor() == "f07.txt"
+        assert d.rig.s.band is .Some(b) && b.rect()[3] >= h * 4.0 - 1.0 && b.rect()[1] >= 0.0
+        assert !d.control("band").is_none()
+        // Letting go keeps them, and isn't a click.
+        d.up(down_by(from, -40.0, h * 4.0))
+        assert d.picked() == numbers(3, 7) && d.control("band").is_none()
+        d.click(d.on_row("f09.txt").1)
+        assert d.picked() == numbers(9, 9)
+        // From below the last row, up to the one before it.
+        let last = d.row("f11.txt")
+        let below = (last.x + 200.0, last.y + last.h * 3.0)
+        d.drag(below, [down_by(below, 0.0, -20.0), (below.0 - 50.0, d.row("f10.txt").y + 5.0)])
+        assert d.picked() == numbers(10, 11) && d.rig.cursor() == "f10.txt"
+        // A click on one of them moves the cursor there and keeps them; one below the rows lets go of them.
+        d.click(d.on_row("f11.txt").1)
+        assert d.picked() == numbers(10, 11) && d.rig.cursor() == "f11.txt"
+        d.click(below)
+        assert d.rig.s.panes[0].f.selection.marked.is_empty()
+        assert d.idle()
+    }
+}
+
+test "with Shift a rectangle adds, and with Ctrl or Command it flips" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-band-keys", 12)?
+        defer d.close()
+        d.rig.s.panes[0].f.select(0)
+        d.rig.s.panes[0].f.toggle_mark(4)
+        d.show()
+        assert d.picked() == " f00.txt f04.txt"
+        let h = d.row("f05.txt").h
+        let from = d.on_row("f05.txt").1
+        d.held = SHIFT
+        d.drag(from, [down_by(from, 0.0, 10.0), down_by(from, 0.0, h)])
+        assert d.picked() == " f00.txt f04.txt f05.txt f06.txt"
+        // From f07 up over f06: f06 goes, f07 joins.
+        let from = d.on_row("f07.txt").1
+        d.held = CMD
+        d.drag(from, [down_by(from, 0.0, -10.0), down_by(from, 0.0, -h)])
+        assert d.picked() == " f00.txt f04.txt f05.txt f07.txt"
+    }
+}
+
+test "past the list's edge a rectangle scrolls it with each move, and holding still scrolls nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-band-edge", 80)?
+        defer d.close()
+        let from = d.on_row("f02.txt").1
+        let outside = d.place("list-0").bottom() + 60.0
+        d.down(from)
+        d.glide(down_by(from, 0.0, 20.0))
+        for k in 0..20 { d.glide((from.0 + k.to_f32(), outside)) }
+        let at = d.rig.s.panes[0].f.scroll
+        assert at > 400.0
+        // One run of rows, on past those that were drawn as it began.
+        let n = d.rig.s.panes[0].f.selection.marked.len()
+        assert n > 38 && d.picked() == numbers(2, n + 1)
+        d.show()
+        d.show()
+        assert d.rig.s.panes[0].f.scroll == at && d.idle()
+        d.up((from.0 + 19.0, outside))
+        assert d.rig.s.band is .None
+    }
+}
+
+test "the wheel under a held rectangle takes in what scrolls by" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-band-wheel", 100)?
+        defer d.close()
+        let h = d.row("f03.txt").h
+        let from = d.on_row("f03.txt").1
+        d.down(from)
+        d.glide(down_by(from, -20.0, h * 2.0))
+        assert d.picked() == numbers(3, 5)
+        d.wheel(0.0, 240.0, false, false)
+        d.show()
+        let at = d.rig.s.panes[0].f.scroll
+        assert at > 200.0
+        let rows = std.f32.round(at / h).to_u64()
+        assert d.picked() == numbers(3, 5 + rows) && !d.control("band").is_none()
+        d.up(down_by(from, -20.0, h * 2.0))
+        assert d.picked() == numbers(3, 5 + rows)
+    }
+}
+
+test "a name and a selected row drag files, never a rectangle" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-drag-files", 12)?
+        defer d.close()
+        let name = d.on_row("f04.txt").0
+        d.down(name)
+        d.glide(down_by(name, 3.0, 30.0))
+        d.glide(down_by(name, 5.0, 60.0))
+        assert d.rig.s.band is .None && d.control("band").is_none()
+        d.up(down_by(name, 5.0, 60.0))
+        // From the empty part of a selected row, too.
+        let beside = d.on_row("f06.txt").1
+        d.click(beside)
+        assert d.picked() == numbers(6, 6)
+        d.down(beside)
+        d.glide(down_by(beside, 0.0, 40.0))
+        assert d.rig.s.band is .None
+        d.glide(down_by(beside, 0.0, 70.0))
+        d.up(down_by(beside, 0.0, 70.0))
+        assert d.picked() == numbers(6, 6)
+        // The keys work straight after.
+        d.key("f2")
+        assert d.rig.s.rename is .Some(_)
+    }
+}
+
+test "after a drag nothing took it says how to move files, and the next key reaches its command" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-drag-keys", 3)?
+        defer d.close()
+        let _ = d.rig.fill(["d/Photos/"]) ?? ()
+        d.run(.Reload)
+        let from = d.on_row("f01.txt").0
+        d.click(from)
+        d.drag(from, [down_by(from, 2.0, -12.0), d.on_row("Photos").0])
+        d.settle()
+        assert d.rig.s.note == .Some(satchel.app.DRAG_NOT_TAKEN) && d.picked() == " f01.txt"
+        d.key("f2")
+        assert d.rig.s.rename is .Some(_)
+        assert d.has("d/f01.txt") && !d.has("d/Photos/f01.txt")
+    }
+}
+
+test "a row is selected as the button goes down, and letting go changes nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-press", 12)?
+        defer d.close()
+        for beside in [false, true] {
+            for name in ["f03.txt", "f07.txt"] {
+                let at = if beside { d.on_row(name).1 } else { d.on_row(name).0 }
+                d.down(at)
+                assert d.picked() == " $name"
+                d.up(at)
+                assert d.picked() == " $name"
+            }
+            let at = if beside { d.on_row("f05.txt").1 } else { d.on_row("f05.txt").0 }
+            d.held = CMD
+            d.down(at)
+            assert d.picked() == " f05.txt f07.txt"
+            d.up(at)
+            assert d.picked() == " f05.txt f07.txt"
+            // One that's selected may be about to be dragged: it waits.
+            d.down(at)
+            assert d.picked() == " f05.txt f07.txt"
+            d.up(at)
+            assert d.picked() == " f07.txt"
+            d.held = 0
+        }
+        assert d.idle()
+    }
+}
+
+test "a double-click opens on its second press, on a name, beside it and on an icon" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-double", 2)?
+        defer d.close()
+        let _ = d.rig.fill(["d/Photos/"]) ?? ()
+        d.run(.Reload)
+        let home = d.rig.path("d")
+        for part in 0..3u64 {
+            if part == 2 { d.run(.AsIcons) }
+            let at = if part == 0 { d.on_row("Photos").0 } else if part == 1 { d.on_row("Photos").1 } else { middle_of(d.row("Photos")) }
+            // Two slow presses aren't one.
+            d.click(at)
+            d.click(at)
+            assert d.rig.at() == home && !d.rig.s.is_loading()
+            d.down(at)
+            d.up(at)
+            d.again(at)
+            d.settle()
+            assert d.rig.at() == d.rig.path("d/Photos")
+            d.up(at)
+            d.run(.Back)
+            assert d.rig.at() == home
+        }
+        // Nor are presses on two rows.
+        d.run(.AsList)
+        let (a, b) = (d.on_row("f00.txt").0, d.on_row("Photos").0)
+        d.down(a)
+        d.up(a)
+        d.again(b)
+        d.up(b)
+        d.settle()
+        assert d.rig.at() == home
+    }
+}
+
+test "a rectangle starts from the selection before its own press, and Esc puts that back" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-band-before", 12)?
+        defer d.close()
+        let from = d.on_row("f07.txt").1
+        let to = down_by(from, -20.0, d.row("f07.txt").h)
+        for (held, want) in [(0u32, " f07.txt f08.txt"), (SHIFT, " f01.txt f04.txt f07.txt f08.txt"), (CMD, " f01.txt f04.txt f07.txt f08.txt")] {
+            two(mut d)
+            d.held = held
+            d.drag(from, [down_by(from, -10.0, 10.0), to])
+            assert d.picked() == want
+            d.held = 0
+        }
+        two(mut d)
+        let before = d.rig.cursor()
+        d.down(from)
+        d.glide(down_by(from, -10.0, 10.0))
+        d.glide(to)
+        assert d.picked() == " f07.txt f08.txt"
+        d.key("escape")
+        assert d.picked() == " f01.txt f04.txt" && d.rig.cursor() == before
+        d.up(to)
+        // A press in empty space lets go of the selection as it goes down.
+        two(mut d)
+        let last = d.row("f11.txt")
+        let below = (last.x + 200.0, last.y + last.h * 3.0)
+        d.down(below)
+        assert d.rig.s.panes[0].f.selection.marked.is_empty()
+        d.up(below)
+    }
+}
+
+/// Selects f01 and f04.
+priv fn two(mut d: Deck) needs { ui.WindowHost, satchel.Os } {
+    d.rig.s.panes[0].f.select(1)
+    d.rig.s.panes[0].f.toggle_mark(4)
+    d.show()
+    assert d.picked() == " f01.txt f04.txt"
+}
+
+test "controls act once, as the button goes down, and the confirmation dialog's as it comes up" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-controls", 3)?
+        defer d.close()
+        let desc = d.rig.s.panes[0].f.sort.desc
+        let at = middle_of(d.place("sort-Name"))
+        d.down(at)
+        assert d.rig.s.panes[0].f.sort.desc != desc
+        d.up(at)
+        assert d.rig.s.panes[0].f.sort.desc != desc
+        let at = middle_of(d.placed_at(d.saying("As Icons, button")))
+        d.down(at)
+        assert d.rig.s.panes[0].f.view is .Icons
+        d.up(at)
+        assert d.rig.s.panes[0].f.view is .Icons
+        d.run(.NewTab)
+        assert d.rig.s.panes[0].tab == 1
+        let at = middle_of(d.place("tab-0"))
+        d.down(at)
+        assert d.rig.s.panes[0].tab == 0
+        d.up(at)
+        assert d.rig.s.panes[0].tab == 0
+        let at = middle_of(d.placed_at(d.saying("New Tab, button")))
+        d.down(at)
+        assert d.rig.s.panes[0].tabs.len() == 3
+        d.up(at)
+        assert d.rig.s.panes[0].tabs.len() == 3
+        d.settle()
+        // The middle button closes a tab, one.
+        d.press(2, middle_of(d.place("tab-1")))
+        assert d.rig.s.panes[0].tabs.len() == 2
+        let at = middle_of(d.placed_at(d.saying("v${satchel.update.current_version()}, button")))
+        d.down(at)
+        assert d.rig.s.updates is .Some(_)
+        d.up(at)
+        assert d.rig.s.updates is .Some(_)
+        d.key("escape")
+        // The dialog waits: letting go elsewhere is the last way out.
+        d.run(.ClearJump)
+        assert d.rig.s.asking is .Some(_)
+        let at = middle_of(d.place("confirm-cancel"))
+        d.down(at)
+        assert d.rig.s.asking is .Some(_)
+        d.up(at)
+        assert d.rig.s.asking is .None
+    }
+}
+
+test "with clicks acting on the release, everything waits for it" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-release", 12)?
+        defer d.close()
+        d.rig.s.settings.click_on_press = false
+        d.show()
+        for (name, beside) in [("f03.txt", false), ("f07.txt", true)] {
+            let at = if beside { d.on_row(name).1 } else { d.on_row(name).0 }
+            let before = d.picked()
+            d.down(at)
+            assert d.picked() == before
+            d.up(at)
+            assert d.picked() == " $name"
+        }
+        let icons = middle_of(d.placed_at(d.saying("As Icons, button")))
+        d.down(icons)
+        assert d.rig.s.panes[0].f.view is .List
+        d.up(icons)
+        assert d.rig.s.panes[0].f.view is .Icons
+        // Let go of elsewhere, it does nothing.
+        d.down(middle_of(d.placed_at(d.saying("As List, button"))))
+        d.up(icons)
+        assert d.rig.s.panes[0].f.view is .Icons
+        // A double-click opens on its second release.
+        d.run(.AsList)
+        let _ = d.rig.fill(["d/a-dir/"]) ?? ()
+        d.run(.Reload)
+        let at = d.on_row("a-dir").0
+        d.click(at)
+        d.again(at)
+        d.settle()
+        assert d.rig.at() == d.rig.path("d")
+        d.up(at)
+        d.settle()
+        assert d.rig.at() == d.rig.path("d/a-dir")
+    }
+}

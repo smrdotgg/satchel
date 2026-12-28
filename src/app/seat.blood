@@ -1,0 +1,66 @@
+/// A worker's place for reads that must end the moment nobody wants them, one at a time: the quick
+/// preview has one in each window, the icon view's thumbnails two.
+///
+/// The desk alone would start a new read while the one before it, no longer wanted, was still ending
+/// (a picture decoded whole can't be stopped partway). Held down, Space would then have as many
+/// pictures in memory as there are threads. So a read here is never replaced: it's told to stop, and
+/// the next one is asked for once it has answered.
+namespace satchel.app
+
+pub struct Seat {
+    /// Where its reads are asked for and answered.
+    priv lane: u64
+    /// Nothing is asked for in this one: it waits for the read's number for as long as the read is
+    /// wanted, which is what the read looks at ([`satchel.Task.stop_of`]).
+    priv want: u64
+    /// Rung with every stop, for a read that waits for the system's thumbnailer. Made for the first read.
+    priv bell: Option<satchel.thumb.Bell> = .None
+    /// The read going on; 0 is none.
+    priv req: u64 = 0
+    priv wanted: bool = false
+}
+
+/// What a read needs to know when to stop: whether `lane` still waits for `req`, and the bell that
+/// says it might not.
+@derive(Copy)
+pub struct Hold { pub lane: u64, pub req: u64, pub bell: satchel.thumb.Bell }
+
+fn Seat.lend(mut app: App, win: u64) -> Seat { Seat { lane: app.lane(win), want: app.lane(win) } }
+
+pub fn Seat.free(s: Seat) -> bool { s.req == 0 }
+
+/// The read `req` is about to be asked for in the seat's lane. Only while it's free.
+fn Seat.take(mut s: Seat, mut app: App) -> Hold needs { satchel.Os } {
+    let bell = s.bell ?? app.take_bell()
+    s.bell = .Some(bell)
+    s.req = app.next_request()
+    s.wanted = true
+    app.desk.expect(s.want, s.req)
+    Hold { lane: s.want, req: s.req, bell }
+}
+
+/// The read going on isn't wanted: it stops, and what it answers isn't taken ([`Seat.ended`]).
+fn Seat.halt(mut s: Seat, app: App) needs { satchel.Os } {
+    if !s.wanted { return }
+    s.wanted = false
+    app.cancel(s.want)
+    if s.bell is .Some(b) { b.ring() }
+}
+
+/// Read `req` has ended: the seat is free. True when what it found is still wanted.
+fn Seat.ended(mut s: Seat, app: App, req: u64) -> bool {
+    if req != s.req { return false }
+    s.req = 0
+    app.cancel(s.want)
+    std.mem.replace(mut s.wanted, false)
+}
+
+/// The window closes: the read stops, and the bell goes to the next window that needs one.
+fn Seat.leave(mut s: Seat, mut app: App) needs { satchel.Os } {
+    s.halt(app)
+    if std.mem.take(mut s.bell) is .Some(b) { app.bells.push(b) }
+}
+
+/// A bell nobody rings: one a closed window had, or a new one. They're never given back to the system,
+/// as a read that was stopped may still be about to look at its own.
+priv fn App.take_bell(mut app: App) -> satchel.thumb.Bell needs { satchel.Os } { (try app.bells.pop()).ok() ?? satchel.thumb.Bell.new() }

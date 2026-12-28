@@ -1,0 +1,300 @@
+/// Recursive search (NORTHSTAR Core: "live walk, no index, streaming").
+///
+/// "Search in This Folder" (⌘F) turns the active tab into a search view rooted at its folder:
+/// a query field over the results, which stream in as a walk of the tree finds them. Nothing is
+/// stored: every search walks again, and leaving it reads the folder fresh (as showing a hidden
+/// tab does), with its selection and scroll back.
+///
+/// - **Matching** ([`Query`]): each space-separated word must match the name (AND). A word is a
+///   case-insensitive substring unless it has a capital (smart case: then capitals count), or a
+///   whole-name glob when it has `*`, `?` or `[` (`pattern.blood`), with the same smart case.
+/// - **Results are entries** whose `os` is the path relative to the root (`src/main.c`), so
+///   everything that acts on the folder joined with `os` acts on the result's full path, never on
+///   "root + name". Keys are `r<n>`, unique in the process, so a row keeps its key when it's renamed.
+/// - **The walk** (`search/walk.blood`): a few of the desk's threads (at most [`THREADS`]) share one
+///   queue of folders, breadth first. Each checks its walk's stop flag before every directory entry.
+///   Symlinked folders aren't entered (no loops), nor other file systems unless
+///   `search.cross_devices`, nor `/proc`, `/sys` and `/dev` on Linux, nor hidden folders while hidden
+///   files are hidden. Folders that can't be read are counted. At [`MAX_RESULTS`] the walk stops and
+///   says so.
+/// - **Streaming**: the threads add what they find to one shared batch and tell the window only when
+///   it has taken the last one, so the window takes at most one batch per frame and only appends it
+///   ([`Search.poll`]). Progress without results tells it at most every [`PROGRESS_EVERY`]. The list
+///   itself grows only to [`LIVE_ROWS`] while the walk goes on, so a frame's cost doesn't follow the
+///   number of results. The rest join in one step when the walk ends or Esc stops it, as a folder that
+///   size would. The walking threads run below the window's priority (CPU and disk).
+/// - **Cancelled** by a query change, Esc (keeping what was found), navigating away, and closing
+///   or hiding the tab: the walk's flag is set and its queued folders are dropped unread.
+/// - **After a file operation** the results it may have touched are looked at again, by identity
+///   (`search/recheck.blood`), rather than the whole tree walked again.
+///
+/// A [`Search`] is what a pane's search holds beside its results, which are the folder's entries.
+/// Nothing here draws, and only what's given the desk starts or stops anything.
+namespace satchel.search
+
+/// The most results a search keeps (each is a few hundred bytes); the walk stops there.
+pub const MAX_RESULTS: u64 = 100_000
+
+/// The most threads per walk. Measured on a 4-core machine over a 550 MB tree of 33,000 folders and
+/// 200,000 files (BENCH.md): 4 threads finish 2.3× faster than one.
+pub const THREADS: u64 = 4
+
+/// The lanes a search needs of its own: one for each thread of its walk, and one for rechecks.
+pub const LANES: u64 = THREADS + 1
+
+/// How often a walk that's finding nothing still tells the window, to update its count: 100 ms, in
+/// nanoseconds.
+pub const PROGRESS_EVERY: u64 = 100_000_000
+
+/// The most rows the list shows while a walk is still going (the rest are counted, and join when
+/// it ends). Plenty to look through.
+pub const LIVE_ROWS: u64 = 1_000
+
+/// What a search asks of the desk.
+pub enum Ask {
+    /// One thread's part of the walk with this number ([`start`]).
+    Walk(u64)
+    Recheck(Checking)
+}
+
+/// What the desk answers.
+pub enum Got {
+    /// The walk with this number has something for the window to take ([`Search.poll`]).
+    Walk(u64)
+    /// `None`: it was stopped.
+    Rechecked(Option<Recheck>)
+}
+
+/// Runs on one of the desk's threads.
+pub fn run(move ask: Ask, task: satchel.Task) -> Got needs { satchel.Os } {
+    match move ask {
+        .Walk(no) => {
+            if move find_walk(task.desk.walks, no) is .Some(w) {
+                work_on(w, task.stop, { => task.tell(.Search(.Walk(no))) }, { _ => () })
+                release_walk(move w)
+            }
+            .Walk(no)
+        }
+        .Recheck(c) => .Rechecked(recheck(c, task.stop, { _ => () }))
+    }
+}
+
+/// A pane's search view: the query field and the walk. Its results are the folder's entries, and the
+/// plain listing to go back to is the folder's to keep.
+pub struct Search {
+    /// What's in the query field, and whether it has the keys.
+    pub edit: ui.TextField
+    pub focused: bool
+    /// The query the results are for (trimmed), and its parsed form.
+    pub query: str
+    pub parsed: Option<Query>
+    /// Why the query can't be used.
+    pub bad: Option<str>
+    pub walk: Option<Running>
+    /// Counts from the walk, as last taken.
+    pub visited: u64
+    pub unreadable: u64
+    pub capped: bool
+    pub error: Option<str>
+    /// How long the last walk took, in milliseconds, once it finished; `stopped` when Esc ended it early.
+    pub took: Option<u64>
+    pub stopped: bool
+    /// The user sorted the results (a header click): until then they're in the order found.
+    pub sorted: bool
+    /// Which walk this is: a recheck asked for under an older one is dropped.
+    pub generation: u64
+    /// How many of the results (the folder's entries, in order) the list has taken in: all of
+    /// them once the walk is over, at most [`LIVE_ROWS`] while it goes on.
+    pub upto: u64
+    /// Its lanes, [`LANES`] of them: whoever lent them takes them back when the search ends, after
+    /// [`Search.stop_all`].
+    pub lanes: Vec<u64>
+    /// What's waiting to be rechecked: everything since the last recheck that landed (a newer
+    /// one replaces the one in flight, so it takes over its work too).
+    priv pending: Pending
+    /// Rechecks asked for: only the latest one's answer clears `pending`.
+    priv asked: u64
+    /// The root's canonical path, from the walk (see [`Search.root_based`]).
+    pub root_canon: Option<std.path.OsPath>
+    /// What file operations moved or removed while the walk went on (`from`, and `to` when it
+    /// stayed inside the root; paths below the root as this search spells them). A folder read
+    /// before the change can deliver its results after it, under the old paths.
+    priv changes: Vec<(std.path.OsPath, Option<std.path.OsPath>)>
+}
+
+/// What a recheck has to look at.
+priv struct Pending {
+    /// Folders that changed: the results in them are looked at.
+    folders: Vec<std.path.OsPath>
+    /// Items that landed inside the root: they join if they match.
+    landed: Vec<std.path.OsPath>
+    /// Results (keys) that arrived after a change and may be under an old path.
+    verify: Set<str>
+}
+
+priv fn nothing_pending() -> Pending { Pending { folders: [], landed: [], verify: Set.new() } }
+
+/// A search with `query` in its field and no walk yet ([`Search.restart`]), with [`LANES`] lanes.
+pub fn Search.new(query: str, move lanes: Vec<u64>) -> Search {
+    let edit = ui.TextField {}
+    edit.set(query)
+    Search {
+        edit, focused: true, query: "", parsed: .None, bad: .None, walk: .None, visited: 0, unreadable: 0, capped: false
+        error: .None, took: .None, stopped: false, sorted: false, generation: 0, upto: 0, lanes, pending: nothing_pending(), asked: 0
+        root_canon: .None, changes: []
+    }
+}
+
+pub fn Search.walking(s: Search) -> bool { s.walk is .Some(_) }
+
+/// Stops the walk and any recheck where they are, and forgets what was waiting for one. Before the
+/// search goes, too: nothing else ends its threads.
+pub fn Search.stop_all(mut s: Search, desk: satchel.Desk) needs { satchel.Os } {
+    if std.mem.take(mut s.walk) is .Some(w) { w.stop(desk) }
+    if s.lanes.len() == LANES { desk.cancel(s.lanes[THREADS]) }
+    s.pending = nothing_pending()
+    s.changes.clear()
+}
+
+/// Starts a walk of `root` for what the field says, as request `req`, stopping the one before; true
+/// when there's one to wait for. The results are emptied by whoever holds them. Restarting on every
+/// keystroke (no debounce: that would need a timer) costs a few hundred microseconds here: the old
+/// walk's flag is set, one folder queued.
+pub fn Search.restart(mut s: Search, desk: satchel.Desk, req: u64, root: std.path.OsPath, show_hidden: bool, cross_devices: bool) -> bool needs { satchel.Os } {
+    s.stop_all(desk)
+    s.query = satchel.words.trim(s.edit.value)
+    s.generation += 1
+    s.visited = 0
+    s.unreadable = 0
+    s.capped = false
+    s.error = .None
+    s.took = .None
+    s.stopped = false
+    s.sorted = false
+    s.upto = 0
+    s.bad = .None
+    s.parsed = try { Query.parse(s.query)? } catch { satchel.Refused { say } => { s.bad = .Some(say); .None } }
+    let .Some(query) = s.parsed else { return false }
+    s.walk = .Some(start(desk, s.lanes[0..THREADS], req, Spec { root: root.clone(), query: query.clone(), show_hidden, cross_devices, max: MAX_RESULTS }))
+    true
+}
+
+/// What the folder has left to do after [`Search.poll`].
+@derive(Copy, Eq, Show, Default)
+pub struct Polled {
+    /// Something on screen changed.
+    pub changed: bool
+    /// Sort the results again: they were sorted by a header click while the walk went on, and what
+    /// came after joins the order.
+    pub resort: bool
+    /// Ask for a recheck ([`Search.request_recheck`]): some of what came may be under an old path.
+    pub verify: bool
+}
+
+/// When walk `no` ([`Got.Walk`]) has something: appends what it found since the last frame (one
+/// batch) to `entries`, and notes when it's done. The folder then takes in what the list has room
+/// for ([`Search.take_in`]), rechecks and sorts, in that order.
+pub fn Search.poll(mut s: Search, desk: satchel.Desk, root: std.path.OsPath, mut entries: Vec<satchel.fs.Entry>) -> Polled needs { satchel.Os } {
+    let .Some(walk) = s.walk else { return Polled { changed: false, resort: false, verify: false } }
+    let d = walk.take(desk)
+    let took = walk.elapsed() / 1_000_000
+    if s.root_canon is .None { s.root_canon = d.root_canon.clone() }
+    let changed = !d.batch.is_empty() || d.visited != s.visited || d.done || d.error != s.error
+    s.visited = d.visited
+    s.unreadable = d.unreadable
+    s.capped = d.capped
+    s.error = d.error.clone()
+    if d.done {
+        s.took = .Some(took)
+        s.walk = .None
+    }
+    // A batch after a change may hold results read before it, under old paths: those under
+    // a changed path are checked (by identity) before they can be trusted.
+    let verify = false
+    if !s.changes.is_empty() {
+        for e in d.batch {
+            if s.touched(root.join_path(e.os)) {
+                let _ = s.pending.verify.insert(e.key.clone())
+                verify = true
+            }
+        }
+    }
+    entries.append_move(std.mem.take(mut d.batch))
+    Polled { changed, resort: d.done && s.sorted, verify }
+}
+
+/// Whether a change during the walk moved, removed or made something at `abs` or above it.
+priv fn Search.touched(s: Search, abs: std.path.OsPath) -> bool {
+    for c in s.changes {
+        if satchel.fs.is_under(abs, c.0) || (c.1 is .Some(to) && satchel.fs.is_under(abs, to)) { return true }
+    }
+    false
+}
+
+/// The results the list hasn't taken in yet, of the `have` there are: up to [`LIVE_ROWS`] while the
+/// walk goes on, then the rest. From and to (not included): the folder appends their rows. Appending
+/// only: rows keep their keys and places, so nothing moves under the pointer. `None` when there's
+/// nothing to add.
+pub fn Search.take_in(mut s: Search, have: u64) -> Option<(u64, u64)> { s.take_in_as(have, s.walking()) }
+
+/// [`Search.take_in`], as while the walk goes on (`walking`) or after it.
+pub fn Search.take_in_as(mut s: Search, have: u64, walking: bool) -> Option<(u64, u64)> {
+    let to = if walking { std.num.min(have, std.num.max(LIVE_ROWS, s.upto)) } else { have }
+    if to <= s.upto { return .None }
+    let from = std.mem.replace(mut s.upto, to)
+    .Some((from, to))
+}
+
+/// Esc while walking: stops, keeping what was found; false when it wasn't walking. What's waiting
+/// in the batch is found too, so [`Search.poll`] comes first; after it the folder takes in what the
+/// list hadn't, and sorts them if they're `sorted`.
+pub fn Search.stop(mut s: Search, desk: satchel.Desk) -> bool needs { satchel.Os } {
+    let .Some(w) = std.mem.take(mut s.walk) else { return false }
+    s.took = .Some(w.elapsed() / 1_000_000)
+    s.stopped = true
+    w.stop(desk)
+    true
+}
+
+/// "1,234".
+pub fn count(n: u64) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// The status bar's line for a search of `root` (as people read it) that has `have` results: "Searching…
+/// 1,234 found in 18,000 items", then "1,234 found in 52,113 items · 1.8 s".
+pub fn Search.status(s: Search, root: str, have: u64) -> str {
+    if s.error is .Some(e) { return "Couldn't search $root: $e" }
+    if s.bad is .Some(why) { return why.clone() }
+    if s.query.is_empty() { return "Search names in $root and every folder in it" }
+    let line: str = "${count(have)} found in ${count(s.visited)} items"
+    match s.took {
+        .None => {
+            line = "Searching… $line"
+            if have > s.upto { line.push(" · showing the first ${count(s.upto)} until it's done") }
+        }
+        .Some(ms) => {
+            line.push(" · ${took_text(ms)}")
+            if s.stopped { line = "Stopped · $line" }
+        }
+    }
+    if s.capped { line.push(" · stopped at ${count(MAX_RESULTS)} results") }
+    if s.unreadable > 0 { line.push(" · ${count(s.unreadable)} folder${if s.unreadable == 1 { "" } else { "s" }} couldn't be read") }
+    line
+}
+
+/// "340 ms", "1.8 s", "12 s".
+priv fn took_text(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 10_000 {
+        let tenths = (ms + 50) / 100
+        return "${tenths / 10}.${tenths % 10} s"
+    }
+    "${(ms + 500) / 1000} s"
+}

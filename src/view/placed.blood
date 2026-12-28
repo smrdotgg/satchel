@@ -1,0 +1,142 @@
+/// Where the window's parts are, worked out from the state and the window's size alone.
+///
+/// The views draw by it, and whoever needs to know where something is without having drawn it (which
+/// pane a drag is over, how far a list can scroll, how many icons fit in a row) asks here, so both
+/// always say the same.
+namespace satchel.view
+
+/// The search bar's height, and the column headers'.
+pub const SEARCH_H: f32 = 32.0
+pub const HEADER_H: f32 = 24.0
+
+/// A pane and its parts, in points from the window's top left corner. A line lies above each part but
+/// the path bar.
+@derive(Copy, Eq)
+pub struct PaneAt {
+    pub id: u64
+    /// All of it. The path bar is its top [`BAR_H`] points.
+    pub r: ui.Rect
+    /// Only with two tabs or more.
+    pub tabs: Option<ui.Rect>
+    /// Only while it's a search.
+    pub search: Option<ui.Rect>
+    /// The list view's column headers.
+    pub head: Option<ui.Rect>
+    /// The files, the columns or the drives.
+    pub body: ui.Rect
+}
+
+/// The window's parts.
+@derive(Eq)
+pub struct Placed {
+    /// Right of the sidebar and its line: the panes over the status bar.
+    pub main: ui.Rect
+    /// The panes that show, left to right: one of two is covered while a panel is open.
+    pub panes: Vec<PaneAt>
+    /// The quick preview's or Get Info's panel.
+    pub panel: Option<ui.Rect>
+    pub status: ui.Rect
+}
+
+/// Where everything is in the window as `s` is now.
+pub fn placed(s: satchel.app.State) -> Placed {
+    let (w, h) = (s.size[0], s.size[1])
+    let x = SIDEBAR_W + 1.0
+    let main = ui.Rect.new(x, 0.0, std.f32.max(w - x, 0.0), h)
+    let status = ui.Rect.new(x, std.f32.max(h - STATUS_H, 0.0), main.w, STATUS_H)
+    let tall = std.f32.max(h - STATUS_H - 1.0, 0.0)
+    let at = Placed { main, panes: [], panel: .None, status }
+    if s.split() {
+        // The line between the panes is the left one's odd point, so both start on a whole one.
+        let left = std.f32.floor((main.w - 1.0) / 2.0)
+        let rects = [ui.Rect.new(x, 0.0, left, tall), ui.Rect.new(x + left + 1.0, 0.0, main.w - left - 1.0, tall)]
+        for ix in 0..2 {
+            // In a split window the panel takes the other pane's place.
+            if s.panel_docked() && ix != s.active { at.panel = .Some(rects[ix]) } else { at.panes.push(pane_at(s, ix, rects[ix])) }
+        }
+        return at
+    }
+    let list = main.w
+    if s.panel_docked() {
+        let pw = panel_w(main.w)
+        list = std.f32.max(main.w - pw - 1.0, 0.0)
+        at.panel = .Some(ui.Rect.new(x + list + 1.0, 0.0, pw, tall))
+    }
+    at.panes.push(pane_at(s, 0, ui.Rect.new(x, 0.0, list, tall)))
+    at
+}
+
+priv fn pane_at(s: satchel.app.State, ix: u64, r: ui.Rect) -> PaneAt {
+    let p = s.panes[ix]
+    let y = r.y + BAR_H
+    let at = PaneAt { id: p.f.id, r, tabs: .None, search: .None, head: .None, body: r }
+    if p.tabs.len() > 1 { at.tabs = .Some(strip(r, mut y, TABS_H)) }
+    if p.f.searching() { at.search = .Some(strip(r, mut y, SEARCH_H)) }
+    if has_header(p.f) { at.head = .Some(strip(r, mut y, HEADER_H)) }
+    let left = std.f32.max(r.bottom() - y - 1.0, 0.0)
+    at.body = strip(r, mut y, left)
+    at
+}
+
+/// The next part down, `h` points tall, under a line.
+priv fn strip(r: ui.Rect, mut y: f32, h: f32) -> ui.Rect {
+    let at = ui.Rect.new(r.x, y + 1.0, r.w, h)
+    y += h + 1.0
+    at
+}
+
+/// Whether `f` is drawn with column headers: as a list, and a search in every view but the grids.
+pub fn has_header(f: satchel.folder.Folder) -> bool { !f.is_drives() && (f.view is .List || (f.searching() && !f.view.is_grid())) }
+
+/// Whether `f` is drawn as columns: a search shows its results as a list in that view.
+pub fn has_columns(f: satchel.folder.Folder) -> bool { !f.is_drives() && f.view is .Columns && !f.searching() }
+
+pub fn Placed.pane(p: Placed, id: u64) -> Option<PaneAt> {
+    for at in p.panes { if at.id == id { return .Some(at) } }
+    .None
+}
+
+/// The pane at (`x`, `y`): none over the sidebar, the status bar, the panel or outside the window.
+pub fn Placed.pane_over(p: Placed, x: f32, y: f32) -> Option<PaneAt> {
+    for at in p.panes { if holds(at.r, x, y) { return .Some(at) } }
+    .None
+}
+
+pub fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.right() && y >= r.y && y < r.bottom() }
+
+/// Where one of `f`'s columns is: the `k`th of them all, counting the ones scrolled off to the left.
+@derive(Copy, Eq)
+pub struct ColumnAt { pub k: u64, pub r: ui.Rect }
+
+/// Where `f`'s columns are in `body`, `col_w` points wide each, with a divider after every one but a
+/// file's preview, which has the rest of the width. None before there are any.
+pub fn columns_at(f: satchel.folder.Folder, col_w: f32, body: ui.Rect) -> Vec<ColumnAt> {
+    let at: Vec<ColumnAt> = []
+    let .Some(c) = f.cols else { return at }
+    if !has_columns(f) { return at }
+    let x = body.x
+    let on = c.shown()
+    for k in on.start..on.end {
+        let last = k > c.active() && c.right is .None
+        let w = if last { std.f32.max(body.right() - x, col_w) } else { col_w }
+        at.push(ColumnAt { k, r: ui.Rect.new(x, body.y, w, body.h) })
+        x += w + satchel.columns.DIVIDER
+    }
+    at
+}
+
+/// Where `f`'s own list is in `body`: all of it, or the active one of its columns.
+pub fn list_at(f: satchel.folder.Folder, col_w: f32, body: ui.Rect) -> ui.Rect {
+    let .Some(c) = f.cols else { return body }
+    for at in columns_at(f, col_w, body) { if at.k == c.active() { return at.r } }
+    body
+}
+
+/// `f`'s rows in a view `h` points tall.
+pub fn list_rows(f: satchel.folder.Folder, h: f32) -> Rows { Rows.new(f.visible.len(), ROW_H, h, f.scroll.to_f64()) }
+
+/// `f`'s icons or tiles in `body`, in a view that has them.
+pub fn grid_cells(f: satchel.folder.Folder, size: satchel.grid.IconSize, body: ui.Rect) -> Option<Cells> {
+    let g = f.view.geom(size, body.w)?
+    .Some(Cells { g, n: f.visible.len(), view: body.h, at: f.scroll.to_f64() })
+}

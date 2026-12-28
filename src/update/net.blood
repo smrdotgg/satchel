@@ -1,0 +1,170 @@
+/// Fetching over HTTPS, by the programs that come with the system: `curl` (Windows, macOS and most
+/// Linux desktops), else `wget`. They check the server's certificate against the system's own list
+/// of authorities, and nothing here lets a connection go on without that: a setting of the user's
+/// own (`insecure` in `~/.curlrc`, `check_certificate = off` in `~/.wgetrc`) is overridden, and no
+/// redirect is followed out of HTTPS. `curl` sees to that itself. `wget` follows one to plain HTTP
+/// whatever it's told, so it's told to follow none, and each is read and checked here ([`Way`]).
+///
+/// A release has no signature of its own, so this check is what says a download comes from GitHub.
+namespace satchel.update
+
+/// The programs to fetch with, in the order they're tried. Tests put their own here.
+pub struct Fetcher { pub curl: str, pub wget: Option<str> }
+
+pub fn Fetcher.system() -> Fetcher {
+    if std.os.target() is .Windows { return Fetcher { curl: "curl.exe", wget: .None } }
+    Fetcher { curl: "curl", wget: .Some("wget") }
+}
+
+/// The most of an answer from GitHub that's read. Ten releases are far less.
+priv const MOST_ANSWER: u64 = 4 << 20
+
+/// How long to wait for the program before asking again whether to stop, and (for a download) how
+/// far it is. Only while a check or an update the user asked for runs.
+priv const CHECK_NS: u64 = 25_000_000
+priv const DOWNLOAD_NS: u64 = 80_000_000
+
+/// What GitHub answers at `url`.
+pub fn fetch_json(f: Fetcher, url: str, stop: satchel.Stop) -> str needs { satchel.Os } fails { satchel.Refused } {
+    let way = Way { at: url.clone() }
+    let got = std.bytes.Bytes.new()
+    loop {
+        if stop.now() { fail cancelled() }
+        let child = way.start(f, "15", ["Accept: application/vnd.github+json"], "-", .Capture, "check for updates")?
+        got.clear()
+        let trouble: Option<str> = .None
+        loop {
+            if stop.now() { child.abort(); fail cancelled() }
+            match (try child.read_stdout_within(mut got, CHECK_NS)) {
+                .Ok(0) => break
+                .Ok(_) => if got.len() > MOST_ANSWER { trouble = .Some("GitHub's answer is too long"); break }
+                .Err(e) => if e.kind != .TimedOut { trouble = .Some("Couldn't wait for update check: ${why(e.kind)}"); break }
+            }
+        }
+        if trouble is .Some(say) { child.abort(); fail refused(say) }
+        if way.arrived(ended(move child, stop, CHECK_NS, "Request", { => })?, "Request")? { break }
+    }
+    std.text.from_utf8_slice(got.view_of()) catch { _ => fail refused("GitHub returned non-UTF-8 data") }
+}
+
+/// Downloads `url` into the new file `dest`, saying how much has come each time it's more.
+pub fn download_file(f: Fetcher, url: str, dest: str, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.Refused } {
+    if !is_safe_download_url(url) { fail refused("Refused download URL outside github.com") }
+    let way = Way { at: url.clone() }
+    let to = std.path.OsPath.from_str(dest)
+    let last = 0u64
+    loop {
+        if stop.now() { fail cancelled() }
+        let child = way.start(f, "300", [], dest, .Null, "download the update")?
+        let end = ended(move child, stop, DOWNLOAD_NS, "Download", { =>
+            if (try satchel.fs.metadata(to)) is .Ok(m) && m.len != last { last = m.len; tell(last) }
+        })?
+        if way.arrived(end, "Download")? { return }
+    }
+}
+
+/// How a program ended, and what it wrote besides the answer.
+struct End { status: std.sys.Exit, said: str }
+
+/// The way to an answer: the address to ask next, which of the programs asks (`curl` until it
+/// turns out not to be there), and how many more redirects are followed.
+priv struct Way { at: str, wget: bool = false, left: u64 = 10 }
+
+/// Asks for the address: `curl`, or `wget` when there's no `curl`, writing the answer to `dest` (`-`
+/// for its output). `headers` go with it. No window shows on Windows.
+priv fn Way.start(mut w: Way, f: Fetcher, seconds: str, headers: Vec<str>, dest: str, out: std.sys.Stream, purpose: str) -> std.sys.IoChild needs { satchel.Os } fails { satchel.Refused } {
+    let ua = "satchel/${current_version()}"
+    let first: Option<std.sys.IoKind> = .None
+    if !w.wget {
+        // HTTPS alone, redirects too, the certificate checked whatever `~/.curlrc` says, and an HTTP
+        // error is a failure.
+        let args: Vec<str> = ["--proto", "=https", "--proto-redir", "=https", "--no-insecure", "-fsSL", "--max-time", seconds.clone(), "-H", "User-Agent: $ua", "-o", dest.clone()]
+        for h in headers { args.push("-H"); args.push(h.clone()) }
+        args.push(w.at.clone())
+        match (try launch(f.curl, move args, out)) {
+            .Ok(child) => return child
+            .Err(e) => first = .Some(e.kind)
+        }
+    }
+    let said = if first is .Some(k) { why(k) } else { "" }
+    let .Some(other) = f.wget else { fail refused("Couldn't start ${f.curl}: $said") }
+    w.wget = true
+    // `-S` has it write the answer's headers to its error output, where a redirect is read.
+    let args: Vec<str> = ["-q", "-S", "--max-redirect=0", "--timeout=$seconds", "--https-only", "--check-certificate", "--user-agent=$ua", "-O", dest.clone()]
+    for h in headers { args.push("--header=$h") }
+    args.push(w.at.clone())
+    launch(other, move args, out) catch { _ => fail refused(if said.is_empty() { "Couldn't start $other to $purpose" } else { "Couldn't start ${f.curl} ($said) or $other to $purpose" }) }
+}
+
+/// Whether the answer is here, now that the program has ended; `false` when it's at another address,
+/// to be asked next. `what` names it in a failure that doesn't say more ("Download failed …").
+priv fn Way.arrived(mut w: Way, end: End, what: str) -> bool fails { satchel.Refused } {
+    if w.wget {
+        if redirect(end.said) is .Some(to) {
+            if !to.starts_with("https://") { fail refused("Refused a redirect out of HTTPS") }
+            if w.left == 0 { fail refused("$what failed: too many redirects") }
+            w.left -= 1
+            w.at = to
+            return false
+        }
+        // The headers aren't a complaint.
+        let rest = std.text.join([l.clone() for l in std.text.lines(end.said) if !l.starts_with("  ")], "\n")
+        End { status: end.status, said: rest }.good(what)?
+    } else { end.good(what)? }
+    true
+}
+
+/// Fails if the program did, with what it complained of; `what` stands in for that.
+fn End.good(end: End, what: str) fails { satchel.Refused } {
+    if end.status is .Code { code: 0 } { return }
+    let said: str = std.text.trim(end.said)
+    fail refused(if !said.is_empty() { said } else {
+        match end.status { .Code { code } => "$what failed (exit status: $code)", .Signal { number } => "$what failed (signal: $number)", .Unknown => "$what failed" }
+    })
+}
+
+/// Where the headers `wget -S` wrote send it, if they do.
+fn redirect(said: str) -> Option<str> {
+    for l in std.text.lines(said) {
+        let l: str = std.text.trim(l)
+        if std.text.ascii_lower_str(l).starts_with("location:") { return .Some(std.text.trim(l[9..])) }
+    }
+    .None
+}
+
+/// Starts `program`, found on the `PATH`, with nothing to read and what it complains of kept.
+priv fn launch(program: str, move args: Vec<str>, out: std.sys.Stream) -> std.sys.IoChild needs { satchel.Os } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+/// Waits for `child` to end, calling `look` each `every` nanoseconds and once it has; stops it when
+/// asked to.
+fn ended(move child: std.sys.IoChild, stop: satchel.Stop, every: u64, what: str, look: () -> ()) -> End needs { satchel.Os } fails { satchel.Refused } {
+    loop {
+        if stop.now() { child.abort(); fail cancelled() }
+        let exit = try child.wait_within(every)
+        look()
+        match exit {
+            .Ok(.Some(_)) => break
+            .Ok(.None) => {}
+            .Err(e) => { child.abort(); fail refused("$what error: ${why(e.kind)}") }
+        }
+    }
+    let out = child.close() catch { e => fail refused("$what error: ${why(e.kind)}") }
+    End { status: out.status, said: out.stderr.clone() }
+}
+
+/// The kind of failure in words.
+priv fn why(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "it isn't there"
+        .Denied => "permission denied"
+        .Other { code } => "error $code"
+        k => "$k"
+    }
+}
+
+fn refused(say: str) -> satchel.Refused { satchel.Refused { say: say.clone() } }
+fn cancelled() -> satchel.Refused { refused("Cancelled") }

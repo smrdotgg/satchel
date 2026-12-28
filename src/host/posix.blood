@@ -1,0 +1,47 @@
+namespace satchel.host
+
+@derive(Copy)
+@repr(C)
+pub struct PollFd { pub fd: i32, pub events: i16 = 1, pub revents: i16 = 0 }
+
+@target(os: "linux", os: "macos")
+pub shareable extern service Posix {
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    @target(os: "linux")
+    fn eventfd(start: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn getpid() -> i32 = "getpid";
+    @target(os: "linux")
+    fn thread() -> i32 = "gettid";
+    fn pipe(mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
+    fn control(fd: i32, what: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn put_at(fd: i32, place: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn close(fd: i32) -> i32 = "close";
+    @target(os: "linux")
+    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv";
+}
+
+/// Moves `fd` to the number `place`, where what's called with nothing (a signal handler, `ui`'s own
+/// calls) can find it: there are no variables such a function could look at. Fails with it closed
+/// when something has that number already, since taking it would break its owner silently.
+pub fn take_place(fd: i32, place: i32) needs { satchel.Os } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: 38 } }
+    defer { if std.os.target() is .Linux | .MacOs { let _ = Posix.close(fd) } }
+    // `F_GETFD`; `EEXIST`.
+    if (Posix.control(place, 1, 0) ?? -1) != -1 { fail std.os.Errno { code: 17 } }
+    let _ = Posix.put_at(fd, place)?
+    keep_from_children(place)?
+}
+
+/// `F_SETFD`, `FD_CLOEXEC`.
+pub fn keep_from_children(fd: i32) needs { satchel.Os } fails { std.os.Errno } {
+    if std.os.target() is .Linux | .MacOs { let _ = Posix.control(fd, 2, 1)? }
+}
+
+/// `F_SETFL` with `O_NONBLOCK`.
+pub fn never_block(fd: i32) needs { satchel.Os } fails { std.os.Errno } {
+    if std.os.target() is .Linux | .MacOs {
+        let _ = Posix.control(fd, 4, Posix.control(fd, 3, 0)? | (if std.os.target() is .MacOs { 0x4 } else { 0x800 }))?
+    }
+}

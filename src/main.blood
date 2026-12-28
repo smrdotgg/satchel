@@ -1,0 +1,38 @@
+/// Satchel: a small, fast file manager.
+///
+/// Fast by being simple: one folder read per navigation (on a worker, so a slow disk never blocks
+/// the window), only the visible rows are built, and nothing animates or caches.
+namespace satchel
+
+pub fn main() -> u8 {
+    provide { Live, std.Unsafe, ui.WindowHost } {
+        // SATCHEL_TIMING and SATCHEL_BENCH, read once: off, this is all there is of it.
+        let log = satchel.timing.init()
+        let first = std.sys.Env.arg_bytes(0)
+        // `satchel --version`: what's installed, without a window (CI runs the Mac package's Intel
+        // slice this way, under Rosetta).
+        if first is .Some(a) && a.view_of() == b"--version" {
+            let _ = try std.os.print("satchel ${satchel.update.current_version()}\n")
+            return 0
+        }
+        // For uninstallers: put back the folder default Satchel replaced, without opening a window.
+        if first is .Some(a) && a.view_of() == b"--restore-folder-default" { return restore_default() }
+        // Windows: `satchel.exe <folder>` with a Satchel already running hands it the folder (a new
+        // tab there) and exits before any window.
+        if !(log is .Some(t) && t.benching()) && satchel.incoming.hand_off_args() { return 0 }
+        if satchel.window.run(move log) { return 0 }
+        let _ = try std.os.eprint("Satchel couldn't open a window\n")
+        1
+    }
+}
+
+priv fn restore_default() -> u8 needs { Os, std.os.Libc } {
+    let dirs = match (try satchel.handler.Dirs.from_env()) {
+        .Ok(d) => d
+        .Err(e) => { let _ = try std.os.eprint("${e.say}\n"); return 1 }
+    }
+    match (try satchel.handler.run(.Restore, dirs, satchel.config.path(satchel.config.Dirs.read()), false)) {
+        .Ok(m) => { let _ = try std.os.print("$m\n"); 0 }
+        .Err(e) => { let _ = try std.os.eprint("${e.say}\n"); 1 }
+    }
+}

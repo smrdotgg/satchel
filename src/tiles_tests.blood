@@ -1,0 +1,171 @@
+namespace satchel.tiles
+
+priv fn span(a: u64, b: u64) -> satchel.band.Range { satchel.band.Range { start: a, end: b } }
+
+/// Every item an image, its file named after it, through the system's thumbnailer on every fifth.
+priv fn image(i: u64) -> Option<Want> { .Some(Want { path: std.path.OsPath.from_str("/d/$i.png"), os: i % 5 == 4 }) }
+
+/// Scrolls `t` to items `items` of a folder of images at version 1, 80 pixels each.
+priv fn see(mut t: Option<Tiles<u64>>, items: satchel.band.Range, mut grids: u64) -> Work {
+    tiles_visible(mut t, items, 1, 80, mut grids) { i => image(i) }
+}
+
+priv fn land(mut t: Option<Tiles<u64>>, item: u64, move picture: Option<u64>) -> bool {
+    let was = std.mem.take(mut t)
+    if was is .Some(grid) {
+        let g = grid
+        let changed = g.land(item, picture)
+        t = .Some(g)
+        changed
+    } else {
+        false
+    }
+}
+
+priv fn asked(w: Work) -> Vec<u64> { [j.item for j in w.jobs] }
+
+priv fn stopped(w: Work) -> Vec<u64> {
+    let v = [s.item for s in w.stop]
+    v.sort()
+    v
+}
+
+priv fn shown(t: Option<Tiles<u64>>) -> Vec<u64> {
+    let v: Vec<u64> = []
+    if t is .Some(g) { v = g.shown.keys() }
+    v.sort()
+    v
+}
+
+priv fn waiting(t: Option<Tiles<u64>>) -> u64 { if t is .Some(g) { g.waiting() } else { 0 } }
+
+test "the items on screen" {
+    assert items_in(span(0, 3), 4, 300) == span(0, 12)
+    assert items_in(span(2, 5), 4, 300) == span(8, 20)
+    // The last row is short, and rows past the end hold nothing.
+    assert items_in(span(2, 5), 4, 10) == span(8, 10)
+    assert items_in(span(5, 9), 4, 10) == span(10, 10)
+    // Before the grid is laid out it has no columns.
+    assert items_in(span(0, 2), 0, 10) == span(0, 2)
+    assert items_in(span(0, std.u64.MAX), 4, 10) == span(0, 10)
+}
+
+test "what gets a thumbnail" {
+    for ext in ["png", "jpg", "jpeg", "gif", "webp", "bmp", "jfif"] { assert wants(false, 10, ext, false) == .Some(false) }
+    // Satchel's own decoders first, whatever the system knows.
+    assert wants(false, 10, "png", true) == .Some(false)
+    assert wants(true, 10, "png", true) is .None
+    assert wants(false, 0, "png", true) is .None
+    assert wants(false, 10, "txt", false) is .None && wants(false, 10, "", false) is .None
+    // Linux's thumbnailers keep a cache.
+    assert wants(false, 10, "pdf", true) == (if std.os.target() is .MacOs | .Windows { .Some(true) } else { .None })
+}
+
+test "the size a thumbnail decodes to" {
+    assert tile_fit(64.0, 1.0) == 64 && tile_fit(64.0, 2.0) == 128 && tile_fit(48.0, 1.25) == 60
+    // A window that doesn't know its scale yet.
+    assert tile_fit(64.0, 0.0) == 64 && tile_fit(0.0, 1.0) == 1
+    assert tile_fit(45.0, 1.5) == 68
+}
+
+test "a grid is on screen with cells in it and nothing over it" {
+    assert grid_on_screen(true, 3, false)
+    assert !grid_on_screen(false, 3, false) && !grid_on_screen(true, 0, false) && !grid_on_screen(true, 3, true)
+}
+
+/// Only the cells on screen are thumbnailed, top left first; cells show their icon until theirs
+/// lands.
+test "only visible cells are asked for, in order" {
+    let t: Option<Tiles<u64>> = .None
+    let grids: u64 = 0
+    let w = see(mut t, span(0, 12), mut grids)
+    assert asked(w) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert !w.changed && w.stop.is_empty() && waiting(t) == 12
+    assert w.jobs[4].os && !w.jobs[3].os && w.jobs[3].fit == 80 && w.jobs[3].path == std.path.OsPath.from_str("/d/3.png")
+    // The same rows again: nothing new.
+    assert asked(see(mut t, span(0, 12), mut grids)) == []
+    assert land(mut t, 0, .Some(7)) && land(mut t, 5, .Some(9))
+    assert shown(t) == [0, 5] && waiting(t) == 10
+    // One that decodes to nothing keeps its type icon and isn't asked again.
+    assert !land(mut t, 1, .None)
+    assert waiting(t) == 9 && asked(see(mut t, span(0, 12), mut grids)) == []
+    // Answers nobody waits for change nothing: landed already, or never asked.
+    assert !land(mut t, 0, .Some(1)) && !land(mut t, 1, .Some(1)) && !land(mut t, 500, .Some(1))
+    assert shown(t) == [0, 5]
+}
+
+/// Scrolling away stops what's waiting or being decoded for the cells that left and drops the
+/// thumbnails they had; scrolling back asks for them again (nothing kept).
+test "scrolling stops and drops what left the screen" {
+    let t: Option<Tiles<u64>> = .None
+    let grids: u64 = 0
+    let q = Queue.new()
+    let first = see(mut t, span(0, 8), mut grids)
+    q.submit(move first.jobs)
+    // The workers take them in order. Two answer, one is on its way.
+    for i in 0..3 { assert q.next() is .Some(j) && j.item == i }
+    assert land(mut t, 0, .Some(1)) && !land(mut t, 1, .None)
+    // Down a row of four: 4–7 stay as they are.
+    let w = see(mut t, span(4, 12), mut grids)
+    assert w.changed && stopped(w) == [2, 3] && asked(w) == [8, 9, 10, 11]
+    q.stop(w.stop)
+    q.submit(move w.jobs)
+    // The one on its way was stopped: its answer doesn't land.
+    assert !land(mut t, 2, .Some(1))
+    let order: Vec<u64> = []
+    while q.next() is .Some(j) { order.push(j.item) }
+    assert order == [4, 5, 6, 7, 8, 9, 10, 11]
+    assert shown(t) == [] && waiting(t) == 8
+    // Far down: everything goes, and nothing on screen had a thumbnail to lose.
+    let far = see(mut t, span(200, 208), mut grids)
+    assert !far.changed && stopped(far) == [4, 5, 6, 7, 8, 9, 10, 11] && asked(far).len() == 8
+    // Back at the top: decoded again, those that came to nothing too.
+    assert asked(see(mut t, span(0, 8), mut grids)) == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert grids == 1
+}
+
+/// Thumbnails live only while their grid is on screen: whatever hides it drops every decoded
+/// thumbnail and stops what's queued or decoding, at once.
+test "thumbnails go with the grid, whatever hides it" {
+    let t: Option<Tiles<u64>> = .None
+    let grids: u64 = 0
+    let _ = see(mut t, span(0, 6), mut grids)
+    let _ = land(mut t, 2, .Some(1))
+    let _ = land(mut t, 3, .None)
+    let w = tiles_gone(mut t)
+    assert w.changed && stopped(w) == [0, 1, 4, 5] && w.stop[0].grid == 1 && w.jobs.is_empty()
+    assert t is .None
+    let again = tiles_gone(mut t)
+    assert !again.changed && again.stop.is_empty()
+    // Shown again, it's another grid: an answer for the old one isn't its own.
+    let back = see(mut t, span(0, 6), mut grids)
+    assert back.jobs[0].grid == 2 && asked(back).len() == 6
+}
+
+/// A folder without images: nothing kept, no request.
+test "with nothing to thumbnail there's no grid of thumbnails" {
+    let t: Option<Tiles<u64>> = .None
+    let grids: u64 = 0
+    let w = tiles_visible(mut t, span(0, 30), 1, 80, mut grids) { _ => .None }
+    assert t is .None && !w.changed && w.jobs.is_empty() && grids == 0
+}
+
+/// A reload, or a new icon size, keeps the grid's rows as they were: the thumbnails are asked for
+/// again anyway, and the old ones' requests stop.
+test "thumbnails come back after a reload and follow the icon size" {
+    let t: Option<Tiles<u64>> = .None
+    let grids: u64 = 0
+    let _ = see(mut t, span(0, 3), mut grids)
+    let _ = land(mut t, 0, .Some(1))
+    let w = tiles_visible(mut t, span(0, 3), 2, 80, mut grids) { i => image(i) }
+    assert w.changed && stopped(w) == [1, 2] && asked(w) == [0, 1, 2]
+    assert w.stop[0].grid == 1 && w.jobs[0].grid == 2
+    // A queue holding both takes out the old grid's only.
+    let q = Queue.new()
+    q.submit([Job { grid: 1, item: 1, path: std.path.OsPath.from_str("/d/1.png"), os: false, fit: 80 }])
+    q.submit(w.jobs)
+    q.stop([Stop { grid: 1, item: 1 }, Stop { grid: 1, item: 2 }])
+    assert q.len() == 3
+    let bigger = tiles_visible(mut t, span(0, 3), 2, 128, mut grids) { i => image(i) }
+    assert bigger.jobs[0].fit == 128 && bigger.jobs[0].grid == 3 && t is .Some(g) && g.fit == 128
+}

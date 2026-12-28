@@ -1,0 +1,261 @@
+/// Batch Rename's dialog (NORTHSTAR Core: "regex, numbering, preview before apply"). With two or more items
+/// selected, Rename (F2, ⇧⌘R) opens it instead of renaming inline, as Finder does; "Batch Rename…" in the
+/// palette opens it for any selection. It works on search results too: each item is renamed in its own
+/// folder.
+///
+/// The rule's fields are in `satchel.rename` (pure functions on names). The dialog:
+///
+/// - **Reads each folder once, on a worker**, when it opens: what else is in it (a new name already taken
+///   there is a problem), whether its disk ignores case (by looking up one name with its case swapped), and
+///   every item's fingerprint, so applying refuses an item that changed since. The window waits at most a
+///   frame for it; until it lands, Apply waits.
+/// - **Previews every keystroke.** A batch of up to [`SYNC_ITEMS`] is planned on the spot (under a
+///   millisecond) unless Find is a regex; a bigger one, or any regex (a hostile one can take milliseconds a
+///   name), on a worker, waiting at most [`PLAN_WAIT`] and showing the last plan until the new one lands; a
+///   newer keystroke stops it between names. Only the rows in view are built.
+/// - **Applies as one file operation** (`satchel.ops.Op.Rename`) on the operations' worker, with progress,
+///   cancellable, all or nothing, and one undo entry. Apply is disabled while anything has a problem; Enter
+///   applies (every field is one line), Esc closes. The rule is kept for the session, so the dialog opens
+///   with it next time.
+///
+/// Here is the dialog itself and its worker's part; what the window does with it is in
+/// `src/app/batching.blood`.
+namespace satchel.batch
+
+/// Batches up to this many items are planned on the UI thread, on each key (well under a millisecond);
+/// bigger ones on a worker.
+pub const SYNC_ITEMS: u64 = 500
+
+/// How long a key waits for a bigger batch's plan from the worker before drawing the last one, in
+/// milliseconds: cheap rules over thousands of names land in the key's own frame, and a slow one (a regex
+/// over 10,000 names) lands when it's done.
+pub const PLAN_WAIT: u64 = 3
+
+/// The dialog's text fields.
+@derive(Copy, Eq, Show)
+pub enum Field { Find, Replace, Start, Step }
+
+/// The key its view has: where the keys go.
+pub fn Field.key(f: Field) -> str {
+    match f { .Find => "batch-find", .Replace => "batch-replace", .Start => "batch-start", .Step => "batch-step" }
+}
+
+/// The field Tab goes on to, or back to: round and round, as nothing else in the dialog takes the keys.
+pub fn Field.next(f: Field, back: bool) -> Field {
+    match f {
+        .Find => if back { .Step } else { .Replace }
+        .Replace => if back { .Find } else { .Start }
+        .Start => if back { .Replace } else { .Step }
+        .Step => if back { .Start } else { .Find }
+    }
+}
+
+/// The dialog's switches.
+@derive(Copy, Eq, Show)
+pub enum Switch { Regex, MatchCase, IncludeExt }
+
+pub struct BatchBox {
+    pub find: ui.TextField = ui.TextField {}
+    pub replace: ui.TextField = ui.TextField {}
+    pub start: ui.TextField = ui.TextField {}
+    pub step: ui.TextField = ui.TextField {}
+    /// The field that had the keys last: what's typed while none has them goes there.
+    pub field: Field = Field.Find
+    pub regex: bool
+    pub case_sensitive: bool
+    pub case: satchel.rename.CaseMode
+    pub include_ext: bool
+    /// The items in the order they were listed, and where each is.
+    pub items: Vec<satchel.rename.Item>
+    pub paths: Vec<std.path.OsPath>
+    /// The folders they're in, and what's known about each.
+    pub dirs: Vec<satchel.rename.Dir>
+    /// Each item's fingerprint, once the folders have been read.
+    pub seen: Option<Vec<Option<satchel.ops.Seen>>> = .None
+    /// The plan on screen, the rule it's for (and whether the folders were known then), and the rule a
+    /// worker is planning for.
+    pub plan: satchel.rename.Plan
+    pub planned_for: Option<(satchel.rename.Rule, bool)> = .None
+    pub pending: Option<(satchel.rename.Rule, bool)> = .None
+    /// Why the rule can't be used (a bad regex, a bad number).
+    pub error: Option<str> = .None
+    /// Enter was pressed while a plan was being worked out: apply when it lands.
+    pub apply_waiting: bool = false
+}
+
+/// The rule as the fields hold it.
+pub fn BatchBox.rule(b: BatchBox) -> satchel.rename.Rule {
+    satchel.rename.Rule {
+        find: b.find.value.clone(), regex: b.regex, case_sensitive: b.case_sensitive, replace: b.replace.value.clone()
+        start: b.start.value.clone(), step: b.step.value.clone(), case: b.case, include_ext: b.include_ext
+    }
+}
+
+/// What's in field `f`, and its cursor.
+pub fn BatchBox.field_of(b: BatchBox, f: Field) -> view ui.TextField { match f { .Find => b.find, .Replace => b.replace, .Start => b.start, .Step => b.step } }
+
+/// What happened in field `f` is done to it.
+pub fn BatchBox.edit(mut b: BatchBox, f: Field, change: ui.FieldChange) {
+    let _ = match f {
+        .Find => b.find.apply_change(change)
+        .Replace => b.replace.apply_change(change)
+        .Start => b.start.apply_change(change)
+        .Step => b.step.apply_change(change)
+    }
+}
+
+/// Whether the folders have been read.
+pub fn BatchBox.known(b: BatchBox) -> bool { b.seen is .Some(_) }
+
+/// Why Apply can't run now, or `None` when it can.
+pub fn BatchBox.blocked(b: BatchBox) -> Option<str> {
+    if b.error is .Some(e) { return .Some(e.clone()) }
+    if !b.known() { return .Some("Checking the folders…") }
+    if b.planned_for != .Some((b.rule(), true)) { return .Some("Updating…") }
+    if b.plan.problems > 0 { return .Some("Fix the problems to rename") }
+    if b.plan.changes == 0 { return .Some("Nothing will change") }
+    .None
+}
+
+/// The plan on screen is for an older rule (a worker is on the new one).
+pub fn BatchBox.stale(b: BatchBox) -> bool { b.pending is .Some(_) }
+
+/// What happens in the dialog.
+pub enum Msg {
+    /// Something was typed in a field, or its cursor moved.
+    Edit { field: Field, change: ui.FieldChange }
+    /// A field took the keys.
+    Into(Field)
+    /// Tab in the field `from`, with Shift when `back`.
+    Tab { from: Field, back: bool }
+    /// A switch was turned the other way.
+    Flip(Switch)
+    Case(satchel.rename.CaseMode)
+    /// The Rename button.
+    Apply
+    /// Cancel, or a click outside.
+    Close
+}
+
+/// What the dialog wants from a worker.
+pub enum Ask {
+    /// The folders read, as it opens.
+    Read(Folders)
+    /// A new plan, once the rule or what's known changed.
+    Plan { rule: satchel.rename.Compiled, items: Vec<satchel.rename.Item>, dirs: Vec<satchel.rename.Dir> }
+}
+
+/// What to read: the batch's folders and their names, its items and where each is, and the identity each had
+/// when it was chosen.
+pub struct Folders {
+    pub at: Vec<std.path.OsPath>
+    pub names: Vec<str>
+    pub items: Vec<satchel.rename.Item>
+    pub paths: Vec<std.path.OsPath>
+    pub expect: satchel.ops.Checks
+}
+
+pub enum Got {
+    /// `None`: it was stopped.
+    Read(Option<Read>)
+    Plan(Option<satchel.rename.Plan>)
+}
+
+/// What a worker read when the dialog opened.
+pub struct Read {
+    pub dirs: Vec<satchel.rename.Dir>
+    pub seen: Vec<Option<satchel.ops.Seen>>
+    /// Why each item can't be renamed, if it can't.
+    pub gone: Vec<Option<str>>
+}
+
+/// Does it: on a worker.
+pub fn run(move ask: Ask, task: satchel.Task) -> Got needs { satchel.Os } {
+    match move ask {
+        .Read(f) => .Read(read_folders(f, task.stop))
+        .Plan { rule, items, dirs } => .Plan(satchel.rename.plan_until(rule, items, dirs, satchel.rename.Platform.current(), task.stop))
+    }
+}
+
+/// Takes what the worker read: each folder's other names and its case rule, and which items are gone.
+pub fn BatchBox.land_read(mut b: BatchBox, move r: Read) {
+    for i in 0..std.num.min(b.items.len(), r.gone.len()) { if r.gone[i] is .Some(why) { b.items[i].gone = .Some(why.clone()) } }
+    let Read { dirs, seen, gone: _ } = move r
+    b.dirs = move dirs
+    b.seen = .Some(move seen)
+}
+
+/// The key that reads a folder again, as this platform writes it.
+priv const AGAIN: str = if std.os.target() is .MacOs { "⌘R" } else { "Ctrl+R" }
+
+/// Each folder's names besides the batch's, whether its disk ignores case, and each item's fingerprint.
+/// `None` when stopped (the dialog closed).
+pub fn read_folders(f: Folders, stop: satchel.Stop) -> Option<Read> needs { satchel.Os } {
+    let ours: Vec<Set<str>> = []
+    for _ in f.at { ours.push(Set.new()) }
+    for it in f.items { let _ = ours[it.dir.to_u64()].insert(it.name.clone()) }
+    let dirs: Vec<satchel.rename.Dir> = []
+    for i in 0..f.at.len() {
+        if stop.now() { return .None }
+        let all = (try satchel.fs.names_in(f.at[i])).ok() ?? []
+        let ignores = ignores_case(f.at[i], all) ?? satchel.rename.Platform.current().ignores_case()
+        let others: Vec<str> = []
+        for n in all {
+            let name = satchel.fs.lossy(n)
+            if !ours[i].contains(name) { others.push(name) }
+        }
+        dirs.push(satchel.rename.Dir.of(f.names[i], move others, ignores))
+    }
+    let search = f.expect.from is .Search
+    let seen: Vec<Option<satchel.ops.Seen>> = []
+    let gone: Vec<Option<str>> = []
+    for i in 0..f.paths.len() {
+        if stop.now() { return .None }
+        let p = f.paths[i]
+        match (try satchel.fs.symlink_metadata(p)) {
+            .Err(_) => { gone.push(.Some("It isn't there any more (moved or deleted)")); seen.push(.None) }
+            .Ok(m) => {
+                let want = f.expect.items[i].1
+                gone.push(if want is .None {
+                    .Some(if search { "It couldn't be verified when the search found it (search again to retry)" } else { "It couldn't be verified when the folder was read (press $AGAIN to read it again)" })
+                } else if satchel.fs.ident_of(p, m) != want {
+                    .Some(if search { "It isn't the item the search found (something else is at its path now)" } else { "It was replaced since the folder was read (press $AGAIN to read it again)" })
+                } else { .None })
+                seen.push(.Some(satchel.ops.Seen.with(m)))
+            }
+        }
+    }
+    .Some(Read { dirs: move dirs, seen: move seen, gone: move gone })
+}
+
+/// Whether the disk holding folder `d` ignores case: one of its names with its case swapped is looked up,
+/// and finds the same item. `None` when no name has letters to swap.
+fn ignores_case(d: std.path.OsPath, names: Vec<std.path.OsPath>) -> Option<bool> needs { satchel.Os } {
+    for n in names {
+        let .Ok(s) = (try std.text.from_utf8_slice(n.view_of())) else { continue }
+        let other = swapped(s)
+        if other == s { continue }
+        let o = std.path.OsPath.from_str(other)
+        // The swapped spelling is itself another item (on a disk that tells case apart): the next name.
+        if names.contains(o) { continue }
+        return .Some(satchel.noclobber.same_item(d.join_path(n), d.join_path(o)))
+    }
+    .None
+}
+
+/// `s` with small letters capital and capitals small.
+priv fn swapped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let (up, low) = ("", "")
+        satchel.casing.push_upper(mut up, c)
+        satchel.casing.push_lower(mut low, c)
+        let one = std.text.from_scalar(c)
+        // One letter for one, so the name keeps its length ("ß" stays).
+        let to = if one == low { up } else { low }
+        let n: u64 = 0
+        for _ in to.chars() { n += 1 }
+        out.push(if n == 1 { to } else { one })
+    }
+    out
+}

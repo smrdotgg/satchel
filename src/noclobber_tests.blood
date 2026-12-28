@@ -1,0 +1,412 @@
+namespace satchel.noclobber
+
+priv fn at(d: str, name: str) -> std.path.OsPath { std.path.OsPath.from_str(d).join_str(name) }
+
+/// The kind of the error `r` failed with.
+priv fn why<T>(r: Result<T, satchel.fs.IoError>) -> Option<satchel.fs.ErrorKind> { match r { .Ok(_) => .None, .Err(e) => .Some(e.kind) } }
+
+priv fn text(p: std.path.OsPath) -> str needs { satchel.Os } { match (try satchel.fs.read_to_string(p)) { .Ok(s) => s, .Err(e) => "(${e.say})" } }
+
+/// The names in `d`, sorted.
+priv fn names(d: str) -> Vec<str> needs { satchel.Os } {
+    let v: Vec<str> = [e.name.clone() for e in satchel.fs.listed(d)]
+    v.sort()
+    v
+}
+
+/// Copies without a thought for stopping or progress.
+priv fn copy(from: std.path.OsPath, to: std.path.OsPath, way: Way) -> Made needs { satchel.Os } fails { satchel.fs.IoError } {
+    let stop = satchel.Stop.new()
+    defer satchel.Stop.release(move stop)
+    copy_file_by(from, to, way, stop, { _ => })?
+}
+
+test "a rename refuses a taken name" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-ren") { d =>
+            satchel.fs.write(at(d, "a"), "a")?
+            satchel.fs.write(at(d, "b"), "b")?
+            assert why(try rename(at(d, "a"), at(d, "b"))) == .Some(.AlreadyExists)
+            assert text(at(d, "b")) == "b"
+            // Folders too, including an empty one (which a plain rename replaces on Unix).
+            satchel.fs.create_dir(at(d, "f"))?
+            satchel.fs.create_dir(at(d, "empty"))?
+            assert why(try rename(at(d, "f"), at(d, "empty"))) == .Some(.AlreadyExists)
+            assert satchel.fs.is_dir(at(d, "f")) && satchel.fs.is_dir(at(d, "empty"))
+            // A link that leads nowhere has its name taken as well.
+            satchel.fs.symlink(at(d, "nowhere"), at(d, "link"), false)?
+            assert why(try rename(at(d, "a"), at(d, "link"))) == .Some(.AlreadyExists)
+            rename(at(d, "a"), at(d, "c"))?
+            assert text(at(d, "c")) == "a"
+            assert why(try rename(at(d, "gone"), at(d, "x"))) == .Some(.NotFound)
+        }?
+    }
+}
+
+test "the fallback refuses a taken name" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-fallback") { d =>
+            satchel.fs.write(at(d, "a"), "a")?
+            satchel.fs.write(at(d, "b"), "b")?
+            satchel.fs.create_dir(at(d, "f"))?
+            satchel.fs.write(at(d, "f/x"), "x")?
+            satchel.fs.create_dir(at(d, "g"))?
+            assert why(try rename_fallback(at(d, "a"), at(d, "b"))) == .Some(.AlreadyExists)
+            assert text(at(d, "b")) == "b"
+            rename_fallback(at(d, "a"), at(d, "c"))?
+            assert !satchel.fs.exists(at(d, "a"))
+            assert text(at(d, "c")) == "a"
+            // Folders are refused, taken name or not: the only way through ends in a plain rename,
+            // which replaces an empty folder (another app's, swapped in for a reservation).
+            for to in ["g", "b", "h"] {
+                let r = try rename_fallback(at(d, "f"), at(d, to))
+                assert why(r) == .Some(.Unsupported)
+                assert r is .Err(e) && e.say == "this disk can't move or rename a folder without risking replacing another one, so Satchel won't"
+            }
+            assert text(at(d, "f/x")) == "x"
+            assert satchel.fs.is_dir(at(d, "g")) && satchel.fs.listed("$d/g").is_empty()
+            assert !satchel.fs.exists(at(d, "h"))
+        }?
+    }
+}
+
+/// A case-only rename lands under the new spelling, on a case-insensitive disk (macOS and
+/// Windows) as on a case-sensitive one, and leaves no temporary name behind.
+test "a case-only rename" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-case") { d =>
+            satchel.fs.write(at(d, "a.txt"), "mine")?
+            satchel.fs.create_dir(at(d, "f"))?
+            rename(at(d, "a.txt"), at(d, "A.txt"))?
+            rename(at(d, "f"), at(d, "F"))?
+            assert names(d) == ["A.txt", "F"]
+            assert text(at(d, "A.txt")) == "mine"
+        }?
+    }
+}
+
+/// Two hard links are one item under two names, the same escape a case-only rename takes.
+/// Renaming one onto the other is refused and both stay (a plain rename there did nothing
+/// and claimed success), or (Windows, where the no-replace `MoveFileExW` itself renames one link
+/// onto another of the same file) done, the file under the new name. Never anything lost.
+test "a rename onto another hard link loses nothing" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-alias") { d =>
+            satchel.fs.write(at(d, "a"), "mine")?
+            satchel.fs.hard_link(at(d, "a"), at(d, "b"))?
+            let r = try rename(at(d, "a"), at(d, "b"))
+            if !(std.os.target() is .Windows) || r is .Err(_) {
+                assert why(r) == .Some(.AlreadyExists)
+                assert names(d) == ["a", "b"]
+                assert same_item(at(d, "a"), at(d, "b"))
+            }
+            assert text(at(d, "b")) == "mine"
+        }?
+    }
+}
+
+/// Another app takes the new name between the two steps: the second step refuses, the item
+/// goes back to its old name, and the newcomer is untouched.
+test "a rename in two steps never replaces what takes the name in between" {
+    // Windows doesn't get to the two steps: see above.
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-race") { d =>
+            satchel.fs.write(at(d, "a"), "mine")?
+            satchel.fs.hard_link(at(d, "a"), at(d, "b"))?
+            let ran = 0u64
+            let r = try rename_with(at(d, "a"), at(d, "b"), { =>
+                ran += 1
+                assert (try satchel.fs.rename(at(d, "b"), at(d, "saved"))) is .Ok(_)
+                assert (try satchel.fs.write(at(d, "b"), "OTHER APP DATA")) is .Ok(_)
+            })
+            assert ran == 1 && why(r) == .Some(.AlreadyExists)
+            assert names(d) == ["a", "b", "saved"]
+            assert text(at(d, "b")) == "OTHER APP DATA"
+            assert text(at(d, "a")) == "mine"
+        }?
+    }
+}
+
+/// Both names taken between the steps: the item keeps its temporary name, and the error
+/// says what it is.
+test "a rename in two steps says where it left the item" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-stuck") { d =>
+            satchel.fs.write(at(d, "a"), "mine")?
+            satchel.fs.hard_link(at(d, "a"), at(d, "b"))?
+            let r = try rename_with(at(d, "a"), at(d, "b"), { =>
+                assert (try satchel.fs.remove_file(at(d, "b"))) is .Ok(_)
+                assert (try satchel.fs.write(at(d, "b"), "OTHER b")) is .Ok(_)
+                assert (try satchel.fs.write(at(d, "a"), "OTHER a")) is .Ok(_)
+            })
+            let left = ""
+            for n in names(d) { if n.starts_with(".satchel-") { left = n.clone() } }
+            assert left.ends_with("-a") && left.len() == ".satchel-0123456789abcdef-a".len()
+            assert r is .Err(e) && e.say.contains("it's now named “$left” in the same folder")
+            assert text(at(d, left)) == "mine"
+            assert text(at(d, "a")) == "OTHER a"
+            assert text(at(d, "b")) == "OTHER b"
+        }?
+    }
+}
+
+test "a temporary name is beside it, new each time, and short" {
+    provide { satchel.Live, std.Unsafe } {
+        let long = "é".repeat(120)
+        let p = std.path.OsPath.from_str("/a/b/$long")
+        let (x, y) = (temp_sibling(p)?, temp_sibling(p)?)
+        assert x != y && satchel.fs.parent(x) == .Some(std.path.OsPath.from_str("/a/b"))
+        assert x.len() == "/a/b/.satchel-0123456789abcdef-".len() + "é".len() * 40
+        assert why(try temp_sibling(std.path.OsPath.from_str("/"))) == .Some(.InvalidInput)
+    }
+}
+
+test "a copy refuses a taken name" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-copy") { d =>
+            satchel.fs.write(at(d, "a"), "new")?
+            satchel.fs.write(at(d, "b"), "old")?
+            satchel.fs.symlink(at(d, "nowhere"), at(d, "link"), false)?
+            for way in [Way.Quickest, .Plain] {
+                assert why(try copy(at(d, "a"), at(d, "b"), way)) == .Some(.AlreadyExists)
+                assert text(at(d, "b")) == "old"
+                // Nor through a link, to where it points.
+                assert why(try copy(at(d, "a"), at(d, "link"), way)) == .Some(.AlreadyExists)
+                assert !satchel.fs.exists(at(d, "nowhere"))
+                let m = copy(at(d, "a"), at(d, "c"), way)?
+                assert text(at(d, "c")) == "new" && m.meta.len == 3
+                assert m.id == file_id(satchel.fs.symlink_metadata(at(d, "c"))?)
+                satchel.fs.remove_file(at(d, "c"))?
+            }
+        }?
+    }
+}
+
+/// What belongs to a file goes with it: when it was changed, its permissions (a file nobody may
+/// write too), and its extended attributes, small and big.
+test "a copy keeps the modification time, permissions and extended attributes" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-carry") { d =>
+            let from = at(d, "a")
+            satchel.fs.write(from, "abc")?
+            let big: Vec<u8> = [(i % 251).to_u8() for i in 0..3000]
+            if std.os.target() is .Linux {
+                let f = satchel.fs.File.open(from)?
+                defer satchel.fs.File.close(move f)
+                put(f, "user.satchel.tag\0", "red")
+                put(f, "user.satchel.empty\0", "")
+                put(f, "user.satchel.big\0", big.view_of())
+            }
+            let when = satchel.fs.Time { secs: 1_234_567_890, nanos: 123_456_700 }
+            satchel.fs.set_times(from, .Some(when), .None)?
+            if !(std.os.target() is .Windows) { satchel.fs.set_mode(from, 0o451)? }
+            let was = satchel.fs.symlink_metadata(from)?
+            for way in [Way.Quickest, .Plain] {
+                let to = at(d, "b")
+                let m = copy(from, to, way)?
+                assert m.lost.is_empty()
+                let now = satchel.fs.symlink_metadata(to)?
+                assert now.modified == .Some(when) && m.meta.modified == .Some(when)
+                assert now.mode == was.mode && m.meta.mode == was.mode
+                if std.os.target() is .Linux {
+                    let f = satchel.fs.File.open(to)?
+                    defer satchel.fs.File.close(move f)
+                    assert std.bytes.eq(got(f, "user.satchel.tag\0"), "red")
+                    assert got(f, "user.satchel.empty\0").is_empty()
+                    assert got(f, "user.satchel.big\0") == big
+                }
+                // The original is as it was.
+                assert satchel.fs.symlink_metadata(from)?.modified == .Some(when)
+                if std.os.target() is .Windows { satchel.fs.set_attributes(to, 0x80)? }
+                satchel.fs.remove_file(to)?
+            }
+        }?
+    }
+}
+
+/// A folder takes them too, put on once what's in it is there.
+test "a folder's own time, permissions and attributes" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-folder") { d =>
+            for n in ["a", "b"] { satchel.fs.create_dir(at(d, n))? }
+            let when = satchel.fs.Time { secs: 1_000_000_000, nanos: 5 }
+            let a = satchel.fs.File.open(at(d, "a"))?
+            defer satchel.fs.File.close(move a)
+            put(a, "user.satchel.tag\0", "red")
+            satchel.fs.set_times(at(d, "a"), .Some(when), .None)?
+            satchel.fs.set_mode(at(d, "a"), 0o750)?
+            satchel.fs.write(at(d, "b/x"), "x")?
+            let b = satchel.fs.File.open(at(d, "b"))?
+            defer satchel.fs.File.close(move b)
+            assert carry(a, b, a.metadata()?)?.is_empty()
+            let m = satchel.fs.symlink_metadata(at(d, "b"))?
+            assert m.modified == .Some(when) && m.mode & 0o7777 == 0o750
+            assert std.bytes.eq(got(b, "user.satchel.tag\0"), "red")
+        }?
+    }
+}
+
+priv fn put(f: satchel.fs.File, name: str, value: [u8]) needs { satchel.Os } {
+    if std.os.target() is .Linux { assert (try satchel.ffi.Unix.fsetxattr(f.fd(), name, value, 0)) is .Ok(_) }
+}
+
+priv fn got(f: satchel.fs.File, name: str) -> Vec<u8> needs { satchel.Os } {
+    let b: Vec<u8> = Vec.filled(8192, 0)
+    let n = 0u64
+    if std.os.target() is .Linux {
+        match (try satchel.ffi.Unix.fgetxattr(f.fd(), name, mut b)) { .Ok(k) => n = k.to_u64(), .Err(_) => { assert false } }
+    }
+    b.truncate(n)
+    b
+}
+
+/// Bytes that tell their place, so a piece missing, doubled or moved shows.
+priv fn numbered(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n / 8 { v.push_u64_le(i) }
+    v
+}
+
+/// A big file tells how far it is piece by piece, not only once it's all there.
+test "a big copy tells how far it is" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-big") { d =>
+            let bytes = numbered(5 * PIECE + 8)
+            satchel.fs.write(at(d, "a"), bytes.view_of())?
+            for way in [Way.Quickest, .Plain] {
+                let stop = satchel.Stop.new()
+                defer satchel.Stop.release(move stop)
+                let told: Vec<u64> = []
+                let begun = false
+                // Windows sets aside the room for the whole file before its first byte.
+                let room = if std.os.windows() { bytes.len() } else { 0 }
+                let m = copy_file_by(at(d, "a"), at(d, "b"), way, stop) { c => match c {
+                    .Opened(m) => {
+                        begun = told.is_empty() && (m.meta.len == 0 || m.meta.len == room)
+                        if !begun { let _ = try std.os.print("opened ${m.meta.len} bytes long, after ${told.len()} pieces\n") }
+                    },
+                    .Bytes(n) => told.push(n),
+                } }?
+                let sum = 0u64
+                for n in told { sum += n }
+                assert sum == bytes.len() && m.meta.len == sum
+                let copied = satchel.fs.read(at(d, "b"))?
+                assert std.bytes.eq(copied.view_of(), bytes.view_of())
+                // Unless the disk cloned it, which is all at once (and it's there already).
+                if !(std.os.target() is .MacOs) && told.len() > 1 {
+                    assert begun && told.len() >= 6
+                    for n in told { assert n > 0 && n <= PIECE }
+                }
+                if way == .Plain { assert told.len() >= 6 }
+                satchel.fs.remove_file(at(d, "b"))?
+            }
+        }?
+    }
+}
+
+/// Asked to stop part way, it stops there and takes what it made away again.
+test "a big copy stops when it's asked to" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-stop") { d =>
+            satchel.fs.write(at(d, "a"), numbered(5 * PIECE).view_of())?
+            for way in [Way.Quickest, .Plain] {
+                let stop = satchel.Stop.new()
+                defer satchel.Stop.release(move stop)
+                let over = 0u64
+                let r = try copy_file_by(at(d, "a"), at(d, "b"), way, stop, { c => if c is .Bytes(n) {
+                    over += n
+                    if over >= 2 * PIECE { stop.set() }
+                } })
+                // A disk that clones is done before anyone can ask.
+                if r is .Err(e) {
+                    assert e.kind == .Cancelled && over < 4 * PIECE
+                    assert names(d) == ["a"]
+                } else {
+                    assert way == .Quickest && over == 5 * PIECE
+                    satchel.fs.remove_file(at(d, "b"))?
+                }
+
+                // Asked before it began: nothing is made.
+                stop.set()
+                assert why(try copy_file_by(at(d, "a"), at(d, "b"), way, stop, { _ => })) == .Some(.Cancelled)
+                assert names(d) == ["a"]
+            }
+        }?
+    }
+}
+
+/// A copy that's stopped takes away only the file it made: one another app put at the name
+/// meanwhile stays, and the copy that finishes knows its own by its handle.
+test "a copy leaves alone what took its name" {
+    // Windows keeps the name to itself while it copies, and macOS clones at once.
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-taken") { d =>
+            satchel.fs.write(at(d, "a"), "mine")?
+            for halt in [true, false] {
+                let stop = satchel.Stop.new()
+                defer satchel.Stop.release(move stop)
+                let first: Option<(u64, u64)> = .None
+                let r = try copy_file(at(d, "a"), at(d, "b"), stop, { c => if c is .Opened(m) {
+                    first = m.id
+                    assert (try satchel.fs.rename(at(d, "b"), at(d, "aside"))) is .Ok(_)
+                    assert (try satchel.fs.write(at(d, "b"), "OTHER APP DATA")) is .Ok(_)
+                    if halt { stop.set() }
+                } })
+                assert text(at(d, "b")) == "OTHER APP DATA"
+                if halt {
+                    assert why(r) == .Some(.Cancelled)
+                } else {
+                    assert r is .Ok(m) && m.id == first && m.id == file_id(satchel.fs.symlink_metadata(at(d, "aside"))?)
+                    assert text(at(d, "aside")) == "mine"
+                }
+                satchel.fs.remove_file(at(d, "b"))?
+                satchel.fs.remove_file(at(d, "aside"))?
+            }
+        }?
+    }
+}
+
+/// From another file system, and one that says its files are empty.
+test "a copy of a file whose size isn't told" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-proc") { d =>
+            let from = std.path.OsPath.from_str("/proc/self/mountinfo")
+            assert satchel.fs.metadata(from)?.len == 0
+            let m = copy(from, at(d, "b"), .Quickest)?
+            assert m.meta.len > 0 && text(at(d, "b")) == text(from)
+        }?
+    }
+}
+
+/// A pipe has no end to copy to: refused, rather than waited for.
+test "a pipe isn't copied" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-pipe") { d =>
+            if std.os.target() is .Linux | .MacOs { assert (try satchel.ffi.Unix.mkfifo(satchel.ffi.cstr(at(d, "p"))?.view_of(), 0o600)) is .Ok(_) }
+            assert why(try copy(at(d, "p"), at(d, "b"), .Plain)) == .Some(.Unsupported)
+            assert names(d) == ["p"]
+        }?
+    }
+}
+
+test "identity follows renames and changes on replace" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-noclobber-id") { d =>
+            satchel.fs.write(at(d, "a"), "a")?
+            let first = file_id(satchel.fs.symlink_metadata(at(d, "a"))?)
+            rename(at(d, "a"), at(d, "b"))?
+            assert first is .Some(_) && file_id(satchel.fs.symlink_metadata(at(d, "b"))?) == first
+            satchel.fs.write(at(d, "c"), "a")?
+            satchel.fs.remove_file(at(d, "b"))?
+            rename(at(d, "c"), at(d, "b"))?
+            assert file_id(satchel.fs.symlink_metadata(at(d, "b"))?) != first
+        }?
+    }
+}

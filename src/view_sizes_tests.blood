@@ -1,0 +1,156 @@
+/// The window at any size: what's drawn lies inside it, only what shows is built, and texts fit where
+/// they're measured to.
+namespace satchel.view
+
+/// A window on a home folder that holds `names`, `w` by `h` points.
+priv fn sized(names: [str], w: f32, h: f32) -> Glass needs { ui.WindowHost, satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
+    let rig = satchel.app.Rig.new("satchel-sizes")?
+    errdefer rig.close()
+    rig.fill(names)?
+    rig.run(.Reload)
+    rig.settle()
+    glass_of(move rig, w, h)
+}
+
+/// The window is another size.
+priv fn Glass.resize(mut g: Glass, w: f32, h: f32) needs { ui.WindowHost, satchel.Os } {
+    g.w = ui.Scene.open<satchel.app.Msg>(64, w, h)
+    g.size = (w, h)
+    calm(mut g.w)
+    g.show()
+}
+
+test "a cut path fits its room" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = sized([], 980.0, 620.0)?
+        let _ = g.w.step_with(g.rig.s, mut g.sh, ui.OutlineText {}, { s, mut v =>
+            let l = look(s.dark, true, s.faces)
+            let p = "~/Library/Mobile Documents/com~apple~CloudDocs/Projects/2026/clients/acme/reports/quarterly/final"
+            let (shown, cut) = advances(mut v, l, BODY).fit_path(p, 300.0)
+            assert cut > 0 && shown.starts_with("…/") && shown.ends_with("/final")
+            assert v.measure_text(shown, l.font(BODY, .Left)) <= 300.0
+            // And not much shorter than it could be: the next folder up wouldn't fit.
+            let up = p[0..cut - 1].rfind("/") ?? 0
+            assert v.measure_text("…/${p[up + 1..p.len]}", l.font(BODY, .Left)) > 300.0 * 0.9
+            v.rect("nothing", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) })
+        })
+        g.close()
+    }
+}
+
+test "the breadcrumbs of a split window fit their pane" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = sized(["smoke-tests/", "smoke-tests/m3demo/", "smoke-tests/m3demo/Holiday photographs/"], 980.0, 620.0)?
+        let deep = g.rig.path("smoke-tests/m3demo/Holiday photographs")
+        g.rig.go(deep)
+        g.rig.run(.Split)
+        g.settle()
+        for ix in 0..2 {
+            let r = g.pane(ix).r
+            let more = g.rect(g.of_pane(ix, "pathbar/crumbs/more"))
+            let n = crumbs_of(g.rig.at()).len()
+            let last = g.rect(g.of_pane(ix, "pathbar/crumbs/crumb-${n - 1}"))
+            let switch = g.rect(g.of_pane(ix, "pathbar/view-mode"))
+            assert more.x > r.x && last.x > more.right() && last.right() <= switch.x && switch.right() <= r.right() - 8.0
+            // Whole: it's as wide as its name with room at each side.
+            assert last.w > 100.0
+        }
+        g.close()
+    }
+}
+
+test "the window draws at any size, in every view" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let names = files(120)
+        names.push("folder/")
+        names.push("a name so long that it can't fit in any column of a list there is, or under an icon, however wide the window is made.txt")
+        let g = sized(names, 980.0, 620.0)?
+        g.rig.run(.NewTab)
+        g.rig.settle()
+        for split in [false, true] {
+            if split { g.rig.run(.Split); g.rig.settle() }
+            for view in [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles, .AsColumns] {
+                g.rig.run(view)
+                g.rig.settle()
+                for size in [(200.0f32, 120.0f32), (360.0, 240.0), (520.0, 320.0), (980.0, 620.0), (1600.0, 900.0), (3840.0, 2160.0)] {
+                    g.resize(size.0, size.1)
+                    let at = placed(g.rig.s)
+                    let status = g.rect(g.part("main/status"))
+                    assert status.bottom() == size.1 || size.1 < 200.0
+                    for ix in 0..at.panes.len() {
+                        let p = at.panes[ix]
+                        assert p.body.w >= 0.0 && p.body.h >= 0.0 && p.r.right() <= std.f32.max(size.0, SIDEBAR_W + 1.0)
+                        // Drawn where it's said to be.
+                        let body = g.rect(g.of_pane(ix, "body"))
+                        assert std.f32.abs(body.x - p.body.x) <= 0.01 && std.f32.abs(body.w - p.body.w) <= 0.01
+                        if size.1 >= 200.0 { assert std.f32.abs(body.y - p.body.y) <= 0.01 && std.f32.abs(body.h - p.body.h) <= 0.01 }
+                    }
+                    assert g.idle()
+                    // The wheel and a click anywhere do something or nothing, and never harm.
+                    g.to(size.0 * 0.7, size.1 * 0.6)
+                    g.wheel(0.0, 300.0, PLAIN)
+                    g.click(size.0 * 0.7, size.1 * 0.6)
+                    assert g.idle()
+                }
+            }
+        }
+        g.close()
+    }
+}
+
+test "a folder of thousands builds no more than its rows on screen" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = sized(files(60), 980.0, 620.0)?
+        let drawn: Vec<u64> = []
+        let views = [satchel.commands.Cmd.AsList, .AsIcons, .AsTiles]
+        for view in views { g.rig.run(view); g.settle(); drawn.push(g.w.node_count()) }
+        let more: Vec<str> = ["b$i" for i in 0..3000]
+        assert (try g.rig.fill(more)) is .Ok(_)
+        g.rig.run(.Reload)
+        g.settle()
+        assert g.rig.s.panes[0].f.visible.len() == 3060
+        for k in 0..views.len() {
+            g.rig.run(views[k])
+            g.settle()
+            assert g.w.node_count() == drawn[k]
+            g.wheel(0.0, 4000.0, PLAIN)
+            // A row at each end can be in part.
+            assert g.w.node_count() <= drawn[k] + 60
+        }
+        g.close()
+    }
+}
+
+test "what's said of a control the pointer rests on" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = sized(["here/"], 980.0, 620.0)?
+        let gone = g.rig.path("gone")
+        g.rig.s.places = [("Here", g.rig.path("here")), ("Gone", gone.clone())]
+        g.rig.s.volumes = [satchel.volumes.Volume { name: "Stick", path: g.rig.path("here"), eject: true }]
+        g.rig.run(.NewTab)
+        g.settle()
+        // A click finds it gone.
+        let at = g.place(1)
+        g.click(at.0, at.1)
+        g.settle()
+        let home = g.rig.home.clone()
+        let says = [
+            (g.part("sidebar/all/places").child("place").index(1), "${g.rig.told("gone")} isn't there any more")
+            (g.part("sidebar/all/places").child("place").index(2).child("out").child("eject"), "Eject “Stick”")
+            (g.of_pane(0, "tabs/new"), "New Tab"), (g.of_pane(0, "tabs/tab-0"), "~")
+        ]
+        for (id, want) in says {
+            let (x, y) = g.mid(id)
+            let got = tip_at(g.w, g.rig.s, home, x, y)
+            assert got is .Some(t) && t.says == want && t.of == g.rect(id)
+        }
+        // Nothing of what says it itself: a place that's there, a row, the empty room.
+        let row = g.row(0, 40.0)
+        for at in [g.place(0), row, (600.0, 500.0), (300.0, 610.0)] { assert tip_at(g.w, g.rig.s, home, at.0, at.1) is .None }
+        // The other button over the ⏏ is still the volume's.
+        let at = g.mid(g.part("sidebar/all/places").child("place").index(2).child("out").child("eject"))
+        g.click_with(at.0, at.1, OTHER)
+        assert g.rig.s.menu is .Some(_)
+        g.close()
+    }
+}

@@ -1,0 +1,73 @@
+/// Calls into other programs' COM objects. They go through an address, and Blood lets only a root
+/// provide for that, never a function that was handed what it needs. So each is a root of its own
+/// (a C function), and [`Com`] calls them as Windows would.
+namespace satchel.host
+
+/// Through a COM object's table of functions, `f` being the one called.
+@target(os: "windows")
+priv shareable extern service Through {
+    @indirect fn plain(f: u64, this: u64) -> u32;
+    @indirect fn ask(f: u64, this: u64, @ptr format: [u64]) -> i32;
+    @indirect fn get(f: u64, this: u64, @ptr format: [u64], medium: u64) -> i32;
+    @indirect fn set(f: u64, this: u64, @ptr format: [u64], @ptr medium: [u64], give: i32) -> i32;
+    @indirect fn picture(f: u64, this: u64, win: u64, at: u64, data: u64) -> i32;
+}
+
+@target(os: "windows")
+pub shareable extern service Com {
+    /// Lets go of an object.
+    fn release(o: u64) = "satchel_com_release";
+    /// Whether a data object has the form `kind`: 0 is yes.
+    fn has(data: u64, kind: u32) -> i32 = "satchel_data_has";
+    /// Fills the `STGMEDIUM` at `medium` with that form: 0 when it did.
+    fn get(data: u64, kind: u32, medium: u64) -> i32 = "satchel_data_get";
+    /// Gives a data object one more form, the `HGLOBAL` `h`, which it owns from then on: 0 when it
+    /// took it.
+    fn set(data: u64, kind: u32, h: u64) -> i32 = "satchel_data_set";
+    /// Has the shell's drag helper put its picture of `data` under the pointer.
+    fn picture(helper: u64, data: u64) -> i32 = "satchel_drag_picture";
+    @c_symbol("satchel_com_release") fn release_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_data_has") fn has_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_data_get") fn get_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_data_set") fn set_at() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_drag_picture") fn picture_at() -> std.ffi.CFn<u64>;
+}
+
+/// Names the roots by address. A call by name alone leaves them out of the program.
+fn com_there() -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let all: Vec<u64> = [Com.release_at().raw(), Com.has_at().raw(), Com.get_at().raw(), Com.set_at().raw(), Com.picture_at().raw()]
+    !all.contains(0)
+}
+
+fn com_release(o: u64) needs { satchel.Os } { if std.os.target() is .Windows { if o != 0 { Com.release(o) } } }
+
+/// The `n`th function of the COM object `o`.
+priv fn com_fn(o: u64, n: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(o).read()).read_at(n) }
+
+/// A `FORMATETC` for clipboard format `kind`: the content, all of it, in a `HGLOBAL`.
+priv fn format_of(kind: u32) -> [u64; 4] { [kind.to_u64(), 0, 0xffff_ffff_0000_0001, 1] }
+
+@target(os: "windows")
+@c_fn("satchel_com_release")
+pub fn root_release(o: u64) { provide { std.Unsafe } { provide { Through } { let _ = Through.plain(com_fn(o, 2), o) } } }
+
+/// `QueryGetData`.
+@target(os: "windows")
+@c_fn("satchel_data_has")
+pub fn root_has(data: u64, kind: u32) -> i32 { provide { std.Unsafe } { provide { Through } { Through.ask(com_fn(data, 5), data, format_of(kind)) } } }
+
+/// `GetData`.
+@target(os: "windows")
+@c_fn("satchel_data_get")
+pub fn root_get(data: u64, kind: u32, medium: u64) -> i32 { provide { std.Unsafe } { provide { Through } { Through.get(com_fn(data, 3), data, format_of(kind), medium) } } }
+
+/// `SetData`.
+@target(os: "windows")
+@c_fn("satchel_data_set")
+pub fn root_set(data: u64, kind: u32, h: u64) -> i32 { provide { std.Unsafe } { provide { Through } { Through.set(com_fn(data, 7), data, format_of(kind), [1u64, h, 0], 1) } } }
+
+/// `InitializeFromWindow`, with no window.
+@target(os: "windows")
+@c_fn("satchel_drag_picture")
+pub fn root_picture(helper: u64, data: u64) -> i32 { provide { std.Unsafe } { provide { Through } { Through.picture(com_fn(helper, 4), helper, 0, 0, data) } } }

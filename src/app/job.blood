@@ -1,0 +1,173 @@
+/// The running file operation: one at a time in the whole app, held by the [`App`] rather than by a
+/// window, and shown (how far it is, Esc to cancel) by its *owner*, the window that started it; the others
+/// say another window's is running. A closing owner makes another window the owner on the spot, so the
+/// operation can't be lost between windows, and what it came to waits here until its owner takes it
+/// ([`App.finished_op`]).
+///
+/// What can be undone and redone is one pair of stacks for every window, as in Finder: ⌘Z in any window
+/// undoes the last operation, wherever it was done.
+namespace satchel.app
+
+/// The operation running, or done and not taken yet.
+pub struct OpJob {
+    /// The window that shows it.
+    pub owner: u64
+    /// The window that started it, which alone renames what New File or New Folder made.
+    pub asked: u64
+    /// As the status bar says it: "Copying".
+    pub verb: str
+    /// Whether Esc can stop it.
+    pub cancellable: bool
+    pub progress: satchel.ops.Progress = satchel.ops.Progress {}
+    /// An undo or redo: the outcome it takes back.
+    pub undoing: Option<u64> = .None
+    /// It was told to stop.
+    pub cancelled: bool = false
+    priv req: u64
+    priv done: Option<satchel.ops.Outcome> = .None
+}
+
+/// What an operation came to, for the window that owns it.
+pub struct Finished {
+    pub out: satchel.ops.Outcome
+    /// The outcome's number: what a note says was done, and what undoing it takes back.
+    pub number: u64
+    pub verb: str
+    /// How many items it was asked for.
+    pub total: u64
+    /// This window asked for it.
+    pub mine: bool
+}
+
+/// An operation, for a worker: `halt` is the lane and request that say when to stop. Its own lane can't:
+/// what a stopped operation did before it stopped still has to be told.
+pub struct OpAsk { pub ask: satchel.ops.Ask, pub halt: (u64, u64) }
+
+pub enum OpTold {
+    Far(satchel.ops.Progress)
+    Done(satchel.ops.Outcome)
+}
+
+/// Does it: on a worker.
+pub fn run_op(move ask: OpAsk, task: satchel.Task) -> OpTold needs { satchel.Os } {
+    let OpAsk { ask, halt } = move ask
+    let stop = task.stop_of(halt.0, halt.1)
+    let out = satchel.ops.run(move ask, stop) { move t =>
+        match t { .Far(p) => task.tell(.Op(.Far(p))), _ => task.made(t) }
+        .Go
+    }
+    stop.release()
+    .Done(move out)
+}
+
+/// Whether a file operation is running, in any window.
+pub fn App.busy(app: App) -> bool { app.job is .Some(_) }
+
+/// Whether the running operation is window `win`'s to show and cancel.
+pub fn App.owns_op(app: App, win: u64) -> bool { app.job is .Some(j) && j.owner == win }
+
+/// Starts an operation for window `win`; `undoing`: the outcome an undo or redo takes back. False, and
+/// nothing is started, while one is running.
+pub fn App.start_op(mut app: App, win: u64, move ask: satchel.ops.Ask, undoing: Option<u64>) -> bool needs { satchel.Os } {
+    if app.busy() { return false }
+    // A new operation (not an undo or a redo) ends what could be redone.
+    if !(ask.op is .Undo(_)) { app.redo.clear() }
+    let (verb, cancellable) = (ask.op.verb(), ask.op.cancellable())
+    let req = app.next_request()
+    app.desk.start_making()
+    app.desk.expect(app.own.halt, req)
+    app.job = .Some(OpJob { owner: win, asked: win, verb, cancellable, undoing, req })
+    app.ask_as(app.own.op, req, .Op(OpAsk { ask: move ask, halt: (app.own.halt, req) }))
+    true
+}
+
+/// Tells the running operation to stop, if it can: it cleans up after itself, and says what it did.
+pub fn App.cancel_op(mut app: App) {
+    let halt = app.own.halt
+    let stopped = false
+    if app.job is .Some(j) && j.cancellable { app.desk.cancel(halt); stopped = true }
+    if stopped && std.mem.take(mut app.job) is .Some(took) {
+        let j = move took
+        j.cancelled = true
+        app.job = .Some(move j)
+    }
+}
+
+/// Satchel is ending: the operation stops, whichever window owns it. [`App.drain`] sees to what's left
+/// of it.
+pub fn App.stop_op_for_quit(mut app: App) {
+    if app.job is .Some(_) { app.desk.cancel(app.own.halt) }
+}
+
+/// Makes window `win` the operation's owner. It looks at once: the operation may have finished while the
+/// window before it was closing.
+fn App.own_op(mut app: App, win: u64) {
+    let .Some(took) = std.mem.take(mut app.job) else { return }
+    let j = move took
+    j.owner = win
+    app.job = .Some(move j)
+    app.tell(win, .Op)
+}
+
+/// What a worker said about the operation.
+fn App.land_op(mut app: App, move told: OpTold) {
+    let .Some(took) = std.mem.take(mut app.job) else { return }
+    let j = move took
+    match move told {
+        .Far(p) => j.progress = p
+        .Done(out) => { j.done = .Some(move out); app.desk.settle(app.own.halt, j.req) }
+    }
+    let owner = j.owner
+    app.job = .Some(move j)
+    app.tell(owner, .Op)
+}
+
+/// What the operation came to, once, when it's done and window `win` owns it: from then on another can
+/// start. What it can be undone with (or for an undo, redone with) is on the stacks, and the other windows
+/// hear when an earlier outcome was taken back.
+pub fn App.finished_op(mut app: App, win: u64) -> Option<Finished> {
+    if !(app.job is .Some(j) && j.owner == win && j.done is .Some(_)) { return .None }
+    let .Some(took) = std.mem.take(mut app.job) else { return .None }
+    let j = move took
+    let .Some(got) = std.mem.take(mut j.done) else { return .None }
+    let out = move got
+    app.outcomes += 1
+    let number = app.outcomes
+    // What an undo left stays on the undo stack (still the outcome it undoes) and what went can be redone
+    // (this outcome); a redo's the other way round.
+    let (left, back) = (std.mem.take(mut out.undo), std.mem.take(mut out.inverse))
+    let redoing = j.verb == "Redoing"
+    if move left is .Some(u) { if redoing { app.redo.push((j.undoing ?? number, move u)) } else { app.undo.push((j.undoing ?? number, move u)) } }
+    if move back is .Some(u) { if redoing { app.undo.push((number, move u)) } else { app.redo.push((number, move u)) } }
+    // An undo or redo takes back an earlier outcome: no window goes on saying it happened.
+    if j.undoing is .Some(was) { app.tell_others(win, .Undone(was)) }
+    let total = out.total
+    .Some(Finished { out: move out, number, verb: j.verb.clone(), total, mine: j.asked == win })
+}
+
+// ---- what an operation cut short left -----------------------------------------------------------
+
+/// What the startup read found in the leftovers record: what's still there is said first (over the
+/// settings' own note), and the record is kept until that's been shown.
+fn State.take_leftovers(mut s: State, seen: Option<satchel.leftovers.Seen>) needs { satchel.Os } {
+    let .Some(l) = seen else { return }
+    if satchel.leftovers.note(l.offered) is .Some(said) {
+        s.leftover = .Some((l.offered[0].path.clone(), said.clone()))
+        s.note = .Some(said)
+    }
+    s.leftovers_seen = .Some(l.clone())
+}
+
+/// The leftover note has been shown (its frame is on screen, or the user typed or started an operation
+/// since): what the startup read found leaves the record, on a worker.
+pub fn State.forget_leftovers(mut s: State, mut app: App) needs { satchel.Os } {
+    if std.mem.take(mut s.leftovers_seen) is .Some(seen) { let _ = app.ask(app.own.record, .Leftovers(.Forget(move seen))) }
+}
+
+/// The leftover note's Show button: the item, selected in its folder.
+pub fn State.show_leftover(mut s: State, mut app: App) needs { satchel.Os } {
+    s.forget_leftovers(mut app)
+    let .Some((p, _)) = std.mem.take(mut s.leftover) else { return }
+    s.note = .None
+    if satchel.fs.parent(p) is .Some(dir) && satchel.fs.file_name(p) is .Some(name) { s.go_full(mut app, dir, .New, [name], false) }
+}

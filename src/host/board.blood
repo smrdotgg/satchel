@@ -1,0 +1,133 @@
+/// Satchel's half of the clipboard on X11, where whoever copied has to hand it over at each paste.
+///
+/// It's served on a connection and a thread of its own, both started by the first copy. `ui` fills
+/// a text field from the clipboard by asking its owner and waiting for the answer, so with the
+/// owner on the same thread a paste of what Satchel copied would freeze the window and paste
+/// nothing.
+namespace satchel.host
+
+linear struct Board {
+    priv c: u64 = 0
+    priv win: u32 = 0
+    priv held: Shared<Mutex<Held>>
+    /// Rings when a clipboard manager has taken what's to outlive Satchel.
+    priv saved: Bell
+}
+
+fn Board.new() -> Board { Board { held: Shared.new_mutex(Held.nothing()), saved: Bell {} } }
+
+/// What the thread works with.
+linear struct Keeper {
+    c: u64
+    win: u32
+    at: Atoms
+    held: Shared<Mutex<Held>>
+    saved: Bell
+}
+
+fn owner_of(c: u64, selection: u32) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let r = Xcb.owner_reply(c, Xcb.owner(c, selection), 0)
+    if r == 0 { return 0 }
+    let win = word(r, 8)
+    Xcb.free(r)
+    win
+}
+
+/// Makes `held` what the clipboard holds.
+fn Board.put(mut b: Board, at: Atoms, root: u32, move held: Held) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    if b.c == 0 && !b.start(at, root) { return }
+    let next: Option<Held> = .Some(move held)
+    // Under the lock, so the thread never takes the end of an older copy for the end of this one.
+    Shared.with_mutex(b.held) { mut h =>
+        let _ = Xcb.own(b.c, b.win, at.clipboard, 0)
+        let _ = owner_of(b.c, at.clipboard)
+        if std.mem.take(mut next) is .Some(n) { h = move n }
+    }
+}
+
+priv fn Board.start(mut b: Board, at: Atoms, root: u32) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return false }
+    let c = Xcb.connect(0, 0)
+    if c == 0 { return false }
+    if Xcb.has_error(c) != 0 { Xcb.disconnect(c); return false }
+    let win = hidden_window(c, root, WATCH_WINDOW)
+    let saved = Bell.new()
+    match move std.hot.try_box_new_shared<Keeper>(Keeper { c, win, at: at.clone(), held: b.held.share(), saved }) {
+        .Ok(arg) => {
+            let id: u64 = 0
+            if PThread.create(mut id, 0, PThread.clipboard_entry(), arg) == 0 {
+                let _ = PThread.detach(id)
+                b.c = c
+                b.win = win
+                b.saved = saved
+                return true
+            }
+            std.hot.box_into_inner<Keeper>(arg).release()
+        }
+        .Err(k) => (move k).release()
+    }
+    Xcb.disconnect(c)
+    false
+}
+
+fn Keeper.release(move k: Keeper) {
+    let Keeper { c: _, win: _, at: _, held, saved: _ } = move k
+    Shared.release_mutex(move held)
+}
+
+/// Whether what Satchel put on the clipboard is still there.
+fn Board.is_mine(b: Board, at: Atoms) -> bool needs { satchel.Os } { b.c != 0 && owner_of(b.c, at.clipboard) == b.win }
+
+/// Lets a clipboard manager, if one runs, keep what Satchel copied once it has quit: waits up to
+/// `limit_ms` for it. The windows are gone by now, so nobody sees the wait.
+fn Board.close(move b: Board, at: Atoms, limit_ms: i32) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        if b.c != 0 {
+            if b.is_mine(at) && owner_of(b.c, at.manager) != 0 {
+                let kinds = Shared.with_mutex(b.held) { mut h => h.kinds(at) }
+                set_words(b.c, b.win, at.here, XA_ATOM, kinds)
+                let _ = Xcb.convert(b.c, b.win, at.manager, at.save, at.here, 0)
+                let _ = Xcb.flush(b.c)
+                satchel.host.wait(b.saved, [], limit_ms)
+            }
+            // The thread ends when its window does.
+            let _ = Xcb.end_window(b.c, b.win)
+            let _ = Xcb.flush(b.c)
+        }
+    }
+    let Board { c: _, win: _, held, saved: _ } = move b
+    Shared.release_mutex(move held)
+}
+
+fn Keeper.run(k: Keeper) needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return }
+    let sends: Vec<Send> = []
+    loop {
+        let p = Xcb.wait_event(k.c)
+        if p == 0 { return }
+        let e = XEvent.take(p)
+        match e.kind() {
+            E_REQUEST => Shared.with_mutex(k.held) { mut h => serve(k.c, k.at, h, mut sends, e) }
+            E_LOST => Shared.with_mutex(k.held) { mut h => if owner_of(k.c, k.at.clipboard) != k.win { h = Held.nothing() } }
+            E_PROPERTY => send_on(k.c, mut sends, e)
+            E_ANSWER => k.saved.ring(0)
+            E_DESTROYED => { if e.w[2] == k.win { return }; send_no_more(mut sends, e.w[2]) }
+            _ => ()
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("satchel_clipboard")
+pub fn clipboard_main(arg: u64) -> u64 {
+    if arg == 0 { return 0 }
+    let k = std.hot.box_into_inner<Keeper>(arg)
+    provide { satchel.Live, std.Unsafe } {
+        k.run()
+        Xcb.disconnect(k.c)
+    }
+    (move k).release()
+    0
+}

@@ -1,0 +1,455 @@
+/// The session bus: `org.freedesktop.FileManager1`, as Nautilus, Dolphin and Nemo serve it. Blood
+/// has no D-Bus client, so this is the little of one that takes.
+///
+/// One thread, asleep in the kernel on the bus's socket and on [`recheck`]: nothing polls.
+namespace satchel.incoming
+
+pub const OBJECT_PATH: str = "/org/freedesktop/FileManager1"
+
+priv const INTERFACE: str = "org.freedesktop.FileManager1"
+priv const INTROSPECT: str = "org.freedesktop.DBus.Introspectable"
+priv const PEER: str = "org.freedesktop.DBus.Peer"
+priv const BUS: str = "org.freedesktop.DBus"
+
+@target(os: "linux")
+pub shareable extern service BusSys {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, @ptr to: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn uid() -> u32 = "geteuid";
+}
+
+/// `SOCK_STREAM | SOCK_CLOEXEC`.
+priv const STREAM: i32 = 0x80001
+/// `MSG_NOSIGNAL`: a bus that has gone is an error here, not the end of Satchel.
+priv const QUIET: i32 = 0x4000
+/// `sockaddr_un`'s room for a path, its NUL included.
+priv const PATH_ROOM: u64 = 108
+
+/// Where the session bus is, in the bus's own words: `unix:path=/run/user/1000/bus`, with more
+/// after a `;` to try in turn.
+@derive(Eq)
+pub struct Bus { pub address: str }
+
+/// `$DBUS_SESSION_BUS_ADDRESS`, else the place in the user's runtime folder where systemd puts it.
+pub fn Bus.from_env() -> Bus needs { std.sys.Env, satchel.Os } {
+    let set = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    if set != "" || !(std.os.target() is .Linux) { return Bus { address: move set } }
+    let folder = std.sys.Env.var_bytes("XDG_RUNTIME_DIR") ?? std.bytes.Bytes.new()
+    if folder.is_empty() { folder.push_str("/run/user/${BusSys.uid()}") }
+    folder.push_str("/bus")
+    Bus { address: "unix:path=${escape(folder.view_of())}" }
+}
+
+/// `b` as an address holds it: every byte but the plain ones as `%XX`.
+priv fn escape(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '.' || c == '_'
+        if plain { out.push_byte(c) } else { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Lower) }
+    }
+    out.into_str_lossy()
+}
+
+/// The bytes [`escape`] was given.
+priv fn unescape(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if escaped(b, i) is .Some(v) { out.push_byte(v); i += 3 } else { out.push_byte(b[i]); i += 1 }
+    }
+    out
+}
+
+/// The Unix sockets `address` names, each as the `sockaddr_un` that reaches it, in the order to try
+/// them. Other ways to reach a bus (TCP, a program to run) are left out.
+priv fn places(address: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for one in address.split(";") { if one.starts_with("unix:") { add_place(mut out, one) } }
+    out
+}
+
+/// The place one `unix:` address names.
+priv fn add_place(mut out: Vec<Vec<u8>>, one: str) {
+    let rest = one[5..].clone()
+    for part in rest.split(",") {
+        let named = part.starts_with("path=")
+        if !named && !part.starts_with("abstract=") { continue }
+        let name = unescape(part[if named { 5 } else { 9 }..])
+        if name.is_empty() || name.len() >= PATH_ROOM || std.bytes.find_byte(name.view_of(), 0, name.len(), 0u8) < name.len() { continue }
+        // `AF_UNIX`, then the path and its NUL, or a NUL and the name of one that isn't a file.
+        let to = std.bytes.Bytes.new()
+        to.push_u16_le(1u16)
+        if !named { to.push_byte(0u8) }
+        to.push_bytes(name.view_of())
+        if named { to.push_byte(0u8) }
+        out.push(to.into_vec())
+    }
+}
+
+/// A connection to the bus; -1 for none.
+pub struct Link { priv fd: i32 = -1, priv got: std.bytes.Bytes, priv serial: u32 = 0 }
+
+priv fn Link.none() -> Link { Link { got: std.bytes.Bytes.new() } }
+
+/// Where there's no bus.
+pub fn no_link() -> Link { Link.none() }
+
+pub fn Link.is_open(l: Link) -> bool { l.fd >= 0 }
+
+pub fn Link.close(mut l: Link) needs { satchel.Os } {
+    if std.os.target() is .Linux { if l.fd >= 0 { let _ = satchel.openwith.Spawn.close(l.fd) } }
+    l = Link.none()
+}
+
+/// Connects to the first of the bus's places that takes a call, and says nothing yet.
+fn Link.reach(bus: Bus) -> Link needs { satchel.Os } {
+    for to in places(bus.address) {
+        let l = dial(to)
+        if l.is_open() { return l }
+    }
+    Link.none()
+}
+
+/// Connects and says hello, to the first of the bus's places that answers.
+pub fn Link.open(bus: Bus) -> Link needs { satchel.Os } {
+    for to in places(bus.address) {
+        let l = dial(to)
+        if l.is_open() && l.greet() { return l }
+        l.close()
+    }
+    Link.none()
+}
+
+priv fn dial(to: Vec<u8>) -> Link needs { satchel.Os } {
+    let l = Link.none()
+    if std.os.target() is .Linux {
+        l.fd = BusSys.socket(std.os.AF_UNIX, STREAM, 0) ?? -1
+        if l.fd >= 0 && (BusSys.connect(l.fd, to, to.len().to_u32()) ?? -1) != 0 { l.close() }
+    }
+    l
+}
+
+/// Tells the bus who this is, which the kernel vouches for, and joins it. The bus says nothing
+/// before it's spoken to, so each answer is waited for.
+fn Link.greet(mut l: Link) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return false }
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0u8)
+    hello.push_str("AUTH EXTERNAL ")
+    let who: [u8] = "${BusSys.uid()}"
+    for c in who { hello.push_hex(c.to_u64(), 2, .Lower) }
+    hello.push_str("\r\n")
+    if !l.send(hello.view_of()) { return false }
+    loop {
+        let end = std.bytes.find_byte(l.got.view_of(), 0, l.got.len(), '\n')
+        if end < l.got.len() {
+            let yes = std.bytes.starts_with(l.got.view_of(), "OK")
+            l.got.consume(end + 1)
+            if !yes { return false }
+            break
+        }
+        // An answer is one short line.
+        if l.got.len() > 4096 || !l.more() { return false }
+    }
+    if !l.send("BEGIN\r\n") { return false }
+    if l.ask_bus("Hello") is .Some(answer) { answer.kind == RETURN } else { false }
+}
+
+priv fn Link.send(l: Link, b: [u8]) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return false }
+    let at: u64 = 0
+    while at < b.len() {
+        let n = try { BusSys.send(l.fd, b[at..], QUIET)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false } }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Waits for bytes from the bus; `false` once it's gone.
+fn Link.more(mut l: Link) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return false }
+    let part: [u8; 16384] = [0u8; 16384]
+    loop {
+        let n = try { satchel.host.Posix.read(l.fd, mut part)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false } }
+        if n <= 0 { return false }
+        l.got.push_bytes(part[0..n.to_u64()])
+        return true
+    }
+}
+
+/// The next message that has arrived whole.
+fn Link.next(mut l: Link) -> Parsed {
+    let found = parse(l.got.view_of())
+    if found is .Got(_, size) { l.got.consume(size) }
+    if l.got.is_empty() { l.got = std.bytes.Bytes.new() }
+    found
+}
+
+/// Sends `m` with a number of its own, which is what an answer to it will name; 0 when the bus is
+/// gone.
+fn Link.post(mut l: Link, move m: Message) -> u32 needs { satchel.Os } {
+    l.serial = if l.serial == 0xffff_ffffu32 { 1u32 } else { l.serial + 1u32 }
+    m.serial = l.serial
+    if l.send(encode_message(m).view_of()) { l.serial } else { 0u32 }
+}
+
+/// Sends `m` and waits for its answer. Only for a connection nobody else knows of yet: anything
+/// else that comes meanwhile is dropped.
+pub fn Link.call(mut l: Link, move m: Message) -> Option<Message> needs { satchel.Os } {
+    let serial = l.post(move m)
+    if serial == 0u32 { return .None }
+    loop {
+        match move l.next() {
+            .Got(got, _) => if got.answers(serial) { return .Some(move got) }
+            .More => if !l.more() { return .None }
+            .Bad => return .None
+        }
+    }
+}
+
+fn Message.answers(m: Message, serial: u32) -> bool { m.reply_to == serial && (m.kind == RETURN || m.kind == ERROR) }
+
+priv fn to_bus(member: str) -> Message {
+    Message { path: "/org/freedesktop/DBus", interface: BUS, destination: BUS, member: member.clone() }
+}
+
+priv fn Link.ask_bus(mut l: Link, member: str) -> Option<Message> needs { satchel.Os } { l.call(to_bus(member)) }
+
+/// Has the bus read its service files again. Best effort: without a bus there's nothing to tell.
+pub fn reload_config(bus: Bus) needs { satchel.Os } {
+    let l = Link.open(bus)
+    if l.is_open() { let _ = l.ask_bus("ReloadConfig") }
+    l.close()
+}
+
+/// What a call to Satchel comes to.
+pub enum Todo {
+    Show { uris: Vec<str>, token: str, items: bool }
+    /// Answers with this text.
+    Say(str)
+    /// Answers with nothing, which is what was asked for.
+    Pong
+    Refuse { error: str, why: str }
+}
+
+priv fn refuse(error: str, why: str) -> Todo { .Refuse { error: "org.freedesktop.DBus.Error.$error", why: why.clone() } }
+
+/// What the call `m` asks for.
+pub fn answer(m: Message) -> Todo {
+    if m.path == "" { return refuse("Failed", "Missing object path") }
+    if m.interface == "" { return refuse("Failed", "Missing interface") }
+    if m.member == "" { return refuse("Failed", "Missing member") }
+    if m.interface == PEER && m.member == "Ping" { return .Pong }
+    let inside = children(m.path)
+    if m.path != OBJECT_PATH && inside == "" { return refuse("UnknownObject", "Unknown object '${m.path}'") }
+    if m.interface == INTROSPECT {
+        if m.member != "Introspect" { return no_method(m) }
+        return .Say(describe(inside))
+    }
+    if m.interface == PEER { return no_method(m) }
+    if m.path != OBJECT_PATH || m.interface != INTERFACE { return refuse("UnknownInterface", "Unknown interface '${m.interface}'") }
+    // Satchel has no properties window: the items are shown selected in their folder.
+    let items = m.member == "ShowItems" || m.member == "ShowItemProperties"
+    if !items && m.member != "ShowFolders" { return no_method(m) }
+    match move uris_and_token(m) {
+        .Some((uris, token)) => .Show { uris: move uris, token: move token, items }
+        .None => refuse("InvalidArgs", "${m.member} takes a list of URIs and a startup ID (ass), not '${m.signature}'")
+    }
+}
+
+priv fn no_method(m: Message) -> Todo { refuse("UnknownMethod", "Unknown method '${m.member}'") }
+
+/// The next step from `path` towards Satchel's object; "" when it isn't on the way there.
+priv fn children(path: str) -> str {
+    match path {
+        "/" => "org"
+        "/org" => "freedesktop"
+        "/org/freedesktop" => "FileManager1"
+        _ => ""
+    }
+}
+
+/// What's at a path, for a program that asks: the folder of `child`, or Satchel's object.
+priv fn describe(child: str) -> str {
+    let out = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
+    if child != "" {
+        out.push("  <node name=\"$child\"/>\n</node>\n")
+        return out
+    }
+    out.push("  <interface name=\"$INTERFACE\">\n")
+    for m in ["ShowFolders", "ShowItems", "ShowItemProperties"] {
+        out.push("    <method name=\"$m\">\n      <arg name=\"uris\" type=\"as\" direction=\"in\"/>\n      <arg name=\"startup_id\" type=\"s\" direction=\"in\"/>\n    </method>\n")
+    }
+    out.push("  </interface>\n  <interface name=\"$INTROSPECT\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n")
+    out.push("  <interface name=\"$PEER\">\n    <method name=\"Ping\"/>\n  </interface>\n</node>\n")
+    out
+}
+
+/// How the bus's thread is told to look at the activation file again.
+@derive(Copy)
+pub struct Recheck { priv fd: i32 = -1 }
+
+/// "Make Satchel the Default for Folders" or its restore finished: serve the name, or let it go,
+/// as the activation file now says. Does nothing where nothing listens (tests, headless).
+pub fn recheck(r: Recheck) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        if r.fd >= 0 { let _ = satchel.host.Posix.write(r.fd, one) ?? 0 }
+    }
+}
+
+/// `EFD_CLOEXEC | EFD_NONBLOCK`.
+priv const EVENTFD_FLAGS: i32 = 0x80800
+
+/// Serves the name whenever the activation file is Satchel's, looked at when it starts and at each
+/// [`recheck`], and lets it go when the file no longer is.
+pub linear struct FileManager {
+    priv inbox: Inbox
+    priv bus: Bus
+    /// The activation file; `None` when the user has no data folder to hold one.
+    priv file: Option<std.path.OsPath>
+    priv again: Recheck
+    priv link: Link
+    /// The call that asked for the name, and the one that gave it back; 0 for none.
+    priv claim: u32 = 0
+    priv letting_go: u32 = 0
+}
+
+pub fn FileManager.new(move inbox: Inbox, bus: Bus, data_home: Option<std.path.OsPath>) -> FileManager needs { satchel.Os } {
+    let again = Recheck {}
+    if std.os.target() is .Linux { again.fd = satchel.host.Posix.eventfd(0, EVENTFD_FLAGS) ?? -1 }
+    let file: Option<std.path.OsPath> = if data_home is .Some(d) { .Some(satchel.handler.service_file(d)) } else { .None }
+    FileManager { inbox: move inbox, bus: bus.clone(), file: move file, again, link: Link.none() }
+}
+
+pub fn FileManager.release(move f: FileManager) {
+    let FileManager { inbox, bus: _, file: _, again: _, link: _, claim: _, letting_go: _ } = move f
+    inbox.release()
+}
+
+/// Starts the thread that serves the name.
+priv fn follow(move inbox: Inbox, bus: Bus, data_home: Option<std.path.OsPath>) -> Recheck needs { satchel.Os } {
+    let f = FileManager.new(move inbox, bus, data_home)
+    let again = f.again
+    satchel.host.serve_bus(move f)
+    again
+}
+
+/// What the bus's thread does for as long as Satchel runs.
+pub fn FileManager.run(mut f: FileManager) needs { satchel.Os } {
+    f.look()
+    while f.turn(-1) {}
+    f.link.close()
+}
+
+/// Whether the activation file is Satchel's, so Satchel should serve the name.
+priv fn FileManager.ours(f: FileManager) -> bool needs { satchel.Os } {
+    if f.file is .Some(p) {
+        if (try std.sys.Fs.read_text_os(p)).ok() is .Some(text) { return satchel.handler.is_ours(text) }
+    }
+    false
+}
+
+/// Takes the name or lets it go, as the activation file says.
+pub fn FileManager.look(mut f: FileManager) needs { satchel.Os } {
+    let ours = f.ours()
+    if ours && !f.link.is_open() {
+        f.link = Link.open(f.bus)
+        if !f.link.is_open() { return }
+        // Others may take the name over, it's taken over from one that allows that, and there's no
+        // waiting in line for it: 1, 2 and 4.
+        let m = to_bus("RequestName")
+        name_and(mut m, "su")
+        let tail = std.bytes.Bytes.from_vec(move m.body)
+        pad(mut tail, 4)
+        tail.push_u32_le(7)
+        m.body = tail.into_vec()
+        f.claim = f.link.post(move m)
+        f.letting_go = 0
+        if f.claim == 0u32 { f.link.close() }
+        f.read()
+    } else if !ours && f.link.is_open() && f.letting_go == 0u32 {
+        let m = to_bus("ReleaseName")
+        name_and(mut m, "s")
+        f.letting_go = f.link.post(move m)
+        if f.letting_go == 0u32 { f.link.close() }
+    }
+}
+
+/// Puts the name in `m`, whose arguments are `signature`.
+priv fn name_and(mut m: Message, signature: str) {
+    let b = std.bytes.Bytes.new()
+    push_text(mut b, satchel.handler.BUS_NAME)
+    m.signature = signature.clone()
+    m.body = b.into_vec()
+}
+
+/// Waits for the bus or for [`recheck`], at most `limit_ms` (-1 is forever), and deals with what
+/// came; `false` when it can't wait, so there's no use in trying again.
+pub fn FileManager.turn(mut f: FileManager, limit_ms: i32) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Linux) || f.again.fd < 0 { return false }
+    let fds: [satchel.host.PollFd; 2] = [satchel.host.PollFd { fd: f.again.fd }, satchel.host.PollFd { fd: f.link.fd }]
+    try { let _ = satchel.host.Posix.poll(mut fds, limit_ms)? } catch { std.os.Errno { code } => return code == std.os.EINTR }
+    if fds[0].revents != 0i16 {
+        let count: [u8; 8] = [0u8; 8]
+        let _ = satchel.host.Posix.read(f.again.fd, mut count) ?? 0
+    }
+    if fds[1].revents != 0i16 { if f.link.more() { f.read() } else { f.link.close() } }
+    if fds[0].revents != 0i16 { f.look() }
+    true
+}
+
+/// Deals with every message that has arrived whole.
+priv fn FileManager.read(mut f: FileManager) needs { satchel.Os } {
+    while f.link.is_open() {
+        match move f.link.next() {
+            .Got(m, _) => f.handle(m)
+            .More => return
+            .Bad => f.link.close()
+        }
+    }
+}
+
+priv fn FileManager.handle(mut f: FileManager, m: Message) needs { satchel.Os } {
+    if m.kind == CALL { f.reply(m); return }
+    if (m.kind != RETURN && m.kind != ERROR) || m.reply_to == 0u32 { return }
+    if m.reply_to == f.claim {
+        // The name may be someone else's, a file manager that doesn't let go of it: then this waits
+        // for the next change. 1 is "it's yours now", 4 "it was yours already".
+        let got = if m.kind == RETURN { one_number(m) ?? 0 } else { 0u32 }
+        if got != 1u32 && got != 4u32 { f.link.close() }
+    } else if m.reply_to == f.letting_go {
+        f.link.close()
+        // It may have been made the default again meanwhile.
+        f.look()
+    }
+}
+
+/// Does what the call `m` asks and answers it.
+priv fn FileManager.reply(mut f: FileManager, m: Message) needs { satchel.Os } {
+    let back = Message { kind: RETURN, reply_to: m.serial, destination: m.sender.clone() }
+    match move answer(m) {
+        .Show { uris, token, items } => {
+            let paths: Vec<std.path.OsPath> = []
+            for u in uris { if file_uri_path(u) is .Some(p) { paths.push(p) } }
+            f.inbox.post(classify(paths, items), .Some(move token))
+        }
+        .Say(text) => say(mut back, text)
+        .Pong => {}
+        .Refuse { error, why } => {
+            back.kind = ERROR
+            back.error = move error
+            say(mut back, why)
+        }
+    }
+    if m.flags & NO_REPLY == 0u8 && f.link.post(move back) == 0u32 { f.link.close() }
+}
+
+priv fn say(mut m: Message, text: str) {
+    let b = std.bytes.Bytes.new()
+    push_text(mut b, text)
+    m.signature = "s"
+    m.body = b.into_vec()
+}

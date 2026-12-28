@@ -1,0 +1,337 @@
+/// What's shown for each kind of item, and the rules of the one read at a time. Files are made in a
+/// temp folder; the OS's thumbnailer is a stand-in.
+namespace satchel.preview
+
+priv fn job_at(d: std.r#test.TempDir, name: str, size: u64) -> Job fails { std.sys.IoError } {
+    Job { path: std.path.OsPath.from_str(d.join(name)?), is_dir: false, is_link: false, ext: "${satchel.fs.ext(name)}", size, fit: DEFAULT_FIT }
+}
+
+fn last_name(p: std.path.OsPath) -> str { match p.file_name() { .Some(n) => std.path.OsPath.from_bytes(n).to_str_lossy(), .None => "" } }
+
+/// A read nobody stops.
+priv fn read_now(j: Job) -> Loaded needs { satchel.Os } {
+    let (stop, bell) = (satchel.Stop.new(), satchel.thumb.Bell.new())
+    let got = load_with(j, stop, bell)
+    bell.close()
+    stop.release()
+    match move got { .Some(l) => move l, .None => Loaded { body: .Loading } }
+}
+
+priv fn note_of(l: Loaded) -> str { match l.body { .Card(c) => c.note.clone() ?? "", _ => "not a card" } }
+priv fn error_of(l: Loaded) -> str { match l.body { .Error(why) => why.clone(), _ => "not an error" } }
+/// Line `i` of a text body.
+priv fn line_of(l: Loaded, i: u64) -> str {
+    let .Text(t) = l.body else { return "not text" }
+    "${t.line(i)}"
+}
+priv fn text_note(l: Loaded) -> str { match l.body { .Text(t) => t.note.clone() ?? "", _ => "not text" } }
+
+/// In place of the OS's thumbnailer: a 30 × 20 thumbnail of anything (or none), and which files it
+/// was asked about.
+priv layer Pretend(seen: Shared<Mutex<Vec<str>>>, has: bool): satchel.thumb.Thumbs {
+    fn instead(path: std.path.OsPath, _stop: satchel.Stop, _bell: satchel.thumb.Bell) -> Option<satchel.thumb.Thumb> {
+        let name = last_name(path)
+        Shared.with_mutex(seen) { mut s => s.push(name) }
+        if !has { return .Some(.Nothing) }
+        let px: Vec<u8> = []
+        for _ in 0..600 { px.push_bytes([9u8, 99, 199, 255]) }
+        .Some(.Image(satchel.thumb.Rgba { w: 30, h: 20, px: move px }))
+    }
+}
+
+/// An OS request that never answers, given up on after `limit` milliseconds.
+priv layer Silent(over: Shared<Mutex<Vec<str>>>, limit: u64): satchel.thumb.Thumbs needs { satchel.host.Posix, std.sys.Clock, satchel.thumb.BellSys } {
+    fn instead(_path: std.path.OsPath, stop: satchel.Stop, bell: satchel.thumb.Bell) -> Option<satchel.thumb.Thumb> {
+        let ended = satchel.thumb.wait(stop, bell, limit, { move r => r.drop(); true })
+        let how = if ended is .Stopped(_) { "stopped" } else { "gave up" }
+        Shared.with_mutex(over) { mut o => o.push(how) }
+        .Some(if ended is .Stopped(_) { .Stopped } else { .Nothing })
+    }
+}
+
+test "Latin-1 text shows as Windows-1252" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("latin1.txt")?, b"Caf\xe9 cr\xe8me br\xfbl\xe9e\nna\xefve r\xe9sum\xe9\n\x93quoted\x94 \x80 5\n")?
+        let l = read_now(job_at(d, "latin1.txt", 40)?)
+        assert line_of(l, 0) == "Café crème brûlée"
+        assert line_of(l, 1) == "naïve résumé"
+        assert line_of(l, 2) == "“quoted” € 5"
+        assert text_note(l) == "Shown as Windows-1252"
+        // With no newline at the end, it isn't UTF-8 cut short.
+        std.sys.Fs.write(d.join("cafe.txt")?, b"Caf\xe9")?
+        let cafe = read_now(job_at(d, "cafe.txt", 4)?)
+        assert line_of(cafe, 0) == "Café" && text_note(cafe) == "Shown as Windows-1252"
+    }
+}
+
+/// A 1 MB text file: only the bounded head is read, and the panel says so.
+test "a big text file reads only its head" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("big.txt")?, bytes_of(std.text.repeat("0123456789abcde\n", 65_536)))?
+        let l = read_now(job_at(d, "big.txt", 1_048_576)?)
+        assert l.body is .Text(t) && t.lines.len() == TEXT_MAX / 16
+        assert text_note(l) == "Showing the first 256 KB of 1.0 MB"
+        // At the limit exactly nothing is left out, nor where the first look ends.
+        for n in [TEXT_MAX, 8191, 8192, 8193] {
+            let whole = bytes_of(std.text.repeat("y 12345\n", n / 8 + 1))
+            whole.truncate(n)
+            std.sys.Fs.write(d.join("n.txt")?, whole)?
+            let all = read_now(job_at(d, "n.txt", n)?)
+            assert all.body is .Text(t) && t.lines.len() == (n + 7) / 8
+            assert text_note(all) == ""
+        }
+        // One byte over is.
+        let over = bytes_of(std.text.repeat("y 12345\n", TEXT_MAX / 8 + 1))
+        over.truncate(TEXT_MAX + 1)
+        std.sys.Fs.write(d.join("over.txt")?, over)?
+        assert text_note(read_now(job_at(d, "over.txt", TEXT_MAX + 1)?)).starts_with("Showing the first 256 KB")
+        // A character the first look cuts in two doesn't make it anything but UTF-8.
+        let accents = bytes_of("x${std.text.repeat("é", 5000)}")
+        std.sys.Fs.write(d.join("accents.txt")?, accents)?
+        assert text_note(read_now(job_at(d, "accents.txt", 10_001)?)) == "Lines over 1000 characters are cut"
+    }
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str(s)
+    b
+}
+
+test "every format lands with its pixels, and a broken one says so" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        for (name, format, bytes) in every_image() {
+            std.sys.Fs.write(d.join(name)?, bytes)?
+            let job = job_at(d, name, bytes.len())?
+            job.fit = [200, 200]
+            let l = read_now(job)
+            holds(l.body == .Image(Picture { width: 640, height: 480, format, shown: [200, 150] }), name)
+            holds(l.rgba is .Some(px) && px.w == 200 && px.h == 150 && px.px.len() == 120_000, name)
+            let (stop, small) = (satchel.Stop.new(), [40u32, 40u32])
+            holds(image_thumbnail(job.path, small, stop) is .Some(px) && px.w == 40 && px.h == 30, name)
+            stop.set()
+            holds(image_thumbnail(job.path, small, stop) is .None, name)
+            stop.release()
+        }
+        std.sys.Fs.write(d.join("broken.png")?, b"\x89PNG\r\n\x1a\nthis is not a png at all")?
+        assert error_of(read_now(job_at(d, "broken.png", 30)?)).starts_with("Couldn't decode this PNG")
+        // Too big is a card, not an error: the file is fine.
+        std.sys.Fs.write(d.join("wide.png")?, png_header(99_999_999, 1))?
+        assert note_of(read_now(job_at(d, "wide.png", 1)?)).starts_with(TOO_LARGE)
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        for name in ["wide.png", "broken.png", "gone.png"] { assert image_thumbnail(std.path.OsPath.from_str(d.join(name)?), DEFAULT_FIT, stop) is .None }
+        assert image_thumbnail(std.path.OsPath.from_str(d.path()), DEFAULT_FIT, stop) is .None
+    }
+}
+
+test "a folder shows how many items it holds" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        for name in ["a", "b", ".hidden"] { std.sys.Fs.write(d.join(name)?, b"")? }
+        let here = Job { path: std.path.OsPath.from_str(d.path()), is_dir: true, is_link: false, ext: "", size: 0, fit: DEFAULT_FIT }
+        assert read_now(here).body == .Card(Card { items: .Some(3) })
+        here.path = std.path.OsPath.from_str(d.join("gone")?)
+        assert error_of(read_now(here)).starts_with("Couldn't read it: ")
+    }
+}
+
+test "a link previews its target and says it is a link" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("target.txt")?, b"through the link")?
+        std.sys.Fs.symlink(d.join("target.txt")?, d.join("a-link")?)?
+        std.sys.Fs.symlink(d.join("gone")?, d.join("b-broken")?)?
+        let job = job_at(d, "a-link", 16)?
+        job.is_link = true
+        let l = read_now(job)
+        assert line_of(l, 0) == "through the link"
+        assert l.link is .Some(to) && to.starts_with("Link to ") && to.ends_with("target.txt")
+        let broken = job_at(d, "b-broken", 0)?
+        broken.is_link = true
+        let b = read_now(broken)
+        assert error_of(b) == "The link's target is missing"
+        assert b.link is .Some(to) && to.ends_with("gone")
+    }
+}
+
+/// Makes a FIFO; false where there are none.
+priv fn fifo(at: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows { return false }
+    let cmd = std.sys.command("mkfifo")
+    std.sys.arg(mut cmd, at)
+    (try std.sys.run_batch([cmd], 1)) is .Ok(_)
+}
+
+/// Swaps the file at `path` for what's at `with` right before it's opened.
+priv layer Swaps(path: str, with: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(at: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if at.to_str_lossy() == path { std.sys.Fs.rename(with, path)? }
+        std.sys.Fs.open_mode_os(at, how, mode)?
+    }
+    ..
+}
+
+/// A FIFO would block its reader until something writes to it: it's never opened, and one swapped
+/// in after the check isn't waited for.
+test "a FIFO is not read" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        if !fifo(d.join("pipe")?) { return }
+        assert note_of(read_now(job_at(d, "pipe", 0)?)).starts_with("Not a regular file")
+        std.sys.Fs.write(d.join("swap.txt")?, b"a file, for now")?
+        let job = job_at(d, "swap.txt", 15)?
+        let (path, with) = (d.join("swap.txt")?, d.join("pipe")?)
+        provide { Swaps(path, with) } {
+            assert note_of(read_now(job)).starts_with("Not a regular file")
+        }
+        // A regular file still reads normally.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write(path, b"a file again")?
+        assert line_of(read_now(job), 0) == "a file again"
+    }
+}
+
+test "empty, binary, missing and platform-only files get a card" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("a.pdf")?, b"%PDF-1.4")?
+        std.sys.Fs.write(d.join("b.bin")?, [0u8, 1, 2, 3, 0, 0, 0, 9])?
+        std.sys.Fs.write(d.join("c.txt")?, b"")?
+        // Linux has no thumbnailer Satchel uses, and says so; elsewhere the OS has nothing for an
+        // eight-byte PDF, and the card says it can't preview it.
+        let pdf = note_of(read_now(job_at(d, "a.pdf", 8)?))
+        if std.os.target() is .Linux { assert pdf == "PDF: no preview on this system. Its thumbnailers keep a thumbnail cache, and Satchel keeps no caches." } else { assert pdf == CANT }
+        assert note_of(read_now(job_at(d, "b.bin", 8)?)) == "Binary file: there's no preview for its contents."
+        assert note_of(read_now(job_at(d, "c.txt", 0)?)) == "Empty file"
+        let gone = error_of(read_now(job_at(d, "gone.txt", 9)?))
+        assert gone.starts_with("Couldn't read it: ")
+        if std.os.target() is .Linux { assert gone == "Couldn't read it: No such file or directory (os error 2)" }
+    }
+}
+
+/// Which files go to the OS's thumbnailer: formats Satchel doesn't decode, by extension, and
+/// anything else whose bytes are neither text nor an image Satchel decodes. Text and Satchel's own
+/// image formats never do.
+test "what goes to the OS thumbnailer" {
+    for ext in ["pdf", "mp4", "mov", "mkv", "mp3", "m4a", "flac", "docx", "xlsx", "pages", "rtf", "epub", "ttf", "otf", "heic", "tiff", "dng"] { assert platform_kind(ext) is .Some(_) }
+    // Their bytes decide: these are often text.
+    for ext in ["png", "jpg", "gif", "webp", "bmp", "txt", "rs", "svg", "key", "ts", "json", ""] { assert platform_kind(ext) is .None }
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let names: Vec<str> = []
+        for (name, _, bytes) in every_image() {
+            std.sys.Fs.write(d.join(name)?, bytes)?
+            names.push(name.clone())
+        }
+        std.sys.Fs.write(d.join("f.pdf")?, b"%PDF-1.4 looks like text")?
+        std.sys.Fs.write(d.join("g.blob")?, [0u8, 159, 146, 150, 0, 0, 7, 1])?
+        std.sys.Fs.write(d.join("h.txt")?, b"plain text")?
+        for name in ["f.pdf", "g.blob", "h.txt"] { names.push(name.clone()) }
+        let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move seen)
+        provide { Pretend(seen, true) } {
+            for name in names {
+                let l = read_now(job_at(d, name, 64)?)
+                let kind = match l.body { .Image(p) => if p.format is .Thumbnail { "os" } else { "decoded" }, .Text(_) => "text", _ => "?" }
+                let want = match name { "f.pdf" | "g.blob" => "os", "h.txt" => "text", _ => "decoded" }
+                holds(kind == want, "$name: $kind")
+                // It lands as an image of its own size, with its pixels.
+                if want == "os" {
+                    assert l.body == .Image(Picture { width: 30, height: 20, format: .Thumbnail, shown: [30, 20] })
+                    assert l.rgba is .Some(px) && px.w == 30 && px.px.len() == 2400
+                }
+            }
+        }
+        // When the OS has nothing, there's a card, never a blank panel.
+        provide { Pretend(seen, false) } {
+            assert note_of(read_now(job_at(d, "f.pdf", 64)?)) == CANT
+            assert note_of(read_now(job_at(d, "g.blob", 64)?)).starts_with("Binary file")
+        }
+        assert Shared.with_mutex(seen, { mut s => s.clone() }) == ["f.pdf", "g.blob", "f.pdf", "g.blob"]
+    }
+}
+
+/// An OS request that never answers is given up on after its limit: the card shows, not
+/// "Loading…" for good.
+test "an OS request that never answers is given up on" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.Fs.write(d.join("a.pdf")?, b"%PDF-1.4")?
+        let over: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move over)
+        provide { Silent(over, 50) } { assert note_of(read_now(job_at(d, "a.pdf", 8)?)) == CANT }
+        assert Shared.with_mutex(over, { mut o => o.clone() }) == ["gave up"]
+    }
+}
+
+/// Sets a stop as the `n`th piece of a file is read, and counts the pieces.
+priv layer StopsAt(n: u64, reads: Shared<Mutex<Vec<u64>>>, want: Shared<Mutex<Vec<u64>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let now = Shared.with_mutex(reads) { mut r => r[0] += 1; r[0] }
+        if now == n { Shared.with_mutex(want) { mut w => w[0] = 0 } }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// The selection moves in the middle of a read: nothing more is read, and nothing is shown.
+test "a read stops at the next piece of the file" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let px = noise(500, 400, 8)
+        std.sys.Fs.write(d.join("a.png")?, a_png(500, 400, px.clone()))?
+        std.sys.Fs.write(d.join("b.jpg")?, a_jpeg(500, 400, px.clone(), false))?
+        std.sys.Fs.write(d.join("c.bmp")?, a_bmp(500, 400, px))?
+        std.sys.Fs.write(d.join("e.gif")?, a_gif(500, 400, Put { w: 500, h: 400, left: 0, top: 0 }, 7, false))?
+        std.sys.Fs.write(d.join("f.gif")?, a_gif(500, 400, Put { w: 500, h: 400, left: 0, top: 0 }, 7, true))?
+        std.sys.Fs.write(d.join("g.txt")?, bytes_of(std.text.repeat("some text\n", 30_000)))?
+        for name in ["a.png", "b.jpg", "c.bmp", "e.gif", "f.gif", "g.txt"] {
+            let job = job_at(d, name, 1)?
+            for n in 1u64..=3 {
+                let reads: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([0u64])
+                let want: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+                let (stop, bell) = (satchel.Stop.of(want, 0, 1), satchel.thumb.Bell.new())
+                provide { StopsAt(n, reads, want) } { holds(load_with(job, stop, bell) is .None, "$name, piece $n") }
+                holds(Shared.with_mutex(reads, { mut r => r[0] }) == n, "$name read on after piece $n")
+                bell.close()
+                stop.release()
+                Shared.release_mutex(move reads)
+                Shared.release_mutex(move want)
+            }
+        }
+    }
+}
+
+test "a target is the item as listed, until it changes" {
+    let dir = std.path.OsPath.from_str("/some/where")
+    let e = satchel.fs.Entry.test("Photo.JPG", false)
+    let t = Target.of(7, dir, e)
+    assert t.ext() == "jpg"
+    assert t.path().to_str_lossy().ends_with("Photo.JPG")
+    assert t.same(7, dir, e)
+    assert !t.same(8, dir, e)
+    assert !t.same(7, std.path.OsPath.from_str("/some"), e)
+    let grown = e.clone()
+    grown.size += 1
+    assert !t.same(7, dir, grown)
+    let touched = e.clone()
+    touched.mtime_ms += 1
+    assert !t.same(7, dir, touched)
+    let job = t.job([5u32, 6u32])
+    assert job.ext == "jpg" && job.fit == [5, 6] && job.path == t.path() && !job.is_dir && !job.is_link
+}

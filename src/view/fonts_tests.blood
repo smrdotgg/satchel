@@ -1,0 +1,31 @@
+/// The fonts inside the program are the ones in `src/view/fonts`, each where `ui` can open it.
+namespace satchel.view
+
+priv fn file(p: str) -> Option<Vec<u8>> needs { satchel.Os } {
+    let b = (try satchel.fs.read(std.path.OsPath.from_str(p))).ok()?
+    .Some(b.view_of().to_vec())
+}
+
+test "every font is in the program, whole" {
+    if !(std.os.target() is .Linux) { return }
+    provide { satchel.Live, std.Unsafe } {
+        let files = ["Inter-Regular", "Inter-Medium", "Inter-SemiBold", "Inter-Tabular"]
+        for i in 0..files.len {
+            let want = file("src/view/fonts/${files[i]}.ttf")
+            let .Some(path) = built_in(i.to_u32()) else { assert false; return }
+            assert want is .Some(_) && file(path) == want
+            // One copy, however many windows ask.
+            assert built_in(i.to_u32()) == .Some(path)
+        }
+        assert built_in(files.len.to_u32()) is .None
+    }
+}
+
+/// `ui` is only ever given a name on Windows, which the program's own DirectWrite knows.
+test "the fonts' names on Windows" {
+    if !(std.os.target() is .Windows) { return }
+    provide { satchel.Live, std.Unsafe } {
+        assert built_in(0) == .Some("satchel:/font/0") && built_in(3) == .Some("satchel:/font/3")
+        assert built_in(4) is .None
+    }
+}

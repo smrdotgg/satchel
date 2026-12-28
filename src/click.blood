@@ -1,0 +1,108 @@
+/// When a click acts: as the button goes down (`mouse.click_on_press`, the default) or, as most
+/// toolkits do it, as it comes up.
+///
+/// A control hears its press on the release, and that press also comes from the keyboard and
+/// assistive technology; it hears the button going down apart. So a control here has both: with the
+/// setting on, the button going down acts ([`Clicks.click_down`]), and the press its release brings
+/// is ignored ([`Clicks.click_over`]). That one is told from a keyboard's by its time: the button
+/// coming up ([`Clicks.click_up`]) and the press it makes share one clock reading. A control that
+/// acted needn't be there any more when the button comes up (a palette row closes the palette): then
+/// neither comes.
+///
+/// **What still acts on the release:**
+/// - the confirmation dialog's buttons, which do what can't be undone: letting go somewhere else is
+///   the last way out;
+/// - ⌘ on an item that's selected, which may be the start of dragging the selection.
+///
+/// Times are readings of one clock that never goes back, in nanoseconds.
+namespace satchel.click
+
+/// How far the pointer moves between the two presses of a double-click at most, in points.
+pub const SLOP: f32 = 4.0
+
+/// The last press on an item: which (its pane and name), when and where.
+priv struct Press { pane: u64, name: std.path.OsPath, at: u64, x: f32, y: f32 }
+
+/// The window's last clicks.
+pub struct Clicks {
+    /// The button is down on something that acted as it went down.
+    priv acted: bool
+    /// When the release of such a press came: the press it makes is that click.
+    priv over: Option<u64>
+    /// The first press of what may be a double-click, which is told here and not by the count that
+    /// comes with a press: that one counts per element. A row's name and the row are two, and the
+    /// first press can turn one into the other.
+    priv item: Option<Press>
+}
+
+pub fn Clicks.new() -> Clicks { Clicks { acted: false, over: .None, item: .None } }
+
+impl std.Default for Clicks { fn default() -> Clicks { Clicks.new() } }
+
+/// The button went down on a control. True when the control acts now: `on_press`, the setting.
+pub fn Clicks.click_down(mut c: Clicks, on_press: bool) -> bool {
+    c.acted = on_press
+    c.over = .None
+    on_press
+}
+
+/// The button came up at `now`, wherever it is.
+pub fn Clicks.click_up(mut c: Clicks, now: u64) {
+    if c.acted { c.over = .Some(now) }
+    c.acted = false
+}
+
+/// Whether the press (or double press) a control hears at `now` is the release of a click that
+/// already acted.
+pub fn Clicks.click_over(c: Clicks, now: u64) -> bool { c.over == .Some(now) }
+
+/// Whatever comes next isn't the release of a click that acted: a key was pressed, or the button
+/// went down on something that may not act yet.
+pub fn Clicks.clicks_done(mut c: Clicks) {
+    c.acted = false
+    c.over = .None
+}
+
+/// The press a release makes has come and gone, if there was one.
+pub fn Clicks.clicks_landed(mut c: Clicks) { c.over = .None }
+
+/// Notes a press on item `name` of pane `pane` at `now` and window point `at`, and says whether it's
+/// the second of a double-click there: `within` ([`double_click_interval`]) of the first.
+pub fn Clicks.second_click(mut c: Clicks, pane: u64, name: std.path.OsPath, now: u64, at: [f32; 2], within: u64) -> bool {
+    if std.mem.take(mut c.item) is .Some(was) {
+        let soon = now >= was.at && now - was.at <= within
+        let near = std.f32.abs(at[0] - was.x) <= SLOP && std.f32.abs(at[1] - was.y) <= SLOP
+        if soon && near && was.pane == pane && was.name == name { return true }
+    }
+    c.item = .Some(Press { pane: pane, name: name.clone(), at: now, x: at[0], y: at[1] })
+    false
+}
+
+/// The pointer is `dx` and `dy` from where the button went down on an item. Past [`SLOP`] the press
+/// became a drag, so the next is a new click.
+pub fn Clicks.click_dragged(mut c: Clicks, dx: f32, dy: f32) { if std.f32.hypot(dx, dy) > SLOP { c.item = .None } }
+
+/// An Objective-C class.
+@derive(Copy)
+@repr(transparent)
+pub struct MacClass { priv raw: u64 }
+
+@target(os: "macos")
+pub shareable extern service MacEvents {
+    /// `name` ends with a NUL.
+    fn class(@ptr name: [u8]) -> Option<MacClass> = "objc_getClass";
+    @objc("doubleClickInterval") fn interval(class: MacClass) -> f64;
+}
+
+/// How close two presses are to be a double-click: the system's setting on macOS, half a second
+/// elsewhere.
+pub fn double_click_interval() -> u64 needs { satchel.Os } {
+    let usual: u64 = 500_000_000
+    if !(std.os.target() is .MacOs) { return usual }
+    if MacEvents.class(b"NSEvent\0") is .Some(events) {
+        // In seconds.
+        (MacEvents.interval(events) * 1e9).to_u64()
+    } else {
+        usual
+    }
+}

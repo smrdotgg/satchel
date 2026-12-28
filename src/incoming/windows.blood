@@ -1,0 +1,230 @@
+/// One Satchel per user session on Windows: the first serves a named pipe; a later
+/// `satchel.exe <folder>` writes its folders to it and exits, and the first opens each in a tab.
+/// Both ends block (the server on `ConnectNamedPipe`, which wakes when a client connects): nothing
+/// polls. The pipe takes only local clients, and its default security lets only this user (and
+/// administrators) write to it. Two Satchels started at the same instant may both open windows (the
+/// second can't create the pipe, so it just runs on its own).
+namespace satchel.incoming
+
+/// Each `[u16]` ends with a NUL. All but the last three answer 0 for "no", with the reason in
+/// `last_error`.
+@target(os: "windows")
+pub shareable extern service Pipes {
+    fn session_of(pid: u32, mut session: u32) -> i32 = "ProcessIdToSessionId";
+    fn wait_free(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW";
+    fn accept(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe";
+    fn hang_up(pipe: u64) -> i32 = "DisconnectNamedPipe";
+    fn server_of(pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId";
+    fn may_come_forward(pid: u32) -> i32 = "AllowSetForegroundWindow";
+    fn read(pipe: u64, @ptr mut into: [u8], len: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn write(pipe: u64, @ptr from: [u8], len: u32, mut sent: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn flush(pipe: u64) -> i32 = "FlushFileBuffers";
+    fn full_path(@ptr path: [u16], room: u32, @ptr mut into: [u16], name: u64) -> u32 = "GetFullPathNameW";
+    fn last_error() -> u32 = "GetLastError";
+    fn process() -> u32 = "GetCurrentProcessId";
+    /// These two answer [`NO_PIPE`] for "no".
+    fn open(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn create(@ptr name: [u16], mode: u32, kind: u32, most: u32, room_out: u32, room_in: u32, wait_ms: u32, security: u64) -> u64 = "CreateNamedPipeW";
+}
+
+/// `INVALID_HANDLE_VALUE`.
+priv const NO_PIPE: u64 = 0xffff_ffff_ffff_ffff
+/// `ERROR_PIPE_BUSY` and `ERROR_PIPE_CONNECTED`.
+priv const BUSY: u32 = 231
+priv const CONNECTED: u32 = 535
+/// `GENERIC_READ | GENERIC_WRITE`, and `OPEN_EXISTING`.
+priv const READ_WRITE: u32 = 0xc000_0000
+priv const EXISTING: u32 = 3
+/// `PIPE_ACCESS_DUPLEX`, `FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS` (a pipe
+/// of bytes that blocks is 0 in every other way), and `PIPE_UNLIMITED_INSTANCES`.
+priv const BOTH_WAYS: u32 = 3
+priv const FIRST: u32 = 0x8_0000
+priv const LOCAL_ONLY: u32 = 8
+priv const UNLIMITED: u32 = 255
+
+/// How long, in milliseconds, a second Satchel waits, once connected, for the running one to take
+/// its paths and say so; then it opens its own window instead.
+pub const DEADLINE: u32 = 1000
+
+/// What the running Satchel answers once it has read a request.
+priv const ACK: u8 = 1
+
+/// The most a request may hold.
+priv const MOST_ASKED: u64 = 0x10_0000
+
+/// The pipe for this user's login session (a fast user switch or a remote session gets its own
+/// Satchel). `user` is `%USERNAME%`.
+pub fn pipe_name(user: str) -> str needs { satchel.Os } {
+    // It stays 0 when Windows doesn't say.
+    let session: u32 = 0
+    if std.os.target() is .Windows { let _ = Pipes.session_of(Pipes.process(), mut session) }
+    let kept = ""
+    for c in user.chars() { if std.text.is_alphanumeric(c) || c == '-' || c == '_' || c == '.' { kept.push_char(c) } }
+    "\\\\.\\pipe\\gg.smr.satchel.$session.$kept"
+}
+
+/// The paths as the pipe carries them: UTF-16 code units, each path ended by a NUL, and one more
+/// NUL to end the request (so the running Satchel knows it's all there and can answer on the same
+/// pipe). An older client just closes its end.
+pub fn encode(paths: Vec<std.path.OsPath>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in paths { if !p.is_empty() { for u in satchel.openwith.wide(p.view_of()) { out.push_u16_le(u) } } }
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+/// Whether `bytes` holds a whole request (it ends with the extra NUL).
+priv fn complete(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    n >= 4 && n % 2 == 0 && bytes[n - 4..] == b"\0\0\0\0"
+}
+
+pub fn decode(bytes: [u8]) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    let one: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let u = bytes[i].to_u16() | (bytes[i + 1].to_u16() << 8)
+        i += 2
+        if u != 0u16 { one.push(u) } else { add_wide(mut out, mut one) }
+    }
+    // An older client's last path may have no NUL after it.
+    add_wide(mut out, mut one)
+    out
+}
+
+priv fn add_wide(mut out: Vec<std.path.OsPath>, mut one: Vec<u16>) {
+    if !one.is_empty() { out.push(std.path.OsPath.from_bytes(std.utf16.utf16_to_wtf8(one))) }
+    one.clear()
+}
+
+/// At startup: the paths on the command line, if any, to a running Satchel. Touches no disk (the
+/// running one sorts folders from files on a thread of its own); without arguments it does nothing,
+/// so a plain launch costs nothing and opens a window as before.
+pub fn hand_off_args() -> bool needs { std.sys.Env, satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let paths: Vec<std.path.OsPath> = []
+    let i: u64 = 0
+    while std.sys.Env.arg_bytes(i) is .Some(arg) {
+        if !std.bytes.starts_with(arg.view_of(), "--") { paths.push(absolute(std.path.OsPath.from_bytes(arg.view_of()))) }
+        i += 1
+    }
+    if paths.is_empty() { return false }
+    hand_off(pipe_name(std.sys.Env.var("USERNAME") ?? ""), paths)
+}
+
+/// `p` from the root, as this Satchel's folder makes it: the running one has another. As it is when
+/// Windows can't say, or when it's in the form (`\\?\`) that means exactly what it says.
+priv fn absolute(p: std.path.OsPath) -> std.path.OsPath needs { satchel.Os } {
+    if !(std.os.target() is .Windows) || p.is_empty() || p.starts_with_bytes(b"\\\\?\\") { return p.clone() }
+    let from = satchel.openwith.wide(p.view_of())
+    // 32,767 is the longest path there is.
+    let into: Vec<u16> = [0u16 for _ in 0..32768]
+    let n = Pipes.full_path(from, 32768, mut into, 0).to_u64()
+    if n == 0 || n >= into.len() { return p.clone() }
+    std.path.OsPath.from_bytes(std.utf16.utf16_to_wtf8(into[0..n]))
+}
+
+/// Hands `paths` to the Satchel serving `name`: true when it took them (this process then exits).
+/// False when none is running (or it couldn't be reached): this one opens its own window. Lets the
+/// running one bring its window to the front, which Windows allows only with the say-so of the
+/// process the user just started.
+pub fn hand_off(name: str, paths: Vec<std.path.OsPath>) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let at = satchel.openwith.wide(name)
+    for _ in 0..3 {
+        let pipe = Pipes.open(at, READ_WRITE, 0, 0, EXISTING, 0, 0)
+        if pipe == NO_PIPE {
+            if Pipes.last_error() == BUSY && Pipes.wait_free(at, 2000) != 0 { continue }
+            return false
+        }
+        let pid: u32 = 0
+        if Pipes.server_of(pipe, mut pid) != 0 { let _ = Pipes.may_come_forward(pid) }
+        // On a thread of its own, for at most the deadline: a running Satchel that's hung (or stuck
+        // on an earlier request) never holds this launch up.
+        return satchel.host.hand_over(pipe, encode(paths), DEADLINE)
+    }
+    false
+}
+
+/// Writes the request on the connected `pipe` and waits for the running Satchel to say it has it.
+/// Closes the pipe.
+pub fn exchange(pipe: u64, bytes: Vec<u8>) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let ok = send_all(pipe, bytes) && Pipes.flush(pipe) != 0
+    let got: [u8; 1] = [0u8]
+    let n: u32 = 0
+    ok = ok && Pipes.read(pipe, mut got, 1, mut n, 0) != 0 && n == 1u32 && got[0] == ACK
+    satchel.host.close_handle(pipe)
+    ok
+}
+
+priv fn send_all(pipe: u64, bytes: Vec<u8>) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return false }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: u32 = 0
+        let part = bytes[at..std.num.min(bytes.len(), at + 0x1000_0000)]
+        if Pipes.write(pipe, part, part.len().to_u32(), mut n, 0) == 0 || n == 0u32 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Serves `name` on a thread of its own, leaving what each client writes in `to`. Does nothing if
+/// another process already serves it.
+pub fn serve(name: str, move to: Inbox) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { to.release(); return }
+    let at = satchel.openwith.wide(name)
+    let first = make(at, true)
+    if first == NO_PIPE { to.release() } else { satchel.host.serve_pipe(at, first, move to) }
+}
+
+/// What the pipe's thread does: `first` is the first instance of the pipe `name`.
+pub fn answer_pipe(name: Vec<u16>, first: u64, to: Inbox) needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return }
+    let pipe = first
+    loop {
+        // Blocks until a client connects, unless one did before this call.
+        let here = Pipes.accept(pipe, 0) != 0 || Pipes.last_error() == CONNECTED
+        // The next instance first, so there's always one waiting: a client between this one closing
+        // and a new one opening would find no pipe and open a window of its own.
+        let next = make(name, false)
+        if here {
+            let paths = decode(read_request(pipe))
+            // Taken: the client can go (it waits for this, a second at most).
+            let ack: [u8; 1] = [ACK]
+            let n: u32 = 0
+            let _ = Pipes.write(pipe, ack, 1, mut n, 0)
+            let _ = Pipes.flush(pipe)
+            // Which are folders is a disk question, which can be slow: not on this thread, which
+            // goes straight back to serving the next client.
+            if !paths.is_empty() { satchel.host.sort_paths(paths, to.share()) }
+        }
+        let _ = Pipes.hang_up(pipe)
+        satchel.host.close_handle(pipe)
+        if next == NO_PIPE { return }
+        pipe = next
+    }
+}
+
+/// One instance of the pipe `name`; `first` fails if any exists already. With the default security
+/// this user and administrators may write to it, and others only read, which gives them at most the
+/// one-byte answer.
+priv fn make(name: Vec<u16>, first: bool) -> u64 needs { satchel.Os } {
+    if !(std.os.target() is .Windows) { return NO_PIPE }
+    Pipes.create(name, if first { BOTH_WAYS | FIRST } else { BOTH_WAYS }, LOCAL_ONLY, UNLIMITED, 64, 65536, 0, 0)
+}
+
+/// Everything the client writes, until its request ends (or it closes its end; at most 1 MB).
+priv fn read_request(pipe: u64) -> Vec<u8> needs { satchel.Os } {
+    let out: Vec<u8> = []
+    if !(std.os.target() is .Windows) { return out }
+    let part: [u8; 4096] = [0u8; 4096]
+    while out.len() < MOST_ASKED && !complete(out) {
+        let n: u32 = 0
+        if Pipes.read(pipe, mut part, 4096, mut n, 0) == 0 || n == 0u32 { break }
+        for i in 0..n.to_u64() { out.push(part[i]) }
+    }
+    out
+}

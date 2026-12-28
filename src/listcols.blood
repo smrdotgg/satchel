@@ -1,0 +1,281 @@
+/// The list view's columns after the name: which are shown and how wide, for every window, the list
+/// and a search's results alike. It's user data (NORTHSTAR: "User data is not a cache"), kept in
+/// `columns.toml` beside the settings file, not in `settings.json`, which is for what people choose and
+/// may share between machines.
+///
+/// - **Columns:** Kind, Size and Date Modified are shown to start with; Extension, Date Created and
+///   Permissions can be. Every one of them comes from what the listing reads anyway (one
+///   `lstat`/`statx` per entry, or Windows' directory record), so showing one reads nothing more. A
+///   search's results also have their Folder column, which isn't optional.
+/// - **Showing and hiding:** the header row's context menu (a check beside each shown column), or the
+///   palette ("Show Date Created Column"…). "Reset Columns" goes back to the defaults.
+/// - **Widths:** a column's left edge in the header drags its width; the name takes what's left, never
+///   less than [`NAME_MIN`]. A pane too narrow for every shown column leaves out the least needed first
+///   (Permissions, Date Created, Extension, Kind, then Date Modified); then Size narrows, and goes
+///   last.
+/// - **No file:** the defaults. **Read** once at startup, with the settings (never on the window's
+///   thread); a file that can't be read or isn't valid gives the defaults and a note, and the next
+///   change replaces it. **Written** ([`save`]) off the window's thread: the whole file each time (a
+///   temporary file renamed over it), the last of several changes in a row only.
+namespace satchel.listcols
+
+/// The file's name, beside `settings.json`.
+pub const FILE: str = "columns.toml"
+
+/// The narrowest the name column gets: a column that would leave it less isn't shown, and a drag can't
+/// widen a column past it.
+pub const NAME_MIN: f32 = 180.0
+/// The least a search's Folder column gets beside the name.
+pub const FOLDER_MIN: f32 = 96.0
+/// The space between columns, and the row's padding on each side.
+pub const GAP: f32 = 12.0
+pub const PAD: f32 = 12.0
+/// The widest a drag makes a column.
+pub const MAX_W: f32 = 480.0
+
+/// An optional column of the list.
+@derive(Copy, Eq, Show, Hash)
+pub enum Field { Kind, Extension, Size, Modified, Created, Permissions }
+
+/// Every column, left to right as shown.
+pub const Field.ALL: [Field; 6] = [.Kind, .Extension, .Size, .Modified, .Created, .Permissions]
+
+priv fn Field.ix(f: Field) -> u64 {
+    match f { .Kind => 0, .Extension => 1, .Size => 2, .Modified => 3, .Created => 4, .Permissions => 5 }
+}
+
+/// Its name in the file.
+pub fn Field.id(f: Field) -> str {
+    match f {
+        .Kind => "kind"
+        .Extension => "extension"
+        .Size => "size"
+        .Modified => "modified"
+        .Created => "created"
+        .Permissions => "permissions"
+    }
+}
+
+pub fn Field.from_id(id: str) -> Option<Field> {
+    for f in Field.ALL { if f.id() == id { return .Some(f) } }
+    .None
+}
+
+/// Its name in menus and the palette. Windows has attributes rather than permissions.
+pub fn Field.title(f: Field) -> str {
+    match f {
+        .Kind => "Kind"
+        .Extension => "Extension"
+        .Size => "Size"
+        .Modified => "Date Modified"
+        .Created => "Date Created"
+        .Permissions => if std.os.windows() { "Attributes" } else { "Permissions" }
+    }
+}
+
+/// What its header says.
+pub fn Field.header(f: Field) -> str {
+    match f {
+        .Extension => "Ext."
+        .Modified => "Modified"
+        .Created => "Created"
+        _ => f.title()
+    }
+}
+
+pub fn Field.default_w(f: Field) -> f32 {
+    match f {
+        .Kind => 72.0
+        .Extension => 56.0
+        .Size => 80.0
+        .Modified | .Created => 132.0
+        .Permissions => if std.os.windows() { 72.0 } else { 88.0 }
+    }
+}
+
+/// The narrowest a drag makes it.
+pub fn Field.min_w(f: Field) -> f32 {
+    match f {
+        .Kind | .Extension => 36.0
+        .Size | .Permissions => 48.0
+        .Modified | .Created => 72.0
+    }
+}
+
+/// Which go first when a pane is too narrow for every shown column. Size goes last, and narrows first.
+priv const FIRST_TO_GO: [Field; 5] = [.Permissions, .Created, .Extension, .Kind, .Modified]
+
+/// What a click on its header sorts by. The extension sorts as Kind does (by extension, then name): the
+/// same order, so both headers show it.
+pub fn Field.sort_key(f: Field) -> Option<satchel.fs.SortKey> {
+    match f {
+        .Kind | .Extension => .Some(.Kind)
+        .Size => .Some(.Size)
+        .Modified => .Some(.Modified)
+        .Created => .Some(.Created)
+        .Permissions => .None
+    }
+}
+
+/// Right-aligned (numbers).
+pub fn Field.end_aligned(f: Field) -> bool { f is .Size }
+
+/// The palette command that shows or hides it.
+pub fn Field.cmd(f: Field) -> satchel.commands.Cmd {
+    match f {
+        .Kind => .ColumnKind
+        .Extension => .ColumnExtension
+        .Size => .ColumnSize
+        .Modified => .ColumnModified
+        .Created => .ColumnCreated
+        .Permissions => .ColumnPermissions
+    }
+}
+
+pub fn Field.of_cmd(cmd: satchel.commands.Cmd) -> Option<Field> {
+    for f in Field.ALL { if f.cmd() == cmd { return .Some(f) } }
+    .None
+}
+
+/// The moment its cell tells of `e`, in ms since the Unix epoch: `None` for a column that isn't a date,
+/// and where the file system keeps none.
+pub fn Field.moment(f: Field, e: satchel.fs.Entry) -> Option<i64> {
+    let ms = match f { .Modified => e.mtime_ms, .Created => e.born_ms(), _ => 0 }
+    if ms == 0 { .None } else { .Some(ms) }
+}
+
+/// Its cell's text for `e`, as the row shows it: `at` is its moment ([`Field.moment`]) on the wall clock, and
+/// `now` what a date is told from.
+pub fn Field.cell_at(f: Field, e: satchel.fs.Entry, at: Option<satchel.fs.LocalTime>, now: satchel.fs.LocalTime) -> str {
+    match f {
+        .Kind => satchel.fs.kind(e).to_owned()
+        .Extension => satchel.fs.shown_ext(e).to_owned()
+        .Size => if e.is_dir { "—" } else { satchel.fs.fmt_size(e.size) }
+        .Modified | .Created => match at { .Some(t) => satchel.fs.fmt_local(t, now), .None => "—" }
+        .Permissions => satchel.fs.fmt_mode(e)
+    }
+}
+
+/// Which columns are shown, and each one's width (kept while hidden).
+@derive(Copy, Eq, Show)
+pub struct ListCols { priv on: [bool; 6], priv w: [f32; 6] }
+
+/// Kind, Size and Date Modified, at their own widths.
+pub fn ListCols.defaults() -> ListCols {
+    let c = ListCols { on: [true, false, true, true, false, false], w: [0.0; 6] }
+    for f in Field.ALL { c.w[f.ix()] = f.default_w() }
+    c
+}
+
+pub fn ListCols.shown(c: ListCols, f: Field) -> bool { c.on[f.ix()] }
+
+pub fn ListCols.width(c: ListCols, f: Field) -> f32 { c.w[f.ix()] }
+
+pub fn ListCols.set_shown(mut c: ListCols, f: Field, on: bool) { c.on[f.ix()] = on }
+
+/// Sets `f`'s width, within its limits, in whole points.
+pub fn ListCols.set_width(mut c: ListCols, f: Field, w: f32) { c.w[f.ix()] = clamp_w(f, w) }
+
+/// Shows or hides `f` (the header's menu, the palette), and says which.
+pub fn ListCols.toggle(mut c: ListCols, f: Field) -> str {
+    let on = !c.shown(f)
+    c.set_shown(f, on)
+    "${f.title()} column ${if on { "shown" } else { "hidden" }}"
+}
+
+/// What's said after "Reset Columns", which goes back to [`ListCols.defaults`].
+pub const RESET: str = "Columns reset to the defaults"
+
+/// The shown columns that fit a pane `pane_w` wide, with their widths: what's left after them is the
+/// name's (and a search's Folder column's, `folder`), at least [`NAME_MIN`] (and [`FOLDER_MIN`]). The
+/// least needed go first; then Size narrows to its least, then goes too, so the name always keeps its
+/// room. For display only: the widths kept (and saved) don't change. Before the pane's first layout
+/// (`f32.MAX`) all of them.
+pub fn ListCols.fit(c: ListCols, pane_w: f32, folder: bool) -> Fit {
+    let fit = Fit { w: [.None; 6], folder }
+    for f in Field.ALL { if c.shown(f) { fit.w[f.ix()] = .Some(c.width(f)) } }
+    for f in FIRST_TO_GO {
+        if fit.slack(pane_w) >= 0.0 { break }
+        fit.w[f.ix()] = .None
+    }
+    // Still too narrow: Size gives what it can down to its least, then goes.
+    let slack = fit.slack(pane_w)
+    if slack < 0.0 && fit.get(.Size) is .Some(w) {
+        let narrower = std.f32.floor(w + slack)
+        fit.w[Field.Size.ix()] = if narrower >= Field.Size.min_w() { .Some(narrower) } else { .None }
+    }
+    fit
+}
+
+/// `w` within `f`'s limits, rounded to a whole point.
+priv fn clamp_w(f: Field, w: f32) -> f32 {
+    if !std.f32.is_finite(w) { return f.default_w() }
+    std.f32.round(std.f32.clamp(w, f.min_w(), MAX_W))
+}
+
+/// The columns a pane shows ([`ListCols.fit`]).
+@derive(Copy, Eq, Show)
+pub struct Fit {
+    priv w: [Option<f32>; 6]
+    /// A search's Folder column is beside the name.
+    pub folder: bool
+}
+
+pub fn Fit.get(fit: Fit, f: Field) -> Option<f32> { fit.w[f.ix()] }
+
+/// The columns shown, left to right, with their widths.
+pub fn Fit.columns(fit: Fit) -> Vec<(Field, f32)> {
+    let out: Vec<(Field, f32)> = []
+    for f in Field.ALL { if fit.get(f) is .Some(w) { out.push((f, w)) } }
+    out
+}
+
+/// Room the columns after the name take, with the gap before each and the row's padding.
+pub fn Fit.fixed(fit: Fit) -> f32 {
+    let all: f32 = 0.0
+    for f in Field.ALL { if fit.get(f) is .Some(w) { all += w + GAP } }
+    2.0 * PAD + all + if fit.folder { GAP } else { 0.0 }
+}
+
+/// A search's Folder column's width in a pane `pane_w` wide: `share` of what the other columns leave
+/// (the name has the rest), but never so much that the name gets less than [`NAME_MIN`] (none at all in
+/// a pane too narrow for even that).
+pub fn Fit.folder_w(fit: Fit, pane_w: f32, share: f32) -> f32 {
+    let room = pane_w - fit.fixed()
+    std.f32.max(std.f32.min(std.f32.floor(room * share), room - NAME_MIN), 0.0)
+}
+
+/// How much room past the least the name (and Folder) need is left in a pane `pane_w` wide: what a
+/// column can still grow by. Negative when they don't fit.
+pub fn Fit.slack(fit: Fit, pane_w: f32) -> f32 {
+    if pane_w == std.f32.MAX { return std.f32.MAX }
+    pane_w - fit.fixed() - NAME_MIN - if fit.folder { FOLDER_MIN } else { 0.0 }
+}
+
+/// A column's width as its left edge is dragged `dx` points (right narrows it) from where it was,
+/// `start`: within its limits, and never taking more than `slack` from the name.
+pub fn dragged(f: Field, start: f32, dx: f32, slack: f32) -> f32 {
+    let w = clamp_w(f, start - dx)
+    if w > start { std.f32.max(std.f32.min(w, start + std.f32.floor(std.f32.max(slack, 0.0))), start) } else { w }
+}
+
+/// A drag of a column's left edge in the header. The width follows the pointer; it's saved when the
+/// drag ends, and put back when it's cancelled (Esc).
+@derive(Copy, Eq, Show)
+pub struct HeadDrag {
+    pub field: Field
+    /// Its width when the button went down.
+    pub start: f32
+    /// What the name could give when it was drawn ([`Fit.slack`]).
+    pub slack: f32
+}
+
+pub fn HeadDrag.new(field: Field, c: ListCols, slack: f32) -> HeadDrag { HeadDrag { field, start: c.width(field), slack } }
+
+/// The pointer is `dx` points from where the button went down.
+pub fn HeadDrag.moved(d: HeadDrag, mut c: ListCols, dx: f32) { c.set_width(d.field, dragged(d.field, d.start, dx, d.slack)) }
+
+pub fn HeadDrag.cancel(d: HeadDrag, mut c: ListCols) { c.set_width(d.field, d.start) }
+
+/// The button came up: whether the width changed, and so is to be saved.
+pub fn HeadDrag.ended(d: HeadDrag, c: ListCols) -> bool { c.width(d.field) != d.start }

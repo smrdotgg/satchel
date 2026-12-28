@@ -1,0 +1,174 @@
+/// The worker's side of what's in the Trash: emptying it ([`Op`]'s `EmptyTrash`) and Put Back
+/// (`PutBack`). Which trashes there are, and how their records read, is `satchel.trash`.
+namespace satchel.ops
+
+/// [`Op`]'s `EmptyTrash`: the items the dialog's count found, or (when it hadn't landed) what's
+/// in the Trash now. Each is deleted as Delete Permanently deletes (only while it's still
+/// the item counted, never following a link or crossing into another disk; Esc stops it
+/// between entries), then its `.trashinfo`. On Windows the shell empties the Recycle Bin.
+///
+/// Only a worker for the platform's own trash ([`Bin`]'s `System`) looks for what's in it: a test's
+/// has nothing in it but the items it's given.
+pub fn Worker.empty_trash(mut w: Worker, move items: Option<Vec<satchel.trash.Item>>, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    if satchel.trash.SHELL && w.bin == .System {
+        w.p.items_total = 1
+        match (try satchel.trash.shell_empty()) { .Ok(said) => out.said = .Some(said), .Err(e) => out.refused = .Some(e.say) }
+        return
+    }
+    let nothing = "The ${satchel.trash.BIN} is already empty"
+    let all: Vec<satchel.trash.Item> = match move items {
+        .Some(v) => v,
+        .None => {
+            let which: satchel.trash.Trashes = if w.bin == .System { .System } else { .Only([]) }
+            let .Some((v, problem)) = satchel.trash.list(which.bins(), stop) else { return }
+            if v.is_empty() && problem is .Some(p) {
+                out.said = .Some(p.say())
+                return
+            }
+            v
+        },
+    }
+    if all.is_empty() {
+        out.said = .Some(nothing)
+        return
+    }
+    let paths: Vec<std.path.OsPath> = [it.path.clone() for it in all]
+    add_folders(paths, mut out)
+    w.p.items_total = all.len()
+    w.empty_bins(move all, mut out, stop, on)
+}
+
+/// The folders the items at `paths` are in, for the panes showing them to read again.
+priv fn add_folders(paths: [std.path.OsPath], mut out: Outcome) needs { satchel.Os } {
+    let dirs: Vec<std.path.OsPath> = []
+    for p in paths { push_parent(mut dirs, p) }
+    dirs.sort()
+    dirs.dedup()
+    for d in dirs { out.folders.push((d.clone(), satchel.noclobber.dir_id(d))) }
+}
+
+/// Empties each trash's folders, opened again without following links, and
+/// only while each is still the folder counted (`satchel.trash.reopen`).
+priv fn Worker.empty_bins(mut w: Worker, move items: Vec<satchel.trash.Item>, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    let groups: Vec<(satchel.trash.Pin, Vec<satchel.trash.Item>)> = []
+    for it in move items {
+        let i = 0u64
+        while i < groups.len() && groups[i].0 != it.pin { i += 1 }
+        if i == groups.len() { groups.push((it.pin.clone(), [])) }
+        groups[i].1.push(move it)
+    }
+    for g in groups {
+        if stop.now() { break }
+        match move (try satchel.trash.reopen(g.0)) {
+            .Ok(o) => {
+                w.empty_one(o, g.1, mut out, stop, on)
+                o.close()
+            },
+            .Err(e) => {
+                out.errors.push("Nothing in “${satchel.fs.pretty(g.0.bin.items)}” was deleted: ${e.say}")
+                w.p.items_done += g.1.len()
+            },
+        }
+    }
+}
+
+/// Deletes `items` from the open trash `o`: each is checked through it right before it goes
+/// ([`kept_because`]), and removed, with its record, relative to it. Nothing is reached by a path
+/// a link could redirect.
+priv fn Worker.empty_one(mut w: Worker, o: satchel.trash.Opened, items: [satchel.trash.Item], mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    for it in items {
+        if stop.now() { return }
+        w.before_act(it.path, on)
+        let .Some(name) = satchel.fs.file_name(it.path) else { continue }
+        if kept_because(o, it, name) is .Some(why) { out.errors.push(why) } else { w.empty_item(o, it.path, name, mut out, stop, on) }
+        w.item_done(on)
+    }
+}
+
+/// Removes `path`, called `name` in the open trash `o`, and its record once all of it went.
+priv fn Worker.empty_item(mut w: Worker, o: satchel.trash.Opened, path: std.path.OsPath, name: std.path.OsPath, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    let mounts = w.mounts()
+    let gone = w.remove_with(path, mounts, mut out, stop, on) { go, mut removed => try satchel.delete.remove_in(o.files, name, path, mounts, go, mut removed) }
+    if !gone { return }
+    let .Some(info) = o.info else { return }
+    if (try satchel.dirfd.unlink_at(info, satchel.trash.record_name(name))) is .Err(e) && e.kind != .NotFound {
+        out.errors.push("“${name_of(path)}” was deleted, but its record in the Trash couldn't be removed (${e.say})")
+    }
+}
+
+/// Why `it`, called `name` in the open trash `o`, isn't deleted; `None` when it's still the item
+/// counted (its identity, and on Linux its handle).
+priv fn kept_because(o: satchel.trash.Opened, it: satchel.trash.Item, name: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    let shown = name_of(it.path)
+    let now = try satchel.dirfd.ident_at(o.files, name)
+    if now is .Err(e) && e.kind == .NotFound { return .Some("“$shown” was already gone") }
+    let .Some(want) = it.id else { return .Some("“$shown” couldn't be identified when it was chosen, so it was left alone") }
+    match now {
+        .Err(e) => .Some("Couldn't delete “$shown”: ${e.say}"),
+        .Ok(id) => {
+            if id == want && (it.handle is .None || satchel.dirfd.handle_at(o.files, name) == it.handle) { return .None }
+            .Some("“$shown” isn't the item you chose (something else is at its path now), so it was left alone")
+        },
+    }
+}
+
+/// [`Op`]'s `PutBack`: each item goes back to where its `.trashinfo` says it came from, never
+/// over anything: when that name is taken, under a free one beside it ("name 2"), which
+/// the result says. Its record goes once it's out. One whose folder is gone stays in the
+/// Trash, said so. Undoing puts them in the Trash again.
+pub fn Worker.restore_from_trash(mut w: Worker, move items: Vec<std.path.OsPath>, mut out: Outcome, stop: satchel.Stop, on: (move Told) -> Say) needs { satchel.Os } {
+    w.p.items_total = items.len()
+    let home: Option<std.path.OsPath> = if std.os.target() is .Linux { .Some(satchel.trash.home_trash()) } else { .None }
+    let steps: Vec<Step> = []
+    for src in items {
+        if stop.now() { break }
+        let name = name_of(src)
+        if w.changed(src) is .Some(why) { out.errors.push(why) } else {
+            match (try w.put_back_one(src, home, stop, on)) {
+                .Ok(b) => {
+                    w.acted(src, .Some(b.to.clone()), mut out)
+                    if b.kept is .Some(why) { out.errors.push("“$name” is back in “${parent_of(b.to)}”, but its record in the Trash couldn't be removed ($why)") }
+                    if b.to != b.wanted {
+                        let dir = satchel.fs.pretty(satchel.fs.parent(b.to) ?? b.to.clone())
+                        out.notes.push("“$name” went back as “${name_of(b.to)}”: “${name_of(b.wanted)}” is taken in “$dir”")
+                    }
+                    out.moved.push((src.clone(), b.to.clone()))
+                    if w.inverse_step(b.to, .None, false, stop) is .Some(step) { steps.push(step) }
+                    out.results.push(b.to.clone())
+                },
+                .Err(e) => out.errors.push("“$name” stayed in the Trash: ${e.say}"),
+            }
+        }
+        w.item_done(on)
+    }
+    add_folders(out.results.clone(), mut out)
+    if !steps.is_empty() { out.undo = .Some(Undo { what: .PutBack, redo: false, steps: move steps }) }
+}
+
+/// An item that's out of the Trash: where it went, where it came from, and why its record is
+/// still there if it is.
+priv struct Back { to: std.path.OsPath, wanted: std.path.OsPath, kept: Option<str> }
+
+priv fn Worker.put_back_one(mut w: Worker, src: std.path.OsPath, home: Option<std.path.OsPath>, stop: satchel.Stop, on: (move Told) -> Say) -> Back needs { satchel.Os } fails { satchel.Refused } {
+    let origin = satchel.trash.original(src, home)?
+    defer satchel.trash.Origin.close(move origin)
+    let wanted = origin.wanted.clone()
+    let (Option.Some(dir), Option.Some(want)) = (satchel.fs.parent(wanted), satchel.fs.file_name(wanted)) else { fail satchel.Refused { say: "its record names no folder" } }
+    if !satchel.fs.is_dir(dir) { fail satchel.Refused { say: "the folder it came from, “${satchel.fs.pretty(dir)}”, isn't there any more" } }
+    for _ in 0..TRIES {
+        let to = free_name(dir, want, false)
+        w.before_act(to, on)
+        match (try w.relocate(src, to, stop, on)) {
+            .Ok(_) => {
+                // Its record would list it in the Trash still.
+                let kept: Option<str> = if (try origin.forget()) is .Err(e) { .Some(e.say) } else { .None }
+                return Back { to, wanted, kept }
+            },
+            // Taken since `free_name` looked: the next free name.
+            .Err(.Taken) => {},
+            .Err(.Failed(e)) => fail satchel.Refused { say: e },
+            .Err(.Split { why, .. }) => fail satchel.Refused { say: "copied to “${satchel.fs.lossy(to)}”, but part of it couldn't be removed from the Trash ($why)" },
+        }
+    }
+    fail satchel.Refused { say: "every free name was taken before it could be used" }
+}

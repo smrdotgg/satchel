@@ -1,0 +1,165 @@
+/// macOS: `/Volumes`, what a volume is mounted from, its UUID, and NSWorkspace, which ejects
+/// volumes and says when one comes or goes.
+namespace satchel.volumes
+
+/// An Objective-C object, class or selector. Only borrowed: whatever a call here makes belongs to
+/// the autorelease pool around it, but for the one watcher, which is kept for good.
+@derive(Copy)
+@repr(transparent)
+pub struct MacObj { priv raw: u64 }
+
+/// `struct attrlist`.
+@derive(Copy)
+@repr(C)
+pub struct AttrList { pub count: u16 = 5, pub reserved: u16 = 0, pub common: u32 = 0, pub volume: u32 = 0, pub dir: u32 = 0, pub file: u32 = 0, pub fork: u32 = 0 }
+
+/// Each `[u8]` ends with a NUL.
+@target(os: "macos")
+pub shareable extern service MacVolumes {
+    fn statfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "statfs";
+    fn getattrlist(@ptr path: [u8], want: AttrList, @ptr mut into: [u8], len: u64, options: u32) -> i32 fails { std.os.Errno } = "getattrlist";
+
+    fn pool() -> Option<MacObj> = "objc_autoreleasePoolPush";
+    fn end_pool(pool: Option<MacObj>) = "objc_autoreleasePoolPop";
+    fn class(@ptr name: [u8]) -> Option<MacObj> = "objc_getClass";
+    fn selector(@ptr name: [u8]) -> Option<MacObj> = "sel_registerName";
+    fn new_class(base: Option<MacObj>, @ptr name: [u8], extra: u64) -> Option<MacObj> = "objc_allocateClassPair";
+    fn add_method(class: MacObj, name: Option<MacObj>, body: std.ffi.CFn<fn(u64, u64, u64) -> ()>, @ptr types: [u8]) -> u8 = "class_addMethod";
+    fn finish_class(class: MacObj) = "objc_registerClassPair";
+    fn instance(class: MacObj, extra: u64) -> Option<MacObj> = "class_createInstance";
+    /// The `extra` bytes of an instance.
+    fn extra(of: u64) -> Option<std.ffi.MutPtr<u64>> = "object_getIndexedIvars";
+    @c_symbol("satchel_volumes_changed") fn changed() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+
+    @objc("sharedWorkspace") fn workspace(class: MacObj) -> Option<MacObj>;
+    @objc("notificationCenter") fn center(workspace: MacObj) -> Option<MacObj>;
+    @objc("addObserver:selector:name:object:") fn observe(center: MacObj, who: MacObj, how: Option<MacObj>, name: Option<MacObj>, from: Option<MacObj>);
+    @objc("stringWithUTF8String:") fn string(class: MacObj, @ptr text: [u8]) -> Option<MacObj>;
+    @objc("fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:") fn url(class: MacObj, @ptr path: [u8], dir: bool, base: Option<MacObj>) -> Option<MacObj>;
+    @objc("unmountAndEjectDeviceAtURL:error:") fn unmount(workspace: MacObj, url: MacObj, mut why: Option<MacObj>) -> bool;
+    @objc("code") fn code(error: MacObj) -> i64;
+    @objc("localizedDescription") fn words(error: MacObj) -> Option<MacObj>;
+    @objc("UTF8String") fn utf8(string: MacObj) -> Option<str>;
+}
+
+priv const VOLUMES: str = "/Volumes"
+
+priv fn mac_list() -> Vec<Volume> needs { satchel.Os } {
+    let dir = std.path.OsPath.from_str(VOLUMES)
+    let .Some(base) = (try std.sys.Fs.stat_follow_os(dir)).ok() else { return [] }
+    let entries: Vec<VolumesEntry> = []
+    for e in std.sys.Fs.list(VOLUMES) ?? [] {
+        let at = dir.join_str(e.name)
+        let link = e.kind is .Symlink
+        let root_link = link && (std.sys.Fs.read_link(at.to_str_lossy()) ?? "") == "/"
+        let mounted = !link && (if (try std.sys.Fs.stat_os(at)).ok() is .Some(s) { s.dev != base.dev } else { false })
+        entries.push(VolumesEntry { name: e.name.clone(), root_link, mounted })
+    }
+    from_volumes_dir(entries, dir)
+}
+
+/// What the startup disk is called: the name of the link to `/` in `/Volumes`.
+pub fn mac_boot_name() -> Option<str> needs { satchel.Os } {
+    for e in std.sys.Fs.list(VOLUMES) ?? [] {
+        if !(e.kind is .Symlink) { continue }
+        if (std.sys.Fs.read_link("$VOLUMES/${e.name}") ?? "") == "/" { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+priv fn with_nul(b: [u8]) -> Vec<u8> {
+    let out = b.to_vec()
+    out.push(0)
+    out
+}
+
+/// What the volume at `path` is mounted from (`f_mntfromname`).
+priv fn mac_source(path: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let s: [u8; 2168] = [0u8; 2168]
+    if (try MacVolumes.statfs(with_nul(path.view_of()), mut s)).ok() is .None { return .None }
+    // On an Intel Mac this call still answers in its first, shorter shape.
+    let (at, most): (u64, u64) = if std.os.host_cpu() is .X86_64 { (209, 90) } else { (1112, 1024) }
+    .Some(std.text.from_utf8_lossy(s[at..std.bytes.find_byte(s, at, at + most, 0)]))
+}
+
+/// `ATTR_VOL_INFO | ATTR_VOL_UUID`.
+priv const VOLUME_UUID: u32 = 0x8004_0000
+
+/// The volume UUID macOS keeps for the volume mounted at `path`, as hex.
+priv fn mac_volume_uuid(path: std.path.OsPath) -> Option<str> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    // The answer: its length, then the 16-byte UUID.
+    let got: [u8; 20] = [0u8; 20]
+    if (try MacVolumes.getattrlist(with_nul(path.view_of()), AttrList { volume: VOLUME_UUID }, mut got, 20, 0)).ok() is .None { return .None }
+    let out = ""
+    let some = false
+    for i in 4..20 { std.text.push_hex_u64(mut out, got[i].to_u64(), 2); some = some || got[i] != 0 }
+    if some { .Some(out) } else { .None }
+}
+
+priv fn mac_eject(path: std.path.OsPath) needs { satchel.Os } fails { EjectError } {
+    if !(std.os.target() is .MacOs) { return }
+    let pool = MacVolumes.pool()
+    defer MacVolumes.end_pool(pool)
+    let none = EjectError.Failed { why: "NSWorkspace isn't available" }
+    let .Some(class) = MacVolumes.class(b"NSWorkspace\0") else { fail none }
+    let .Some(ws) = MacVolumes.workspace(class) else { fail none }
+    let .Some(urls) = MacVolumes.class(b"NSURL\0") else { fail none }
+    let .Some(url) = MacVolumes.url(urls, with_nul(path.view_of()), true, .None) else { fail none }
+    let why: Option<MacObj> = .None
+    if MacVolumes.unmount(ws, url, mut why) { return }
+    let .Some(e) = why else { fail EjectError.Failed { why: "macOS didn't say why" } }
+    let code = MacVolumes.code(e)
+    let text = if MacVolumes.words(e) is .Some(w) { MacVolumes.utf8(w) ?? "" } else { "" }
+    // fBsyErr (-47), EBUSY, or the words.
+    if code == -47 || code == 16 || says_busy(text) { fail EjectError.InUse }
+    fail EjectError.Failed { why: text }
+}
+
+/// Has NSWorkspace's own notification center, which delivers on the main thread, call
+/// [`volumes_changed`] when a volume comes, goes or is renamed. The watcher is kept for good.
+priv fn mac_watch(move seen: Seen) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { seen.release(); return }
+    let pool = MacVolumes.pool()
+    defer MacVolumes.end_pool(pool)
+    let (made, center) = match (mac_watcher(), mac_center()) {
+        (.Some(w), .Some(c)) => (w, c)
+        _ => { seen.release(); return }
+    }
+    let .Some(strings) = MacVolumes.class(b"NSString\0") else { seen.release(); return }
+    let .Some(slot) = MacVolumes.extra(made.raw) else { seen.release(); return }
+    match std.hot.try_box_new_shared<Seen>(move seen) {
+        .Ok(at) => slot.write(at)
+        .Err(back) => { back.release(); return }
+    }
+    let how = MacVolumes.selector(b"volumesChanged:\0")
+    for name in ["NSWorkspaceDidMountNotification\0", "NSWorkspaceDidUnmountNotification\0", "NSWorkspaceDidRenameVolumeNotification\0"] {
+        MacVolumes.observe(center, made, how, MacVolumes.string(strings, name), .None)
+    }
+}
+
+priv fn mac_center() -> Option<MacObj> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    MacVolumes.center(MacVolumes.workspace(MacVolumes.class(b"NSWorkspace\0")?)?)
+}
+
+/// An object whose `volumesChanged:` is [`volumes_changed`], with room for one address.
+priv fn mac_watcher() -> Option<MacObj> needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) { return .None }
+    // Fails when there is one already: one watcher is enough for the whole app.
+    let class = MacVolumes.new_class(MacVolumes.class(b"NSObject\0"), b"SatchelVolumeWatcher\0", 0)?
+    // Returns nothing, takes the object, the selector and the notification.
+    let _ = MacVolumes.add_method(class, MacVolumes.selector(b"volumesChanged:\0"), MacVolumes.changed(), b"v@:@\0")
+    MacVolumes.finish_class(class)
+    MacVolumes.instance(class, 8)
+}
+
+@target(os: "macos")
+@c_fn("satchel_volumes_changed")
+pub fn volumes_changed(this: u64, how: u64, note: u64) {
+    provide { satchel.Live, std.Unsafe } {
+        if !(std.os.target() is .MacOs) { return }
+        if MacVolumes.extra(this) is .Some(slot) { let _ = std.hot.try_with_box<Seen, ()>(slot.read(), { s => s.tell() }) }
+    }
+}

@@ -1,0 +1,215 @@
+/// The X server, through `xcb`: only what `ui` leaves out needs it.
+namespace satchel.host
+
+@target(os: "linux")
+pub shareable extern service Xcb {
+    fn connect(name: u64, screen: u64) -> u64 = "xcb_connect";
+    fn disconnect(c: u64) = "xcb_disconnect";
+    fn has_error(c: u64) -> i32 = "xcb_connection_has_error";
+    fn fd(c: u64) -> i32 = "xcb_get_file_descriptor";
+    fn setup(c: u64) -> u64 = "xcb_get_setup";
+    /// Really `{ screen *, int, int }`; only the first word is wanted, and it comes back first.
+    fn roots(setup: u64) -> u64 = "xcb_setup_roots_iterator";
+    fn flush(c: u64) -> i32 = "xcb_flush";
+    fn event(c: u64) -> u64 = "xcb_poll_for_event";
+    fn wait_event(c: u64) -> u64 = "xcb_wait_for_event";
+    fn new_id(c: u64) -> u32 = "xcb_generate_id";
+    fn intern(c: u64, only_if_exists: u8, len: u16, @ptr name: [u8]) -> u32 = "xcb_intern_atom";
+    fn intern_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_intern_atom_reply";
+    fn tree(c: u64, win: u32) -> u32 = "xcb_query_tree";
+    fn tree_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_query_tree_reply";
+    fn property(c: u64, delete: u8, win: u32, prop: u32, ty: u32, off: u32, len: u32) -> u32 = "xcb_get_property";
+    fn property_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_get_property_reply";
+    fn set_words(c: u64, mode: u8, win: u32, prop: u32, ty: u32, bits: u8, len: u32, @ptr data: [u32]) -> u32 = "xcb_change_property";
+    fn set_bytes(c: u64, mode: u8, win: u32, prop: u32, ty: u32, bits: u8, len: u32, @ptr data: [u8]) -> u32 = "xcb_change_property";
+    fn unset(c: u64, win: u32, prop: u32) -> u32 = "xcb_delete_property";
+    fn grab(c: u64, owner: u8, win: u32, mask: u16, pointer: u8, keys: u8, confine: u32, cursor: u32, button: u8, mods: u16) -> u32 = "xcb_grab_button";
+    fn new_window(c: u64, depth: u8, win: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, border: u16, class: u16, visual: u32, mask: u32, @ptr values: [u32]) -> u32 = "xcb_create_window";
+    fn end_window(c: u64, win: u32) -> u32 = "xcb_destroy_window";
+    fn change_window(c: u64, win: u32, mask: u32, @ptr values: [u32]) -> u32 = "xcb_change_window_attributes";
+    fn own(c: u64, win: u32, selection: u32, time: u32) -> u32 = "xcb_set_selection_owner";
+    fn owner(c: u64, selection: u32) -> u32 = "xcb_get_selection_owner";
+    fn owner_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_get_selection_owner_reply";
+    fn convert(c: u64, win: u32, selection: u32, target: u32, prop: u32, time: u32) -> u32 = "xcb_convert_selection";
+    fn send(c: u64, propagate: u8, to: u32, mask: u32, @ptr event: [u32]) -> u32 = "xcb_send_event";
+    fn pointer(c: u64, win: u32) -> u32 = "xcb_query_pointer";
+    fn pointer_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_query_pointer_reply";
+    fn translate(c: u64, from: u32, to: u32, x: i16, y: i16) -> u32 = "xcb_translate_coordinates";
+    fn translate_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_translate_coordinates_reply";
+    fn open_font(c: u64, id: u32, len: u16, @ptr name: [u8]) -> u32 = "xcb_open_font";
+    fn close_font(c: u64, id: u32) -> u32 = "xcb_close_font";
+    fn glyph_cursor(c: u64, id: u32, font: u32, mask_font: u32, glyph: u16, mask: u16, r: u16, g: u16, b: u16, back_r: u16, back_g: u16, back_b: u16) -> u32 = "xcb_create_glyph_cursor";
+    fn free_cursor(c: u64, id: u32) -> u32 = "xcb_free_cursor";
+    fn free(p: u64) = "free";
+}
+
+const XA_ATOM: u32 = 4
+const XA_CARDINAL: u32 = 6
+const XA_STRING: u32 = 31
+const XA_WINDOW: u32 = 33
+
+/// Names the server knows by number, all asked for in one round trip.
+const NAMES: [str; 32] = [
+    "_NET_WM_PID", "XdndAware", "XdndProxy", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop"
+    "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionList", "XdndActionCopy", "XdndActionMove", "XdndActionLink"
+    "XdndActionPrivate", "CLIPBOARD", "CLIPBOARD_MANAGER", "SAVE_TARGETS", "TARGETS", "MULTIPLE", "ATOM_PAIR", "INCR"
+    "text/uri-list", "x-special/gnome-copied-files", "application/x-kde-cutselection", "UTF8_STRING", "text/plain;charset=utf-8", "SATCHEL"
+    "_NET_ACTIVE_WINDOW", "_NET_STARTUP_INFO_BEGIN", "_NET_STARTUP_INFO"
+]
+
+struct Atoms {
+    pid: u32 = 0
+    aware: u32 = 0
+    proxy: u32 = 0
+    enter: u32 = 0
+    position: u32 = 0
+    status: u32 = 0
+    leave: u32 = 0
+    drop: u32 = 0
+    finished: u32 = 0
+    xdnd: u32 = 0
+    types: u32 = 0
+    acts: u32 = 0
+    copy: u32 = 0
+    mv: u32 = 0
+    link: u32 = 0
+    private: u32 = 0
+    clipboard: u32 = 0
+    manager: u32 = 0
+    save: u32 = 0
+    targets: u32 = 0
+    multiple: u32 = 0
+    pair: u32 = 0
+    incr: u32 = 0
+    uris: u32 = 0
+    copied: u32 = 0
+    kde_cut: u32 = 0
+    utf8: u32 = 0
+    plain: u32 = 0
+    /// The property Satchel's own transfers land in.
+    here: u32 = 0
+    active: u32 = 0
+    /// What's said of a program that's starting, first and further parts.
+    starts: u32 = 0
+    starting: u32 = 0
+}
+
+fn Atoms.read(c: u64) -> Atoms needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return Atoms {} }
+    let asked = [Xcb.intern(c, 0u8, n.len().to_u16(), n) for n in NAMES]
+    let v: Vec<u32> = []
+    for cookie in asked {
+        let r = Xcb.intern_reply(c, cookie, 0)
+        v.push(if r == 0 { 0u32 } else { word(r, 8) })
+        if r != 0 { Xcb.free(r) }
+    }
+    Atoms {
+        pid: v[0], aware: v[1], proxy: v[2], enter: v[3], position: v[4], status: v[5], leave: v[6], drop: v[7]
+        finished: v[8], xdnd: v[9], types: v[10], acts: v[11], copy: v[12], mv: v[13], link: v[14], private: v[15]
+        clipboard: v[16], manager: v[17], save: v[18], targets: v[19], multiple: v[20], pair: v[21], incr: v[22]
+        uris: v[23], copied: v[24], kde_cut: v[25], utf8: v[26], plain: v[27], here: v[28]
+        active: v[29], starts: v[30], starting: v[31]
+    }
+}
+
+fn word(p: u64, at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + at).read() }
+fn half(p: u64, at: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p + at).read() }
+fn byte(p: u64, at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p + at).read() }
+
+/// An X event is 32 bytes, whatever it says.
+@derive(Copy)
+struct XEvent { w: [u32; 8] }
+
+const E_ERROR: u32 = 0
+const E_PRESS: u32 = 4
+const E_RELEASE: u32 = 5
+const E_LEAVE: u32 = 8
+const E_DESTROYED: u32 = 17
+const E_PROPERTY: u32 = 28
+const E_LOST: u32 = 29
+const E_REQUEST: u32 = 30
+const E_ANSWER: u32 = 31
+const E_MESSAGE: u32 = 33
+
+fn XEvent.kind(e: XEvent) -> u32 { e.w[0] & 0x7f }
+/// The byte beside the kind: a button's number.
+fn XEvent.detail(e: XEvent) -> u32 { e.w[0] >> 8 & 0xff }
+
+/// Copies the event at `p` and frees it.
+fn XEvent.take(p: u64) -> XEvent needs { satchel.Os } {
+    let e = XEvent { w: [0u32; 8] }
+    if std.os.target() is .Linux {
+        for i in 0..8 { e.w[i] = word(p, i * 4) }
+        Xcb.free(p)
+    }
+    e
+}
+
+/// The two signed halves of a word that holds a point.
+fn low(w: u32) -> i32 { w.to_u16().to_i16().to_i32() }
+fn high(w: u32) -> i32 { (w >> 16).to_u16().to_i16().to_i32() }
+
+fn send_message(c: u64, to: u32, win: u32, kind: u32, data: [u32; 5]) needs { satchel.Os } {
+    if std.os.target() is .Linux {
+        let e: [u32; 8] = [E_MESSAGE | 32 << 8, win, kind, data[0], data[1], data[2], data[3], data[4]]
+        let _ = Xcb.send(c, 0u8, to, 0, e)
+        // `xcb` frames requests itself; this only pushes them out.
+        let _ = Xcb.flush(c)
+    }
+}
+
+/// The most a program may hand over at once, so one gone mad can't take all the memory.
+const MOST_BYTES: u64 = 0x1000_0000
+
+struct Property { ty: u32 = 0, bits: u8 = 0, bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Reads a whole property, and removes it if `take`; one longer than [`MOST_BYTES`] isn't read.
+fn read_property(c: u64, win: u32, prop: u32, take: bool) -> Option<Property> needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return .None }
+    let r = Xcb.property_reply(c, Xcb.property(c, if take { 1u8 } else { 0u8 }, win, prop, 0, 0, (MOST_BYTES / 4).to_u32()), 0)
+    if r == 0 { return .None }
+    if word(r, 12) != 0 { Xcb.free(r); return .None }
+    let bits = byte(r, 1)
+    let len = word(r, 16).to_u64() * (bits / 8).to_u64()
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    let at: u64 = 0
+    while at + 8 <= len { bytes.push_u64_le(std.ffi.Ptr.from_raw<u64>(r + 32 + at).read()); at += 8 }
+    while at < len { bytes.push_byte(byte(r, 32 + at)); at += 1 }
+    let ty = word(r, 8)
+    Xcb.free(r)
+    if ty == 0 { return .None }
+    .Some(Property { ty, bits, bytes: move bytes })
+}
+
+/// A property that is a list of words: atoms, windows, numbers.
+fn read_words(c: u64, win: u32, prop: u32, take: bool) -> Vec<u32> needs { satchel.Os } {
+    match move read_property(c, win, prop, take) {
+        .Some(p) => if p.bits == 32u8 { words_of(p.bytes) } else { [] }
+        .None => []
+    }
+}
+
+fn words_of(b: [u8]) -> Vec<u32> {
+    [b[i * 4].to_u32() | b[i * 4 + 1].to_u32() << 8 | b[i * 4 + 2].to_u32() << 16 | b[i * 4 + 3].to_u32() << 24 for i in 0..b.len() / 4]
+}
+
+fn read_word(c: u64, win: u32, prop: u32) -> u32 needs { satchel.Os } {
+    let w = read_words(c, win, prop, false)
+    if w.len() > 0 { w[0] } else { 0u32 }
+}
+
+fn set_words(c: u64, win: u32, prop: u32, ty: u32, v: [u32]) needs { satchel.Os } {
+    if std.os.target() is .Linux { let _ = Xcb.set_words(c, 0u8, win, prop, ty, 32u8, v.len().to_u32(), v) }
+}
+
+/// A window nobody sees, to own things and be written to.
+fn hidden_window(c: u64, root: u32, events: u32) -> u32 needs { satchel.Os } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let win = Xcb.new_id(c)
+    // Input only, past the screen's corner, never managed; then the events.
+    let _ = Xcb.new_window(c, 0u8, win, root, -10, -10, 1u16, 1u16, 0u16, 2u16, 0, 0x200 | 0x800, [1u32, events])
+    win
+}
+
+const WATCH_PROPERTIES: u32 = 0x40_0000
+const WATCH_WINDOW: u32 = 0x2_0000

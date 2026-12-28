@@ -1,0 +1,337 @@
+/// The Drives ("This PC" on Windows) view: mounted disks and volumes with live usage bars.
+///
+/// - **Windows:** every logical drive, with its type, volume label and file system (skipped for
+///   network drives so a disconnected share never hangs), named as Explorer names them
+///   ("Local Disk (C:)", "Data (D:)", "Removable Disk (E:)"). Opened by default on Windows when no
+///   folder is given.
+/// - **macOS:** the startup disk (`/`, named from `/Volumes`'s link to `/`, else "Macintosh HD") and
+///   mounted volumes in `/Volumes`.
+/// - **Linux:** the root file system (`/`) plus user mounts (`/media`, `/run/media`, `/mnt`) and
+///   other local block-device mounts from `/proc/self/mounts`.
+///
+/// **No caching, no polling.** Drives and their space are read fresh whenever the view opens or
+/// refreshes (`⌘R`, or an OS mount/device event), never stored. Space queries run on workers
+/// through [`satchel.volinfo.ask_drives`] (sharing the app's four, skipping network drives) so
+/// first paint never waits and a slow or spun-down disk never blocks the UI or other drives.
+/// Leaving the view cancels pending space answers ([`Drives.leave`]).
+namespace satchel.drives
+
+/// Sentinel path identifying the Drives / This PC view. Contains a NUL byte so it can never collide
+/// with any real filesystem path on macOS, Windows or Linux, and any accidental OS call on it fails
+/// immediately.
+pub const SENTINEL: str = "\0satchel:drives"
+
+/// Platform-appropriate title ("This PC" on Windows, "Drives" elsewhere).
+pub const TITLE: str = if std.os.windows() { "This PC" } else { "Drives" }
+
+/// Used-space fraction at or above which a drive's usage bar turns red (90%, matching Windows
+/// Explorer's low-space warning threshold).
+pub const LOW_SPACE_THRESHOLD: f32 = 0.90
+
+/// The sentinel path of the Drives view.
+pub fn path() -> std.path.OsPath { std.path.OsPath.from_str(SENTINEL) }
+
+pub fn is_drives(p: std.path.OsPath) -> bool { p.eq_bytes(SENTINEL) }
+
+/// True when a `start_folder` value in `settings.json` names the Drives view.
+pub fn is_setting(s: str) -> bool {
+    match s.trim().lower() {
+        "drives" | "this_pc" | "this-pc" | "this pc" | "computer" => true
+        _ => false
+    }
+}
+
+/// Broad kind of drive, for its icon, default name and whether space is queried automatically.
+@derive(Copy, Eq, Show)
+pub enum DriveKind { Fixed, Removable, Optical, Network, RamDisk, Other }
+
+/// One disk or mounted volume shown in the Drives view.
+@derive(Eq, Show)
+pub struct Drive {
+    /// Display name, e.g. `"Local Disk (C:)"`, `"Windows (C:)"`, `"Macintosh HD"`, `"Root (/)"`.
+    pub name: str
+    /// Lowercased name for instant filtering.
+    pub lower: str
+    /// Root path opened when the drive is activated (`C:\`, `/`, `/Volumes/USB`, `/mnt/data`).
+    pub path: std.path.OsPath
+    pub kind: DriveKind
+    /// File system name when cheaply available (e.g. `"NTFS"`, `"ext4"`).
+    pub fs_type: Option<str> = .None
+    /// Total and free bytes once read; `None` while loading, unavailable, or skipped (network).
+    pub space: Option<satchel.fs.DiskSpace> = .None
+    /// Whether the space query has finished (or was intentionally skipped, e.g. network drives).
+    pub space_known: bool = false
+    /// Whether Eject is offered for this drive.
+    pub eject: bool = false
+    /// Linux block device (`/dev/sdb1`), for `udisksctl`.
+    pub device: Option<str> = .None
+    /// Volume identity read with the list for ejectable drives ([`satchel.volumes.identity`]).
+    pub id: Option<str> = .None
+}
+
+/// The space, once it's read and there is any.
+priv fn Drive.room(d: Drive) -> Option<satchel.fs.DiskSpace> {
+    if d.space is .Some(s) && s.total > 0 { .Some(s) } else { .None }
+}
+
+/// True when space is known and usage is at or above [`LOW_SPACE_THRESHOLD`] (red bar).
+pub fn Drive.is_low_space(d: Drive) -> bool { if d.room() is .Some(s) { s.used_fraction() >= LOW_SPACE_THRESHOLD } else { false } }
+
+/// Fraction of capacity used (0 to 1), when total capacity is known and non-zero.
+pub fn Drive.used_fraction(d: Drive) -> Option<f32> { if d.room() is .Some(s) { .Some(s.used_fraction()) } else { .None } }
+
+/// Human-readable space line under the bar, matching Windows Explorer ("120 GB free of 500 GB").
+pub fn Drive.space_text(d: Drive) -> str {
+    if d.room() is .Some(s) { return "${satchel.fs.fmt_size(s.free)} free of ${satchel.fs.fmt_size(s.total)}" }
+    if d.kind is .Network { return "Network drive" }
+    if !d.space_known { return "" }
+    if d.kind is .Optical { "No disc inserted" } else { "Space unavailable" }
+}
+
+/// Short subtitle for the drive when its path isn't already in its name (e.g. `/mnt/local`).
+pub fn Drive.subtitle(d: Drive) -> Option<str> {
+    let p = d.path.to_str_lossy()
+    if std.os.windows() || d.name.contains(p) { d.fs_type.clone() } else { .Some(p) }
+}
+
+/// The drive as Eject takes it.
+pub fn Drive.to_volume(d: Drive) -> satchel.volumes.Volume {
+    satchel.volumes.Volume { name: d.name.clone(), path: d.path.clone(), eject: d.eject, device: d.device.clone(), id: d.id.clone() }
+}
+
+/// Live state of a pane showing the Drives view.
+pub struct Drives {
+    pub items: Vec<Drive>
+    /// Indices into `items` passing the current filter.
+    pub visible: Vec<u64>
+    /// The cursor, an index into `visible`: the selected drive, unless `none`.
+    pub sel: u64 = 0
+    /// Nothing is selected (a click in empty space). The cursor stays, for the arrow keys.
+    pub none: bool = false
+    /// Where per-drive space answers land.
+    pub inbox: satchel.volinfo.DrivesInbox
+}
+
+pub fn Drives.new(move items: Vec<Drive>) -> Drives {
+    let visible: Vec<u64> = [i for i in 0..items.len()]
+    Drives { items: move items, visible: move visible, inbox: satchel.volinfo.DrivesInbox.new() }
+}
+
+/// The view is left, hidden or closed: no space answer is wanted any more.
+pub fn Drives.leave(mut d: Drives, mut q: satchel.volinfo.Queue) { d.inbox.forget(mut q) }
+
+/// Asks for the space of every drive but the network ones; the queue then says what to read
+/// ([`satchel.volinfo.Queue.start`]).
+pub fn Drives.ask_spaces(mut d: Drives, mut q: satchel.volinfo.Queue) {
+    let paths: Vec<std.path.OsPath> = []
+    for x in mut d.items {
+        x.space_known = x.kind is .Network
+        if x.space_known { x.space = .None } else { paths.push(x.path.clone()) }
+    }
+    let _ = satchel.volinfo.ask_drives(mut q, mut d.inbox, paths)
+}
+
+/// Lands any space answers that arrived since the last time. True when anything changed.
+pub fn Drives.poll_spaces(mut d: Drives) -> bool {
+    let changed = false
+    for (path, space) in d.inbox.take_all() {
+        for x in mut d.items {
+            if x.path == path && (!x.space_known || x.space != space) {
+                x.space = space
+                x.space_known = true
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// True while any drive is still waiting for its space query to answer.
+pub fn Drives.spaces_pending(d: Drives) -> bool { d.items.any { x => !x.space_known } }
+
+/// The selected drive's place in `items`, if any.
+pub fn Drives.selected(d: Drives) -> Option<u64> { if d.none { .None } else { d.visible.get_cloned(d.sel) } }
+
+/// Filters visible drives by `query` (case-insensitive substring match on name or path), keeping
+/// selection on `keep` (a drive's path) when it still matches. With nothing selected, only a query
+/// selects a drive: clearing one, or a refresh, doesn't.
+pub fn Drives.refilter(mut d: Drives, query: str, keep: Option<std.path.OsPath>) {
+    let q = query.trim().lower()
+    d.visible = [i for i in 0..d.items.len() if q.is_empty() || d.items[i].lower.contains(q) || d.items[i].path.to_str_lossy().lower().contains(q)]
+    let by_path: Option<u64> = if keep is .Some(k) { d.visible.find_index({ i => d.items[i].path == k }) } else { .None }
+    let by_prefix: Option<u64> = if q.is_empty() { .None } else { d.visible.find_index({ i => d.items[i].lower.starts_with(q) }) }
+    d.none = d.none && q.is_empty() && by_path is .None
+    d.sel = by_path ?? by_prefix ?? 0
+}
+
+pub fn Drives.select(mut d: Drives, i: u64) {
+    if d.visible.is_empty() { return }
+    d.sel = std.num.min(i, d.visible.len() - 1)
+    d.none = false
+}
+
+/// Selects nothing.
+pub fn Drives.deselect(mut d: Drives) { d.none = true }
+
+pub fn Drives.step(mut d: Drives, cols: u64, dx: i64, dy: i64) {
+    if d.visible.is_empty() { return }
+    d.select(satchel.grid.step(d.sel, std.num.max(cols, 1), d.visible.len(), dx, dy))
+}
+
+/// Lists the drives on this machine, for the user named `user` ([`satchel.volumes.user_name`]).
+/// Touches the OS/disk: call on a worker.
+pub fn list(user: str) -> Vec<Drive> needs { satchel.Os } {
+    let v = match std.os.target() {
+        .Windows => windows_list()
+        .MacOs => from_mac_volumes(satchel.volumes.mac_boot_name(), satchel.volumes.list(user))
+        _ => from_linux_mounts(std.sys.Fs.read("/proc/self/mounts") ?? [], user)
+    }
+    for d in mut v { if d.eject && d.id is .None { d.id = satchel.volumes.identity(d.path) } }
+    v
+}
+
+// ---- Windows -------------------------------------------------------------------------------
+
+pub const DRIVE_REMOVABLE: u32 = 2
+pub const DRIVE_FIXED: u32 = 3
+pub const DRIVE_REMOTE: u32 = 4
+pub const DRIVE_CDROM: u32 = 5
+pub const DRIVE_RAMDISK: u32 = 6
+
+pub fn windows_drive_kind(raw: u32) -> DriveKind {
+    match raw {
+        DRIVE_FIXED => .Fixed
+        DRIVE_REMOVABLE => .Removable
+        DRIVE_CDROM => .Optical
+        DRIVE_REMOTE => .Network
+        DRIVE_RAMDISK => .RamDisk
+        _ => .Other
+    }
+}
+
+/// Formats a Windows drive's display name as Explorer does: `"{label} (C:)"` when labeled, else
+/// `"Local Disk (C:)"`, `"Removable Disk (E:)"`, `"CD/DVD Drive (F:)"`, `"Network Drive (Z:)"`.
+pub fn windows_drive_name(letter: str, kind: DriveKind, label: Option<str>) -> str {
+    let said = (label ?? "").trim()
+    if !said.is_empty() { return "$said ($letter:)" }
+    let what = match kind {
+        .Fixed => "Local Disk"
+        .Removable => "Removable Disk"
+        .Optical => "CD/DVD Drive"
+        .Network => "Network Drive"
+        .RamDisk => "RAM Disk"
+        .Other => "Drive"
+    }
+    "$what ($letter:)"
+}
+
+/// The drives in a bitmask, each with its type and, but for network drives, its label and file
+/// system.
+pub fn from_windows_drives(mask: u32, raw_kind: (u8) -> u32, info: (u8, DriveKind) -> (Option<str>, Option<str>)) -> Vec<Drive> {
+    let out: Vec<Drive> = []
+    for i: u32 in 0..26 {
+        if (mask >> i) & 1 == 0 { continue }
+        let l: u8 = 'A' + i.to_u8()
+        let letter = std.text.from_scalar(l.to_u32())
+        let kind = windows_drive_kind(raw_kind(l))
+        let known: (Option<str>, Option<str>) = if kind is .Network { (.None, .None) } else { info(l, kind) }
+        let name = windows_drive_name(letter, kind, known.0)
+        let system = known.1 ?? ""
+        out.push(Drive {
+            lower: name.lower()
+            name: move name
+            path: std.path.OsPath.from_str("$letter:\\")
+            kind
+            fs_type: if system.trim().is_empty() { .None } else { .Some(system) }
+            space_known: kind is .Network
+            eject: kind is .Removable | .Optical
+        })
+    }
+    out
+}
+
+priv fn windows_list() -> Vec<Drive> needs { satchel.Os } {
+    let (mask, all) = satchel.volumes.win_drives()
+    from_windows_drives(mask, { l => all[(l - 'A').to_u64()].kind }) { l, _ =>
+        let d = all[(l - 'A').to_u64()]
+        (d.label.clone(), d.system.clone())
+    }
+}
+
+// ---- macOS ---------------------------------------------------------------------------------
+
+/// Builds macOS's Drives list from the boot volume name and mounted `/Volumes` entries.
+pub fn from_mac_volumes(boot_name: Option<str>, mounted: Vec<satchel.volumes.Volume>) -> Vec<Drive> {
+    let boot = boot_name.clone() ?? ""
+    if boot.trim().is_empty() { boot = "Macintosh HD" }
+    let out: Vec<Drive> = [Drive { lower: boot.lower(), name: move boot, path: std.path.OsPath.from_str("/"), kind: .Fixed }]
+    for v in mounted {
+        out.push(Drive {
+            name: v.name.clone(), lower: v.name.lower(), path: v.path.clone(), kind: .Removable
+            eject: v.eject, device: v.device.clone(), id: v.id.clone()
+        })
+    }
+    out
+}
+
+// ---- Linux ---------------------------------------------------------------------------------
+
+priv const LINUX_NET_FS: [str; 11] = ["nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "fuse.sshfs", "davfs", "9p", "glusterfs", "ceph"]
+
+priv const LINUX_SKIP_PREFIXES: [str; 12] =
+    ["/boot", "/dev", "/etc", "/lib", "/proc", "/run", "/snap", "/sys", "/usr", "/var/lib/containerd", "/var/lib/docker", "/var/snap"]
+
+priv const LINUX_PSEUDO_FS: [str; 22] = [
+    "autofs", "binfmt_misc", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts", "devtmpfs", "efivarfs", "fusectl",
+    "hugetlbfs", "mqueue", "nsfs", "overlay", "proc", "pstore", "securityfs", "squashfs", "sysfs", "tmpfs", "tracefs",
+]
+
+/// Where `volumes` looks: user mounts, which it lists itself.
+priv const USER_MOUNTS: [str; 3] = ["/media/", "/run/media/", "/mnt/"]
+
+/// Builds Linux's Drives list from `/proc/self/mounts` text: `/` first, then user mounts (`/media`,
+/// `/run/media`, `/mnt`) and any other real local block-device mounts.
+pub fn from_linux_mounts(text: [u8], user: str) -> Vec<Drive> {
+    let slash = std.path.OsPath.from_str("/")
+    let root = Drive { name: "Root (/)", lower: "root (/)", path: slash.clone(), kind: .Fixed }
+    let mounts = satchel.volumes.mount_lines(text)
+    // Local block devices mounted anywhere else, a separate /home or /data.
+    let extra: Vec<Drive> = []
+    for m in mounts {
+        if m.kind.is_empty() { continue }
+        if m.at == slash {
+            root.device = m.from.clone()
+            root.fs_type = .Some(m.kind.clone())
+            continue
+        }
+        let dev = m.from.clone() ?? ""
+        if LINUX_PSEUDO_FS.any({ k => k == m.kind }) || !dev.starts_with("/dev/") || dev.starts_with("/dev/loop") { continue }
+        let p = m.at.to_str_lossy()
+        if LINUX_SKIP_PREFIXES.any({ pre => p == pre || p.starts_with("$pre/") }) || USER_MOUNTS.any({ pre => p.starts_with(pre) }) { continue }
+        extra.retain { d => !satchel.volumes.same(d.path, m.at) }
+        let name = if m.at.file_name() is .Some(n) { std.text.from_utf8_lossy(n) } else { p }
+        extra.push(Drive { lower: name.lower(), name: move name, path: m.at.clone(), kind: .Fixed, fs_type: .Some(m.kind.clone()), device: .Some(dev) })
+    }
+    let boot = root.device.clone()
+    let out: Vec<Drive> = [move root]
+    for v in satchel.volumes.from_mounts(text, user) {
+        let system: Option<str> = .None
+        for m in mounts { if !m.kind.is_empty() && m.at == v.path { system = .Some(m.kind.clone()) } }
+        let fs = system.clone() ?? ""
+        let kind: DriveKind =
+            if LINUX_NET_FS.any({ k => k == fs }) { .Network }
+            else if fs == "iso9660" || fs == "udf" { .Optical }
+            else if v.eject { .Removable }
+            else { .Fixed }
+        out.push(Drive {
+            name: v.name.clone(), lower: v.name.lower(), path: v.path.clone(), kind, fs_type: move system
+            space_known: kind is .Network, eject: v.eject, device: v.device.clone(), id: v.id.clone()
+        })
+    }
+    for d in move extra {
+        // A folder of the root disk mounted somewhere else isn't another disk.
+        if d.device == boot || out.any({ o => satchel.volumes.same(o.path, d.path) }) { continue }
+        out.push(move d)
+    }
+    out
+}

@@ -1,0 +1,171 @@
+/// Archives made byte by byte for the tests, including ones no tool would write.
+namespace satchel.archive.made
+
+/// Whether tool `name` is here; says so when it isn't, as what it would check goes unchecked.
+pub fn has(name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if std.sys.which(name, .AllowScripts) is .Some(_) { return true }
+    std.sys.Stdio.eprintln("no $name: skipped")
+    false
+}
+
+/// Runs a program: what it printed.
+pub fn run(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { c.args.push(argv[i].clone()) }
+    std.sys.Process.run(c)?.stdout
+}
+
+/// Bytes nothing compresses (a fixed xorshift stream).
+@overflow(wrap)
+pub fn noise(n: u64) -> Vec<u8> {
+    let x: u64 = 0x9E37_79B9_7F4A_7C15
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        v.push((x & 0xFF).to_u8())
+    }
+    v
+}
+
+/// Writes `bytes` as `name` and opens it for reading; its size is `bytes`'.
+pub fn put(t: std.r#test.TempDir, name: str, bytes: [u8]) -> satchel.fs.File from {} needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
+    let path = t.join(name)?
+    let own: Vec<u8> = Vec.with_capacity(bytes.len())
+    own.push_bytes(bytes)
+    std.sys.Fs.write(path, own)?
+    open(path)?
+}
+
+pub fn open(path: str) -> satchel.fs.File from {} needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.File.open(std.path.OsPath.from_str(path))? }
+
+/// A new file to write an archive to.
+pub fn create(path: str) -> satchel.fs.File from {} needs { satchel.Os } fails { satchel.fs.IoError } { satchel.fs.File.create_new(std.path.OsPath.from_str(path))? }
+
+/// A ZIP written record by record, for archives Satchel's writer would never make.
+pub struct Raw { pub data: std.bytes.Bytes, pub cd: std.bytes.Bytes, pub n: u16 }
+
+pub fn Raw.new() -> Raw { Raw { data: std.bytes.Bytes.new(), cd: std.bytes.Bytes.new(), n: 0 } }
+
+/// What a [`Raw`] entry says of itself.
+pub struct Says {
+    pub flags: u16 = 0
+    pub method: u16 = 0
+    pub crc: u32 = 0
+    pub csize: u32 = 0
+    pub size: u32 = 0
+    pub mode: u32 = 0o100644
+    pub extra: Vec<u8> = []
+    /// Points the directory at another entry's data, and writes none.
+    pub offset: Option<u32> = .None
+}
+
+/// An entry: its name, what it declares, and its data as stored.
+pub fn Raw.entry(mut r: Raw, name: str, says: Says, body: [u8]) {
+    let off = says.offset ?? r.data.len().to_u32()
+    if says.offset is .None {
+        r.data.push_u32_le(0x04034b50)
+        r.data.push_u16_le(20)
+        fields(mut r.data, name, says)
+        r.data.push_u16_le(0)
+        r.data.push_str(name)
+        r.data.push_bytes(body)
+    }
+    r.cd.push_u32_le(0x02014b50)
+    r.cd.push_u16_le(3 << 8 | 20)
+    r.cd.push_u16_le(20)
+    fields(mut r.cd, name, says)
+    r.cd.push_u16_le(says.extra.len().to_u16())
+    for _ in 0..3 { r.cd.push_u16_le(0) }
+    r.cd.push_u32_le(says.mode << 16)
+    r.cd.push_u32_le(off)
+    r.cd.push_str(name)
+    r.cd.push_bytes(says.extra)
+    r.n += 1
+}
+
+priv fn fields(mut b: std.bytes.Bytes, name: str, says: Says) {
+    b.push_u16_le(says.flags)
+    b.push_u16_le(says.method)
+    b.push_u32_le(0x210000)
+    b.push_u32_le(says.crc)
+    b.push_u32_le(says.csize)
+    b.push_u32_le(says.size)
+    b.push_u16_le(name.len().to_u16())
+}
+
+pub fn Raw.stored(mut r: Raw, name: str, body: [u8]) {
+    r.entry(name, Says { crc: std.hash.crc32(body), csize: body.len().to_u32(), size: body.len().to_u32() }, body)
+}
+
+pub fn Raw.bytes(r: Raw) -> std.bytes.Bytes {
+    let v = r.data.clone()
+    v.push_bytes(r.cd)
+    v.push_u32_le(0x06054b50)
+    v.push_u32_le(0)
+    v.push_u16_le(r.n)
+    v.push_u16_le(r.n)
+    v.push_u32_le(r.cd.len().to_u32())
+    v.push_u32_le(r.data.len().to_u32())
+    v.push_u16_le(0)
+    v
+}
+
+pub fn deflated(b: [u8]) -> Vec<u8> { std.compress.deflate.deflate_level(b, 6) }
+
+/// `v` in octal, `width` digits.
+pub fn octal(v: u64, width: u64) -> str {
+    let s = ""
+    for i in 0..width { s.push_u64((v >> (3 * (width - 1 - i))) & 7) }
+    s
+}
+
+/// A ustar header block.
+pub fn tar_header(name: str, kind: u8, size: u64, link: str) -> Vec<u8> {
+    let h = Vec.zeroed_u8(512)
+    h.copy_from_str(0, name, 0, name.len())
+    h.copy_from_str(100, "0000644\0${"0001750\0".repeat(2)}", 0, 24)
+    h.copy_from_str(124, octal(size, 11), 0, 11)
+    h.copy_from_str(136, "14500000000", 0, 11)
+    h[156] = kind
+    h.copy_from_str(157, link, 0, link.len())
+    h.copy_from_str(257, "ustar\0${"0".repeat(2)}", 0, 8)
+    sum(mut h)
+    h
+}
+
+/// Sets a header's checksum.
+pub fn sum(mut h: Vec<u8>) {
+    h.copy_from_str(148, "        ", 0, 8)
+    let n: u64 = 0
+    for i in 0..512u64 { n += h[i].to_u64() }
+    h.copy_from_str(148, "${octal(n, 6)}\0 ", 0, 8)
+}
+
+/// A tar entry with its data, padded.
+pub fn tar_entry(mut out: std.bytes.Bytes, name: str, kind: u8, data: [u8], link: str) {
+    out.push_bytes(tar_header(name, kind, data.len(), link))
+    out.push_bytes(data)
+    out.resize((out.len() + 511) / 512 * 512, 0)
+}
+
+pub fn tar_end(mut out: std.bytes.Bytes) { out.resize(out.len() + 1024, 0) }
+
+/// One pax record: "<length> <key>=<value>\n", the length counting itself.
+pub fn pax_record(k: str, v: str) -> str {
+    let rest = " $k=$v\n"
+    let n = rest.len()
+    loop {
+        let s = "$n$rest"
+        if s.len() == n { return s }
+        n = s.len()
+    }
+}
+
+/// Gzipped `t`, in one member.
+pub fn gz(t: [u8]) -> std.bytes.Bytes {
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(std.compress.gzip.compress_level(t, 6))
+    v
+}

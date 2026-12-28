@@ -1,0 +1,364 @@
+/// The selection, as identities, against a plain model of it.
+namespace satchel.folder
+
+/// An item the model has selected.
+@derive(Eq, Show)
+struct Item { name: str, id: Option<satchel.fs.Ident> }
+
+/// A run: the pane, the folder it shows, what should be selected, an inline rename's operation done on disk and
+/// not told yet, and names a rename took an item from.
+struct Run {
+    d: std.path.OsPath
+    p: Pane
+    model: Vec<Item>
+    job: Option<Vec<(std.path.OsPath, std.path.OsPath)>> = .None
+    took: Vec<str> = []
+    made: u64 = 0
+    log: str = ""
+}
+
+fn Run.say(mut u: Run, what: str) { u.log.push("\n  $what") }
+
+/// The names on screen, in order.
+fn Run.rows(u: Run) -> Vec<str> { [u.p.f.entries[i.to_u64()].name.clone() for i in u.p.f.visible.entries()] }
+
+/// `names` as items: with the identity each one's entry has.
+fn Run.chose(u: Run, names: Vec<str>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for n in names {
+        if !out.any({ i => i.name == n }) { out.push(Item { name: n.clone(), id: if u.p.f.entries.find_index({ e => e.name == n }) is .Some(i) { u.p.f.entries[i].id } else { .None } }) }
+    }
+    out
+}
+
+fn has(model: Vec<Item>, name: str) -> bool { model.any({ i => i.name == name }) }
+
+/// Each item where its identity is now in the listing, as a read finds it: under its name while it's the item,
+/// else wherever it is, else under its name another of its kind (a file saved anew); then only what's shown.
+fn Run.reconcile(mut u: Run) {
+    let out: Vec<Item> = []
+    let rows = u.rows()
+    for m in u.model {
+        let entries: [satchel.fs.Entry] = u.p.f.entries
+        let under = std.slice.find_index(entries, { e => e.name == m.name })
+        let now: Option<u64> = .None
+        if under is .Some(i) && (m.id is .None || entries[i].id is .None || entries[i].id == m.id) { now = .Some(i) }
+        if now is .None && m.id is .Some(_) { now = std.slice.find_index(entries, { e => e.id == m.id }) }
+        if now is .None && under is .Some(i) && entries[i].id is .Some(a) && m.id is .Some(b) && a.same_kind(b) { now = .Some(i) }
+        let .Some(i) = now else { continue }
+        let name = entries[i].name.clone()
+        if rows.any({ r => r == name }) && !has(out, name) { out.push(Item { name, id: if entries[i].id is .Some(_) { entries[i].id } else { m.id } }) }
+    }
+    u.model = move out
+}
+
+/// Whether what an action would act on is exactly the model, and its totals are theirs.
+fn Run.holds(u: Run) -> bool needs { satchel.Os } {
+    let got: Vec<str> = [u.p.f.entries[i].name.clone() for i in u.p.f.targets()]
+    let want: Vec<str> = [m.name.clone() for m in u.model]
+    got.sort_by { a, b => a.cmp(b) }
+    want.sort_by { a, b => a.cmp(b) }
+    if got != want {
+        satchel.fs.tell("selected ${got}, not ${want}\nrows ${u.rows()}\nlabels ${u.p.f.labels.keys()}\nafter${u.log}")
+        return false
+    }
+    if u.p.f.updating() != u.p.f.targets().any({ i => u.p.f.labelled(u.p.f.entries[i]) }) { return false }
+    let .Some(sum) = u.p.f.picked_size() else { return true }
+    let (count, bytes, folders) = (0u64, 0u64, 0u64)
+    for i in u.p.f.targets() {
+        count += 1
+        if u.p.f.entries[i].is_dir { folders += 1 } else { bytes += u.p.f.entries[i].size }
+    }
+    if (sum.count, sum.bytes, sum.folders) == (count, bytes, folders) { return true }
+    satchel.fs.tell("totals $sum, not $count $bytes $folders\nafter${u.log}")
+    false
+}
+
+/// Times from the seed, so sorting by date is the same every run.
+fn stamp(path: std.path.OsPath, mut r: satchel.prop.Rng) needs { satchel.Os } {
+    let at = satchel.fs.Time { secs: 1_600_000_000 + r.below(1_000_000).to_i64(), nanos: 0 }
+    let _ = try satchel.fs.set_times(path, .Some(at), .None)
+}
+
+/// A new file, now and then with a folder.
+fn Run.add(mut u: Run, mut r: satchel.prop.Rng) needs { satchel.Os } fails { satchel.fs.IoError } {
+    u.made += 1
+    let stems = ["a", "B", "c", "img_", "Z"]
+    let exts = ["txt", "jpg", "md"]
+    let name = "${if r.one_in(5) { "." } else { "" }}${stems[r.below(5)]}${u.made}.${exts[r.below(3)]}"
+    satchel.fs.write(u.d.join_str(name), bytes(r.below(3000)))?
+    stamp(u.d.join_str(name), mut r)
+    if r.one_in(5) {
+        satchel.fs.create_dir(u.d.join_str("dir${u.made}"))?
+        stamp(u.d.join_str("dir${u.made}"), mut r)
+    }
+}
+
+/// Everything asked for is read, and waits to land.
+fn Run.read(mut u: Run) needs { satchel.Os } {
+    let _ = u.p.sync()
+    u.p.work()
+}
+
+/// Lands the reads (only those), and what they ask for in turn.
+fn Run.land_reads(mut u: Run) needs { satchel.Os } {
+    for _ in 0..20u64 {
+        u.read()
+        if u.p.came.is_empty() { return }
+        for a in move std.mem.take(mut u.p.came) { let (_lane, got) = move a; let _ = u.p.land(move got) }
+    }
+}
+
+/// The operation's outcome is told (only it): the reads it asks for are left on their way.
+fn Run.land_job(mut u: Run) needs { satchel.Os } {
+    if std.mem.take(mut u.job) is .Some(moved) { u.p.outcome(moved) }
+    u.read()
+}
+
+/// Everything lands, until nothing is on its way. A label always has a read coming that clears it: none is left.
+fn Run.settle(mut u: Run) -> bool needs { satchel.Os } {
+    u.land_job()
+    u.land_reads()
+    if u.p.f.labels.is_empty() && !u.p.f.is_loading() { return true }
+    satchel.fs.tell("a label outlived every read: ${u.p.f.labels.keys()}\nafter${u.log}")
+    false
+}
+
+/// A change of selection the user makes, or of the rows. False when there was nothing to do.
+fn Run.choose(mut u: Run, mut r: satchel.prop.Rng) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    let rows = u.rows()
+    let n = rows.len()
+    let i = r.below(std.num.max(n, 1))
+    match r.below(12) {
+        0 | 1 if n > 0 => {
+            u.p.f.select(i)
+            u.model = u.chose([rows[i].clone()])
+            u.say("click $i")
+        }
+        2 if n > 0 => {
+            u.p.f.toggle_mark(i)
+            let name = rows[i].clone()
+            if has(u.model, name) { u.model.retain { m => m.name != name } } else { for m in u.chose([name]) { u.model.push(m.clone()) } }
+            u.say("cmd-click $i")
+        }
+        3 if n > 0 => {
+            let a = std.num.min(u.p.f.selection.anchor, n - 1)
+            u.p.f.extend_to(i)
+            u.model = u.chose(std.slice.to_vec(rows[std.num.min(a, i)..std.num.max(a, i) + 1]))
+            u.say("shift-click $i (anchor $a)")
+        }
+        4 => {
+            u.p.f.select_all()
+            u.model = u.chose(rows)
+            u.say("select all")
+        }
+        5 => {
+            let _ = u.p.f.invert_selection()
+            u.model = u.chose([n.clone() for n in rows if !has(u.model, n)])
+            u.say("invert")
+        }
+        6 => {
+            let keys: [satchel.fs.SortKey; 5] = [.Name, .Kind, .Size, .Modified, u.p.f.sort.key]
+            let k = r.below(6)
+            if k == 5 { u.p.f.set_dirs_first(!u.p.f.sort.dirs_first) } else { u.p.f.set_sort(keys[k]) }
+            u.say("sort ${u.p.f.sort}")
+        }
+        7 => {
+            u.p.f.set_hidden(!u.p.f.show_hidden)
+            u.say("hidden files ${u.p.f.show_hidden}")
+        }
+        8 => {
+            // Typing chooses the row it finds; backspacing only shows more.
+            let c = r.pick(["a", "1", "z", "img", "q"])
+            u.p.f.type_filter(c)
+            u.model = u.chose(if u.p.f.visible.is_empty() { [] } else { [u.p.cursor()] })
+            for _ in 0..c.len() { u.p.f.erase() }
+            u.say("type $c, backspace")
+        }
+        9 => {
+            let glob = r.pick(["*.jpg", "a*", "*1*", "img_*", "*.md", "dir*"])
+            let hows: [satchel.select.How; 3] = [.Replace, .Add, .Remove]
+            let how = hows[r.below(3)]
+            let .Some(g) = (try satchel.pattern.Glob.name(glob, .Insensitive)).ok() else { return false }
+            let hits = u.p.f.matching(g)
+            let found = u.chose([rows[k].clone() for k in 0..n if hits.contains(k)])
+            let _ = u.p.f.apply_matches(hits, how)
+            match how {
+                .Replace => u.model = found
+                .Add => for m in found { if !has(u.model, m.name) { u.model.push(m.clone()) } }
+                .Remove => u.model.retain { m => !has(found, m.name) }
+            }
+            u.say("pattern $glob $how")
+        }
+        10 => {
+            // The view changes: the selection doesn't.
+            u.p.f.view = if u.p.f.view is .Columns { .List } else { .Columns }
+            u.say("view ${u.p.f.view}")
+        }
+        11 if u.job is .None && !u.p.f.updating() && u.p.f.selected() is .Some(_) => {
+            // An inline rename: started (it, alone, selected), then cancelled, or done on disk (to a new name, or
+            // one that's taken) and not told yet.
+            let e = if u.p.f.selected() is .Some(e) { e.name.clone() } else { "" }
+            u.p.click(e)
+            u.model = u.chose([e.clone()])
+            if r.one_in(3) {
+                u.say("rename, cancelled")
+                return true
+            }
+            let other = [n.clone() for n in rows if n != e]
+            let to = if r.one_in(2) && !other.is_empty() { other[0].clone() } else { "ren${r.below(100_000)}.txt" }
+            let (from, path) = u.p.rename(to)
+            let ok = satchel.fs.exists(from) && !satchel.fs.exists(path)
+            if ok { satchel.fs.rename(from, path)? }
+            u.job = .Some(if ok { [(from, path)] } else { [] })
+            u.took.push(e.clone())
+            u.say("rename $e to $to${if ok { "" } else { " (refused)" }}")
+        }
+        _ => return false
+    }
+    true
+}
+
+/// The disk changes; a read is asked for, and lands now or is left on its way.
+fn Run.disturb(mut u: Run, step: u64, mut r: satchel.prop.Rng) needs { satchel.Os } fails { satchel.fs.IoError } {
+    let names = satchel.fs.names_in(u.d)?
+    names.sort_by { a, b => a.cmp(b) }
+    let what = r.below(4)
+    if what == 0 || names.is_empty() {
+        u.add(mut r)?
+        u.say("disk: added")
+    } else {
+        let n = names[r.below(names.len())].clone()
+        let at = u.d.join_path(n)
+        let dir = satchel.fs.is_dir(at)
+        if what == 1 {
+            if dir { satchel.fs.remove_dir(at)? } else { satchel.fs.remove_file(at)? }
+            u.say("disk: removed ${satchel.fs.lossy(n)}")
+        } else if what == 2 {
+            satchel.fs.rename(at, u.d.join_str("moved$step-${satchel.fs.lossy(n)}"))?
+            u.say("disk: renamed ${satchel.fs.lossy(n)} to moved$step-…")
+        } else {
+            // Replaced by another kind of item, under the same name.
+            if dir { satchel.fs.remove_dir(at)?; satchel.fs.write(at, "was a folder")? } else { satchel.fs.remove_file(at)?; satchel.fs.create_dir(at)? }
+            stamp(at, mut r)
+            u.say("disk: replaced ${satchel.fs.lossy(n)} by another kind")
+        }
+    }
+    u.p.reload()
+    if r.one_in(2) { u.land_reads(); u.say("reload") } else { u.say("reload asked") }
+}
+
+/// One step of a run. False when something is wrong.
+fn Run.step(mut u: Run, step: u64, mut r: satchel.prop.Rng) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    let what = r.below(14)
+    let astray = what == 13 && r.one_in(3)
+    match what {
+        0 | 1 | 2 | 3 | 4 => { if !u.choose(mut r)? { return true } }
+        5 | 6 => u.disturb(step, mut r)?
+        7 => {
+            let m = u.p.f.memo()
+            // The operation's outcome comes while the tab is hidden: it isn't about what's on screen.
+            let meanwhile = r.one_in(2)
+            if meanwhile { u.job = .None }
+            let req = u.p.next()
+            u.p.f.show(req, move m, mut u.p.q)
+            u.land_reads()
+            u.say("tab hidden and shown${if meanwhile { " (outcome landed meanwhile)" } else { "" }}")
+        }
+        8 => {
+            // Into the selected folder and back, the folder it came from selected.
+            let to: Option<str> = if u.p.f.selected() is .Some(e) && e.is_dir { .Some(e.name.clone()) } else { .None }
+            if to is .Some(dir) && u.p.f.selection.marked.len() <= 1 && !u.p.f.updating() {
+                u.p.into()
+                if !u.settle() { return false }
+                if u.p.f.cwd != u.d {
+                    u.p.up()
+                    if !u.settle() || u.p.f.cwd != u.d { return false }
+                    u.model = u.chose([dir.clone()])
+                }
+                u.say("into $dir and back")
+            } else {
+                return true
+            }
+        }
+        9 => { u.land_reads(); u.say("reads land") }
+        10 => { u.land_job(); u.say("outcome lands") }
+        11 => { if !u.settle() { return false }; u.say("everything lands") }
+        12 => {
+            // Something new under a name a rename took an item from, a file or a folder.
+            let gone = [n.clone() for n in u.took if !satchel.fs.exists(u.d.join_str(n))]
+            if gone.is_empty() { return true }
+            let at = u.d.join_str(gone[gone.len() - 1])
+            if r.one_in(2) { satchel.fs.create_dir(at)? } else { satchel.fs.write(at, "newcomer")? }
+            stamp(at, mut r)
+            u.say("disk: ${gone[gone.len() - 1]} made again")
+        }
+        13 if astray => {
+            // A navigation to a folder that isn't there, left on its way: it fails when it lands.
+            u.p.go(u.d.join_str("not-here"), .New, [])
+            u.say("go to a missing folder")
+        }
+        _ => {
+            // A listing too big to look through when a rename lands, or not.
+            u.p.f.scan_max = if u.p.f.scan_max == 0 { SCAN_MAX } else { 0 }
+            u.say("scan_max ${u.p.f.scan_max}")
+        }
+    }
+    u.read()
+    u.reconcile()
+    u.holds()
+}
+
+fn run_case(d: std.path.OsPath, mut r: satchel.prop.Rng) -> bool needs { satchel.Os } fails { satchel.fs.IoError } {
+    satchel.fs.create_dir(d)?
+    let p = Pane.on(d)
+    p.places = [d.clone()]
+    let u = Run { d: d.clone(), p: move p, model: [] }
+    for _ in 0..10u64 { u.add(mut r)? }
+    let req = u.p.next()
+    u.p.f.request(req, d.clone(), .Reload, [], false)
+    if !u.settle() { return false }
+    u.model = u.chose(if u.p.f.selected() is .Some(e) { [e.name.clone()] } else { [] })
+    for step in 0..40u64 { if !u.step(step, mut r)? { return false } }
+    u.settle()
+}
+
+/// `cases` runs, each in a folder of its own under `top`. Whether the model held in all of them.
+fn holds_in(top: std.path.OsPath, cases: u64) -> bool needs { satchel.Os, std.Unsafe } {
+    let n: u64 = 0
+    let bad = satchel.prop.check("selection_model", cases) { mut r =>
+        n += 1
+        let d = top.join_str("run$n")
+        let ok = try run_case(d, mut r)
+        if ok is .Err(e) { satchel.fs.tell("run $n: $e") }
+        // Thousands of them would fill a disk.
+        let gone: u64 = 0
+        let _ = try satchel.delete.remove_tree(d, satchel.mounts.Mounts.read(), { _ => true }, mut gone)
+        ok == .Ok(true)
+    }
+    bad is .None
+}
+
+/// Random runs of what changes the selection or the rows it's on: clicks, ⌘-clicks, ⇧-clicks, ⌘A, Invert, Select
+/// by Pattern, typing a filter and backspacing, an inline rename started and cancelled or done, sorts, Folders
+/// First, hidden files, the column view, files added, removed, renamed and replaced by another kind of item on
+/// disk, the name a rename took an item from made again, reloads asked for and left on their way while any of those
+/// happen, a tab hidden and shown again, going into a folder and back, and going to a folder that isn't there; now
+/// and then in a listing too big to look through when a rename lands.
+///
+/// Everything asked for is read before the next step, and lands only when the run says. A choice makes the model what
+/// was chosen; anything else only finds each item where its identity is now and takes out what isn't shown. After
+/// every step, what an action would act on is exactly the model, and its totals are theirs.
+test "the selection matches a model whatever happens" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-model") { t => assert holds_in(satchel.fs.real(t), 48) }?
+    }
+}
+
+/// The same runs and thousands more after them, for before a release: they take minutes.
+@tag("bench")
+test "the selection matches a model in 5,000 runs" {
+    provide { satchel.Live, std.Unsafe } {
+        std.r#test.with_temp_dir("satchel-model") { t => assert holds_in(satchel.fs.real(t), 5_000) }?
+    }
+}

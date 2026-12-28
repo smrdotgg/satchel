@@ -1,0 +1,328 @@
+/// The freedesktop.org pieces: the shared MIME database's globs, `mimeapps.list`,
+/// `mimeinfo.cache`, desktop files and their `Exec` lines. Nothing here touches the disk, so every
+/// platform's tests read them.
+namespace satchel.openwith
+
+/// `s` without the white space around it, whatever white space that is.
+pub fn trim(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() && is_space(s.scalar_at(from)) { from = after(s, from) }
+    let to = s.len()
+    while to > from {
+        let at = s.char_start_before(to)
+        if !is_space(s.scalar_at(at)) { break }
+        to = at
+    }
+    s[from..to]
+}
+
+priv fn is_space(c: u32) -> bool { if std.text.Char.check(c) is .Some(k) { std.text.is_whitespace(k) } else { false } }
+
+/// Where the character at `at` ends.
+priv fn after(s: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+    end
+}
+
+/// `s` around its first `sep`, a single ASCII character.
+priv fn cut(s: str, sep: u8) -> Option<(str, str)> {
+    let at = s.find_byte_from(0, { c => c == sep })?
+    .Some((s[..at].clone(), s[at + 1..].clone()))
+}
+
+/// The MIME type `globs2` gives `name` (its `weight:type:glob` lines): the highest weight wins,
+/// then the longest pattern. Patterns match the whole name, case aside unless the line ends in
+/// `:cs`.
+pub fn mime_from_globs(globs2: str, name: str) -> Option<(u32, str)> {
+    let lower = name.lower()
+    // A case-sensitive match beats one that ignores case (the spec tries them in that order).
+    let best: Option<GlobHit> = .None
+    for line in globs2.lines() {
+        if line.starts_with("#") { continue }
+        let parts = line.splitn(":", 4)
+        if parts.len() < 3 { continue }
+        let .Some(weight) = weight_of(parts[0]) else { continue }
+        let cs = parts.len() == 4 && parts[3].split(",").contains("cs")
+        let glob: view str = parts[2]
+        let hit = if cs { glob_match(glob, name) } else { glob_match(glob.lower(), lower) }
+        if !hit { continue }
+        let beaten = match best {
+            .Some(b) => (weight, if cs { 1u8 } else { 0u8 }, glob.len()) > (b.weight, if b.cs { 1u8 } else { 0u8 }, b.length)
+            .None => true
+        }
+        if beaten { best = .Some(GlobHit { weight, cs, length: glob.len(), mime: parts[1].clone() }) }
+    }
+    if move best is .Some(b) { .Some((b.weight, b.mime.clone())) } else { .None }
+}
+
+priv struct GlobHit { weight: u32, cs: bool, length: u64, mime: str }
+
+priv fn weight_of(s: str) -> Option<u32> {
+    let n = s.parse_u64() ?? std.u64.MAX
+    if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// A shell glob over a whole name: `*`, `?` and `[…]`.
+priv fn glob_match(glob: str, name: str) -> bool {
+    try { satchel.pattern.Glob.name(glob, .Sensitive)?.matches(name) } catch { satchel.Refused { .. } => false }
+}
+
+/// One `mimeapps.list`: its three sections, each `type=a.desktop;b.desktop;`.
+@derive(Eq, Show, Default)
+pub struct MimeApps {
+    pub defaults: Vec<(str, Vec<str>)> = []
+    pub added: Vec<(str, Vec<str>)> = []
+    pub removed: Vec<(str, Vec<str>)> = []
+}
+
+/// Reads the `type=id;id;` lines of `[section]` from a key file (mimeapps.list, mimeinfo.cache).
+priv fn key_list(text: str, section: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let inside = false
+    for raw in text.lines_views() {
+        let line = trim(raw).to_owned()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.len() >= 2 && line.starts_with("[") && line.ends_with("]") {
+            inside = line[1..line.len() - 1] == section
+            continue
+        }
+        if !inside { continue }
+        if cut(line, '=') is .Some(kv) {
+            out.push((trim(kv.0).to_owned(), [trim(id).to_owned() for id in kv.1.split(";") if !trim(id).is_empty()]))
+        }
+    }
+    out
+}
+
+pub fn parse_mimeapps(text: str) -> MimeApps {
+    MimeApps {
+        defaults: key_list(text, "Default Applications")
+        added: key_list(text, "Added Associations")
+        removed: key_list(text, "Removed Associations")
+    }
+}
+
+/// `mimeinfo.cache`'s `[MIME Cache]`: each type's apps.
+pub fn parse_mimeinfo_cache(text: str) -> Vec<(str, Vec<str>)> { key_list(text, "MIME Cache") }
+
+/// What Open With needs from a `.desktop` file.
+@derive(Eq, Show)
+pub struct Desktop {
+    pub name: str
+    pub exec: str
+    pub mimes: Vec<str>
+    /// `Hidden=true`: deleted, as if it weren't there.
+    pub hidden: bool
+}
+
+/// `s` up to the first of `stops`, or all of it.
+priv fn before_any(s: str, stops: str) -> str {
+    let at = s.find_byte_from(0, { c => stops.find_byte_from(0, { d => c == d }) is .Some(_) }) ?? s.len()
+    s[..at]
+}
+
+/// The `[Desktop Entry]` of a desktop file, for an application with an `Exec` line. `lang` is
+/// `$LANG` (`de_DE.UTF-8`), for a translated name.
+pub fn parse_desktop(text: str, lang: str) -> Option<Desktop> {
+    let full = before_any(lang, ".@")
+    let short = before_any(full, "_")
+    let key_full = "Name[$full]"
+    let key_short = "Name[$short]"
+    let name: Option<str> = .None
+    let name_full: Option<str> = .None
+    let name_short: Option<str> = .None
+    let exec: str = ""
+    let mimes: Vec<str> = []
+    let hidden = false
+    let app = true
+    let inside = false
+    for raw in text.lines_views() {
+        let line = trim(raw).to_owned()
+        if line.starts_with("[") {
+            inside = line == "[Desktop Entry]"
+            continue
+        }
+        if !inside { continue }
+        let .Some(kv) = cut(line, '=') else { continue }
+        let k: view str = trim(kv.0)
+        let v = trim(kv.1).to_owned()
+        if k == "Name" { name = .Some(v.clone()) }
+        else if k == "Exec" { exec = unescape_value(v) }
+        else if k == "MimeType" { mimes = [m.clone() for m in v.split(";") if !m.is_empty()] }
+        else if k == "Hidden" { hidden = v == "true" }
+        else if k == "Type" { app = v == "Application" }
+        else if !full.is_empty() && k == key_full { name_full = .Some(v.clone()) }
+        else if !short.is_empty() && k == key_short { name_short = .Some(v.clone()) }
+    }
+    if exec.is_empty() || !app { return .None }
+    if name_short is .None { name_short = move name }
+    if name_full is .None { name_full = move name_short }
+    let .Some(called) = name_full else { return .None }
+    .Some(Desktop { name: called, exec, mimes, hidden })
+}
+
+/// A desktop file value's escapes: `\s` `\n` `\t` `\r` `\\`.
+pub fn unescape_value(v: str) -> str {
+    let out = std.text.with_capacity(v.len())
+    let at: u64 = 0
+    while at < v.len() {
+        let slash = v.find_byte_from(at, { c => c == '\\' }) ?? v.len()
+        out.push(v[at..slash])
+        if slash == v.len() { break }
+        if slash + 1 == v.len() { out.push("\\"); break }
+        let next = v.byte(slash + 1)
+        at = slash + 2
+        if next == 's' { out.push(" ") }
+        else if next == 'n' { out.push("\n") }
+        else if next == 't' { out.push("\t") }
+        else if next == 'r' { out.push("\r") }
+        else if next == '\\' { out.push("\\") }
+        // Anything else stays as it was, backslash included.
+        else { out.push("\\"); at = slash + 1 }
+    }
+    out
+}
+
+/// An `Exec` line's arguments with its quoting undone: `"…"` quotes, where `\"` `` \` `` `\$` `\\`
+/// are escapes.
+priv fn exec_args(exec: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let cur: str = ""
+    let quoted = false
+    let any = false
+    let at: u64 = 0
+    while at < exec.len() {
+        let end = after(exec, at)
+        let c = exec.scalar_at(at)
+        if c == '"' {
+            quoted = !quoted
+            any = true
+        } else if c == '\\' && quoted && end < exec.len() && is_escaped(exec.byte(end)) {
+            cur.push(exec[end..end + 1])
+            end += 1
+        } else if is_space(c) && !quoted {
+            if any || !cur.is_empty() { args.push(std.mem.take(mut cur)) }
+            any = false
+        } else {
+            cur.push(exec[at..end])
+        }
+        at = end
+    }
+    if any || !cur.is_empty() { args.push(cur) }
+    args
+}
+
+priv fn is_escaped(c: u8) -> bool { c == '"' || c == '`' || c == '$' || c == '\\' }
+
+/// Whether an argument holds the field code of one file, `%f` or `%u`. `%%` is a percent sign, so
+/// "%%f" is the text "%f".
+priv fn takes_one(a: str) -> bool {
+    let at: u64 = 0
+    while at + 1 < a.len() {
+        if a.byte(at) != '%' { at += 1; continue }
+        if a.byte(at + 1) == 'f' || a.byte(at + 1) == 'u' { return true }
+        at += 2
+    }
+    false
+}
+
+/// One command line, its field codes filled in: `one` for `%f` and `%u`, all the `files` for `%F`
+/// and `%U`, and the files at the end when the line has no place for them.
+priv fn expand(args: Vec<str>, files: Vec<std.path.OsPath>, one: Option<std.path.OsPath>, at_end: bool) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    for a in args {
+        if a == "%F" || a == "%U" {
+            for f in files { out.push(f.clone()) }
+            continue
+        }
+        let s = std.bytes.Bytes.new()
+        let dropped = false
+        let at: u64 = 0
+        while at < a.len() {
+            let mark = a.find_byte_from(at, { c => c == '%' }) ?? a.len()
+            s.push_str(a[at..mark])
+            if mark == a.len() { break }
+            if mark + 1 == a.len() { dropped = true; break }
+            let code = a.byte(mark + 1)
+            at = after(a, mark + 1)
+            if code == '%' { s.push_byte('%'); continue }
+            if code == 'f' || code == 'u' {
+                if one is .Some(f) { s.push_bytes(f.view_of()); continue }
+            }
+            dropped = true
+        }
+        if !(s.is_empty() && dropped) { out.push(std.path.OsPath.from_owned_bytes(move s)) }
+    }
+    if at_end { for f in files { out.push(f.clone()) } }
+    out
+}
+
+/// The command lines an `Exec` line gives for `files`: its quoting undone, `%f`/`%u` with one
+/// file per run (so one run for each file), `%F`/`%U` with all of them, `%%` a percent sign, and
+/// the other field codes dropped. A line with no file field gets the files at the end. Each
+/// file goes in as it is, byte for byte (a name that isn't UTF-8 too), as one argument.
+pub fn exec_argv(exec: str, files: Vec<std.path.OsPath>) -> Vec<Vec<std.path.OsPath>> {
+    let args = exec_args(exec)
+    let single = args.any({ a => takes_one(a) })
+    let multi = args.contains("%F") || args.contains("%U")
+    let runs: Vec<Vec<std.path.OsPath>> = []
+    if single && !multi {
+        for f in files { runs.push(expand(args, files, .Some(f.clone()), false)) }
+    } else {
+        runs.push(expand(args, files, .None, !single && !multi))
+    }
+    runs.retain { r => !r.is_empty() }
+    runs
+}
+
+/// Where the desktop file with id `id` may be in `apps` (each applications folder), in order:
+/// `dir/id`, then `dir/a/b.desktop` for `a-b.desktop`. Nothing for an id that isn't one: it's a
+/// file name ending in `.desktop`, so one with a separator, a NUL, `..` or a leading dot (from a
+/// damaged or hostile `mimeapps.list`) never reaches outside the folders.
+pub fn desktop_paths(apps: Vec<std.path.OsPath>, id: str) -> Vec<std.path.OsPath> {
+    let out: Vec<std.path.OsPath> = []
+    if !is_name(id) || !id.ends_with(".desktop") { return out }
+    let dash = id.find_byte_from(0, { c => c == '-' })
+    for dir in apps {
+        out.push(dir.join_str(id))
+        if dash is .Some(at) && is_name(id[..at]) && is_name(id[at + 1..]) {
+            out.push(dir.join_str(id[..at]).join_str(id[at + 1..]))
+        }
+    }
+    out
+}
+
+/// Whether `s` is one file name, not hidden and with nothing in it that leads elsewhere.
+priv fn is_name(s: str) -> bool {
+    !s.is_empty() && !s.starts_with(".") && s.find_byte_from(0, { c => c == '/' || c == '\\' || c == 0 }) is .None
+}
+
+/// The apps for `mime`, best first: the first default (in the files' order) that exists and
+/// isn't removed, then the added associations, then the caches'. `mimeapps` is in the spec's
+/// order (the user's first); `find` reads a desktop file by id.
+pub fn resolve(mime: str, mimeapps: Vec<MimeApps>, caches: Vec<Vec<(str, Vec<str>)>>, find: (str) -> Option<Desktop>) -> Vec<Handler> {
+    let removed: Vec<str> = []
+    for m in mimeapps { ids_of(mime, m.removed, mut removed) }
+    let out: Vec<Handler> = []
+    let defaults: Vec<str> = []
+    for m in mimeapps { ids_of(mime, m.defaults, mut defaults) }
+    for id in defaults { if add(id, true, removed, find, mut out) { break } }
+    let others: Vec<str> = []
+    for m in mimeapps { ids_of(mime, m.added, mut others) }
+    for c in caches { ids_of(mime, c, mut others) }
+    for id in others { let _ = add(id, false, removed, find, mut out) }
+    out
+}
+
+priv fn ids_of(mime: str, list: Vec<(str, Vec<str>)>, mut out: Vec<str>) {
+    for entry in list { if entry.0 == mime { for id in entry.1 { out.push(id.clone()) } } }
+}
+
+priv fn add(id: str, default: bool, removed: Vec<str>, find: (str) -> Option<Desktop>, mut out: Vec<Handler>) -> bool {
+    if removed.contains(id) || out.any({ h => h.id == id }) { return false }
+    let .Some(d) = find(id) else { return false }
+    if d.hidden { return false }
+    out.push(Handler { name: d.name.clone(), id: id.clone(), default, exec: .Some(d.exec.clone()) })
+    true
+}
