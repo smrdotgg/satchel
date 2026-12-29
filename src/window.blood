@@ -71,11 +71,12 @@ fn zoom_logical_size(phys_size: [f32; 2], scale: f32) -> [u32; 2] {
 }
 
 /// Updates `phys_size` when an `EV_RESIZE` arrives at logical viewport `vp` under `scale`.
-/// Returns `true` if `vp` matched an in-flight `zoom_resize` (leaving `phys_size` untouched).
+/// Returns `true` if `vp` matched an in-flight `zoom_resize` (leaving `phys_size` untouched and
+/// retiring the pending echo so later genuine 1 pt user resizes are not ignored).
 fn update_phys_size(mut phys_size: [f32; 2], mut zoom_resize: Option<[f32; 2]>, vp: [f32; 2], scale: f32) -> bool {
     if zoom_resize is .Some(want) {
-        if std.f32.abs(vp[0] - want[0]) <= 1.5 && std.f32.abs(vp[1] - want[1]) <= 1.5 { return true }
         zoom_resize = .None
+        if std.f32.abs(vp[0] - want[0]) <= 1.5 && std.f32.abs(vp[1] - want[1]) <= 1.5 { return true }
     }
     let s = if scale > 0.0 { scale } else { 1.0 }
     phys_size = [vp[0] * s, vp[1] * s]
@@ -481,11 +482,14 @@ priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool 
         if is_resize {
             let vp = s.wins[i].scene.vp()
             let cur_scale = s.wins[i].sh.ui_scale()
-            s.wins[i].last_vp = [vp.w, vp.h]
-            let was_zoom = update_phys_size(mut s.wins[i].phys_size, mut s.wins[i].zoom_resize, [vp.w, vp.h], cur_scale)
-            if was_zoom {
-                s.wins[i].state.fit([vp.w, vp.h], cur_scale)
-                s.wins[i].state.reveal()
+            let next_vp: [f32; 2] = [vp.w, vp.h]
+            if next_vp != s.wins[i].last_vp || s.wins[i].zoom_resize is .Some(_) {
+                s.wins[i].last_vp = next_vp
+                let was_zoom = update_phys_size(mut s.wins[i].phys_size, mut s.wins[i].zoom_resize, next_vp, cur_scale)
+                if was_zoom {
+                    s.wins[i].state.fit(next_vp, cur_scale)
+                    s.wins[i].state.reveal()
+                }
             }
         }
         if s.wins[i].into_search() is .Some(id) { said.push(.Pane(.InSearch(id))) }

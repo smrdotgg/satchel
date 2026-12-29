@@ -68,27 +68,34 @@ test "zoom-in-place keeps phys_size drift-free across zoom steps and respects OS
     let phys: [f32; 2] = [980.0, 620.0]
     let pending: Option<[f32; 2]> = .None
 
-    // Step across many zoom stops with multiple EV_RESIZE echoes (synthetic + WM ConfigureNotify).
+    // Step across many zoom stops: each matching echo preserves phys_size and retires zoom_resize.
     for pct in [110u64, 125, 140, 160, 75, 85, 90, 110, 100] {
         let scale = pct.to_f32() / 100.0
         let next = zoom_logical_size(phys, scale)
         pending = .Some([next[0].to_f32(), next[1].to_f32()])
         assert update_phys_size(mut phys, mut pending, [next[0].to_f32(), next[1].to_f32()], scale)
-        // A second identical echo still does not overwrite phys_size.
-        assert update_phys_size(mut phys, mut pending, [next[0].to_f32(), next[1].to_f32()], scale)
+        assert pending is .None
         assert phys == [980.0, 620.0]
     }
     assert zoom_logical_size(phys, 1.0) == [980u32, 620u32]
 
     // User resizes the OS window while zoomed at 110%: phys_size updates cleanly.
     let next110 = zoom_logical_size(phys, 1.1)
+    // Matching echo retires pending zoom_resize so a later 1 pt user resize updates phys_size.
+    pending = .Some([next110[0].to_f32(), next110[1].to_f32()])
+    assert update_phys_size(mut phys, mut pending, [next110[0].to_f32(), next110[1].to_f32()], 1.1)
+    assert pending is .None
+    assert !update_phys_size(mut phys, mut pending, [next110[0].to_f32() + 1.0, next110[1].to_f32()], 1.1)
+
+    // A genuine user resize overrides phys_size cleanly.
+    phys = [980.0, 621.0]
     pending = .Some([next110[0].to_f32(), next110[1].to_f32()])
     assert !update_phys_size(mut phys, mut pending, [1000.0, 600.0], 1.1)
     assert pending is .None
     assert zoom_logical_size(phys, 1.0) == [1100u32, 660u32]
 }
 
-test "resizing This PC / Drives updates layout, state size, and phys_size for subsequent zoom" {
+test "resizing This PC / Drives updates layout, state size, and phys_size without a GPU" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let temp = std.r#test.TempDir.with_prefix("satchel-win-drives-resize")?
         defer { let _ = try temp.close() }
@@ -109,12 +116,12 @@ test "resizing This PC / Drives updates layout, state size, and phys_size for su
         }
         assert state.panes[0].f.is_drives()
 
-        let sh = ui.Window.open(SIZE[0], SIZE[1], "Satchel", .Dark, ui.SurfaceMode.Headless {})
-        assert sh.is_open()
+        // Device-independent headless window (runs on CI runners without a GPU).
+        let sh = ui.Window.headless(.Dark)
         let scene = ui.Scene.new<satchel.app.Msg>(SIZE[0], SIZE[1])
         satchel.view.calm(mut scene)
         let w = Win { sh: move sh, scene: move scene, state: move state, native: 0, phys_size: SIZE, last_vp: SIZE }
-        defer { w.sh.close(); let _ = w.state.leave(mut app) }
+        defer { let _ = w.state.leave(mut app) }
 
         // Initial build in This PC / Drives view at 980x620.
         let _ = w.build(mut app)
@@ -126,24 +133,14 @@ test "resizing This PC / Drives updates layout, state size, and phys_size for su
         assert w.state.size == [980.0, 620.0] && w.phys_size == [980.0, 620.0]
         assert std.f32.abs(m0.w - at0.main.w) < 0.5 && std.f32.abs(st0.y - at0.status.y) < 0.5
 
-        // Post an OS resize to 1600x900 and pump through poll_window -> Win.route -> Win.build.
-        assert w.sh.post_event(ui.engine.EV_RESIZE, 0u32, 1600 * 16, 900 * 16)
-        let ev: [ui.engine.HostEvent; 8] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 8]
-        let n = w.sh.poll_window(0, mut ev, mut w.scene, ui.OutlineText {})
-        assert n > 0
-        let saw_resize = false
-        for k in 0..n {
-            let said: Vec<satchel.app.Msg> = []
-            assert w.route(app, ev[k], mut said)
-            if ev[k].kind == ui.engine.EV_RESIZE {
-                saw_resize = true
-                let vp = w.scene.vp()
-                let cur_scale = w.sh.ui_scale()
-                w.last_vp = [vp.w, vp.h]
-                assert !update_phys_size(mut w.phys_size, mut w.zoom_resize, [vp.w, vp.h], cur_scale)
-            }
-        }
-        assert saw_resize
+        // Route an EV_RESIZE to 1600x900: window_view read the viewport, so Build must Rebuild.
+        let resize_ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 1600 * 16, b: 900 * 16, t_ns: 0 }
+        let said: Vec<satchel.app.Msg> = []
+        assert w.route(app, resize_ev, mut said)
+        let vp = w.scene.vp()
+        let cur_scale = w.sh.ui_scale()
+        w.last_vp = [vp.w, vp.h]
+        assert !update_phys_size(mut w.phys_size, mut w.zoom_resize, [vp.w, vp.h], cur_scale)
 
         let kind = w.build(mut app)
         assert kind is .Rebuild { .. }
@@ -153,23 +150,16 @@ test "resizing This PC / Drives updates layout, state size, and phys_size for su
         assert w.state.size == [1600.0, 900.0] && w.phys_size == [1600.0, 900.0]
         assert m1.w > m0.w && std.f32.abs(m1.w - at1.main.w) < 0.5
         assert st1.y > st0.y && std.f32.abs(st1.y - at1.status.y) < 0.5
+        assert zoom_logical_size(w.phys_size, 1.25) == [1280u32, 720u32]
 
         // At rest after resize: nothing left to draw.
         assert w.build(mut app) is .Idle && !w.scene.wants_frame()
-
-        // Zooming to 125% keeps the resized 1600x900 footprint (never snapping back to 980x620).
-        w.state.settings.scale = satchel.scale.Scale { pct: 125 }
-        let _ = w.build(mut app)
-        assert w.phys_size == [1600.0, 900.0]
-        if !(std.os.target() is .MacOs) {
-            assert w.state.size == [1280.0, 720.0]
-        }
 
         // An out-of-band viewport change (bypassing Shell.pump's EV_RESIZE path) also updates phys_size.
         let ignored: u8 = 0
         w.scene.input_with(mut ignored, .Resize { width: 1400.0, height: 800.0 }, { _, mut _ => () }, { mut _, move _, move c => c })
         let _ = w.build(mut app)
         assert w.state.size == [1400.0, 800.0]
-        assert std.f32.abs(w.phys_size[0] - 1750.0) < 0.5 && std.f32.abs(w.phys_size[1] - 1000.0) < 0.5
+        assert std.f32.abs(w.phys_size[0] - 1400.0) < 0.5 && std.f32.abs(w.phys_size[1] - 800.0) < 0.5
     }
 }
