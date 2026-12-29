@@ -7,6 +7,8 @@ namespace satchel.app
 
 /// Point size of disk-image app/volume icons in Drives (32 pt compact chips).
 pub const DRIVE_ICON_PT: f32 = 32.0
+/// Maximum raster pixel side for disk-image chip icons (32 pt × 2× Retina × up to 2× zoom).
+pub const DRIVE_ICON_MAX_PX: u32 = 128
 
 priv enum DriveIconState {
     Waiting
@@ -127,8 +129,16 @@ priv fn pics(grid: Option<satchel.tiles.Tiles<Pic>>) -> Vec<Pic> { if grid is .S
 /// The icon's side in pane `ix`'s grid, in device pixels: what its thumbnails decode to.
 pub fn State.tile_fit(s: State, ix: u64) -> u32 { satchel.tiles.tile_fit(s.panes[ix].f.view.icon(s.icon_size), s.ui_scale) }
 
+/// Side in device pixels that a 32 pt disk-image chip icon decodes to at `ui_scale`.
+/// On macOS, `ui_scale` reflects UI zoom without the 2× Retina backing scale, so we multiply by 2×
+/// (capped at [`DRIVE_ICON_MAX_PX`]) to keep app icons crisp on Retina displays.
+pub fn drive_icon_fit_for(mac: bool, ui_scale: f32) -> u32 {
+    let density = if mac { std.f32.max(ui_scale * 2.0, 2.0) } else { ui_scale }
+    std.num.min(satchel.tiles.tile_fit(DRIVE_ICON_PT, density), DRIVE_ICON_MAX_PX)
+}
+
 /// Side in device pixels that mounted disk-image icons decode to.
-pub fn State.drive_icon_fit(s: State) -> u32 { satchel.tiles.tile_fit(DRIVE_ICON_PT, s.ui_scale) }
+pub fn State.drive_icon_fit(s: State) -> u32 { drive_icon_fit_for(std.os.target() is .MacOs, s.ui_scale) }
 
 /// Decoded picture handle for a mounted disk image at `path`, if loaded in the active Drives view.
 pub fn State.drive_icon_pic(s: State, path: std.path.OsPath) -> Option<Pic> { s.thumbs.drive_pic(path) }
@@ -216,18 +226,21 @@ pub fn State.drop_drive_icons(mut s: State, app: App) -> bool needs { satchel.Os
     true
 }
 
-/// Keeps mounted disk-image icons scoped strictly to visible `DiskImage` volumes in uncovered
-/// Drives panes. Leaving Drives, filtering items out, or changing scale immediately cancels
-/// unwanted decodes and drops their pictures.
+/// Keeps mounted disk-image icons scoped strictly to viewport-visible `DiskImage` chips in
+/// uncovered, non-pending Drives panes. Leaving Drives, scrolling chips off-screen, filtering items
+/// out, or changing scale immediately cancels unwanted decodes and drops their pictures.
 pub fn State.sync_drive_icons(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let layout = satchel.view.placed(s)
     let want: Vec<std.path.OsPath> = []
     for ix in 0..s.panes.len() {
         if s.covered(ix) { continue }
         let f = s.panes[ix].f
-        if !f.is_drives() { continue }
+        if !f.is_drives() || f.pending is .Some(_) { continue }
         let .Some(d) = f.drives else { continue }
-        for i in d.visible {
-            let drv = d.items[i]
+        let .Some(at) = layout.pane(f.id) else { continue }
+        let (from, to) = satchel.view.visible_drive_images(d, at.body.w, at.body.h, f.scroll, s.ui_scale)
+        for k in from..to {
+            let drv = d.items[d.visible[k]]
             if drv.is_disk_image() && !want.contains(drv.path) { want.push(drv.path.clone()) }
         }
     }

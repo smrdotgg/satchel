@@ -230,9 +230,9 @@ test "two-section Drives keyboard navigation crosses sections cleanly" {
     assert name(d) == "Backup"
     d.step(2, 4, 0, 1)
     assert name(d) == "Scratch"
-    // Down from row 1 col 0 (Scratch) into disk images row 2 -> Chrome (col 0).
+    // Down from row 1 col 0 (Scratch, center 1/4) into disk images row 2 (image_cols=4 -> col 1, Figma).
     d.step(2, 4, 0, 1)
-    assert name(d) == "Chrome"
+    assert name(d) == "Figma"
     // Down from row 2 col 2 (Obsidian) into partial row 3 -> clamps to Zoom.
     d.select(5)
     assert name(d) == "Obsidian"
@@ -254,7 +254,7 @@ test "two-section Drives keyboard navigation crosses sections cleanly" {
     d.step(2, 4, 0, -1)
     assert name(d) == "Macintosh HD"
 
-    // Exact column mapping when crossing between full rows: drive_cols=2 -> image_cols=4.
+    // Exact column-center mapping when crossing between full rows: drive_cols=2 -> image_cols=4.
     // Remove Scratch so drives has 1 full row [Mac, Backup].
     let two_by_four = Drives.new([
         Drive { name: "Macintosh HD", lower: "macintosh hd", path: os("/"), kind: .Fixed },
@@ -264,17 +264,40 @@ test "two-section Drives keyboard navigation crosses sections cleanly" {
         Drive { name: "Obsidian", lower: "obsidian", path: os("/Volumes/Obsidian"), kind: .Removable, eject: true, volume_kind: .DiskImage },
         Drive { name: "Slack", lower: "slack", path: os("/Volumes/Slack"), kind: .Removable, eject: true, volume_kind: .DiskImage },
     ])
-    // Down from right drive (col 1 of 2) -> col 2 of 4 (Obsidian).
+    // Down from right drive (col 1 of 2, center 3/4) -> col 3 of 4 (Slack), and Up returns symmetrically to Backup.
     two_by_four.select(1)
     two_by_four.step(2, 4, 0, 1)
-    assert name(two_by_four) == "Obsidian"
-    // Up from col 2 of 4 -> col 1 of 2 (Backup).
+    assert name(two_by_four) == "Slack"
     two_by_four.step(2, 4, 0, -1)
     assert name(two_by_four) == "Backup"
-    // Up from col 1 of 4 (Figma) -> col 0 of 2 (Macintosh HD).
+    // Up from col 2 of 4 (Obsidian, center 5/8) -> col 1 of 2 (Backup).
+    two_by_four.select(4)
+    two_by_four.step(2, 4, 0, -1)
+    assert name(two_by_four) == "Backup"
+    // Up from col 1 of 4 (Figma, center 3/8) -> col 0 of 2 (Macintosh HD).
     two_by_four.select(3)
     two_by_four.step(2, 4, 0, -1)
     assert name(two_by_four) == "Macintosh HD"
+
+    // Column-center mapping between 2 drive columns and 3 disk-image columns is symmetric:
+    // Down from col 1 of 2 -> col 2 of 3, and Up returns to col 1 of 2.
+    let two_by_three = Drives.new([
+        Drive { name: "Macintosh HD", lower: "macintosh hd", path: os("/"), kind: .Fixed },
+        Drive { name: "Backup", lower: "backup", path: os("/Volumes/Backup"), kind: .Removable, eject: true },
+        Drive { name: "Chrome", lower: "chrome", path: os("/Volumes/Chrome"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+        Drive { name: "Figma", lower: "figma", path: os("/Volumes/Figma"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+        Drive { name: "Obsidian", lower: "obsidian", path: os("/Volumes/Obsidian"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+    ])
+    two_by_three.select(1)
+    two_by_three.step(2, 3, 0, 1)
+    assert name(two_by_three) == "Obsidian"
+    two_by_three.step(2, 3, 0, -1)
+    assert name(two_by_three) == "Backup"
+    two_by_three.select(0)
+    two_by_three.step(2, 3, 0, 1)
+    assert name(two_by_three) == "Chrome"
+    two_by_three.step(2, 3, 0, -1)
+    assert name(two_by_three) == "Macintosh HD"
 }
 
 // The space of all but network drives is asked, and lands on the drive it's for; a view that was

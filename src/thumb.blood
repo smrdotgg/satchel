@@ -66,27 +66,97 @@ pub shareable service VolumeIcons default VolumeIcons.System {
 
 pub layer VolumeIcons.System: VolumeIcons { fn instead(_path: std.path.OsPath, _max_px: u32, _stop: satchel.Stop) -> Option<Thumb> { .None } }
 
-/// Picks what to ask macOS's `NSWorkspace.iconForFile:` for on a mounted volume at `path`, given
-/// its shallow top-level entry names:
-/// - If there is **exactly one** non-hidden `.app` bundle (case-insensitive), target that `.app`.
-/// - Otherwise, if `.VolumeIcon.icns` exists at the volume root, target `path` itself.
-/// - Otherwise return `.None` (falls back to the drawn disc icon).
-pub fn volume_icon_target(path: std.path.OsPath, entries: [str]) -> Option<std.path.OsPath> {
-    let app: Option<str> = .None
-    let app_count: u64 = 0
-    let has_vol_icon = false
-    for name in entries {
-        let lower = name.lower()
-        if lower == ".volumeicon.icns" { has_vol_icon = true; continue }
-        if name.starts_with(".") { continue }
-        if lower.ends_with(".app") {
-            app_count += 1
-            if app_count == 1 { app = .Some(name.clone()) }
+/// One top-level entry of a mounted volume root, for deciding its icon target.
+pub struct VolumeEntry {
+    pub name: str
+    /// Exact on-disk name when read from the OS (`None` uses `name`).
+    pub os: Option<std.path.OsPath> = .None
+    pub is_dir: bool = false
+    pub is_file: bool = false
+    pub is_symlink: bool = false
+    pub hidden: bool = false
+}
+
+priv struct VolumeIconScan {
+    app: Option<std.path.OsPath> = .None
+    app_count: u64 = 0
+    has_vol_icon: bool = false
+}
+
+priv fn VolumeIconScan.consider(mut s: VolumeIconScan, e: VolumeEntry) {
+    let lower = e.name.lower()
+    if lower == ".volumeicon.icns" {
+        if e.is_file && !e.is_symlink { s.has_vol_icon = true }
+        return
+    }
+    if e.hidden || e.name.starts_with(".") { return }
+    if !e.is_symlink && e.is_dir && lower.ends_with(".app") {
+        s.app_count += 1
+        if s.app_count == 1 {
+            s.app = .Some(match e.os { .Some(p) => p.clone(), .None => std.path.OsPath.from_str(e.name) })
         }
     }
-    if app_count == 1 && app is .Some(a) { return .Some(path.join_str(a)) }
-    if has_vol_icon { return .Some(path.clone()) }
+}
+
+priv fn VolumeIconScan.done(s: VolumeIconScan) -> bool { s.app_count >= 2 && s.has_vol_icon }
+
+priv fn VolumeIconScan.finish(s: VolumeIconScan, root: std.path.OsPath) -> Option<std.path.OsPath> {
+    if s.app_count == 1 && s.app is .Some(a) { return .Some(root.join_path(a)) }
+    if s.has_vol_icon { return .Some(root.clone()) }
     .None
+}
+
+/// Picks what to ask macOS's `NSWorkspace.iconForFile:` for on a mounted volume at `path`, given
+/// its shallow top-level entries:
+/// - If there is **exactly one** non-hidden, non-symlink `.app` directory (case-insensitive),
+///   target that `.app`.
+/// - Otherwise, if `.VolumeIcon.icns` exists at the volume root as a regular file, target `path`
+///   itself.
+/// - Otherwise return `.None` (falls back to the drawn disc icon).
+pub fn volume_icon_target(path: std.path.OsPath, entries: [VolumeEntry]) -> Option<std.path.OsPath> {
+    let scan = VolumeIconScan {}
+    for e in entries {
+        scan.consider(e)
+        if scan.done() { break }
+    }
+    scan.finish(path)
+}
+
+/// Streams the top-level entries of `path` with `satchel.dirfd.Names` and `lstat`, checking `stop`
+/// between entries and stopping early as soon as two `.app` bundles and a valid `.VolumeIcon.icns`
+/// have been seen.
+pub fn scan_volume_icon_target(path: std.path.OsPath, stop: satchel.Stop) -> Option<std.path.OsPath> needs { satchel.Os } {
+    if stop.now() || path.has_nul() { return .None }
+    let .Ok(dir) = (try satchel.dirfd.open_dir(satchel.dirfd.CWD, path, true)) else { return .None }
+    defer satchel.fs.File.close(move dir)
+    let names = satchel.dirfd.Names.new()
+    let scan = VolumeIconScan {}
+    loop {
+        if stop.now() { return .None }
+        let .Ok(more) = (try names.step(dir.fd())) else { return .None }
+        if !more { break }
+        if stop.now() { return .None }
+        let raw = names.raw()
+        let n = 0u64
+        while n < raw.len && raw[n] != 0 { n += 1 }
+        let bare = raw[0..n]
+        let name = std.text.from_utf8_lossy(bare)
+        let lower = name.lower()
+        let is_vol = lower == ".volumeicon.icns"
+        let is_app = !name.starts_with(".") && lower.ends_with(".app")
+        if !is_vol && !is_app { continue }
+        let .Ok(meta) = (try satchel.fs.unix_meta(dir.fd(), raw, std.os.AT_SYMLINK_NOFOLLOW)) else { continue }
+        if stop.now() { return .None }
+        let is_dir = meta.is_dir()
+        let is_file = meta.is_file()
+        let is_symlink = meta.is_symlink()
+        let hidden = satchel.fs.is_hidden(name, .Some(move meta))
+        let os = std.path.OsPath.from_bytes(bare)
+        scan.consider(VolumeEntry { name: move name, os: .Some(move os), is_dir, is_file, is_symlink, hidden })
+        if scan.done() { break }
+    }
+    if stop.now() { return .None }
+    scan.finish(path)
 }
 
 /// Loads a mounted volume's app or `.VolumeIcon.icns` icon on macOS, rasterized to at most

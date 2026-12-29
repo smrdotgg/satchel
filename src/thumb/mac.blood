@@ -169,14 +169,11 @@ priv fn drawn(image: u64, fit: [u32; 2], stop: satchel.Stop) -> Thumb needs { sa
 }
 
 /// Loads the app or volume icon for a mounted macOS volume at `path` via `NSWorkspace.iconForFile:`
-/// and rasterizes it to `max_px × max_px` straight-alpha RGBA. Shallow top-level listing only.
+/// and rasterizes it to `max_px × max_px` straight-alpha RGBA. Streams top-level entries only.
 fn mac_volume_icon(path: std.path.OsPath, max_px: u32, stop: satchel.Stop) -> Option<satchel.preview.Decoded> needs { satchel.Os } {
     if std.os.target() is .MacOs {
         if stop.now() || path.has_nul() { return .None }
-        let .Some(entries) = (try std.sys.Fs.list(path.to_str_lossy())).ok() else { return .None }
-        if stop.now() { return .None }
-        let names: Vec<str> = [e.name.clone() for e in entries]
-        let .Some(target) = volume_icon_target(path, names) else { return .None }
+        let .Some(target) = scan_volume_icon_target(path, stop) else { return .None }
         if stop.now() || target.has_nul() { return .None }
         let name: Vec<u8> = []
         name.push_bytes(target.view_of())
@@ -189,13 +186,18 @@ fn mac_volume_icon(path: std.path.OsPath, max_px: u32, stop: satchel.Stop) -> Op
         if ns_path == 0 { return .None }
         let icon = QuickLook.get1(ws, QuickLook.selector(c"iconForFile:"), ns_path)
         if icon == 0 || stop.now() { return .None }
+        // Copy before `setSize:` so we never mutate the shared `NSImage` returned by `NSWorkspace`.
+        let copy = QuickLook.get(icon, QuickLook.selector(c"copy"))
+        if copy == 0 { return .None }
+        defer QuickLook.release(copy)
+        if stop.now() { return .None }
         let side = std.num.max<u32>(max_px, 1)
         let side_f = side.to_f64()
-        QuickLook.set_size(icon, QuickLook.selector(c"setSize:"), move Size { w: side_f, h: side_f })
+        QuickLook.set_size(copy, QuickLook.selector(c"setSize:"), move Size { w: side_f, h: side_f })
         let rect = Area { x: 0.0, y: 0.0, w: side_f, h: side_f }
         // `CGImageForProposedRect:context:hints:` returns a non-owned (autoreleased) CGImageRef;
         // do not call `CGImageRelease` on it (the enclosing autorelease pool releases it).
-        let cg = QuickLook.cg_image(icon, QuickLook.selector(c"CGImageForProposedRect:context:hints:"), mut rect, 0, 0)
+        let cg = QuickLook.cg_image(copy, QuickLook.selector(c"CGImageForProposedRect:context:hints:"), mut rect, 0, 0)
         if cg == 0 || stop.now() { return .None }
         let fit: [u32; 2] = [side, side]
         return match move drawn(cg, fit, stop) {

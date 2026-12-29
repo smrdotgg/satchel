@@ -86,6 +86,54 @@ fn drives_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel
     on_touch(mut v, held, { t => .Drives(.Room { pane: id, t }) })
 }
 
+/// Element id of the Drives view's scroll container in pane `f`.
+pub fn drives_scroll_id(f: satchel.folder.Folder) -> ui.Id {
+    ui.key("window").child("parts").child("main").child("panes")
+        .child("pane").index(f.id).child("parts").child("body")
+        .child(f.list_key()).child("cards")
+}
+
+/// The range `(start, end)` of indices into `d.visible` (within `d.drive_count()..d.visible.len()`)
+/// whose disk-image chips intersect a Drives viewport `body_w` × `body_h` scrolled to `scroll_y` at `scale`.
+pub fn visible_drive_images(d: satchel.drives.Drives, body_w: f32, body_h: f32, scroll_y: f32, scale: f32) -> (u64, u64) {
+    let shown = d.visible.len()
+    let disks = d.drive_count()
+    if shown <= disks || body_h <= 0.0 { return (disks, disks) }
+    let sc = std.f32.max(scale, 1.0)
+    let head_h = std.f32.round((SMALL.line() + 2.0) * sc) / sc
+    let y = DRIVES_PAD
+    if disks > 0 {
+        let d_cols = drive_cols(body_w).0
+        let d_rows = (disks + d_cols - 1) / d_cols
+        y += head_h + CARD_GAP
+        y += d_rows.to_f32() * (CARD_H + CARD_GAP)
+        y += 4.0 + CARD_GAP
+    }
+    y += head_h + CARD_GAP
+    let images_top = y
+    let images = shown - disks
+    let i_cols = image_cols(body_w).0
+    let i_rows = (images + i_cols - 1) / i_cols
+    let content_h = images_top + i_rows.to_f32() * CHIP_H + (i_rows - 1).to_f32() * CARD_GAP + DRIVES_PAD
+    let max_scroll = std.f32.max(content_h - body_h, 0.0)
+    let sy = std.f32.clamp(scroll_y, 0.0, max_scroll)
+    let view_end = sy + body_h
+    let first: Option<u64> = .None
+    let last_end: u64 = 0
+    for r in 0..i_rows {
+        let row_top = images_top + r.to_f32() * (CHIP_H + CARD_GAP)
+        let row_bottom = row_top + CHIP_H
+        if row_bottom > sy && row_top < view_end {
+            if first is .None { first = .Some(r) }
+            last_end = r + 1
+        }
+    }
+    let .Some(first_r) = first else { return (disks, disks) }
+    let start = disks + first_r * i_cols
+    let end = std.num.min(disks + last_end * i_cols, shown)
+    (start, end)
+}
+
 /// The part of card or chip `i` of `d`, in the scrolled `cards` of a pane whose body is `width` points wide.
 fn card_id(cards: ui.Id, d: satchel.drives.Drives, i: u64, width: f32) -> ui.Id {
     let disks = d.drive_count()
@@ -115,7 +163,7 @@ fn chip_shade(selected: bool, focused: bool, l: Look) -> (ui.Color, f32, ui.Colo
 /// gives.
 priv fn open_drive(mut v: ui.View<satchel.app.Msg>, i: u64, c: (ui.Color, f32, ui.Color), selected: bool, says: str, w: f32, h: f32, l: Look) -> (ui.Group, Look) {
     let (fill, edge_w, edge) = c
-    let base = ui.Style { radius: l.drive_radius(), border_w: l.edge(edge_w), border: .Some(l.flat(edge)), ..ui.Style {} }
+    let base = ui.Style { radius: l.drive_radius(), border_w: l.edge(edge_w), border: .Some(edge), ..ui.Style {} }
     let look = v.style(if selected { filled(base, l, fill) } else { hovers(base, l, fill) })
     let card = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), style: look })
     let l = l.over(fill)

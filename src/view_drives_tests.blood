@@ -215,6 +215,13 @@ test "a chip is clicked, opened, ejected and has a menu, and says where it's mou
     }
 }
 
+/// Every disk image has an app icon to show, for testing viewport-scoped loading on scroll.
+priv layer EveryIcon: satchel.thumb.VolumeIcons {
+    fn instead(_path: std.path.OsPath, _max_px: u32, _stop: satchel.Stop) -> Option<satchel.thumb.Thumb> {
+        .Some(.Image(satchel.thumb.Rgba { w: 4, h: 4, px: Vec.filled(64, 255u8) }))
+    }
+}
+
 test "a chip scrolled out of the pane says nothing over what's there instead" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let many: Vec<str> = ["Image $i" for i in 0..14]
@@ -230,6 +237,28 @@ test "a chip scrolled out of the pane says nothing over what's there instead" {
         let seen = g.rect(g.card(5))
         assert holds(body, seen.x + 60.0, seen.y + 20.0) && tip_at(g.w, g.rig.s, home, seen.x + 60.0, seen.y + 20.0) is .Some(_)
         g.close()
+    }
+}
+
+test "wheel scrolling Drives drops offscreen chip icons and loads newly visible ones" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        provide { EveryIcon } {
+            let many: Vec<str> = ["Image $i" for i in 0..24]
+            let g = on_drives(many, 520.0)?
+            g.rig.settle()
+            let (top_shown, top_waiting) = g.rig.s.thumbs.drive_counts()
+            assert top_waiting == 0 && top_shown > 0 && top_shown < 24 && g.rig.s.pictures.len() == top_shown
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 0")) is .Some(_)
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 23")) is .None
+            let body = g.pane(0).body
+            g.to(body.x + 100.0, body.y + 200.0)
+            g.wheel(0.0, 1200.0, PLAIN)
+            g.rig.settle()
+            assert g.rig.s.panes[0].f.scroll > 0.0
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 0")) is .None
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 23")) is .Some(_)
+            g.close()
+        }
     }
 }
 

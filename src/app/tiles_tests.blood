@@ -285,3 +285,98 @@ test "leaving Drives mid-load cancels pending disk image icon requests" {
         }
     }
 }
+
+test "offscreen disk-image chips are never decoded and scrolling swaps the retained set" {
+    provide { satchel.Live, std.Unsafe } {
+        provide { FakeVolumeIcons } {
+            let rig = Rig.new("satchel-drive-icons-viewport")?
+            defer rig.close()
+            // Short window so the Drives body is 260 pt tall (path bar 38 + status 28 + lines 2).
+            rig.s.size = [980.0, 328.0]
+            let items: Vec<satchel.drives.Drive> = [
+                satchel.drives.Drive { name: "Macintosh HD", lower: "macintosh hd", path: std.path.OsPath.from_str("/"), kind: .Fixed },
+            ]
+            for i in 0..40u64 {
+                items.push(satchel.drives.Drive {
+                    name: "Img $i", lower: "img $i", path: std.path.OsPath.from_str("/Volumes/icon-img-$i")
+                    kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true
+                })
+            }
+            put_drives(mut rig, move items)
+            let at = satchel.view.placed(rig.s).panes[0]
+            assert at.body.h == 260.0
+            rig.settle()
+            // At 811 pt wide (3 chips/row) and 260 pt tall below 1 drive row, only the first 2 chip rows (6 chips) fit.
+            let (shown, waiting) = rig.s.thumbs.drive_counts()
+            assert waiting == 0 && shown > 0 && shown < 10 && rig.s.pictures.len() == shown
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-img-0")) is .Some(_)
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-img-39")) is .None
+
+            // Scrolling far down drops the scrolled-off top chips and decodes only the newly visible rows.
+            rig.s.panes[0].f.scroll = 1000.0
+            let _ = rig.s.sync_tiles(mut rig.app)
+            rig.settle()
+            let (shown_bottom, waiting_bottom) = rig.s.thumbs.drive_counts()
+            assert waiting_bottom == 0 && shown_bottom > 0 && shown_bottom < 16 && rig.s.pictures.len() == shown_bottom
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-img-0")) is .None
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-img-39")) is .Some(_)
+        }
+    }
+}
+
+test "reloading one split pane preserves disk-image icons still shown in the other pane" {
+    provide { satchel.Live, std.Unsafe } {
+        provide { FakeVolumeIcons } {
+            let rig = Rig.new("satchel-drive-icons-split")?
+            defer rig.close()
+            rig.run(.Split)
+            rig.settle()
+            assert rig.s.panes.len() == 2
+            let left_items: Vec<satchel.drives.Drive> = [
+                satchel.drives.Drive { name: "Shared", lower: "shared", path: std.path.OsPath.from_str("/Volumes/icon-shared"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+                satchel.drives.Drive { name: "OnlyLeft", lower: "onlyleft", path: std.path.OsPath.from_str("/Volumes/icon-left"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+            ]
+            let right_items: Vec<satchel.drives.Drive> = [
+                satchel.drives.Drive { name: "Shared", lower: "shared", path: std.path.OsPath.from_str("/Volumes/icon-shared"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+                satchel.drives.Drive { name: "OnlyRight", lower: "onlyright", path: std.path.OsPath.from_str("/Volumes/icon-right"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+            ]
+            rig.s.panes[0].f.cwd = satchel.drives.path()
+            rig.s.panes[0].f.drives = .Some(satchel.drives.Drives.new(move left_items))
+            rig.s.panes[1].f.cwd = satchel.drives.path()
+            rig.s.panes[1].f.drives = .Some(satchel.drives.Drives.new(move right_items))
+            let _ = rig.s.sync_tiles(mut rig.app)
+            rig.settle()
+            let shared_pic = rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-shared"))
+            let left_pic = rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-left"))
+            let right_pic = rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-right"))
+            assert shared_pic is .Some(_) && left_pic is .Some(_) && right_pic is .Some(_) && rig.s.pictures.len() == 3
+
+            // Start reloading pane 0 while holding workers so pane 0 has a pending read.
+            rig.s.active = 0
+            rig.app.desk.hold(true)
+            rig.run(.Reload)
+            assert rig.s.panes[0].f.pending is .Some(_) && rig.s.panes[1].f.pending is .None
+            // Pane 0's exclusive icon drops immediately while pending, but pane 1's icons stay intact.
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-left")) is .None
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-shared")) == shared_pic
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-right")) == right_pic
+            assert rig.s.pictures.len() == 2
+
+            // Completing pane 0's reload (shown.drives == true) reconciles without dropping pane 1's icons.
+            rig.app.desk.hold(false)
+            rig.settle()
+            assert rig.s.panes[0].f.pending is .None
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-shared")) == shared_pic
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-right")) == right_pic
+        }
+    }
+}
+
+test "drive_icon_fit_for uses 2x Retina density on macOS capped at 128 px" {
+    assert drive_icon_fit_for(true, 1.0) == 64
+    assert drive_icon_fit_for(true, 1.5) == 96
+    assert drive_icon_fit_for(true, 2.0) == 128
+    assert drive_icon_fit_for(true, 3.0) == 128
+    assert drive_icon_fit_for(false, 1.0) == 32
+    assert drive_icon_fit_for(false, 2.0) == 64
+}
