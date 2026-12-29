@@ -61,7 +61,7 @@ pub fn general_rows(at: f64, win_h: f32) -> PrefRows {
 }
 
 /// Where row `i` starts, with `room` over the first.
-priv fn pref_top(i: u64, room: f32) -> f32 {
+fn pref_top(i: u64, room: f32) -> f32 {
     let y = room
     for k in 0..i { y += setting_h(satchel.settings.Pref.ALL[k].detail() ?? "") }
     y
@@ -434,7 +434,7 @@ priv fn zoom_to(s: satchel.scale.Scale) -> satchel.app.Msg { .Box(.Set(.Scale, .
 /// Zoom: − and + around how much it is now, which a hand-edited file can put between two steps, and the way back to
 /// 100% when it's anything else.
 priv fn zoom_row(mut v: ui.View<satchel.app.Msg>, key: str, title: str, detail: str, scale: satchel.scale.Scale, at: bool, w: f32, most: f64, l: Look) {
-    let (row, l) = open_setting(mut v, key, title, detail, at, w, l)
+    let (row, l) = open_setting(mut v, key, title, detail, false, at, w, l)
     if !scale.is_default() { button_or(mut v, "$key-reset", "Reset", Button { h: 26.0 }, l, zoom_to(satchel.scale.Scale.default()), { dy => general_wheel(dy, most) }) }
     let s = v.style(filled(ui.Style { radius: l.button_radius(), ..ui.Style {} }, l, l.t.control_off))
     let g = v.open_row("stepper", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: pad(2.0, 2.0), style: s })
@@ -457,9 +457,13 @@ priv fn pref_row(mut v: ui.View<satchel.app.Msg>, p: satchel.settings.Pref, now:
     if p is .Scale { zoom_row(mut v, key, p.title(), detail, scale, at, w, most, l); return }
     match now {
         .On(on) => switch_row(mut v, key, p.title(), detail, on, at, w, l, .Box(.Set(p, .On(!on))), { dy => general_wheel(dy, most) })
-        .Choice(k) => choice_row(mut v, key, p.title(), detail, at, w, l, { mut v, move l =>
+        .Choice(k) => choice_row(mut v, key, p.title(), detail, p.in_mode(), at, w, l, { mut v, move l =>
             let names = p.choices()
-            for i in 0..names.len() { choice_or(mut v, "$key-$i", names[i], i == k, 10.0, l, .Box(.Set(p, .Choice(i))), { dy => general_wheel(dy, most) }) }
+            for i in 0..names.len() {
+                let to: satchel.app.Msg = .Box(.Set(p, .Choice(i)))
+                if p.can_pick(i) { choice_or(mut v, "$key-$i", names[i], i == k, 10.0, l, move to, { dy => general_wheel(dy, most) }) }
+                else { choice_shown(mut v, "$key-$i", names[i], i == k, 10.0, l, move to, { dy => general_wheel(dy, most) }) }
+            }
         })
     }
 }

@@ -23,7 +23,7 @@ pub fn tip_at(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, home: std.
                 if on_part(scene, row.child("out").child("eject"), x, y) is .Some(of) { return .Some(Tip { says: eject_says(name), of }) }
             } else if s.side.is_missing(path) && on_part(scene, row, x, y) is .Some(of) { return .Some(Tip { says: missing_says(path, home), of }) }
         }
-        return .None
+        return if s.settings.style.sidebar is .Tree { tree_tip(scene, places, s, home, x, y) } else { .None }
     }
     let at = placed(s).pane_over(x, y)?
     let p = s.panes[s.pane_ix(at.id)?]
@@ -47,6 +47,22 @@ pub fn tip_at(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, home: std.
         for i in 0..d.visible.len() {
             let eject = cards.index(i / cols).index(i).child("out").child("eject")
             if on_part(scene, eject, x, y) is .Some(of) { return .Some(Tip { says: eject_says(d.items[d.visible[i]].name), of }) }
+        }
+    }
+    .None
+}
+
+/// What there's no room for on a row of the file tree: where the folder is, or all of why it can't be read.
+priv fn tree_tip(scene: ui.Scene<satchel.app.Msg>, places: ui.Id, s: satchel.app.State, home: std.path.OsPath, x: f32, y: f32) -> Option<Tip> {
+    let rows = s.tree.flatten(s.volumes)
+    for i in 0..rows.len() {
+        let part = tree_part(places, s, i, rows[i])
+        let .Some(of) = on_part(scene, part, x, y) else { continue }
+        let _ = scene.rect_of(part.child("marks").child("cut"))?
+        return match rows[i].kind {
+            .Root { path, .. } | .Folder { path, .. } => .Some(Tip { says: satchel.fs.pretty_in(path, home), of })
+            .Error { say, .. } => .Some(Tip { says: say.clone(), of })
+            _ => .None
         }
     }
     .None

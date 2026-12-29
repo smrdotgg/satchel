@@ -35,6 +35,23 @@ test "a value a setting can't have changes nothing" {
     assert Pref.AddressBar.choices() == ["Flat", "Framed"] && Pref.RowStyle.choices() == ["macOS", "Windows"] && Pref.Labels.choices() == ["macOS", "Windows"]
 }
 
+test "the five that a preset sets follow Mode, and Custom is never there to be picked" {
+    let at = Pref.ALL.find_index({ p => p is .Mode }) ?? 99
+    for i in 0..Pref.ALL.len() { assert Pref.ALL[i].in_mode() == (i > at && i <= at + 5) }
+    for p in Pref.ALL { for i in 0..p.choices().len() { assert p.can_pick(i) == !(p is .Mode && i == 2) } }
+    // Each of the five alone takes either preset to Custom, and back.
+    for m in satchel.mode.Mode.ALL {
+        for k in at + 1..at + 6 {
+            let s = satchel.config.Settings {}
+            s.set_mode(m)
+            let was = Pref.ALL[k].get(s)
+            let .Choice(c) = was else { assert false; return }
+            assert Pref.ALL[k].set(mut s, .Choice(1 - c)) is .Some(_) && s.style.preset() is .Custom && Pref.Mode.get(s) == .Choice(2)
+            assert Pref.ALL[k].set(mut s, was) is .Some(_) && s.style == satchel.mode.Style.for_mode(m)
+        }
+    }
+}
+
 /// What `k` does on Zoom's row at `pct`, and the step to `pct`.
 priv fn zoomed(pct: u64, k: ui.KeyIn) -> Act {
     act(Pref.ALL.find_index({ p => p is .Scale }) ?? 0, k, ui.Mods {}, satchel.commands.Keymap.defaults(), satchel.config.Settings { scale: satchel.scale.Scale { pct } })

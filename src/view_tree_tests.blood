@@ -1,0 +1,315 @@
+/// The sidebar's file tree in a window: what each part of a row does, where it lies, what a reader hears of it, and
+/// what's said of what there's no room for.
+namespace satchel.view
+
+/// A window with Windows' preset whose one volume is the folder `stick` of the home folder, which holds `names`.
+priv fn tree_of(names: [str], press: bool) -> Glass needs { ui.WindowHost, satchel.Os } fails { satchel.fs.IoError, std.sys.IoError } {
+    let rig = satchel.app.Rig.new("satchel-tree-view")?
+    errdefer rig.close()
+    rig.fill(["stick/"])?
+    rig.fill(["stick/$n" for n in names])?
+    rig.run(.Reload)
+    rig.settle()
+    rig.s.settings.set_mode(.Windows)
+    rig.s.settings.click_on_press = press
+    rig.s.places = [("Home", rig.home.clone())]
+    rig.s.volumes = [satchel.volumes.Volume { name: "Stick", path: rig.path("stick"), eject: true }]
+    glass(move rig)
+}
+
+/// The row of the folder at `path`, or of what's said in place of its folders when `note`.
+priv fn node_of(g: Glass, path: std.path.OsPath, note: bool) -> ui.Id {
+    let rows = g.rig.s.tree.flatten(g.rig.s.volumes)
+    for i in 0..rows.len() {
+        let is = match rows[i].kind {
+            .Root { path: p, .. } | .Folder { path: p, .. } => !note && p == path
+            .Loading { parent } | .Empty { parent } | .More { parent, .. } | .Error { parent, .. } => note && parent == path
+        }
+        if is { return tree_part(g.part("sidebar/all/places"), g.rig.s, i, rows[i]) }
+    }
+    assert "the folder" == "in the tree"
+    ui.Id.none()
+}
+priv fn node(g: Glass, name: str) -> ui.Id { node_of(g, g.rig.path(name), false) }
+priv fn note(g: Glass, name: str) -> ui.Id { node_of(g, g.rig.path(name), true) }
+
+/// The middle of the chevron of `name`.
+priv fn chevron(g: Glass, name: str) -> (f32, f32) { g.mid(node(g, name).child("chev").child("toggle")) }
+
+priv fn open(mut g: Glass, name: str) needs { ui.WindowHost, satchel.Os } { let at = chevron(g, name); g.click(at.0, at.1); g.settle() }
+
+/// The names of the menu that's open, which is closed.
+priv fn menu_here(mut g: Glass) -> Vec<str> needs { ui.WindowHost, satchel.Os } {
+    assert g.rig.s.menu is .Some(_)
+    let all = g.rig.menu_titles()
+    g.key("escape")
+    all
+}
+
+test "a chevron opens and closes its folder and goes nowhere, and the rest of the row goes there" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = tree_of(["alpha/", "alpha/deep/", "beta/"], press)?
+            let home = g.rig.home.clone()
+            // On its middle and just inside each of its corners.
+            let c = g.rect(node(g, "stick").child("chev").child("toggle"))
+            assert (c.w, c.h) == (16.0, 24.0)
+            for at in [middle_of(c), (c.x + 1.0, c.y + 1.0), (c.right() - 1.0, c.bottom() - 1.0)] {
+                let was = g.rig.s.tree.is_expanded(g.rig.path("stick"))
+                g.click(at.0, at.1)
+                g.settle()
+                assert g.rig.s.tree.is_expanded(g.rig.path("stick")) != was && g.rig.at() == home
+            }
+            assert g.w.a11y.speak(node(g, "stick").child("chev").child("toggle")) == "Collapse Stick, button"
+            assert g.w.a11y.speak(node(g, "stick/alpha").child("chev").child("toggle")) == "Expand alpha, button"
+            open(mut g, "stick/alpha")
+            assert g.rig.s.tree.is_expanded(g.rig.path("stick/alpha")) && g.rig.at() == home
+            // The icon, the name and the end of the row.
+            for name in ["stick/alpha/deep", "stick/beta", "stick/alpha", "stick"] {
+                let r = g.rect(node(g, name))
+                let depth: u64 = match name { "stick" => 0, "stick/alpha/deep" => 2, _ => 1 }
+                let text = r.x + tree_text_x(depth)
+                for x in [text - 5.0 - TREE_ICON / 2.0, text + 4.0, r.right() - (if depth == 0 { 34.0 } else { 3.0 })] {
+                    g.rig.go(home)
+                    g.show()
+                    let n = g.rig.s.tree.nodes.len()
+                    g.click(x, r.y + r.h / 2.0)
+                    g.settle()
+                    assert g.rig.at() == g.rig.path(name) && g.rig.s.tree.nodes.len() == n
+                }
+                // It's the one on screen now, and no other is.
+                assert g.w.a11y.speak(node(g, name).child("press")).ends_with("selected")
+                assert !g.w.a11y.speak(node(g, if name is "stick" { "stick/beta" } else { "stick" }).child("press")).ends_with("selected")
+            }
+            assert g.idle()
+            // Closed again, what was open inside goes too.
+            open(mut g, "stick")
+            assert g.rig.s.tree.nodes.is_empty() && g.idle()
+            g.close()
+        }
+    }
+}
+
+test "the other button opens a folder's menu anywhere on its row, and a volume's has Eject" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["alpha/", "alpha/deep/"], true)?
+        open(mut g, "stick")
+        let vols = [v.clone() for v in g.rig.s.volumes]
+        let (stick, alpha) = (node(g, "stick"), node(g, "stick/alpha"))
+        let r = g.rect(stick)
+        for at in [chevron(g, "stick"), (r.x + tree_text_x(0) + 4.0, r.y + 13.0), g.mid(stick.child("out").child("eject"))] {
+            g.click_with(at.0, at.1, OTHER)
+            assert menu_here(mut g).any({ t => t == "Eject" })
+            // The menu had the volumes read again.
+            g.rig.s.volumes = [v.clone() for v in vols]
+            g.show()
+        }
+        let r = g.rect(alpha)
+        for at in [chevron(g, "stick/alpha"), (r.x + tree_text_x(1) + 4.0, r.y + 13.0), (r.right() - 2.0, r.y + 13.0)] {
+            g.click_with(at.0, at.1, OTHER)
+            let all = menu_here(mut g)
+            assert all[0] == "Open" && !all.any({ t => t == "Eject" }) && all.any({ t => t == "Add to Sidebar" })
+        }
+        // None of it opened, closed or went to anything.
+        assert g.rig.at() == g.rig.home && g.rig.s.tree.is_expanded(g.rig.path("stick")) && !g.rig.s.tree.is_expanded(g.rig.path("stick/alpha"))
+        g.close()
+    }
+}
+
+test "the count of the folders that don't show goes to the folder they're in" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = tree_of(["alpha/", "alpha/deep/"], press)?
+            open(mut g, "stick")
+            open(mut g, "stick/alpha")
+            let .Some(i) = g.rig.s.tree.find(g.rig.path("stick/alpha")) else { assert false; return }
+            g.rig.s.tree.nodes[i].more = 12
+            g.show()
+            let more = note(g, "stick/alpha")
+            assert g.w.a11y.speak(more.child("press")) == plain("+12 more…, button, Open alpha")
+            let at = g.mid(more)
+            g.to(at.0, at.1)
+            assert shape_at(g.w, g.rig.s, g.rig.app.cols, at.0, at.1) == .Pointer
+            g.click_with(at.0, at.1, OTHER)
+            assert menu_here(mut g)[0] == "Open" && g.rig.at() == g.rig.home
+            g.click(at.0, at.1)
+            g.settle()
+            assert g.rig.at() == g.rig.path("stick/alpha") && g.idle()
+            g.close()
+        }
+    }
+}
+
+test "a folder being read, one with nothing in it and one that can't be read say so under their names" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["alpha/", "beta/"], true)?
+        open(mut g, "stick")
+        g.rig.s.tree.expand(g.rig.path("stick/alpha"), 990)
+        g.show()
+        let says = note(g, "stick/alpha").child("note")
+        assert g.w.a11y.speak(says) == plain("Loading…, text")
+        // Its text starts where its folder's name does, and it goes nowhere.
+        assert note_x(2) == tree_text_x(1) && g.rect(says).x == g.rect(node(g, "stick/alpha")).x
+        let at = g.mid(says)
+        g.click(at.0, at.1)
+        assert g.rig.at() == g.rig.home
+        // Nothing in it: only the chevron goes, as there's nothing left to open.
+        assert g.rig.s.tree.land(990, g.rig.path("stick/alpha"), .Ok(([], 0)))
+        g.show()
+        assert g.w.rect_of(node(g, "stick/alpha").child("chev").child("toggle")) is .None
+        g.rig.s.tree.expand(g.rig.path("stick/beta"), 991)
+        assert g.rig.s.tree.land(991, g.rig.path("stick/beta"), .Err("Permission denied (os error 13)"))
+        g.show()
+        assert plain_reason("Gone") == "Gone"
+        assert g.w.a11y.speak(note(g, "stick/beta").child("note")) == "Permission denied, text"
+        assert g.w.rect_of(node(g, "stick/beta").child("chev").child("toggle")) is .Some(_)
+        // The words for an empty one, which the tree itself has no row for.
+        g.w.invalidate()
+        let _ = g.w.step_with(g.rig.s, mut g.sh, ui.OutlineText {}, { s, mut v =>
+            let l = look(.Leather, false, true, s.faces).side()
+            let names = advances(mut v, l, BODY)
+            let root = v.open_col("root", ui.Box { w: .Fixed(152.0), h: .Hug })
+            tree_row(mut v, s, 0, satchel.tree.FlatRow { depth: 1, expanded: false, expandable: false, kind: .Empty { parent: s.panes[0].f.cwd.clone() } }, names, l)
+            v.end(move root)
+        })
+        assert g.w.a11y.speak(ui.key("root").child("tree").index(0).child("note")) == "Empty, text"
+        g.close()
+    }
+}
+
+test "rows go in by a step a folder, less further down, and a name has room however deep it is" {
+    assert tree_indent(0) == 0.0 && tree_indent(1) == 12.0 && tree_indent(3) == 36.0 && tree_indent(4) == 41.0
+    for d in 0..satchel.tree.MAX_DEPTH {
+        assert tree_indent(d + 1) >= tree_indent(d) && note_x(d + 1) == tree_text_x(d)
+        assert SIDEBAR_W - 2.0 * PLACES_PAD - tree_text_x(d) - PLACE_ROW.x >= 50.0
+    }
+    assert tree_indent(satchel.tree.MAX_DEPTH) == 56.0
+}
+
+test "nothing on a row lies over anything else, at any depth and in either style" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["a/", "a/b/", "a/b/c/", "a/b/c/d/", "a/b/c/d/e/", "a/b/c/d/e/f/", "a/b/c/d/e/f/g/", "a/b/c/d/e/f/g/h/", "a/b/c/d/e/f/g/h/i/"], true)?
+        g.rig.s.volumes[0].name = "A volume whose name is far too long"
+        g.show()
+        let names = ["stick", "stick/a", "stick/a/b", "stick/a/b/c", "stick/a/b/c/d", "stick/a/b/c/d/e", "stick/a/b/c/d/e/f", "stick/a/b/c/d/e/f/g"]
+        for n in names {
+            // The deepest are under the foot until the list is scrolled.
+            let at = chevron(g, n)
+            g.to(at.0, at.1)
+            open(mut g, n)
+        }
+        for mode in satchel.mode.Mode.ALL {
+            g.rig.s.settings.style.rows = if mode is .MacOs { .MacOs } else { .Windows }
+            g.show()
+            let list = g.rect(g.part("sidebar/all/places"))
+            let under: f32 = 0.0
+            for i in 0..names.len() {
+                let id = node(g, names[i])
+                let (r, c) = (g.rect(id), g.rect(id.child("chev").child("toggle")))
+                assert r.x == list.x + PLACES_PAD && r.right() == list.right() - PLACES_PAD && r.h == PLACE_ROW.h && r.y >= under
+                assert c.y >= r.y && c.bottom() <= r.bottom() && c.x == r.x + TREE_X + tree_indent(i)
+                assert c.right() <= r.x + tree_text_x(i) - TREE_ICON - 5.0
+                under = r.bottom()
+            }
+            // The ⏏ is past where the name is cut.
+            let (r, out) = (g.rect(node(g, "stick")), g.rect(node(g, "stick").child("out").child("eject")))
+            assert out.x >= r.right() - PLACE_ROW.x - EJECT_W && out.right() <= r.right() && EJECT_W + 4.0 >= r.right() - PLACE_ROW.x - out.x
+        }
+        assert g.idle()
+        g.close()
+    }
+}
+
+/// The tree's folder `path` with `n` folders in it, which aren't on the disk.
+priv fn grow(mut g: Glass, path: std.path.OsPath, n: u64) needs { ui.WindowHost, satchel.Os } {
+    let kids: Vec<satchel.tree.Child> = [satchel.tree.Child { name: "folder $i", path: path.join_str("folder $i") } for i in 0..n]
+    g.rig.s.tree.expand(path, 980)
+    assert g.rig.s.tree.land(980, path, .Ok((move kids, 12)))
+    g.show()
+}
+
+test "a tree of thousands builds the rows near those on screen, and scrolls as if they were all there" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["alpha/", "beta/"], true)?
+        let root = g.rig.path("stick")
+        grow(mut g, root, 100)
+        let some = g.w.node_count()
+        grow(mut g, root, 5000)
+        assert g.w.node_count() <= some + 30
+        let rows = g.rig.s.tree.flatten(g.rig.s.volumes)
+        let last = tree_part(g.part("sidebar/all/places"), g.rig.s, rows.len() - 1, rows[rows.len() - 1])
+        assert g.w.rect_of(last) is .None
+        // By turns of the wheel: at each, rows fill the list from its top to its foot, one under another.
+        let list = g.rect(g.part("sidebar/all/places"))
+        g.to(80.0, 400.0)
+        for by in [40.0f32, 40.0, 300.0, 269.0, 2.0, 900.0, 60_000.0, -500.0, -40.0, 200_000.0, -3.0, 40.0] {
+            g.wheel(0.0, by, PLAIN)
+            g.show()
+            // Half-way there are rows built above those on screen too.
+            assert g.w.node_count() <= some + 140
+            let end: Option<f32> = .None
+            let (top, bottom) = (list.bottom(), list.y)
+            for i in 0..rows.len() {
+                let .Some(r) = g.w.rect_of(tree_part(g.part("sidebar/all/places"), g.rig.s, i, rows[i])) else { continue }
+                if end is .Some(y) { assert (r.y - y - PLACES_GAP).abs() <= 0.01 }
+                end = .Some(r.bottom())
+                top = std.f32.min(top, r.y)
+                bottom = std.f32.max(bottom, r.bottom())
+            }
+            // The headings and the favorites are over the first of them.
+            assert (top <= list.y || g.w.scroll_of(g.part("sidebar/all/places")) < 200.0) && bottom >= list.bottom() - 11.0
+        }
+        // At the end the count of the rest is the last thing, over the room that's kept under it.
+        let r = g.rect(last)
+        assert (r.bottom() + 10.0 - list.bottom()).abs() <= 0.5 && g.idle()
+        let at = middle_of(r)
+        g.click(at.0, at.1)
+        g.settle()
+        assert g.rig.at() == root
+        // Closed while it's scrolled down, and the few rows left are there at once.
+        let _ = g.rig.s.tree.collapse(root)
+        g.show()
+        assert g.w.rect_of(node(g, "stick")) is .Some(_)
+        g.show()
+        assert g.rig.s.side_at == 0.0 && g.rect(node(g, "stick")).bottom() <= list.bottom() && g.idle()
+        g.close()
+    }
+}
+
+test "a name or a reason that's cut is said whole beside it, and one that isn't, isn't" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["Holiday photographs from Lisbon/", "beta/"], true)?
+        open(mut g, "stick")
+        let home = g.rig.home.clone()
+        let long = "stick/Holiday photographs from Lisbon"
+        let at = g.mid(node(g, long))
+        assert tip_at(g.w, g.rig.s, home, at.0, at.1) is .Some(t) && t.says == g.rig.told(long) && t.of == g.rect(node(g, long))
+        for name in ["stick", "stick/beta"] {
+            let at = g.mid(node(g, name))
+            assert tip_at(g.w, g.rig.s, home, at.0, at.1) is .None
+        }
+        let eject = g.mid(node(g, "stick").child("out").child("eject"))
+        assert tip_at(g.w, g.rig.s, home, eject.0, eject.1) is .Some(t) && t.says == "Eject “Stick”"
+        let why = "The disk stopped answering while this folder was being read"
+        for (say, cut) in [(why, true), ("Gone", false)] {
+            g.rig.s.tree.expand(g.rig.path("stick/beta"), 990)
+            assert g.rig.s.tree.land(990, g.rig.path("stick/beta"), .Err(say.clone()))
+            g.show()
+            let at = g.mid(note(g, "stick/beta"))
+            assert (tip_at(g.w, g.rig.s, home, at.0, at.1) is .Some(t) && t.says == say) == cut
+        }
+        g.close()
+    }
+}
+
+test "the tree can be read in every theme: the folder on screen, the notes, and the icons beside the names" {
+    for t in satchel.theme.Theme.ALL { for dark in [true, false] { for mode in satchel.mode.Mode.ALL {
+        let l = look(t, dark, true, Faces.system()).in_mode(mode).side()
+        let on = l.over(place_shade(true, false, l).fill)
+        assert contrast(l.t.text, on.on) >= 6.0 && contrast(l.t.text_secondary, l.on) >= 4.0
+        // A folder is told from what it's on by its colour, light or dark.
+        let f = kind_color(t, .Folder)
+        for here in [l, on] { assert (f.r - here.on.r).abs() + (f.g - here.on.g).abs() + (f.b - here.on.b).abs() > 0.4 }
+        assert on.on != l.on && contrast(l.accent_text, on.on) >= 1.6
+    } } }
+}

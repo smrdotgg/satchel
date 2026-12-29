@@ -11,6 +11,25 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-29 · Presets over independent settings, and the sidebar's file tree (Review).**
+  - **Mode is a preset (`src/mode.blood`):** macOS or Windows sets five settings together (sidebar, tab bar,
+    address bar, rows & chrome, labels & shortcuts), and each can be changed alone. **Custom** is what Mode says
+    when they match neither; it's dimmed until then and can't be picked, since there'd be nothing to pick. Going
+    back to a preset drops the five from `settings.json`: a custom mix isn't remembered. In Settings they're set
+    in under Mode, beside a line, with no more height, so nothing about its scrolling changed.
+  - **Everyone in Windows mode gets the file tree** with the update, on Linux too, since that's the preset.
+    Undo: `Style.for_mode` in `src/mode.blood`, or Sidebar → Places.
+  - **Nothing opens by itself (`src/tree.blood`):** the tree doesn't follow the folder on screen, as Explorer's
+    can, because that would read folders nobody opened. The folder on screen is marked when its row is there.
+  - **A folder with no folders in it loses its chevron** once it's been opened, as in Explorer: only reading it tells.
+  - **At most 500 folders each, then "+12 more…",** which goes to the folder.
+  - **Rows go in 12 points for three folders, then 5 for four more, and then no further,** so a name keeps at least 50
+    points in the sidebar's 168, whose width is unchanged. A name that's cut is said whole on hover.
+  - **Only the rows near the screen are built (`tree_span` in `src/view/sidebar.blood`).** Building all of them took 6.0 ms
+    a frame with 500 folders open and 19.6 ms with 2,000 (release build, layout alone, x86-64 laptop), over
+    the 8 ms budget; now 0.4 and 0.5 ms. `ui` scrolls the sidebar and doesn't tell the view how far, so the window's
+    loop asks it before each frame (`follow_sidebar`).
+
 - **2026-12-29 · UI scaling and First-Class Keyboard Shortcuts (`feature/shortcuts-and-scaling`; Review).**
   Added whole-UI zoom and an in-app Keyboard Shortcuts editor inside Settings:
   - **UI scaling (`src/scale.blood`, `view.scale`):** whole percent from `75%` to `160%` (matching

@@ -551,6 +551,17 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   the OS says a volume came or went, where it can without polling (macOS's mount
   notifications; Windows' `WM_DEVICECHANGE`, through a hidden window of Satchel's own). Linux
   has no such notification short of watching, so there it's a right-click or ⌘R.
+- **The file tree** (Settings → Sidebar → File tree; Windows' preset has it) puts folders under the
+  volumes, as Explorer's navigation pane does; on macOS and Linux the disk
+  the system is on comes first (“Macintosh HD”, “File System”).
+  A click on a chevron opens or closes a folder there and goes nowhere; a click anywhere else on the row
+  goes to it. Right-click a folder for **Open**, **Open in New Tab**, **Open in New Window**, **Add to
+  Sidebar** and **Show in** the system's file manager; a volume has the menu above, with Eject. A name
+  that's cut is said whole, as a path, when the pointer rests on it.
+  Opening a folder reads its folders then, on a worker, and closing it forgets them: nothing is kept or
+  watched. Those that are open are read again by ⌘R, when hidden files are shown or hidden, and after
+  Satchel changes something in them. The first 500 folders in each show, and "+12 more…" goes to the folder for the
+  rest. However many there are, only the rows near those on screen are built.
 - **Eject** (⏏ beside the volume, its menu, or ⌘E for the volume the active pane is on): a pane
   showing the volume goes to the home folder first, and searches that could walk into it stop;
   then it runs on a worker and says how it went: "Ejected “USB”", or "“USB” is in use by
@@ -1248,11 +1259,18 @@ does it, and Esc or Cancel doesn't.
 the default) or **Blue** (cool greys). Each has light and dark colours, and which of the two shows is
 your system's setting. All of them are in `src/view/themes.blood`.
 
-**The mode** chooses the layout, chrome and conventions: **macOS** (Finder-inspired; default on macOS)
-or **Windows** (Explorer-inspired; default on Windows and Linux). Windows mode starts in This PC, places
-tabs at the top of the pane above a framed address bar, puts the view switcher at the right of the
-status bar, uses Windows 11-style left accent markers without row striping, and adds Explorer labels
-and keys (`Properties`, `Alt+Enter`, `Alt+D`, `F4`). Switch anytime in Settings → Mode or `view.mode`.
+**The mode** chooses the layout, chrome and conventions. It's a preset over the five settings under it:
+**macOS** (Finder-inspired; default on macOS) or **Windows** (Explorer-inspired; default on Windows and
+Linux). Change one of the five and the mode says **Custom**, which can't be picked itself; pick macOS or
+Windows to set all five again.
+
+| Setting | macOS | Windows |
+| --- | --- | --- |
+| Sidebar (`sidebar`) | Places (`places`) | File tree (`tree`) |
+| Tab bar (`tabs`) | Below path (`below`) | Top (`above`) |
+| Address bar (`address_bar`) | Flat, the view switcher beside it (`flat`) | Framed, the view switcher in the status bar (`framed`) |
+| Rows & chrome (`row_style`) | Striped rows, solid selection (`macos`) | No stripes, a mark at the left edge, crisper corners (`windows`) |
+| Labels & shortcuts (`labels`) | Favorites, Drives, Get Info (`macos`) | Quick access, This PC, Properties; starts in This PC; `Alt+Enter`, `Alt+D`, `F4` (`windows`) |
 
 **Everything is in one JSON file**, `settings.json`, keybindings included, so you can keep it with
 your dotfiles. The page's "Open settings.json" (or "Open Settings File" in the palette) opens it,
@@ -1285,7 +1303,12 @@ to fix.
   },
   "view": {
     "theme": "leather",         // the colours: "leather" or "blue"
-    "mode": null,               // "macos" or "windows"; null: macOS on macOS, Windows on Windows and Linux
+    "mode": null,               // "macos", "windows" or "custom"; null: macOS on macOS, Windows on Windows and Linux
+    "sidebar": null,            // "places" or "tree"; this and the next four: null is what the mode has
+    "tabs": null,               // "below" or "above" the path
+    "address_bar": null,        // "flat" or "framed"
+    "row_style": null,          // "macos" or "windows"
+    "labels": null,             // "macos" or "windows": the names of things, and the keys that go with them
     "default": "list",          // how new tabs show their folder: "list", "icons", "columns" or "tiles"
     "icon_size": "medium"       // the icon view's icons to start with: "small", "medium" or "large"
   },

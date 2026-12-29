@@ -52,6 +52,12 @@ priv fn edged<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: 
     mark(mut v, l, ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius, border_w: 1.0, border_color: l.t.separator })
 }
 
+/// Paints a folder in `color`, `s` points square, at (`x`, `y`) of the open box: a tab over a body.
+pub fn paint_folder<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, s: f32, color: ui.Color, l: Look) {
+    shape(mut v, l, x + s * 0.06, y + s * 0.14, s * 0.4, s * 0.16, s * 0.05, color.with_alpha(0.75))
+    shape(mut v, l, x + s * 0.06, y + s * 0.24, s * 0.88, s * 0.62, s * 0.07, color)
+}
+
 /// Paints an item's icon, `s` points square, at (`x`, `y`) of the open box: a folder is a tab over a
 /// body; a file is a page with a band of its kind's colour carrying its extension (from medium size up);
 /// an app is a rounded tile with a dot.
@@ -59,10 +65,7 @@ pub fn paint_type_icon<Msg>(mut v: ui.View<Msg>, e: satchel.fs.Entry, x: f32, y:
     let k = kind(e)
     let color = kind_color(l.theme, k)
     match k {
-        .Folder => {
-            shape(mut v, l, x + s * 0.06, y + s * 0.14, s * 0.4, s * 0.16, s * 0.05, color.with_alpha(0.75))
-            shape(mut v, l, x + s * 0.06, y + s * 0.24, s * 0.88, s * 0.62, s * 0.07, color)
-        }
+        .Folder => paint_folder(mut v, x, y, s, color, l)
         .App => {
             shape(mut v, l, x + s * 0.12, y + s * 0.12, s * 0.76, s * 0.76, s * 0.18, color)
             shape(mut v, l.over(color), x + s * 0.34, y + s * 0.34, s * 0.32, s * 0.32, s * 0.16, WHITE.with_alpha(0.85))
@@ -93,6 +96,17 @@ pub fn type_icon<Msg>(mut v: ui.View<Msg>, key: str, e: satchel.fs.Entry, s: f32
 
 /// A drive's icon is this many points square.
 pub const DRIVE_ICON: f32 = 42.0
+
+/// Paints any drive small, `s` points square, at (`x`, `y`) of the open box: a box outlined in `edge`,
+/// with its light.
+pub fn paint_mini_drive<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, s: f32, edge: ui.Color, l: Look) {
+    let (top, h) = (std.f32.round(s * 0.2), std.f32.round(s * 0.64))
+    let face = edge.with_alpha(0.2)
+    mark(mut v, l, ui.PaintRect { at: ui.Rect.new(x, y + top, s, h), fill: face, radius: 2.0, border_w: 1.0, border_color: edge })
+    let l = l.over(face)
+    shape(mut v, l, x + 1.0, y + top + h - 5.0, s - 2.0, 1.0, 0.0, edge.with_alpha(0.6))
+    shape(mut v, l, x + s - 4.0, y + top + h - 3.0, 2.0, 1.0, 0.0, l.accent_text)
+}
 
 /// Paints a drive's icon at (`x`, `y`) of the open box: a disc, a stick, a box on a cable or a plain box,
 /// with a light that turns red when the drive is nearly full (`low`).
