@@ -1,0 +1,249 @@
+/// Explorer-style sidebar folder tree: pure, cache-free state and worker-side directory listing.
+///
+/// Obeys NORTHSTAR's hard rules strictly:
+/// - **No caching / no prefetch:** only expanded nodes exist in memory. Expanding a folder lists
+///   its immediate subdirectories fresh on a worker; collapsing drops it and every expanded
+///   descendant immediately and cancels any in-flight reads.
+/// - **Pay only for what you use:** when `view.sidebar` is `Places`, the tree holds nothing and
+///   runs no work.
+/// - **No polling:** expanded nodes refresh only on explicit Reload (`⌘R`), Show Hidden toggle, or
+///   after a Satchel file operation changes a folder on disk.
+/// - **UI never freezes:** directory reads run on the desk with a `Stop` flag checked between
+///   entries, and children per node are capped at [`MAX_CHILDREN`].
+namespace satchel.tree
+
+/// Maximum subdirectories kept and shown per expanded node.
+pub const MAX_CHILDREN: u64 = 500
+/// Maximum tree nesting depth.
+pub const MAX_DEPTH: u64 = 16
+/// Number of worker lanes per window reserved for tree reads.
+pub const LANES: u64 = 4
+
+/// One subdirectory under an expanded tree node.
+@derive(Eq, Show)
+pub struct Child {
+    pub name: str
+    pub path: std.path.OsPath
+}
+
+/// An expanded folder's live state. Collapsed folders are removed from [`Tree.nodes`].
+@derive(Eq, Show)
+pub struct NodeState {
+    pub path: std.path.OsPath
+    pub loading: bool = false
+    pub children: Vec<Child> = []
+    /// How many additional subdirectories exist beyond [`MAX_CHILDREN`].
+    pub more: u64 = 0
+    pub error: Option<str> = .None
+    /// The worker request number this node waits for.
+    pub req: u64 = 0
+}
+
+/// Expanded folders in the sidebar tree. Nothing is cached for collapsed folders.
+pub struct Tree {
+    pub nodes: Vec<NodeState> = []
+}
+
+/// A flattened visible row for the sidebar view.
+@derive(Eq, Show)
+pub enum RowKind {
+    Root { name: str, path: std.path.OsPath, eject: bool, vol_ix: Option<u64> }
+    Folder { name: str, path: std.path.OsPath }
+    Loading { parent: std.path.OsPath }
+    Empty { parent: std.path.OsPath }
+    More { parent: std.path.OsPath, count: u64 }
+    Error { parent: std.path.OsPath, say: str }
+}
+
+@derive(Eq, Show)
+pub struct FlatRow {
+    pub depth: u64
+    pub expanded: bool
+    pub expandable: bool
+    pub kind: RowKind
+}
+
+pub fn Tree.new() -> Tree { Tree {} }
+
+/// Drops all expanded nodes immediately (e.g. when switching Sidebar back to Places).
+pub fn Tree.clear(mut t: Tree) { t.nodes.clear() }
+
+/// Whether `path` is currently expanded.
+pub fn Tree.is_expanded(t: Tree, path: std.path.OsPath) -> bool { t.find(path) is .Some(_) }
+
+/// Index of `path` in `t.nodes`, if expanded.
+pub fn Tree.find(t: Tree, path: std.path.OsPath) -> Option<u64> { t.nodes.find_index { n => n.path == path } }
+
+/// Marks `path` as expanded and waiting for request `req` (or marks an already-expanded node as
+/// reloading under `req`).
+pub fn Tree.expand(mut t: Tree, path: std.path.OsPath, req: u64) {
+    if t.find(path) is .Some(i) {
+        t.nodes[i].loading = true
+        t.nodes[i].error = .None
+        t.nodes[i].req = req
+        return
+    }
+    t.nodes.push(NodeState { path: path.clone(), loading: true, children: [], more: 0, error: .None, req })
+}
+
+/// Collapses `path` and drops it along with every expanded descendant under `path`. Returns the
+/// request IDs of all dropped nodes so the caller can cancel in-flight lanes.
+pub fn Tree.collapse(mut t: Tree, path: std.path.OsPath) -> Vec<u64> {
+    let dropped: Vec<u64> = []
+    let kept: Vec<NodeState> = []
+    for n in move std.mem.take(mut t.nodes) {
+        if satchel.fs.is_under(n.path, path) {
+            if n.req != 0 { dropped.push(n.req) }
+        } else {
+            kept.push(move n)
+        }
+    }
+    t.nodes = move kept
+    dropped
+}
+
+/// Lands a worker answer for `path` if `path` is still expanded and waiting for `req`. Returns
+/// true when the tree state changed.
+pub fn Tree.land(mut t: Tree, req: u64, path: std.path.OsPath, move result: Result<(Vec<Child>, u64), str>) -> bool {
+    let .Some(i) = t.find(path) else { return false }
+    if t.nodes[i].req != req { return false }
+    t.nodes[i].loading = false
+    match move result {
+        .Ok((children, more)) => {
+            t.nodes[i].children = move children
+            t.nodes[i].more = more
+            t.nodes[i].error = .None
+            // When the full list of children fits without overflow, drop any expanded descendants
+            // whose direct child folder no longer exists under `path`.
+            if more == 0 {
+                let kids = t.nodes[i].children.clone()
+                t.nodes.retain { n =>
+                    if n.path == path || !satchel.fs.is_under(n.path, path) { return true }
+                    kids.any { c => satchel.fs.is_under(n.path, c.path) }
+                }
+            }
+        }
+        .Err(say) => {
+            t.nodes[i].children.clear()
+            t.nodes[i].more = 0
+            t.nodes[i].error = .Some(move say)
+        }
+    }
+    true
+}
+
+/// The top-level tree roots on the current platform: `(name, path, eject, vol_ix)`.
+pub fn Tree.roots(volumes: Vec<satchel.volumes.Volume>) -> Vec<(str, std.path.OsPath, bool, Option<u64>)> {
+    roots_for(satchel.commands.KeyPlatform.current(), volumes)
+}
+
+/// Pure platform-parameterized root list, so all three platforms are tested everywhere.
+pub fn roots_for(target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>) -> Vec<(str, std.path.OsPath, bool, Option<u64>)> {
+    let out: Vec<(str, std.path.OsPath, bool, Option<u64>)> = []
+    match target {
+        .Windows => {
+            for i in 0..volumes.len() {
+                let v = volumes[i]
+                out.push((v.name.clone(), v.path.clone(), v.eject, .Some(i)))
+            }
+        }
+        .Mac => {
+            out.push(("Macintosh HD", std.path.OsPath.from_str("/"), false, .None))
+            for i in 0..volumes.len() {
+                let v = volumes[i]
+                if v.path.eq_bytes("/") { continue }
+                out.push((v.name.clone(), v.path.clone(), v.eject, .Some(i)))
+            }
+        }
+        .Linux => {
+            out.push(("File System", std.path.OsPath.from_str("/"), false, .None))
+            for i in 0..volumes.len() {
+                let v = volumes[i]
+                if v.path.eq_bytes("/") { continue }
+                out.push((v.name.clone(), v.path.clone(), v.eject, .Some(i)))
+            }
+        }
+    }
+    out
+}
+
+/// Flattens the visible tree rows for the current platform's roots and `volumes`.
+pub fn Tree.flatten(t: Tree, volumes: Vec<satchel.volumes.Volume>) -> Vec<FlatRow> {
+    t.flatten_roots(Tree.roots(volumes))
+}
+
+/// Flattens the visible tree rows starting from explicit `roots`.
+pub fn Tree.flatten_roots(t: Tree, roots: Vec<(str, std.path.OsPath, bool, Option<u64>)>) -> Vec<FlatRow> {
+    let out: Vec<FlatRow> = []
+    for (name, path, eject, vol_ix) in roots {
+        if t.find(path) is .Some(ni) {
+            let node = t.nodes[ni]
+            let expandable = node.loading || !node.children.is_empty() || node.error is .Some(_)
+            out.push(FlatRow { depth: 0, expanded: true, expandable, kind: .Root { name: name.clone(), path: path.clone(), eject, vol_ix } })
+            flatten_children(t, node, 1, mut out)
+        } else {
+            out.push(FlatRow { depth: 0, expanded: false, expandable: true, kind: .Root { name: name.clone(), path: path.clone(), eject, vol_ix } })
+        }
+    }
+    out
+}
+
+priv fn flatten_children(t: Tree, node: NodeState, depth: u64, mut out: Vec<FlatRow>) {
+    if node.loading && node.children.is_empty() {
+        out.push(FlatRow { depth, expanded: false, expandable: false, kind: .Loading { parent: node.path.clone() } })
+        return
+    }
+    if node.error is .Some(say) {
+        out.push(FlatRow { depth, expanded: false, expandable: false, kind: .Error { parent: node.path.clone(), say: say.clone() } })
+        return
+    }
+    for child in node.children {
+        if depth < MAX_DEPTH && t.find(child.path) is .Some(ci) {
+            let cn = t.nodes[ci]
+            let expandable = cn.loading || !cn.children.is_empty() || cn.error is .Some(_)
+            out.push(FlatRow { depth, expanded: true, expandable, kind: .Folder { name: child.name.clone(), path: child.path.clone() } })
+            flatten_children(t, cn, depth + 1, mut out)
+        } else {
+            out.push(FlatRow { depth, expanded: false, expandable: depth < MAX_DEPTH, kind: .Folder { name: child.name.clone(), path: child.path.clone() } })
+        }
+    }
+    if node.more > 0 {
+        out.push(FlatRow { depth, expanded: false, expandable: false, kind: .More { parent: node.path.clone(), count: node.more } })
+    }
+}
+
+/// Reads immediate subdirectories of `path`, skipping files (and hidden folders unless `show_hidden`),
+/// sorting alphabetically case-insensitively (natural order), and capping at [`MAX_CHILDREN`].
+/// Honors `stop` between every directory entry. Call only on a worker thread.
+pub fn read_dirs(path: std.path.OsPath, show_hidden: bool, stop: satchel.Stop) -> Result<(Vec<Child>, u64), str> needs { satchel.Os } {
+    read_dirs_capped(path, show_hidden, stop, MAX_CHILDREN)
+}
+
+/// [`read_dirs`] with an explicit child cap, for testing overflow behavior without creating 500+
+/// folders on disk.
+pub fn read_dirs_capped(path: std.path.OsPath, show_hidden: bool, stop: satchel.Stop, limit: u64) -> Result<(Vec<Child>, u64), str> needs { satchel.Os } {
+    let dirs: Vec<(str, str, std.path.OsPath)> = []
+    let stopped = false
+    let err: Option<str> = try {
+        satchel.fs.each(path, { move e =>
+            if stop.now() { stopped = true; return false }
+            if !e.is_dir { return true }
+            if !show_hidden && e.hidden { return true }
+            dirs.push((e.lower, e.name, path.join_path(e.os)))
+            true
+        })?
+        .None
+    } catch { e => .Some(e.say) }
+    if stopped || stop.now() { return .Err("stopped") }
+    if move err is .Some(say) { return .Err(move say) }
+    dirs.sort_by { a, b =>
+        let c = satchel.fs.natural(a.0, b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    }
+    let total = dirs.len()
+    let more: u64 = if total > limit { total - limit } else { 0 }
+    let keep = std.num.min(total, limit)
+    let out: Vec<Child> = Vec.with_capacity(keep)
+    for i in 0..keep { out.push(Child { name: dirs[i].1.clone(), path: dirs[i].2.clone() }) }
+    .Ok((move out, more))
+}

@@ -21,6 +21,7 @@ fn State.assemble(mut app: App, win: u64, config: satchel.config.Config, cwd: st
         icon_size: s.icon_size
         settings: s
         side: move side
+        tree_reqs: [0u64 for _ in 0..satchel.tree.LANES]
         clicks: satchel.click.Clicks.new()
         preview_seat: Seat.lend(mut app, win)
         thumbs: Thumbs.lend(mut app, win)
@@ -55,7 +56,7 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n.panes[0].f.set_hidden(s.show_hidden)
     n.panes[0].f.request(app.next_request(), path.clone(), .Fresh, [], false)
     n.send(mut app, 0)
-    n.fx.push(.Title(title_in(path, s.settings.mode)))
+    n.fx.push(.Title(title_in(path, s.settings.style.labels)))
     n
 }
 
@@ -67,6 +68,7 @@ pub fn State.leave(mut s: State, mut app: App) -> bool needs { satchel.Os } {
         if app.recent_but(s.win) is .Some(to) { app.own_op(to) } else { app.stop_op_for_quit() }
     }
     for ix in 0..s.panes.len() { s.leave_folder(mut app, ix) }
+    s.clear_tree(app)
     s.leave_boxes(mut app)
     app.part(s.win)
     app.windows() == 0
@@ -185,6 +187,7 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
         .Batch(got) => s.land_batch(mut app, move got)
         .Ejected { name, how } => { s.ejected(mut app, name, how); true }
         .Dropped(d) => s.land_dropped(mut app, d)
+        .Tree { path, result } => s.land_tree(mut app, lane, req, path, move result)
         other => s.land_box(mut app, lane, req, move other)
     }
     if s.look(mut app) { true } else { changed }

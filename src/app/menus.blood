@@ -147,6 +147,19 @@ pub fn State.drive_menu(mut s: State, mut app: App, i: u64, x: f32, y: f32) need
     s.show_menu(mut app, move rows, x, y)
 }
 
+/// The other button on a folder in the sidebar file tree.
+pub fn State.tree_menu(mut s: State, mut app: App, path: std.path.OsPath, x: f32, y: f32) needs { satchel.Os } {
+    let listed = satchel.sidebar.favorite_here(s.places, path) is .Some(_)
+    let rows: Vec<Row> = [
+        .Act(.Tree(.Open), "Open", true), .Act(.Tree(.NewTab), "Open in New Tab", true)
+        .Act(.Tree(.NewWindow), satchel.commands.Cmd.OpenInNewWindow.title(), true), .Line
+        .Act(.Tree(.AddToSidebar), "Add to Sidebar", !listed)
+        .Act(.Tree(.Reveal), satchel.commands.REVEAL, true)
+    ]
+    s.menu_tree = .Some(path.clone())
+    s.show_menu(mut app, move rows, x, y)
+}
+
 /// The other button on empty space in the Drives view.
 pub fn State.drives_empty_menu(mut s: State, mut app: App, x: f32, y: f32) needs { satchel.Os } {
     s.show_menu(mut app, [.Act(.Cmd(.Reload), satchel.commands.Cmd.Reload.title(), true)], x, y)
@@ -234,7 +247,21 @@ fn State.run_act(mut s: State, mut app: App, act: satchel.menu.Act) needs { satc
             .Some(why) => if why == UPDATING { s.note = .Some(why) }
         }
         .Drive(what) => if std.mem.take(mut s.menu_drive) is .Some(drive) { s.drive_act(mut app, what, drive) }
+        .Tree(what) => if std.mem.take(mut s.menu_tree) is .Some(path) { s.tree_act(mut app, what, path) }
         .Place(what, i) => if i >= s.places.len() { s.volume_act(mut app, what, i) } else { s.favorite_act(mut app, what, i) }
+    }
+}
+
+priv fn State.tree_act(mut s: State, mut app: App, what: satchel.menu.TreeAct, path: std.path.OsPath) needs { satchel.Os } {
+    match what {
+        .Open => s.go_to(mut app, path.clone())
+        .NewTab => {
+            s.new_tab(mut app)
+            s.go_to(mut app, path.clone())
+        }
+        .NewWindow => app.fx.push(.OpenWindow { from: s.win, path: path.clone() })
+        .AddToSidebar => s.list_place(mut app, path)
+        .Reveal => s.reveal_path(mut app, path)
     }
 }
 

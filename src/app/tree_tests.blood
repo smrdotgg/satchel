@@ -1,0 +1,164 @@
+/// Integration tests for presets over independent settings and the Explorer-style sidebar file tree.
+namespace satchel.app
+
+test "presets and independent settings switch live, update keymap, broadcast, and persist cleanly" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-presets-app")?
+        defer rig.close()
+        rig.fill(["d/", "d/a"])?
+        rig.set("{\"view\": {\"mode\": \"macos\"}, \"keys\": {\"file.copy\": [\"f9\"]}}")?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        rig.run(.NewWindow)
+        rig.settle()
+        assert rig.s.settings.style == satchel.mode.Style.for_mode(.MacOs)
+        assert rig.more[0].settings.style == satchel.mode.Style.for_mode(.MacOs)
+
+        let plat = satchel.commands.KeyPlatform.current()
+        assert rig.s.keymap.find({ k => k.matches_on(.F(9), ui.Mods {}, plat) }) == .Some(.Copy)
+        assert rig.s.keymap.find({ k => k.matches_on(.F(4), ui.Mods {}, plat) }) is .None
+
+        // Open Settings and flip only Sidebar -> File tree: Mode becomes Custom, other 4 stay macOS.
+        rig.can(.Settings)
+        rig.on(.Box(.Set(.Sidebar, .Choice(1))))
+        rig.settle()
+        assert rig.s.settings.style.sidebar is .Tree
+        assert rig.s.settings.style.tabs is .BelowBar
+        assert rig.s.settings.style.preset() is .Custom
+        assert rig.more[0].settings.style == rig.s.settings.style
+
+        // Persisted JSON has "mode": "custom" + all 5 explicit keys and round-trips identically.
+        let txt1 = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        let parsed1 = satchel.config.Config.parse(txt1, plat, rig.home)
+        assert parsed1.errors.is_empty() && parsed1.settings.style == rig.s.settings.style
+
+        // Changing Labels & shortcuts to Windows rebuilds keymap with winmode keys while preserving f9.
+        rig.on(.Box(.Set(.Labels, .Choice(1))))
+        rig.settle()
+        assert rig.s.settings.style.labels is .Windows && rig.s.settings.style.preset() is .Custom
+        assert rig.s.keymap.find({ k => k.matches_on(.F(9), ui.Mods {}, plat) }) == .Some(.Copy)
+        assert rig.s.keymap.find({ k => k.matches_on(.F(4), ui.Mods {}, plat) }) == .Some(.GoTo)
+        assert rig.more[0].keymap.find({ k => k.matches_on(.F(4), ui.Mods {}, plat) }) == .Some(.GoTo)
+
+        // Selecting Windows preset sets all 5 independent settings and cleans override keys from settings.json.
+        rig.on(.Box(.Set(.Mode, .Choice(1))))
+        rig.settle()
+        assert rig.s.settings.style == satchel.mode.Style.for_mode(.Windows)
+        assert rig.more[0].settings.style == satchel.mode.Style.for_mode(.Windows)
+        let txt2 = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        assert !txt2.contains("\"sidebar\"") && !txt2.contains("\"tabs\"") && !txt2.contains("\"address_bar\"")
+        assert !txt2.contains("\"row_style\"") && !txt2.contains("\"labels\"")
+        let parsed2 = satchel.config.Config.parse(txt2, plat, rig.home)
+        assert parsed2.errors.is_empty() && parsed2.settings.style == satchel.mode.Style.for_mode(.Windows)
+    }
+}
+
+test "sidebar tree expands, navigates, collapses descendants, refreshes on reload/hidden/disk change, and clears when disabled" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tree-app")?
+        defer rig.close()
+        rig.fill(["root/", "root/alpha/", "root/alpha/nested/", "root/beta/", "root/.dot/", "root/file.txt"])?
+        rig.set("{\"view\": {\"mode\": \"windows\"}}")?
+        rig.start(rig.path("root"), 5000)
+        rig.settle()
+        assert rig.s.settings.style.sidebar is .Tree
+        assert rig.s.tree.nodes.is_empty()
+
+        let root = rig.path("root")
+        let alpha = rig.path("root/alpha")
+        let nested = rig.path("root/alpha/nested")
+        let beta = rig.path("root/beta")
+
+        // Expand root via SideMsg.TreeToggle.
+        rig.on(.Side(.TreeToggle(root.clone())))
+        assert rig.s.tree.is_expanded(root) && rig.s.tree.nodes[0].loading
+        rig.settle()
+        let .Some(ri) = rig.s.tree.find(root) else { assert false; return }
+        assert !rig.s.tree.nodes[ri].loading
+        assert [c.name.clone() for c in rig.s.tree.nodes[ri].children] == ["alpha", "beta"]
+
+        // Expand alpha as well.
+        rig.on(.Side(.TreeToggle(alpha.clone())))
+        rig.settle()
+        let .Some(ai) = rig.s.tree.find(alpha) else { assert false; return }
+        assert [c.name.clone() for c in rig.s.tree.nodes[ai].children] == ["nested"]
+
+        // Navigate via SideMsg.TreeGo.
+        rig.on(.Side(.TreeGo(beta.clone())))
+        rig.settle()
+        assert rig.at() == beta
+
+        // Toggle hidden (⌘.) refreshes expanded tree nodes to include `.dot`.
+        rig.can(.Hidden)
+        rig.settle()
+        assert rig.s.show_hidden
+        let .Some(ri2) = rig.s.tree.find(root) else { assert false; return }
+        assert [c.name.clone() for c in rig.s.tree.nodes[ri2].children] == [".dot", "alpha", "beta"]
+
+        // Explicit Reload (⌘R) picks up a newly created folder on disk.
+        rig.fill(["root/gamma/"])?
+        rig.can(.Reload)
+        rig.settle()
+        let .Some(ri3) = rig.s.tree.find(root) else { assert false; return }
+        assert [c.name.clone() for c in rig.s.tree.nodes[ri3].children] == [".dot", "alpha", "beta", "gamma"]
+
+        // A file operation inside an expanded node (changed_on_disk) refreshes that node automatically.
+        rig.go(root)
+        rig.can(.NewFolder)
+        rig.settle()
+        let .Some(ri4) = rig.s.tree.find(root) else { assert false; return }
+        assert rig.s.tree.nodes[ri4].children.any({ c => c.name.starts_with("untitled folder") || c.name.starts_with("New folder") })
+
+        // Context menu on a tree folder offers Open, Open in New Tab, Open in New Window, Add to Sidebar, Reveal.
+        rig.on(.Side(.TreeMenu { path: nested.clone(), x: 80.0, y: 120.0 }))
+        assert rig.s.menu is .Some(_)
+        let titles = rig.menu_titles()
+        assert titles == ["Open", "Open in New Tab", satchel.commands.Cmd.OpenInNewWindow.title(), "—", "Add to Sidebar", satchel.commands.REVEAL]
+        // Pick "Add to Sidebar" (index 4).
+        rig.s.menu_pick(mut rig.app, 4)
+        rig.settle()
+        assert rig.s.places.any({ pl => pl.1 == nested })
+
+        // Collapsing root drops root AND its expanded descendant `alpha`.
+        rig.on(.Side(.TreeToggle(root.clone())))
+        assert !rig.s.tree.is_expanded(root) && !rig.s.tree.is_expanded(alpha) && rig.s.tree.nodes.is_empty()
+
+        // Re-expand root & alpha, then switch Sidebar -> Places: tree state drops immediately!
+        rig.on(.Side(.TreeToggle(root.clone())))
+        rig.on(.Side(.TreeToggle(alpha.clone())))
+        rig.settle()
+        assert rig.s.tree.nodes.len() == 2
+        rig.can(.Settings)
+        rig.on(.Box(.Set(.Sidebar, .Choice(0))))
+        rig.settle()
+        assert rig.s.settings.style.sidebar is .Places && rig.s.tree.nodes.is_empty()
+    }
+}
+
+test "refreshing more expanded tree nodes than worker lanes queues and completes all of them" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tree-queue")?
+        defer rig.close()
+        rig.fill([
+            "d0/", "d0/c/", "d1/", "d1/c/", "d2/", "d2/c/",
+            "d3/", "d3/c/", "d4/", "d4/c/", "d5/", "d5/c/",
+        ])?
+        rig.set("{\"view\": {\"mode\": \"windows\"}}")?
+        rig.start(rig.home, 5000)
+        rig.settle()
+        for i in 0..6 { rig.on(.Side(.TreeToggle(rig.path("d$i")))) }
+        rig.settle()
+        assert rig.s.tree.nodes.len() == 6
+        for i in 0..6 {
+            let .Some(idx) = rig.s.tree.find(rig.path("d$i")) else { assert false; return }
+            assert !rig.s.tree.nodes[idx].loading && rig.s.tree.nodes[idx].children.len() == 1
+        }
+        // Reload refreshes all 6 without dropping any.
+        rig.can(.Reload)
+        rig.settle()
+        for i in 0..6 {
+            let .Some(idx) = rig.s.tree.find(rig.path("d$i")) else { assert false; return }
+            assert !rig.s.tree.nodes[idx].loading && rig.s.tree.nodes[idx].children.len() == 1
+        }
+    }
+}

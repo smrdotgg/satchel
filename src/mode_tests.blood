@@ -19,7 +19,7 @@ test "mode names, platform defaults, and labels" {
 test "switching mode in settings updates keymap while preserving custom keys" {
     let home = std.path.OsPath.from_str("/home/t")
     let c = satchel.config.Config.parse("{\"view\": {\"mode\": \"macos\"}, \"keys\": {\"file.copy\": [\"f9\"]}}", .Linux, home)
-    assert c.errors == [] && c.settings.mode is .MacOs
+    assert c.errors == [] && c.settings.style == Style.for_mode(.MacOs) && c.settings.style.preset() is .MacOs
     assert c.keymap.find { k => k.matches_on(.F(9), ui.Mods {}, .Linux) } == .Some(.Copy)
     assert c.keymap.find { k => k.matches_on(.Enter, ui.Mods { opt: true }, .Linux) } is .None
 
@@ -31,4 +31,42 @@ test "switching mode in settings updates keymap while preserving custom keys" {
     let mac_km = satchel.config.keymap_for(c.user_keys, .Linux, .MacOs)
     assert mac_km.find { k => k.matches_on(.F(9), ui.Mods {}, .Linux) } == .Some(.Copy)
     assert mac_km.find { k => k.matches_on(.Enter, ui.Mods { opt: true }, .Linux) } is .None
+}
+
+test "presets resolve to macOS, Windows, or Custom over all five independent settings" {
+    let mac = Style.for_mode(.MacOs)
+    let win = Style.for_mode(.Windows)
+    assert mac.sidebar is .Places && mac.tabs is .BelowBar && mac.address is .Flat && mac.rows is .MacOs && mac.labels is .MacOs
+    assert win.sidebar is .Tree && win.tabs is .AboveBar && win.address is .Framed && win.rows is .Windows && win.labels is .Windows
+    assert mac.preset() is .MacOs && win.preset() is .Windows
+
+    // Changing any single field makes preset() Custom; changing it back restores the preset.
+    let s1 = Style { sidebar: .Tree, ..mac }
+    let s2 = Style { tabs: .AboveBar, ..mac }
+    let s3 = Style { address: .Framed, ..mac }
+    let s4 = Style { rows: .Windows, ..mac }
+    let s5 = Style { labels: .Windows, ..mac }
+    for st in [s1, s2, s3, s4, s5] { assert st.preset() is .Custom }
+    s1.sidebar = .Places
+    assert s1.preset() is .MacOs
+
+    // Changing all five fields one by one from macOS to Windows lands cleanly back on Windows preset.
+    let morph = mac
+    morph.sidebar = .Tree
+    assert morph.preset() is .Custom
+    morph.tabs = .AboveBar
+    assert morph.preset() is .Custom
+    morph.address = .Framed
+    assert morph.preset() is .Custom
+    morph.rows = .Windows
+    assert morph.preset() is .Custom
+    morph.labels = .Windows
+    assert morph.preset() is .Windows && morph == win
+
+    // Named parsers for every independent enum and Preset.
+    assert Preset.named("macos") == .Some(.MacOs) && Preset.named("windows") == .Some(.Windows) && Preset.named("custom") == .Some(.Custom) && Preset.named("nope") is .None
+    assert SidebarStyle.named("places") == .Some(.Places) && SidebarStyle.named("tree") == .Some(.Tree) && SidebarStyle.named("x") is .None
+    assert TabPosition.named("below") == .Some(.BelowBar) && TabPosition.named("above") == .Some(.AboveBar) && TabPosition.named("x") is .None
+    assert AddressStyle.named("flat") == .Some(.Flat) && AddressStyle.named("framed") == .Some(.Framed) && AddressStyle.named("x") is .None
+    assert RowChrome.named("macos") == .Some(.MacOs) && RowChrome.named("windows") == .Some(.Windows) && RowChrome.named("x") is .None
 }

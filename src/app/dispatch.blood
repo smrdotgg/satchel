@@ -126,11 +126,11 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     match cmd {
         .Open => no(nothing, pick)
         .Into => if drives { no(nothing, pick) } else { no(!(f.selected() is .Some(e) && e.is_dir), "Select a folder first") }
-        .Parent => if searching { .Some("Leave the search first (Esc)") } else { no(drives || (satchel.fs.parent(f.cwd) is .None && !(s.settings.mode is .Windows || std.os.target() is .Windows)), "Already at the top") }
+        .Parent => if searching { .Some("Leave the search first (Esc)") } else { no(drives || (satchel.fs.parent(f.cwd) is .None && !(s.settings.style.labels is .Windows || std.os.target() is .Windows)), "Already at the top") }
         // In a search, Back leaves it.
         .Back => no(!searching && f.back.is_empty(), "Nothing to go back to")
         .Forward => no(f.fwd.is_empty(), "Nothing to go forward to")
-        .GoDrives => no(drives, "Already showing ${s.settings.mode.drives_title()}")
+        .GoDrives => no(drives, "Already showing ${s.settings.style.labels.drives_title()}")
         .Clear => no(!app.owns_op(s.win) && !searching && f.filter.is_empty() && !f.goto && s.note is .None && f.selection.marked.is_empty(), "Nothing to clear")
         .Up | .Down | .PageUp | .PageDown | .First | .Last => no(empty, if drives { "No drives" } else { "Nothing to select" })
         .ExtendUp | .ExtendDown | .ExtendPageUp | .ExtendPageDown | .ExtendFirst | .ExtendLast | .SelectAll => if drives { .Some("Open a drive first") } else { no(empty, "Nothing to select") }
@@ -195,9 +195,10 @@ fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .GoTo => { s.leave_search(mut app, ix); s.open_goto(app) }
         .GoDrives => s.go_drives(mut app)
         .Reload => {
-            // ⌘R also reads the sidebar's volumes again (one of the explicit refreshes), and the column view's
-            // columns; a search walks again.
+            // ⌘R also reads the sidebar's volumes and expanded tree nodes again (explicit refreshes),
+            // and the column view's columns; a search walks again.
             s.refresh_volumes(mut app)
+            s.refresh_tree_all(mut app)
             if s.panes[ix].f.searching() { s.restart_search(mut app, ix); return }
             s.panes[ix].f.reread_columns()
             s.reload(mut app)
@@ -229,6 +230,7 @@ fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .SelectAll => s.panes[ix].f.select_all()
         .Hidden => {
             s.toggle_hidden()
+            s.refresh_tree_all(mut app)
             // Hidden folders are walked or skipped: searches start again.
             for i in 0..s.panes.len() { s.restart_search(mut app, i) }
         }

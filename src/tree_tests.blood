@@ -1,0 +1,139 @@
+/// Unit tests for the Explorer-style sidebar file tree engine (`satchel.tree`).
+namespace satchel.tree
+
+priv fn p(s: str) -> std.path.OsPath { satchel.fs.native(std.path.OsPath.from_str(s)) }
+
+test "tree expand, land, collapse, and drop descendants" {
+    let t = Tree.new()
+    let root = p("/work")
+    let sub_a = p("/work/a")
+    let sub_b = p("/work/b")
+    let deep = p("/work/a/deep")
+    let other = p("/other")
+
+    // Expand root and land children.
+    t.expand(root, 1)
+    assert t.is_expanded(root) && t.nodes.len() == 1 && t.nodes[0].loading
+    // Stale request number is ignored.
+    assert !t.land(99, root, .Ok(([Child { name: "stale", path: sub_a.clone() }], 0)))
+    assert t.nodes[0].loading
+    // Matching request lands.
+    assert t.land(1, root, .Ok(([Child { name: "a", path: sub_a.clone() }, Child { name: "b", path: sub_b.clone() }], 0)))
+    assert !t.nodes[0].loading && t.nodes[0].children.len() == 2
+
+    // Expand descendants and an unrelated root.
+    t.expand(sub_a, 2)
+    assert t.land(2, sub_a, .Ok(([Child { name: "deep", path: deep.clone() }], 0)))
+    t.expand(deep, 3)
+    t.expand(other, 4)
+    assert t.nodes.len() == 4
+
+    // Collapsing `/work/a` drops `/work/a` AND `/work/a/deep`, returning both request IDs, leaving `/work` and `/other`.
+    let dropped = t.collapse(sub_a)
+    assert dropped == [2, 3]
+    assert !t.is_expanded(sub_a) && !t.is_expanded(deep)
+    assert t.is_expanded(root) && t.is_expanded(other)
+    // Stale answer for collapsed node is dropped cleanly.
+    assert !t.land(3, deep, .Ok(([], 0)))
+
+    // Clear drops everything immediately.
+    t.clear()
+    assert t.nodes.is_empty()
+}
+
+test "tree flatten emits loading, children, more, error, and removes chevron on empty expanded nodes" {
+    let t = Tree.new()
+    let root = p("/r")
+    let empty_dir = p("/r/empty")
+    let full_dir = p("/r/full")
+    let err_dir = p("/r/nope")
+    let leaf = p("/r/full/leaf")
+    let roots: Vec<(str, std.path.OsPath, bool, Option<u64>)> = [("Root", root.clone(), false, .None)]
+
+    // Collapsed root.
+    let f0 = t.flatten_roots(roots)
+    assert f0 == [FlatRow { depth: 0, expanded: false, expandable: true, kind: .Root { name: "Root", path: root.clone(), eject: false, vol_ix: .None } }]
+
+    // Loading root shows Loading row at depth 1.
+    t.expand(root, 1)
+    let f1 = t.flatten_roots(roots)
+    assert f1.len() == 2 && f1[0].expanded && f1[0].expandable
+    assert f1[1] == FlatRow { depth: 1, expanded: false, expandable: false, kind: .Loading { parent: root.clone() } }
+
+    // Land root with 3 children + 12 overflow.
+    assert t.land(1, root, .Ok(([
+        Child { name: "empty", path: empty_dir.clone() }
+        Child { name: "full", path: full_dir.clone() }
+        Child { name: "nope", path: err_dir.clone() }
+    ], 12)))
+    // Expand empty_dir (0 subdirs), full_dir (1 subdir), err_dir (error).
+    t.expand(empty_dir, 2)
+    assert t.land(2, empty_dir, .Ok(([], 0)))
+    t.expand(full_dir, 3)
+    assert t.land(3, full_dir, .Ok(([Child { name: "leaf", path: leaf.clone() }], 0)))
+    t.expand(err_dir, 4)
+    assert t.land(4, err_dir, .Err("Permission denied"))
+
+    let f2 = t.flatten_roots(roots)
+    // Order: Root, empty (expanded, expandable=false!), full (expanded), leaf (depth 2), nope (expanded), Error (depth 2), More(+12, depth 1).
+    assert f2.len() == 7
+    assert f2[0].depth == 0 && f2[0].expanded && f2[0].expandable
+    assert f2[1] == FlatRow { depth: 1, expanded: true, expandable: false, kind: .Folder { name: "empty", path: empty_dir.clone() } }
+    assert f2[2] == FlatRow { depth: 1, expanded: true, expandable: true, kind: .Folder { name: "full", path: full_dir.clone() } }
+    assert f2[3] == FlatRow { depth: 2, expanded: false, expandable: true, kind: .Folder { name: "leaf", path: leaf.clone() } }
+    assert f2[4] == FlatRow { depth: 1, expanded: true, expandable: true, kind: .Folder { name: "nope", path: err_dir.clone() } }
+    assert f2[5] == FlatRow { depth: 2, expanded: false, expandable: false, kind: .Error { parent: err_dir.clone(), say: "Permission denied" } }
+    assert f2[6] == FlatRow { depth: 1, expanded: false, expandable: false, kind: .More { parent: root.clone(), count: 12 } }
+}
+
+test "roots_for matches macOS, Windows, and Linux conventions without duplicate root" {
+    let vols: Vec<satchel.volumes.Volume> = [
+        satchel.volumes.Volume { name: "Root", path: std.path.OsPath.from_str("/"), eject: false }
+        satchel.volumes.Volume { name: "USB", path: std.path.OsPath.from_str("/media/USB"), eject: true }
+    ]
+    let mac = roots_for(.Mac, vols)
+    assert mac.len() == 2 && mac[0].0 == "Macintosh HD" && mac[0].1 == std.path.OsPath.from_str("/") && mac[0].3 is .None
+    assert mac[1].0 == "USB" && mac[1].2 && mac[1].3 == .Some(1)
+
+    let lin = roots_for(.Linux, vols)
+    assert lin.len() == 2 && lin[0].0 == "File System" && lin[0].1 == std.path.OsPath.from_str("/") && lin[0].3 is .None
+    assert lin[1].0 == "USB" && lin[1].2 && lin[1].3 == .Some(1)
+
+    let win_vols: Vec<satchel.volumes.Volume> = [
+        satchel.volumes.Volume { name: "OS (C:)", path: std.path.OsPath.from_str("C:\\"), eject: false }
+        satchel.volumes.Volume { name: "Stick (D:)", path: std.path.OsPath.from_str("D:\\"), eject: true }
+    ]
+    let win = roots_for(.Windows, win_vols)
+    assert win.len() == 2 && win[0].0 == "OS (C:)" && win[0].3 == .Some(0) && !win[0].2
+    assert win[1].0 == "Stick (D:)" && win[1].3 == .Some(1) && win[1].2
+}
+
+test "read_dirs lists only directories, honors show_hidden, sorts naturally, caps overflow, and honors Stop" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-tree-read")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = satchel.fs.real(d.path())
+        satchel.folder.fill(root, ["file.txt", "beta/", "Alpha/", "dir10/", "dir2/", ".secret/", ".hidden_file"])?
+
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+
+        // Default (show_hidden = false): only non-hidden directories, natural case-insensitive sort.
+        let .Ok((kids, more)) = read_dirs(root, false, stop) else { assert false; return }
+        assert more == 0 && [c.name.clone() for c in kids] == ["Alpha", "beta", "dir2", "dir10"]
+
+        // show_hidden = true includes `.secret` but still skips `.hidden_file` and `file.txt`.
+        let .Ok((all, more2)) = read_dirs(root, true, stop) else { assert false; return }
+        assert more2 == 0 && [c.name.clone() for c in all] == [".secret", "Alpha", "beta", "dir2", "dir10"]
+
+        // Capped read returns `limit` items and exact overflow count.
+        let .Ok((capped, overflow)) = read_dirs_capped(root, false, stop, 2) else { assert false; return }
+        assert overflow == 2 && [c.name.clone() for c in capped] == ["Alpha", "beta"]
+
+        // A triggered Stop aborts immediately.
+        let halted = satchel.Stop.new()
+        defer satchel.Stop.release(move halted)
+        halted.set()
+        assert read_dirs(root, false, halted) is .Err("stopped")
+    }
+}

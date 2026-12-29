@@ -10,6 +10,12 @@ pub enum SideMsg {
     Trash
     /// A right press on the Trash, at a point of the window.
     TrashMenu { x: f32, y: f32 }
+    /// Toggle expand/collapse of a folder in the sidebar file tree.
+    TreeToggle(std.path.OsPath)
+    /// Navigate the active pane to a folder in the sidebar file tree.
+    TreeGo(std.path.OsPath)
+    /// A right press on a folder in the sidebar file tree.
+    TreeMenu { path: std.path.OsPath, x: f32, y: f32 }
 }
 
 /// The room over the first heading: on macOS the window runs under its transparent title bar, so the
@@ -30,13 +36,18 @@ pub fn sidebar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.
     v.spacer("strip", .Fill, .Fixed(sidebar_strip_h(std.os.target() is .MacOs)))
     let list = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 10.0 } })
     v.describe(0, "Places")
-    heading(mut v, "favorites", l.mode.favorites_heading(), l)
+    heading(mut v, "favorites", l.labels().favorites_heading(), l)
     for i in 0..s.places.len() { place_row(mut v, s, home, i, l) }
     if s.trash_place is .Some(p) { trash(mut v, p == s.panes[s.active].f.cwd, l) }
-    heading(mut v, "locations", l.mode.locations_heading(), l)
+    heading(mut v, "locations", l.labels().locations_heading(), l)
     let drives = s.panes[s.active].f.is_drives()
-    side_pick(mut v, "drives", l.mode.drives_title(), drives, l, .Side(.Drives))
-    for i in s.places.len()..satchel.sidebar.place_count(s.places, s.volumes) { place_row(mut v, s, home, i, l) }
+    side_pick(mut v, "drives", l.labels().drives_title(), drives, l, .Side(.Drives))
+    if l.sidebar_tree() {
+        let rows = s.tree.flatten(s.volumes)
+        for i in 0..rows.len() { tree_row(mut v, s, i, rows[i], l) }
+    } else {
+        for i in s.places.len()..satchel.sidebar.place_count(s.places, s.volumes) { place_row(mut v, s, home, i, l) }
+    }
     v.end(move list)
     let keys = s.keymap.label(.Settings)
     foot(mut v, "settings", "Settings", "", BODY, l.t.text, keys, l.t.text_secondary.with_alpha(0.6), l, .Run(.Settings))
@@ -88,10 +99,10 @@ priv fn place_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: s
     v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, says))
     let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Place { i })
     on_touch(mut v, held, { t => .Side(.Place { i, t }) })
-    if hint_w > 0.0 || (l.win() && here) {
+    if hint_w > 0.0 || (l.win_rows() && here) {
         let marks = open_marks(mut v)
         let on = l.over(c.fill)
-        if l.win() && here { mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 }) }
+        if l.win_rows() && here { mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 }) }
         if hint_w > 0.0 {
             let back = how.x + if eject { EJECT_W + 6.0 } else { 0.0 }
             print(mut v, on, hint, ui.PaintText { at: ui.Rect.new(0.0 - back, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
@@ -123,12 +134,96 @@ priv fn side_pick(mut v: ui.View<satchel.app.Msg>, key: str, name: str, here: bo
     v.button_box("press", name, .Fill, .Fill, s, move msg)
     v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, ""))
     on_down(mut v, l, again)
-    if l.win() && here {
+    if l.win_rows() && here {
         let marks = open_marks(mut v)
         let on = l.over(c.fill)
         mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 })
         v.end(move marks)
     }
+    v.end(move box)
+}
+
+/// Baseline row renderer for the Explorer-style sidebar file tree.
+priv fn tree_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, i: u64, row: satchel.tree.FlatRow, l: Look) {
+    let how = PickRow { radius: l.control_radius(), ..PLACE_ROW }
+    let indent = row.depth.to_f32() * 14.0
+    match row.kind {
+        .Root { name, path, eject, vol_ix } => {
+            let here = path == s.panes[s.active].f.cwd
+            let c = place_shade(here, false, l)
+            let box = if vol_ix is .Some(vi) {
+                v.open_stack_at("place", s.places.len() + vi, ui.Box { w: .Fill, h: .Fixed(how.h) })
+            } else {
+                v.open_stack_at("tree", i, ui.Box { w: .Fill, h: .Fixed(how.h) })
+            }
+            let right = how.x + if eject { EJECT_W + 6.0 } else { 0.0 }
+            let left = how.x + 14.0
+            let base = ui.Style { radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: ui.Insets { left, top: 0.0, right, bottom: 0.0 }, ..ui.Style {} }
+            let look = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
+            let go_msg: satchel.app.Msg = .Side(.TreeGo(path.clone()))
+            v.button_box("press", name, .Fill, .Fill, look, go_msg.clone())
+            v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, ""))
+            let menu_path = path.clone()
+            on_down_over(mut v, l, go_msg, { x, y => .Side(.TreeMenu { path: menu_path.clone(), x, y }) })
+            if l.win_rows() && here {
+                let marks = open_marks(mut v)
+                let on = l.over(c.fill)
+                mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 })
+                v.end(move marks)
+            }
+            if row.expandable {
+                let ch = v.open_row("chev", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+                glyph_button(mut v, "toggle", if row.expanded { "▾" } else { "▸" }, if row.expanded { "Collapse $name" } else { "Expand $name" }, Glyph { w: 14.0, h: 16.0, t: SMALL, color: l.t.text_secondary, radius: 3.0 }, l.over(c.fill), .Side(.TreeToggle(path.clone())))
+                v.end(move ch)
+            }
+            if eject {
+                let at = v.open_row("out", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: pad(how.x, 0.0) })
+                let place_i = if vol_ix is .Some(vi) { s.places.len() + vi } else { 0 }
+                let has_vol = vol_ix is .Some(_)
+                let mpath = path.clone()
+                glyph_over(mut v, "eject", "⏏", "Eject “$name”", Glyph { w: EJECT_W, h: BODY.line(), t: BODY, color: l.t.text_secondary, radius: 4.0 }, l.over(c.fill), .Eject(path.clone()), { x, y =>
+                    if has_vol { .Side(.Place { i: place_i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } }) } else { .Side(.TreeMenu { path: mpath.clone(), x, y }) }
+                })
+                v.end(move at)
+            }
+            v.end(move box)
+        }
+        .Folder { name, path } => {
+            let here = path == s.panes[s.active].f.cwd
+            let c = place_shade(here, false, l)
+            let box = v.open_stack_at("tree", i, ui.Box { w: .Fill, h: .Fixed(how.h) })
+            let left = how.x + indent + 14.0
+            let base = ui.Style { radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: ui.Insets { left, top: 0.0, right: how.x, bottom: 0.0 }, ..ui.Style {} }
+            let look = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
+            let go_msg: satchel.app.Msg = .Side(.TreeGo(path.clone()))
+            v.button_box("press", name, .Fill, .Fill, look, go_msg.clone())
+            v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, ""))
+            let menu_path = path.clone()
+            on_down_over(mut v, l, go_msg, { x, y => .Side(.TreeMenu { path: menu_path.clone(), x, y }) })
+            if l.win_rows() && here {
+                let marks = open_marks(mut v)
+                let on = l.over(c.fill)
+                mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 })
+                v.end(move marks)
+            }
+            if row.expandable {
+                let ch = v.open_row("chev", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 4.0 + indent, top: 0.0, right: 0.0, bottom: 0.0 } })
+                glyph_button(mut v, "toggle", if row.expanded { "▾" } else { "▸" }, if row.expanded { "Collapse $name" } else { "Expand $name" }, Glyph { w: 14.0, h: 16.0, t: SMALL, color: l.t.text_secondary, radius: 3.0 }, l.over(c.fill), .Side(.TreeToggle(path.clone())))
+                v.end(move ch)
+            }
+            v.end(move box)
+        }
+        .Loading { .. } => tree_note(mut v, i, "Loading…", indent, l)
+        .Empty { .. } => tree_note(mut v, i, "(empty)", indent, l)
+        .More { count, .. } => tree_note(mut v, i, "+$count more…", indent, l)
+        .Error { say, .. } => tree_note(mut v, i, say, indent, l)
+    }
+}
+
+priv fn tree_note(mut v: ui.View<satchel.app.Msg>, i: u64, text: str, indent: f32, l: Look) {
+    let s = v.style(ui.Style { pad: ui.Insets { left: PLACE_ROW.x + indent + 14.0, top: 0.0, right: PLACE_ROW.x, bottom: 0.0 }, ..inked(l, SMALL, l.t.text_secondary) })
+    let box = v.open_row_at("tree", i, ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center })
+    v.text_box("note", text, .Fill, .Fixed(SMALL.line()), s)
     v.end(move box)
 }
 

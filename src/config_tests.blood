@@ -29,18 +29,19 @@ test "view settings" {
     assert toml("[view]\ndefault = \"columns\"\n").settings.view_default is .Columns
     assert toml("[view]\ndefault = \"tiles\"\n").settings.view_default is .Tiles
     assert d.settings.theme is .Leather && toml("[view]\ntheme = \"blue\"\n").settings.theme is .Blue
-    assert d.settings.mode == satchel.mode.DEFAULT
-    assert toml("[view]\nmode = \"macos\"\n").settings.mode is .MacOs && toml("[view]\nmode = \"windows\"\n").settings.mode is .Windows
+    assert d.settings.style == satchel.mode.Style.for_mode(satchel.mode.DEFAULT)
+    assert toml("[view]\nmode = \"macos\"\n").settings.style == satchel.mode.Style.for_mode(.MacOs)
+    assert toml("[view]\nmode = \"windows\"\n").settings.style == satchel.mode.Style.for_mode(.Windows)
     let bad = toml("[view]\ndefault = \"gallery\"\nicon_size = 3\nzoom = 1\ntheme = \"Mauve\"\nmode = \"beos\"\n")
     assert bad.errors == [
         "line 2: default should be \"list\", \"icons\", \"columns\" or \"tiles\"",
         "line 3: icon_size should be \"small\", \"medium\" or \"large\"",
-        "line 4: unknown setting 'zoom' under 'view' (settings are theme, mode, default, icon_size, scale)",
+        "line 4: unknown setting 'zoom' under 'view' (settings are theme, mode, sidebar, tabs, address_bar, row_style, labels, default, icon_size, scale)",
         "line 5: theme should be \"leather\" or \"blue\"",
-        "line 6: mode should be \"macos\" or \"windows\"",
+        "line 6: mode should be \"macos\", \"windows\" or \"custom\"",
     ]
     // A bad value changes nothing.
-    assert bad.settings.view_default is .List && bad.settings.theme is .Leather && bad.settings.mode == satchel.mode.DEFAULT
+    assert bad.settings.view_default is .List && bad.settings.theme is .Leather && bad.settings.style == satchel.mode.Style.for_mode(satchel.mode.DEFAULT)
 
     // view.scale: whole percent 75..=160, null keeps default 100, invalid reports clear error.
     assert json("{\"view\": {\"scale\": 75}}").settings.scale == satchel.scale.Scale { pct: 75 }
@@ -53,6 +54,32 @@ test "view settings" {
         assert r.settings.scale == satchel.scale.Scale.default()
         assert r.errors == ["line 1: scale should be a whole number from 75 to 160 (percent)"]
     }
+
+    // Presets and independent view overrides: base from `mode`, then explicit overrides apply.
+    let ov = json("{\"view\": {\"mode\": \"macos\", \"sidebar\": \"tree\", \"tabs\": \"above\"}}")
+    assert ov.errors == [] && ov.settings.style.preset() is .Custom
+    assert ov.settings.style.sidebar is .Tree && ov.settings.style.tabs is .AboveBar
+    assert ov.settings.style.address is .Flat && ov.settings.style.rows is .MacOs && ov.settings.style.labels is .MacOs
+
+    // Keymap follows `view.labels` when overridden independently of `view.mode`.
+    let lbl = json("{\"view\": {\"mode\": \"macos\", \"labels\": \"windows\"}}", .Linux)
+    assert lbl.errors == [] && lbl.settings.style.labels is .Windows && lbl.settings.style.sidebar is .Places
+    assert runs(lbl, "f4", .Linux) == .Some(.GoTo)
+
+    // `mode: null` or `mode: "custom"` falls back to platform default for any omitted override.
+    let nu = json("{\"view\": {\"mode\": null, \"address_bar\": \"flat\"}}")
+    assert nu.errors == [] && nu.settings.style.address is .Flat && nu.settings.style.labels == satchel.mode.DEFAULT
+
+    // Invalid override values report clear errors and keep defaults.
+    let bad_ov = json("{\"view\": {\"sidebar\": \"x\", \"tabs\": \"y\", \"address_bar\": \"z\", \"row_style\": \"w\", \"labels\": \"q\"}}")
+    assert bad_ov.errors == [
+        "line 1: sidebar should be \"places\" or \"tree\"",
+        "line 1: tabs should be \"below\" or \"above\"",
+        "line 1: address_bar should be \"flat\" or \"framed\"",
+        "line 1: row_style should be \"macos\" or \"windows\"",
+        "line 1: labels should be \"macos\" or \"windows\"",
+    ]
+    assert bad_ov.settings.style == satchel.mode.Style.for_mode(satchel.mode.DEFAULT)
 }
 
 test "parses settings and keys" {
@@ -187,7 +214,7 @@ test "json sets everything" {
         case_sensitive: .Some(true)
         search_cross_devices: true
         theme: .Blue
-        mode: .MacOs
+        style: satchel.mode.Style.for_mode(.MacOs)
         view_default: .Tiles
         icon_size: .Small
         updates_include_prereleases: false

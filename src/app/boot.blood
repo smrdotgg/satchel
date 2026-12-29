@@ -101,7 +101,7 @@ pub fn start_dir(s: satchel.config.Settings, ask: Boot) -> (std.path.OsPath, Opt
         if satchel.drives.is_drives(p) || satchel.fs.is_dir(p) { return (p.clone(), .None) }
         note = .Some("Settings: start_folder ${satchel.fs.pretty_in(p, ask.dirs.home)} isn't a folder")
     }
-    (default_start_dir(s.mode is .Windows, ask.cwd, ask.dirs.home), note)
+    (default_start_dir(s.style.labels is .Windows, ask.cwd, ask.dirs.home), note)
 }
 
 /// Where Satchel opens when neither the command line nor `start_folder` says: Drives ("This PC") in
@@ -253,13 +253,15 @@ fn State.land_start(mut s: State, mut app: App, move start: Start) needs { satch
             if merged.find_index({ m => m.cmd == u.cmd }) is .Some(i) { let _ = merged.try_remove(i) }
             merged.push(u.clone())
         }
-        s.keymap = satchel.config.keymap_for(merged, satchel.commands.KeyPlatform.current(), new.mode)
+        s.keymap = satchel.config.keymap_for(merged, satchel.commands.KeyPlatform.current(), new.style.labels)
         s.user_keys = move merged
     } else {
         s.keymap = start.config.keymap.clone()
         s.user_keys = start.config.user_keys.clone()
     }
+    let tree_off = !(new.style.sidebar is .Tree)
     s.settings = move new
+    if tree_off { s.clear_tree(app) }
 }
 
 /// Sorts every tab by `sort`'s key and direction, but with `unset` not those the user has sorted.

@@ -45,6 +45,8 @@ pub enum Work {
     Eject { volume: satchel.volumes.Volume, how: satchel.volumes.Ejecting }
     /// What was dropped on the sidebar, each with the identity its listing read.
     Dropped(Vec<(std.path.OsPath, Option<satchel.fs.Ident>)>)
+    /// Immediate subdirectories of an expanded sidebar tree node.
+    Tree { path: std.path.OsPath, show_hidden: bool }
 }
 
 pub enum Answer {
@@ -76,6 +78,7 @@ pub enum Answer {
     Batch(satchel.batch.Got)
     Ejected { name: str, how: Result<(), satchel.volumes.EjectError> }
     Dropped(satchel.sidebar.Dropped)
+    Tree { path: std.path.OsPath, result: Result<(Vec<satchel.tree.Child>, u64), str> }
 }
 
 /// Whether `work` runs below the window's priority, for processor and disk alike: on a busy machine it slows,
@@ -111,5 +114,6 @@ fn run(move work: Work, task: Task) -> Answer needs { Os } {
         .Batch(ask) => .Batch(satchel.batch.run(move ask, task))
         .Eject { volume, how } => .Ejected { name: volume.name.clone(), how: match (try satchel.volumes.eject(volume, how)) { .Ok(_) => .Ok(()), .Err(e) => .Err(move e) } }
         .Dropped(items) => .Dropped(satchel.sidebar.check_dropped(items))
+        .Tree { path, show_hidden } => .Tree { path: path.clone(), result: satchel.tree.read_dirs(path, show_hidden, task.stop) }
     }
 }

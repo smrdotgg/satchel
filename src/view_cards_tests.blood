@@ -472,11 +472,21 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
         assert d.rig.s.settings.theme is .Leather
         d.key("down")
         d.key("right")
-        assert d.rig.s.settings.mode is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
+        assert d.rig.s.settings.style.preset() is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
         d.key("left")
-        assert d.rig.s.settings.mode is .MacOs && d.says("$rows/pref-mode/choices/pref-mode-0") == chosen_says("macOS, button")
+        assert d.rig.s.settings.style.preset() is .MacOs && d.says("$rows/pref-mode/choices/pref-mode-0") == chosen_says("macOS, button")
         d.click(d.mid("$rows/pref-mode/choices/pref-mode-1"))
-        assert d.rig.s.settings.mode is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
+        assert d.rig.s.settings.style.preset() is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
+        // Toggle an independent setting (Sidebar -> Places) and verify Mode automatically shows Custom.
+        d.key("down")
+        d.key("left")
+        assert d.rig.s.settings.style.sidebar is .Places && d.rig.s.settings.style.preset() is .Custom
+        assert d.says("$rows/pref-mode/choices/pref-mode-2") == chosen_says("Custom, button")
+        // Step past the remaining 4 independent settings to New tabs open as.
+        d.key("down")
+        d.key("down")
+        d.key("down")
+        d.key("down")
         d.key("down")
         d.key("right")
         d.key("enter")
@@ -655,7 +665,7 @@ test "every state of the Shortcuts tab lies inside its card, in each theme and m
             for size in [STAGE, [612.0, 387.0], [325.0, 387.0], [520.0, 320.0], [416.0, 256.0], [325.0, 200.0]] {
                 d.resize(size)
                 d.rig.s.settings.theme = theme
-                d.rig.s.settings.mode = mode
+                d.rig.s.settings.set_mode(mode)
                 d.run(.Shortcuts)
                 d.rig.on(.Box(.ShortcutUnbind(.Into)))
                 // With four shortcuts, with none, waiting for one, and asking.
@@ -716,11 +726,12 @@ test "General scrolls between a head and a foot that stay in the window, by the 
         defer d.close()
         let (list, last) = ("$SETTINGS/settings-general", "$ROWS/${pref_key(.Prereleases)}/press")
         let prefs = satchel.settings.Pref.ALL
-        // At 100% it's all there. Then at 125% and 160%, and the smallest window, at 100% and at 160%.
+        // In a tall window it's all there. Then at 100%, 125% and 160%, and the smallest window, at 100% and at 160%.
+        d.resize([STAGE[0], 820.0])
         d.run(.Settings)
-        assert general_rows(0.0, STAGE[1]).end() == 0.0 && d.rect(last).bottom() <= d.rect(list).bottom()
+        assert general_rows(0.0, 820.0).end() == 0.0 && d.rect(last).bottom() <= d.rect(list).bottom()
         d.key("escape")
-        for size in [[784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [325.0, 200.0]] { for press in [true, false] {
+        for size in [STAGE, [784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [325.0, 200.0]] { for press in [true, false] {
             d.resize(size)
             d.rig.s.settings.click_on_press = press
             d.run(.Settings)

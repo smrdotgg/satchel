@@ -294,7 +294,7 @@ pub fn State.shortcut_rows(s: State, app: App) -> Vec<satchel.shortcuts.Row> {
         s.keymap,
         s.user_keys,
         satchel.commands.KeyPlatform.current(),
-        s.settings.mode,
+        s.settings.style.labels,
         { c => s.title(app, c) },
     )
 }
@@ -372,7 +372,7 @@ priv fn State.shortcuts_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.
             let platform = satchel.commands.KeyPlatform.current()
             let taken = satchel.shortcuts.conflicts(s.keymap, cmd, chord, platform)
             if taken.is_empty() {
-                let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, [], platform, s.settings.mode)
+                let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, [], platform, s.settings.style.labels)
                 s.apply_shortcuts(mut app, move applied)
             } else if std.mem.take(mut s.prefs) is .Some(took) {
                 let b = move took
@@ -473,11 +473,11 @@ priv fn State.shortcut_confirm(mut s: State, mut app: App) needs { satchel.Os } 
                 }
                 return
             }
-            let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, now_taken, platform, s.settings.mode)
+            let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, now_taken, platform, s.settings.style.labels)
             s.apply_shortcuts(mut app, move applied)
         }
         .ConfirmResetAll { .. } => {
-            let applied = satchel.shortcuts.reset_all(s.user_keys, satchel.commands.KeyPlatform.current(), s.settings.mode)
+            let applied = satchel.shortcuts.reset_all(s.user_keys, satchel.commands.KeyPlatform.current(), s.settings.style.labels)
             s.apply_shortcuts(mut app, move applied)
         }
         _ => ()
@@ -486,19 +486,19 @@ priv fn State.shortcut_confirm(mut s: State, mut app: App) needs { satchel.Os } 
 
 priv fn State.shortcut_remove(mut s: State, mut app: App, cmd: satchel.commands.Cmd, idx: u64) needs { satchel.Os } {
     if !(s.prefs is .Some(b) && b.tab is .Shortcuts) { return }
-    let applied = satchel.shortcuts.remove_chord(s.user_keys, s.keymap, cmd, idx, satchel.commands.KeyPlatform.current(), s.settings.mode)
+    let applied = satchel.shortcuts.remove_chord(s.user_keys, s.keymap, cmd, idx, satchel.commands.KeyPlatform.current(), s.settings.style.labels)
     s.apply_shortcuts(mut app, move applied)
 }
 
 priv fn State.shortcut_unbind(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
     if !(s.prefs is .Some(b) && b.tab is .Shortcuts) { return }
-    let applied = satchel.shortcuts.unbind(s.user_keys, cmd, satchel.commands.KeyPlatform.current(), s.settings.mode)
+    let applied = satchel.shortcuts.unbind(s.user_keys, cmd, satchel.commands.KeyPlatform.current(), s.settings.style.labels)
     s.apply_shortcuts(mut app, move applied)
 }
 
 priv fn State.shortcut_reset(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
     if !(s.prefs is .Some(b) && b.tab is .Shortcuts) { return }
-    let applied = satchel.shortcuts.reset_cmd(s.user_keys, cmd, satchel.commands.KeyPlatform.current(), s.settings.mode)
+    let applied = satchel.shortcuts.reset_cmd(s.user_keys, cmd, satchel.commands.KeyPlatform.current(), s.settings.style.labels)
     s.apply_shortcuts(mut app, move applied)
 }
 
@@ -580,11 +580,13 @@ pub fn State.set_pref(mut s: State, mut app: App, p: satchel.settings.Pref, v: s
     }
     if p is .Scale { s.scale_set = true }
     let new = s.settings.clone()
-    let .Some(change) = p.set(mut new, v) else { return }
+    let .Some(changes) = p.set(mut new, v) else { return }
     if new == s.settings { return }
-    let keymap = if p is .Mode { satchel.config.keymap_for(s.user_keys, satchel.commands.KeyPlatform.current(), new.mode) } else { s.keymap.clone() }
+    let keymap = if new.style.labels != s.settings.style.labels {
+        satchel.config.keymap_for(s.user_keys, satchel.commands.KeyPlatform.current(), new.style.labels)
+    } else { s.keymap.clone() }
     let all = satchel.config.Config { settings: move new, keymap, user_keys: s.user_keys.clone(), errors: [] }
     app.tell_others(s.win, .Settings(all.clone()))
     s.apply_settings(mut app, all, false)
-    app.settings_saver.save(change)
+    for change in changes { app.settings_saver.save(change) }
 }
