@@ -87,3 +87,89 @@ test "zoom-in-place keeps phys_size drift-free across zoom steps and respects OS
     assert pending is .None
     assert zoom_logical_size(phys, 1.0) == [1100u32, 660u32]
 }
+
+test "resizing This PC / Drives updates layout, state size, and phys_size for subsequent zoom" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let temp = std.r#test.TempDir.with_prefix("satchel-win-drives-resize")?
+        defer { let _ = try temp.close() }
+        let home = satchel.fs.real(temp.path())
+        let dirs = satchel.config.Dirs { home: home.clone(), config: .Some(home.join_str(".config").join_str("satchel")) }
+        let app = satchel.app.App.open(satchel.Desk.by_hand(), dirs, "tester")
+        defer app.close()
+        app.opened = .Some([])
+        let win_id = app.next_window()
+        let state = satchel.app.State.assemble(mut app, win_id, satchel.config.Config.defaults(), home, [], satchel.sidebar.Side.new())
+        state.on(mut app, .Run(.GoDrives))
+        loop {
+            while app.take() is .Some(done) {
+                let satchel.Done { lane, req, last: _, answer } = move done
+                let _ = state.land(mut app, lane, req, move answer)
+            }
+            if !app.desk.work() { break }
+        }
+        assert state.panes[0].f.is_drives()
+
+        let sh = ui.Window.open(SIZE[0], SIZE[1], "Satchel", .Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        let scene = ui.Scene.new<satchel.app.Msg>(SIZE[0], SIZE[1])
+        satchel.view.calm(mut scene)
+        let w = Win { sh: move sh, scene: move scene, state: move state, native: 0, phys_size: SIZE, last_vp: SIZE }
+        defer { w.sh.close(); let _ = w.state.leave(mut app) }
+
+        // Initial build in This PC / Drives view at 980x620.
+        let _ = w.build(mut app)
+        let main_id = ui.key("window").child("parts").child("main")
+        let status_id = main_id.child("status")
+        let at0 = satchel.view.placed(w.state)
+        let .Some(m0) = w.scene.rect_of(main_id) else { assert false; return }
+        let .Some(st0) = w.scene.rect_of(status_id) else { assert false; return }
+        assert w.state.size == [980.0, 620.0] && w.phys_size == [980.0, 620.0]
+        assert std.f32.abs(m0.w - at0.main.w) < 0.5 && std.f32.abs(st0.y - at0.status.y) < 0.5
+
+        // Post an OS resize to 1600x900 and pump through poll_window -> Win.route -> Win.build.
+        assert w.sh.post_event(ui.engine.EV_RESIZE, 0u32, 1600 * 16, 900 * 16)
+        let ev: [ui.engine.HostEvent; 8] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0 }; 8]
+        let n = w.sh.poll_window(0, mut ev, mut w.scene, ui.OutlineText {})
+        assert n > 0
+        let saw_resize = false
+        for k in 0..n {
+            let said: Vec<satchel.app.Msg> = []
+            assert w.route(app, ev[k], mut said)
+            if ev[k].kind == ui.engine.EV_RESIZE {
+                saw_resize = true
+                let vp = w.scene.vp()
+                let cur_scale = w.sh.ui_scale()
+                w.last_vp = [vp.w, vp.h]
+                assert !update_phys_size(mut w.phys_size, mut w.zoom_resize, [vp.w, vp.h], cur_scale)
+            }
+        }
+        assert saw_resize
+
+        let kind = w.build(mut app)
+        assert kind is .Rebuild { .. }
+        let at1 = satchel.view.placed(w.state)
+        let .Some(m1) = w.scene.rect_of(main_id) else { assert false; return }
+        let .Some(st1) = w.scene.rect_of(status_id) else { assert false; return }
+        assert w.state.size == [1600.0, 900.0] && w.phys_size == [1600.0, 900.0]
+        assert m1.w > m0.w && std.f32.abs(m1.w - at1.main.w) < 0.5
+        assert st1.y > st0.y && std.f32.abs(st1.y - at1.status.y) < 0.5
+
+        // At rest after resize: nothing left to draw.
+        assert w.build(mut app) is .Idle && !w.scene.wants_frame()
+
+        // Zooming to 125% keeps the resized 1600x900 footprint (never snapping back to 980x620).
+        w.state.settings.scale = satchel.scale.Scale { pct: 125 }
+        let _ = w.build(mut app)
+        assert w.phys_size == [1600.0, 900.0]
+        if !(std.os.target() is .MacOs) {
+            assert w.state.size == [1280.0, 720.0]
+        }
+
+        // An out-of-band viewport change (bypassing Shell.pump's EV_RESIZE path) also updates phys_size.
+        let ignored: u8 = 0
+        w.scene.input_with(mut ignored, .Resize { width: 1400.0, height: 800.0 }, { _, mut _ => () }, { mut _, move _, move c => c })
+        let _ = w.build(mut app)
+        assert w.state.size == [1400.0, 800.0]
+        assert std.f32.abs(w.phys_size[0] - 1750.0) < 0.5 && std.f32.abs(w.phys_size[1] - 1000.0) < 0.5
+    }
+}

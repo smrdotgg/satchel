@@ -54,6 +54,9 @@ struct Win {
     /// Expected logical viewport size from our own zoom step, so matching `EV_RESIZE` echoes do not
     /// overwrite `phys_size` with a rounded value.
     zoom_resize: Option<[f32; 2]> = .None
+    /// Last logical viewport observed by `Win`, so out-of-band viewport changes (e.g. live resize)
+    /// also keep `phys_size` in sync.
+    last_vp: [f32; 2] = SIZE
     /// What a screen reader was told last.
     heard: satchel.view.Heard = satchel.view.Heard.new()
 }
@@ -97,14 +100,35 @@ priv fn Win.sync_scale(mut w: Win) -> bool needs { ui.WindowHost } {
         w.sh.set_logical_size(next[0], next[1])
         let ignored: u8 = 0
         w.scene.input_with(mut ignored, .Resize { width: next[0].to_f32(), height: next[1].to_f32() }, { _, mut _ => () }, { mut _, move _, move c => c })
+        w.last_vp = [next[0].to_f32(), next[1].to_f32()]
     }
     w.applied_scale = target_milli
     w.scene.invalidate()
     true
 }
 
+/// Syncs `w.phys_size` if `w.scene.vp()` changed outside `Shell.pump`'s `EV_RESIZE` path (for
+/// example via a synchronous live-resize callback) while respecting in-flight `zoom_resize`.
+priv fn Win.sync_vp(mut w: Win) needs { ui.WindowHost, satchel.Os } {
+    let vp = w.scene.vp()
+    if [vp.w, vp.h] == w.last_vp { return }
+    let cur_scale = w.sh.ui_scale()
+    w.last_vp = [vp.w, vp.h]
+    let was_zoom = update_phys_size(mut w.phys_size, mut w.zoom_resize, [vp.w, vp.h], cur_scale)
+    if was_zoom {
+        w.state.fit([vp.w, vp.h], cur_scale)
+        let saved = std.mem.take(mut w.state.fx)
+        w.state.reveal()
+        let rev = std.mem.take(mut w.state.fx)
+        w.state.fx = move saved
+        for fx in move rev { w.state.scroll_as_asked(fx) }
+    }
+    w.scene.invalidate()
+}
+
 /// Builds what changed.
-priv fn Win.build(mut w: Win, mut app: satchel.app.App) -> ui.engine.FrameKind needs { ui.WindowHost, satchel.Os } {
+fn Win.build(mut w: Win, mut app: satchel.app.App) -> ui.engine.FrameKind needs { ui.WindowHost, satchel.Os } {
+    w.sync_vp()
     let scaled = w.sync_scale()
     let vp = w.scene.vp()
     let ui_scale = w.sh.ui_scale()
@@ -150,7 +174,7 @@ priv fn Win.draw(mut w: Win, mut app: satchel.app.App) -> bool needs { ui.Window
 }
 
 /// Lets `ui` have `ev`; what the views make of it goes in `said`. `false` when the window is to close.
-priv fn Win.route(mut w: Win, app: satchel.app.App, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
+fn Win.route(mut w: Win, app: satchel.app.App, ev: ui.engine.HostEvent, mut said: Vec<satchel.app.Msg>) -> bool needs { ui.WindowHost } {
     route(mut w.sh, mut w.scene, w.state, app, ev, mut said)
 }
 
@@ -240,7 +264,7 @@ priv fn Shell.add(mut s: Shell, move sh: ui.Window, move state: satchel.app.Stat
     state.faces = satchel.view.Faces.load(mut sh, (try satchel.update.current_exe()).ok())
     let scene = ui.Scene.new<satchel.app.Msg>(size[0], size[1])
     satchel.view.calm(mut scene)
-    let w = Win { sh: move sh, scene: move scene, state: move state, native, phys_size: size }
+    let w = Win { sh: move sh, scene: move scene, state: move state, native, phys_size: size, last_vp: size }
     let _ = w.sync_scale()
     s.wins.push(move w)
 }
@@ -457,6 +481,7 @@ priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool 
         if is_resize {
             let vp = s.wins[i].scene.vp()
             let cur_scale = s.wins[i].sh.ui_scale()
+            s.wins[i].last_vp = [vp.w, vp.h]
             let was_zoom = update_phys_size(mut s.wins[i].phys_size, mut s.wins[i].zoom_resize, [vp.w, vp.h], cur_scale)
             if was_zoom {
                 s.wins[i].state.fit([vp.w, vp.h], cur_scale)
