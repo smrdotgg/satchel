@@ -37,7 +37,7 @@ The rest of this file is for whoever works on Satchel. This is what anybody usin
 
 - The right-click menu is Satchel's own, not the system's, and Open With is a box, not a submenu
   ([The commands on files](#the-commands-on-files)).
-- macOS: files cut in Satchel and pasted in Finder are copied; the title bar isn't see-through.
+- macOS: files cut in Satchel and pasted in Finder are copied.
 - Windows: Satchel's windows don't redraw while files are dragged out of one, and an operation that's running
   when Windows shuts down isn't recorded as cut short.
 
@@ -95,8 +95,10 @@ What's marked *seen* changes something for whoever uses it; the rest is only a l
 - **Tooltips are Satchel's own** on every system. On macOS they were AppKit's.
 - **A start waits for the graphics card.** `ui` sets it up on the window's own thread before the first frame, and
   can't be told to do it beside something else. It's most of what a start takes; Satchel's own part is about 8 ms.
-- **The title bar on macOS isn't see-through** and the window can't be moved by the path bar (*seen*): `ui` has no
-  word for either.
+- **Window buttons on macOS stay at AppKit's default place** and the window can't be moved by extra drag
+  regions below the title bar (*seen*): `ui` opens macOS windows with a transparent full-size title bar
+  (so the sidebar reserves `BAR_H` at its top for the traffic lights), but has no word for repositioning
+  the buttons or marking custom drag regions.
 
 ### The pointer
 
