@@ -182,21 +182,23 @@ test "the sidebar leaves room at the top for macOS window buttons" {
         assert holds(gone_row, 40.0, probe_y) && probe_y < places.y
         assert tip_at(g.w, g.rig.s, home, 40.0, probe_y) is .None
 
-        // Context menus in a short window stay below the macOS top band whenever they enter the sidebar.
+        // Context menus in a short window stay clear of the macOS top band without pushing rows off-screen.
         let floor = menu_top_min(std.os.target() is .MacOs)
         let lower = g.place(6)
         g.click_with(20.0, lower.1, OTHER)
         assert g.rig.s.menu is .Some(_)
         let side_menu = g.rect(ui.key("window").child("menu").child("card"))
-        assert side_menu.x < SIDEBAR_W && side_menu.y >= floor
+        assert side_menu.x < SIDEBAR_W && side_menu.y >= floor && side_menu.bottom() <= 320.0
         g.key("escape")
         assert g.rig.s.menu is .None
-        // A tall file menu that flips left into the sidebar stays below the top band too.
+        // A tall file menu that would flip left into the sidebar stays right of it so all its rows remain visible.
         let row = g.row(0, 130.0)
         g.click_with(row.0, row.1, OTHER)
         assert g.rig.s.menu is .Some(_)
         let file_menu = g.rect(ui.key("window").child("menu").child("card"))
-        assert file_menu.x < SIDEBAR_W && file_menu.y >= floor
+        assert file_menu.right() <= 520.0 && (file_menu.h > 320.0 || file_menu.bottom() <= 320.0)
+        assert file_menu.x >= SIDEBAR_W || file_menu.y >= floor
+        if floor > 0.0 && file_menu.h > 320.0 - floor { assert file_menu.x >= SIDEBAR_W }
         g.close()
     }
 }
