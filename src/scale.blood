@@ -1,0 +1,67 @@
+/// UI zoom scale: percentage steps from 75% to 160%, matching `ui`'s cross-platform `CAP_UI_SCALE`
+/// range (`750..1600` milli-units) on Linux, Windows and macOS.
+namespace satchel.scale
+
+pub const MIN_PCT: u64 = 75
+pub const MAX_PCT: u64 = 160
+pub const DEFAULT_PCT: u64 = 100
+
+/// Preset zoom stops, in ascending order.
+pub const STEPS: [u64; 9] = [75, 85, 90, 100, 110, 125, 140, 150, 160]
+
+/// The UI zoom level, stored as a whole percentage (`75..=160`).
+@derive(Copy, Eq, Show)
+pub struct Scale { pub pct: u64 = DEFAULT_PCT }
+
+pub fn Scale.default() -> Scale { Scale { pct: DEFAULT_PCT } }
+
+/// A scale for `pct`, or `None` when outside [`MIN_PCT`]..=[`MAX_PCT`].
+pub fn Scale.from_pct(pct: u64) -> Option<Scale> {
+    if pct >= MIN_PCT && pct <= MAX_PCT { .Some(Scale { pct }) } else { .None }
+}
+
+/// Milli-units as `ui.Window.set_ui_scale` expects (`1000` = `1.0x`).
+pub fn Scale.milli(s: Scale) -> u64 { s.pct * 10 }
+
+/// Floating-point scale factor (`1.0` at 100%).
+pub fn Scale.factor(s: Scale) -> f32 { s.pct.to_f32() / 100.0 }
+
+/// Human-readable percentage label (e.g. `"125%"`).
+pub fn Scale.label(s: Scale) -> str { "${s.pct}%" }
+
+/// Whether this is 100% (actual size).
+pub fn Scale.is_default(s: Scale) -> bool { s.pct == DEFAULT_PCT }
+
+/// Steps to the next preset stop higher (`by > 0`) or lower (`by < 0`) than `s.pct`. Works even
+/// when `s.pct` was hand-edited between stops. Returns `None` at the ends (or when `by == 0`).
+pub fn Scale.step(s: Scale, by: i32) -> Option<Scale> {
+    if by > 0 {
+        for v in STEPS { if v > s.pct { return .Some(Scale { pct: v }) } }
+        return .None
+    }
+    if by < 0 {
+        let i = STEPS.len()
+        while i > 0 {
+            i -= 1
+            if STEPS[i] < s.pct { return .Some(Scale { pct: STEPS[i] }) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Index in [`STEPS`] whose percentage is closest to `s.pct` (ties go to the smaller stop).
+pub fn Scale.nearest_step_index(s: Scale) -> u64 {
+    let best: u64 = 0
+    let best_diff = diff(s.pct, STEPS[0])
+    for i in 1..STEPS.len() {
+        let d = diff(s.pct, STEPS[i])
+        if d < best_diff {
+            best = i
+            best_diff = d
+        }
+    }
+    best
+}
+
+priv fn diff(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }

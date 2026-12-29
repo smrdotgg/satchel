@@ -32,10 +32,20 @@ pub fn State.scroll_preview(mut s: State, x: f32, y: f32) {
 
 /// [`Fx.Reveal`] for a list on a card. False when `list` isn't one: it's a pane's, then.
 pub fn State.reveal_card(mut s: State, list: str, row: u64) -> bool {
-    if !(list is "palette-list" | "jump-list" | "open-with-list") { return false }
+    if !(list is "palette-list" | "jump-list" | "open-with-list" | "settings-general" | "shortcuts-list") { return false }
     // How many rows there are is for the view to say, which never scrolls past the last.
-    s.scroll_card(list, satchel.view.palette_rows(row + satchel.view.PALETTE_ROWS, s.card_scroll(list)).reveal(row).at)
+    let at = s.card_scroll(list)
+    if list == GENERAL_LIST { s.scroll_card(list, satchel.view.general_rows(at, s.size[1]).reveal(row).at); return true }
+    let rows = if list == SHORTCUTS_LIST { satchel.view.shortcuts_rows(row + satchel.view.SHORTCUTS_ROWS, at, s.size[1]) } else { satchel.view.palette_rows(row + satchel.view.PALETTE_ROWS, at) }
+    s.scroll_card(list, rows.reveal(row).at)
     true
+}
+
+/// The row of Settings that the keys act on is in sight: the window has another size in points once its zoom changes.
+fn State.reveal_pref(mut s: State) {
+    let .Some(b) = s.prefs else { return }
+    let (list, row) = (prefs_list(b.tab), if b.tab is .General { b.at } else { b.shortcuts.sel })
+    let _ = s.reveal_card(list, row)
 }
 
 /// A card that closes forgets where its list was, so it opens at the top the next time.
@@ -45,6 +55,8 @@ fn State.forget_scrolls(mut s: State) {
         "jump-list" => s.jump is .Some(_)
         "open-with-list" => s.open_with is .Some(_)
         "batch-list" => s.batch is .Some(_)
+        "settings-general" => s.prefs is .Some(b) && b.tab is .General
+        "shortcuts-list" => s.prefs is .Some(b) && b.tab is .Shortcuts
         _ => true
     }
     if !open { s.scroll_card("", 0.0) }

@@ -1,9 +1,10 @@
 /// Writing the settings file: one setting at a time, in place, and making it when there's none.
 namespace satchel.config
 
-/// One setting to change: its section, its name and its value, as JSON.
+/// One setting to change: its section, its name and its value, as JSON. When `remove` is true,
+/// the key is removed from `section` instead of being set.
 @derive(Eq, Show)
-pub struct Change { pub section: str, pub name: str, pub value: str }
+pub struct Change { pub section: str, pub name: str, pub value: str = "", pub remove: bool = false }
 
 /// The settings file as it should be.
 @derive(Eq, Show)
@@ -28,7 +29,7 @@ pub fn edit(was: Option<str>, old: Option<str>, changes: Vec<Change>) -> Edited 
         text = match from { .Some(o) => new_file(.Some(o.root)), .None => new_file(.None) }
     }
     for c in changes {
-        let next = match (try satchel.json.set(text, c.section, c.name, c.value)) {
+        let next = match (if c.remove { try satchel.json.remove(text, c.section, c.name) } else { try satchel.json.set(text, c.section, c.name, c.value) }) {
             .Ok(t) => t
             .Err(p) => fail satchel.Refused { say: "has a mistake on line ${satchel.words.line_of(text, p.at)}: ${p.say}" }
         }
@@ -114,6 +115,7 @@ priv fn known() -> Vec<Section> {
             Said { name: "mode", value: "null" }
             Said { name: "default", value: satchel.json.quote(d.view_default.id()) }
             Said { name: "icon_size", value: satchel.json.quote(d.icon_size.id()) }
+            Said { name: "scale", value: "${d.scale.pct}" }
         ] }
         Section { name: "jump", settings: [Said { name: "enabled", value: "${d.jump_enabled}" }, Said { name: "exclude", value: "[]" }] }
         Section { name: "search", settings: [Said { name: "cross_devices", value: "${d.search_cross_devices}" }] }

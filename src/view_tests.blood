@@ -55,6 +55,19 @@ test "every theme can be read, light and dark" {
             assert (used.r - full.r).abs() + (used.g - full.g).abs() + (used.b - full.b).abs() > 0.2
             let (tip, says, _) = tip_colors(t, dark)
             assert contrast(says, tip) >= 4.0
+            // Drawn keys can be read on a card's rows, on the selected one in both modes, and on the bar that waits for one.
+            let card = l.over(l.t.card)
+            for mode in satchel.mode.Mode.ALL {
+                let card = card.in_mode(mode)
+                let sel = card.over(row_shade(Mark { selected: true, focused: true }, card).fill)
+                for (on, lit) in [(card, false), (sel, mode is .MacOs)] {
+                    let (k, want) = (key_shade(lit, on), key_wanted(lit, on))
+                    assert contrast(on.over(k.face).flat(k.ink), on.flat(k.face)) >= 6.0
+                    assert contrast(on.over(want.face).flat(want.ink), on.flat(want.face)) >= 3.0
+                    // It stands out from what it lies on, by its edge at least.
+                    assert on.flat(k.edge) != on.on && on.flat(want.face) != on.on
+                }
+            }
             // Windows mode selected row keeps text and secondary text legible on the tinted selection fill.
             let win = l.in_mode(.Windows)
             let sel = row_shade(Mark { selected: true, focused: true }, win)

@@ -1073,13 +1073,14 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Clear Jump History… |  |  | `nav.clear_jump_history` |
 | Reload | ⌘R | Ctrl+R | `nav.reload` |
 | Show in Finder / Explorer / file manager | ⌘↩ | Ctrl+Enter | `nav.reveal` |
-| Show Original |  |  | `nav.show_original` |
-| Go to the Trash / Recycle Bin |  |  | `nav.trash` |
-| Go to Drives / This PC |  |  | `nav.drives` |
+| Show Original | ⇧⌘L | Ctrl+Shift+L | `nav.show_original` |
+| Go to the Trash / Recycle Bin | ⇧⌘⌫ | Ctrl+Shift+Backspace | `nav.trash` |
+| Go to Drives / This PC | ⇧⌘D | Ctrl+Shift+D | `nav.drives` |
 | Open With… |  |  | `file.open_with` |
 | Get Info / Properties | ⌘I | Ctrl+I, Alt+Enter | `file.info` |
 | Command Palette | ⌘K, ⇧⌘P | Ctrl+K, Ctrl+Shift+P | `app.palette` |
 | Settings… | ⌘, | Ctrl+, | `app.settings` |
+| Keyboard Shortcuts… | ⌘/ | Ctrl+/ | `app.shortcuts` |
 | Open Settings File |  |  | `app.settings_file` |
 | Reload Settings |  |  | `app.reload_settings` |
 | Check for Updates… |  |  | `app.check_updates` |
@@ -1096,7 +1097,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Duplicate | ⌘D | Ctrl+D | `file.duplicate` |
 | Make Symbolic Link |  |  | `file.make_link` |
 | Rename… | F2, ⇧⌘R | F2, Ctrl+Shift+R | `file.rename` |
-| Batch Rename… |  |  | `file.batch_rename` |
+| Batch Rename… | ⌥⌘R | Ctrl+Alt+R | `file.batch_rename` |
 | New Folder | ⇧⌘N | Ctrl+Shift+N | `file.new_folder` |
 | New File | ⌥⌘N | Ctrl+Alt+N | `file.new_file` |
 | Compress |  |  | `file.compress` |
@@ -1138,8 +1139,11 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | As Icons | ⌥⌘2 | Ctrl+Alt+2 | `view.as_icons` |
 | As Columns | ⌥⌘3 | Ctrl+Alt+3 | `view.as_columns` |
 | As Tiles | ⌥⌘4 | Ctrl+Alt+4 | `view.as_tiles` |
-| Larger Icons | ⌘+, ⌘= | Ctrl++, Ctrl+= | `view.larger_icons` |
-| Smaller Icons | ⌘- | Ctrl+- | `view.smaller_icons` |
+| Larger Icons | ⌥⌘+, ⌥⌘= | Ctrl+Alt++, Ctrl+Alt+= | `view.larger_icons` |
+| Smaller Icons | ⌥⌘- | Ctrl+Alt+- | `view.smaller_icons` |
+| Zoom In | ⌘+, ⌘= | Ctrl++, Ctrl+= | `view.zoom_in` |
+| Zoom Out | ⌘- | Ctrl+- | `view.zoom_out` |
+| Actual Size | ⌘0 | Ctrl+0 | `view.zoom_reset` |
 | Show or Hide the Kind Column |  |  | `view.column_kind` |
 | Show or Hide the Extension Column |  |  | `view.column_extension` |
 | Show or Hide the Size Column |  |  | `view.column_size` |
@@ -1149,7 +1153,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Reset Columns |  |  | `view.reset_columns` |
 | Column Options… |  |  | `view.column_options` |
 | New Window | ⌘N | Ctrl+N | `window.new` |
-| Open in New Window |  |  | `window.open_folder` |
+| Open in New Window | ⇧⌘O | Ctrl+Shift+O | `window.open_folder` |
 | New Tab | ⌘T | Ctrl+T | `tab.new` |
 | Close Tab | ⌘W | Ctrl+W | `tab.close` |
 | Next Tab | ⌃⇥, ⇧⌘] | Ctrl+Tab, Ctrl+Shift+] | `tab.next` |
@@ -1160,7 +1164,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Move Tab to Other Pane | ⇧⌘\ | Ctrl+Shift+\ | `tab.move_to_other_pane` |
 | Split View (Toggle) | ⌘\ | Ctrl+\ | `pane.split` |
 | Switch to Other Pane | ⇥ | Tab | `pane.switch` |
-| Add to Sidebar |  |  | `sidebar.add` |
+| Add to Sidebar | ⇧⌘B | Ctrl+Shift+B | `sidebar.add` |
 | Remove from Sidebar |  |  | `sidebar.remove` |
 | Eject | ⌘E | Ctrl+E | `volume.eject` |
 | Go to sidebar place 1…9 | ⌘1 … ⌘9 | Ctrl+1 … Ctrl+9 | `place.1` … `place.9` |
@@ -1226,7 +1230,19 @@ increased contrast or a larger text size, so those settings don't change Satchel
 
 **The Settings page** (⌘, or Ctrl+,, "Settings" at the foot of the sidebar, or the palette) has the
 everyday ones. A change applies at once, in every window, and is saved. ↑ ↓ move, Space or Enter
-changes, ← → step through choices, Esc closes.
+changes, ← → step through choices, Esc closes. **Zoom** has − and +, and Reset when it isn't 100%.
+In a window too short for all of them (a zoomed one is) the settings scroll, by the wheel or with the row the
+keys are on, and the tabs and Done stay where they are. Under 346 points the card is drawn tighter.
+
+**Its Shortcuts tab** (⌘/ or Ctrl+/) lists every command with its keys; a dot marks those you changed.
+Type to search by command, group or keys, and "Modified" shows only what's different from the defaults.
+Enter, Record or a double-click takes the next keys you press as the command's shortcut, ⇧Enter or
+"+ Add" adds them to those it has, and Esc cancels. If another command has those keys, Satchel says
+which and asks before it takes them. Under the list, a click on one of the selected command's keys
+removes it, Clear removes them all, and Reset brings its defaults back. Keys that don't fit on one line go on
+more, as long as a row of the list still shows; in the smallest window at a high zoom the rest are counted
+("+2") and come up as those before them are removed. **Reset All** asks first, in red: only its own button
+does it, and Esc or Cancel doesn't.
 
 **The theme** is the colours and nothing else: **Leather** (brown leather, brass and paper, as the icon;
 the default) or **Blue** (cool greys). Each has light and dark colours, and which of the two shows is

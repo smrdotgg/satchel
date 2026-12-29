@@ -178,6 +178,8 @@ Everything here is worked around in `src/host/`; nothing in `pkg/` is touched.
   is of a version that knows only copies, so the pointer shows a copy whatever Shift says, and the
   program the files come from hears of a copy. What Satchel does with them is its own choice.
 - **Drags out.** Copy and move both work. There's no picture of the files under the pointer.
+- **Pointer position after zoom.** After zooming in or out while the pointer stays still, `ui`'s
+  cached pointer coordinates (`wayland_linux.c`) update on the next pointer motion.
 - **Files on the clipboard** still go through X11, so through XWayland. Desktops pass them on to
   Wayland programs only at times (KDE only while an X11 window is active, as far as we know), and with
   no XWayland they stay inside Satchel. The parts for doing it properly are here (a source, and reading

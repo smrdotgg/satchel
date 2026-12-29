@@ -49,6 +49,81 @@ test "a palette says what it is and the command its arrows are on, and typing sa
     }
 }
 
+test "the Shortcuts tab says the command its arrows are on, what it waits for and what was done" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-shortcuts")?
+        defer d.close()
+        let _ = news(mut d)
+        d.run(.Shortcuts)
+        let told = news(mut d)
+        assert told.starts_with("Settings, dialog / Open, ") && told.contains(", 1 of ")
+        d.key("down")
+        assert news(mut d).contains(", 2 of ") && d.w.focused() == d.control("shortcuts-field")
+        d.type("settings_file")
+        assert news(mut d) == "Open Settings File, not set, 1 of 1"
+        d.key("enter")
+        assert news(mut d) == "Press keys for “Open Settings File”, Esc cancels"
+        d.key("mod+c")
+        let told = news(mut d)
+        assert told.ends_with(" is used by “Copy”")
+        assert d.w.a11y.speak(d.w.focused()) == "Replace, button"
+        d.key("escape")
+        d.key("enter")
+        let _ = news(mut d)
+        d.key("f9")
+        assert news(mut d) == "Bound Open Settings File to F9"
+        d.type("zzz")
+        assert news(mut d) == "No matching shortcuts"
+        // On the other tab the keys are on a control of the row's, zoom's too, beside a sidebar with a "Settings" of its own.
+        d.key("escape")
+        d.run(.Settings)
+        assert d.w.a11y.speak(d.w.focused()).starts_with("Click on mouse down, switch")
+        for _ in 0..7 { d.key("down") }
+        assert d.w.a11y.speak(d.w.focused()) == "Zoom in, button"
+    }
+}
+
+test "the Shortcuts tab says the first command whenever it's another one, and what Reset All asks" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-shortcuts-first")?
+        defer d.close()
+        d.run(.Shortcuts)
+        let _ = news(mut d)
+        d.type("zoom in")
+        let told = news(mut d)
+        assert told.starts_with("Zoom In, ") && told.ends_with(", 1 of 1") && d.rig.s.prefs is .Some(b) && b.shortcuts.sel == 0
+        // More typed that finds the same one says nothing.
+        d.key("backspace")
+        d.key("backspace")
+        assert news(mut d) == ""
+        // The same row of another list: "Modified", with nothing typed before or after.
+        d.key("mod+a")
+        d.key("backspace")
+        assert news(mut d).starts_with("Open, ")
+        d.rig.on(.Box(.ShortcutToggleCustom))
+        d.show()
+        assert news(mut d) == "No modified shortcuts"
+        d.rig.on(.Box(.ShortcutToggleCustom))
+        d.rig.on(.Box(.ShortcutUnbind(.Copy)))
+        d.show()
+        let _ = news(mut d)
+        d.rig.on(.Box(.ShortcutToggleCustom))
+        d.show()
+        assert news(mut d) == "Copy, not set, modified, 1 of 1"
+        d.click(middle_of(d.place("shortcuts-reset-all")))
+        assert news(mut d) == "Reset 1 custom shortcut to default? This can't be undone."
+        d.key("escape")
+        assert news(mut d) == ""
+        d.rig.on(.Box(.ShortcutUnbind(.Paste)))
+        d.show()
+        let _ = news(mut d)
+        d.click(middle_of(d.place("shortcuts-reset-all")))
+        assert news(mut d) == "Reset all 2 custom shortcuts to defaults? This can't be undone."
+        d.click(middle_of(d.place("confirm-reset")))
+        assert news(mut d).starts_with("Reset all")
+    }
+}
+
 test "a question is said at once, all of it, and what became of it when the reader is idle" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = talking("satchel-said-confirm")?

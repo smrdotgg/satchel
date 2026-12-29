@@ -23,18 +23,33 @@ test "a value a setting can't have changes nothing" {
     assert Pref.IconSize.set(mut s, .Choice(3)) is .None && Pref.Jump.set(mut s, .Choice(0)) is .None
     assert Pref.Theme.set(mut s, .Choice(satchel.theme.Theme.ALL.len())) is .None && Pref.Theme.set(mut s, .On(true)) is .None
     assert Pref.Mode.set(mut s, .Choice(satchel.mode.Mode.ALL.len())) is .None && Pref.Mode.set(mut s, .On(true)) is .None
+    assert Pref.Scale.set(mut s, .Choice(satchel.scale.STEPS.len())) is .None && Pref.Scale.set(mut s, .On(true)) is .None
     assert s == satchel.config.Settings {}
     // Titles for each of the choices.
-    assert Pref.View.choices().len() == VIEWS.len() && Pref.IconSize.choices().len() == SIZES.len() && Pref.Theme.choices() == ["Leather", "Blue"] && Pref.Mode.choices() == ["macOS", "Windows"]
+    assert Pref.View.choices().len() == VIEWS.len() && Pref.IconSize.choices().len() == SIZES.len() && Pref.Scale.choices().len() == satchel.scale.STEPS.len() && Pref.Theme.choices() == ["Leather", "Blue"] && Pref.Mode.choices() == ["macOS", "Windows"]
+}
+
+/// What `k` does on Zoom's row at `pct`, and the step to `pct`.
+priv fn zoomed(pct: u64, k: ui.KeyIn) -> Act {
+    act(Pref.ALL.find_index({ p => p is .Scale }) ?? 0, k, ui.Mods {}, satchel.commands.Keymap.defaults(), satchel.config.Settings { scale: satchel.scale.Scale { pct } })
+}
+priv fn zoom_to(pct: u64) -> Act { .Set(.Scale, .Choice((satchel.scale.Scale { pct }).nearest_step_index())) }
+
+test "zoom steps from where it is, between two choices too" {
+    assert zoomed(100, .Left) == zoom_to(90) && zoomed(100, .Right) == zoom_to(110)
+    // Written by hand: 115 goes to 110 and 125, and 156 isn't the end yet.
+    assert zoomed(115, .Left) == zoom_to(110) && zoomed(115, .Right) == zoom_to(125) && zoomed(156, .Space) == zoom_to(160)
+    assert zoomed(75, .Left) == zoom_to(75) && zoomed(160, .Right) == zoom_to(160) && zoomed(160, .Space) == zoom_to(75)
 }
 
 test "the page's keys" {
     let km = satchel.commands.Keymap.defaults()
     let s = satchel.config.Settings {}
     let none = ui.Mods {}
-    assert act(0, .Up, none, km, s) == .Move(0) && act(0, .Down, none, km, s) == .Move(1) && act(9, .Down, none, km, s) == .Move(9)
+    let last_row = Pref.ALL.len() - 1
+    assert act(0, .Up, none, km, s) == .Move(0) && act(0, .Down, none, km, s) == .Move(1) && act(last_row, .Down, none, km, s) == .Move(last_row)
     // Tab goes round.
-    assert act(9, .Tab, none, km, s) == .Move(0) && act(0, .Tab, ui.Mods { shift: true }, km, s) == .Move(9)
+    assert act(last_row, .Tab, none, km, s) == .Move(0) && act(0, .Tab, ui.Mods { shift: true }, km, s) == .Move(last_row)
     // Off is on the left, on on the right, and Space, Enter and a second one flip it.
     assert act(0, .Left, none, km, s) == .Set(.ClickOnPress, .On(false)) && act(0, .Right, none, km, s) == .Set(.ClickOnPress, .On(true))
     assert act(1, .Space, none, km, s) == .Set(.ShowHidden, .On(true)) && act(0, .Enter, none, km, s) == .Set(.ClickOnPress, .On(false))

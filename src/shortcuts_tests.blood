@@ -1,0 +1,182 @@
+namespace satchel.shortcuts
+
+priv fn ch(s: str) -> satchel.commands.Chord fails { satchel.Refused } { satchel.commands.parse_chord(s)? }
+
+priv fn apply_to_json(was: str, changes: Vec<satchel.config.Change>, platform: satchel.commands.KeyPlatform) -> (str, satchel.config.Config) fails { satchel.Refused } {
+    let edited = satchel.config.edit(.Some(was.clone()), .None, changes)?
+    let cfg = satchel.config.Config.parse(edited.text, platform, std.path.OsPath.from_str("/home/t"))
+    (edited.text, cfg)
+}
+
+test "chords_json formats empty, single and multiple chords" {
+    assert chords_json([]) == "[]"
+    assert chords_json([ch("cmd+c")?]) == "[\"cmd+c\"]"
+    assert chords_json([ch("cmd+c")?, ch("cmd+shift+c")?]) == "[\"cmd+c\", \"cmd+shift+c\"]"
+}
+
+test "rows are grouped, searchable and filterable by custom" {
+    let platform = satchel.commands.KeyPlatform.Linux
+    let mode = satchel.mode.Mode.Windows
+    let km = satchel.commands.Keymap.defaults_for(platform, mode)
+    let all = rows("", false, km, [], platform, mode, { c => c.title() })
+    assert all.len() == satchel.commands.Cmd.ALL.len()
+    // Groups appear in Group.ALL order.
+    let g_idx: u64 = 0
+    for r in all {
+        while g_idx < satchel.commands.Group.ALL.len() && satchel.commands.Group.ALL[g_idx] != r.group { g_idx += 1 }
+        assert g_idx < satchel.commands.Group.ALL.len()
+        assert !r.custom
+    }
+    // Custom filter is empty when nothing is customized.
+    assert rows("", true, km, [], platform, mode, { c => c.title() }).is_empty()
+    // Filter by command title, group title, command id, chord label, and chord spec.
+    assert rows("zoom in", false, km, [], platform, mode, { c => c.title() }).any({ r => r.cmd == .ZoomIn })
+    assert rows("windows & tabs", false, km, [], platform, mode, { c => c.title() }).any({ r => r.cmd == .NewTab })
+    assert rows("app.shortcuts", false, km, [], platform, mode, { c => c.title() }).any({ r => r.cmd == .Shortcuts })
+    assert rows("cmd+0", false, km, [], platform, mode, { c => c.title() }).any({ r => r.cmd == .ZoomReset })
+    assert rows("ctrl+0", false, km, [], platform, mode, { c => c.title() }).any({ r => r.cmd == .ZoomReset })
+}
+
+test "conflicts respects platform modifier folding" {
+    let km_linux = satchel.commands.Keymap.defaults_for(.Linux, .Windows)
+    let km_mac = satchel.commands.Keymap.defaults_for(.Mac, .MacOs)
+    // On Linux, ctrl+c and cmd+c are the same key (bound to Copy).
+    assert conflicts(km_linux, .Back, ch("ctrl+c")?, .Linux) == [satchel.commands.Cmd.Copy]
+    assert conflicts(km_linux, .Copy, ch("cmd+c")?, .Linux) == []
+    // On Mac, ctrl+c is separate from cmd+c.
+    assert conflicts(km_mac, .Back, ch("ctrl+c")?, .Mac) == []
+    assert conflicts(km_mac, .Back, ch("cmd+c")?, .Mac) == [satchel.commands.Cmd.Copy]
+}
+
+test "assign, conflicts, add, remove_chord, unbind, reset and json round-trip" {
+    let platform = satchel.commands.KeyPlatform.Linux
+    let mode = satchel.mode.Mode.Windows
+    let text = "{\n  // keep\n  \"view\": { \"mode\": \"windows\" },\n  \"keys\": {}\n}\n"
+    let user: Vec<satchel.config.UserKey> = []
+
+    // Bind OpenSettings (no default) to f9.
+    let a = assign(user, .OpenSettings, false, ch("f9")?, [], platform, mode)
+    assert a.user_keys.len() == 1 && a.keymap.chords(.OpenSettings) == [ch("f9")?]
+    assert a.changes == [satchel.config.Change { section: "keys", name: "app.settings_file", value: "[\"f9\"]", remove: false }]
+    let (t1, c1) = apply_to_json(text, a.changes, platform)?
+    assert c1.errors == [] && c1.user_keys == a.user_keys && c1.keymap == a.keymap && t1.contains("// keep")
+    text = t1
+    user = a.user_keys
+
+    // Add a second chord (f10) to OpenSettings.
+    let a2 = assign(user, .OpenSettings, true, ch("f10")?, [], platform, mode)
+    assert a2.keymap.chords(.OpenSettings) == [ch("f9")?, ch("f10")?]
+    let (t2, c2) = apply_to_json(text, a2.changes, platform)?
+    assert c2.errors == [] && c2.user_keys == a2.user_keys && c2.keymap == a2.keymap
+    text = t2
+    user = a2.user_keys
+
+    // Conflict: bind ReloadSettings to f9, stealing it from OpenSettings (which is in user_keys).
+    let taken = conflicts(a2.keymap, .ReloadSettings, ch("f9")?, platform)
+    assert taken == [.OpenSettings]
+    let a3 = assign(user, .ReloadSettings, false, ch("f9")?, taken, platform, mode)
+    assert a3.keymap.chords(.ReloadSettings) == [ch("f9")?]
+    assert a3.keymap.chords(.OpenSettings) == [ch("f10")?]
+    assert a3.changes.len() == 2
+    let (t3, c3) = apply_to_json(text, a3.changes, platform)?
+    assert c3.errors == [] && c3.keymap.chords(.ReloadSettings) == [ch("f9")?] && c3.keymap.chords(.OpenSettings) == [ch("f10")?]
+    text = t3
+    user = a3.user_keys
+
+    // Stealing a default chord (Copy's cmd+c) makes Copy show up under only_custom!
+    let taken_copy = conflicts(a3.keymap, .ReloadSettings, ch("cmd+c")?, platform)
+    assert taken_copy == [.Copy]
+    let a4 = assign(user, .ReloadSettings, false, ch("cmd+c")?, taken_copy, platform, mode)
+    assert a4.keymap.chords(.ReloadSettings) == [ch("cmd+c")?] && a4.keymap.chords(.Copy) == []
+    let custom_rows = rows("", true, a4.keymap, a4.user_keys, platform, mode, { c => c.title() })
+    assert custom_rows.any({ r => r.cmd == .ReloadSettings && r.custom })
+    assert custom_rows.any({ r => r.cmd == .Copy && !r.custom })
+    let (t4, c4) = apply_to_json(text, a4.changes, platform)?
+    assert c4.errors == [] && c4.keymap.chords(.Copy) == [] && c4.keymap.chords(.ReloadSettings) == [ch("cmd+c")?]
+    text = t4
+    user = a4.user_keys
+
+    // Re-assigning Copy its own default takes cmd+c back from ReloadSettings and drops Copy from user_keys.
+    let taken_back = conflicts(a4.keymap, .Copy, ch("cmd+c")?, platform)
+    assert taken_back == [.ReloadSettings]
+    let a5 = assign(user, .Copy, false, ch("cmd+c")?, taken_back, platform, mode)
+    assert a5.keymap.chords(.Copy) == [ch("cmd+c")?] && a5.keymap.chords(.ReloadSettings) == []
+    assert !a5.user_keys.any({ u => u.cmd == .Copy })
+    let (t5, c5) = apply_to_json(text, a5.changes, platform)?
+    assert c5.errors == [] && c5.keymap.chords(.Copy) == [ch("cmd+c")?]
+    text = t5
+    user = a5.user_keys
+
+    // Unbind Copy (writes []).
+    let a6 = unbind(user, .Copy, platform, mode)
+    assert a6.keymap.chords(.Copy) == []
+    let (t6, c6) = apply_to_json(text, a6.changes, platform)?
+    assert c6.errors == [] && c6.keymap.chords(.Copy) == []
+    text = t6
+    user = a6.user_keys
+
+    // remove_chord on OpenSettings removes its only chord f10 -> matches default [] -> removed from user_keys!
+    let a7 = remove_chord(user, a6.keymap, .OpenSettings, 0, platform, mode)
+    assert !a7.user_keys.any({ u => u.cmd == .OpenSettings })
+    assert a7.changes == [satchel.config.Change { section: "keys", name: "app.settings_file", value: "", remove: true }]
+    let (t7, c7) = apply_to_json(text, a7.changes, platform)?
+    assert c7.errors == [] && c7.keymap.chords(.OpenSettings) == []
+    text = t7
+    user = a7.user_keys
+
+    // reset_cmd on Copy restores its default and emits remove: true.
+    let a8 = reset_cmd(user, .Copy, platform, mode)
+    assert a8.keymap.chords(.Copy) == [ch("cmd+c")?] && !a8.user_keys.any({ u => u.cmd == .Copy })
+    let (t8, c8) = apply_to_json(text, a8.changes, platform)?
+    assert c8.errors == [] && c8.keymap.chords(.Copy) == [ch("cmd+c")?]
+    text = t8
+    user = a8.user_keys
+
+    // reset_all clears all remaining custom overrides.
+    let a9 = reset_all(user, platform, mode)
+    assert a9.user_keys.is_empty() && a9.keymap == satchel.commands.Keymap.defaults_for(platform, mode)
+    let (t9, c9) = apply_to_json(text, a9.changes, platform)?
+    assert c9.errors == [] && c9.user_keys.is_empty() && c9.keymap == a9.keymap && t9.contains("// keep")
+}
+
+test "assign strips shadowed overrides and overlapping shifted chords; reset_cmd notes claimed default" {
+    let platform = satchel.commands.KeyPlatform.Linux
+    let mode = satchel.mode.Mode.Windows
+
+    // Shadowed override: both OpenSettings (earlier) and ReloadSettings (later) hold cmd+c in user_keys.
+    // Re-assigning Copy its default must strip cmd+c from BOTH so OpenSettings cannot resurface.
+    let shadowed: Vec<satchel.config.UserKey> = [
+        satchel.config.UserKey { cmd: .OpenSettings, chords: [ch("cmd+c")?] }
+        satchel.config.UserKey { cmd: .ReloadSettings, chords: [ch("cmd+c")?] }
+    ]
+    let a1 = assign(shadowed, .Copy, false, ch("cmd+c")?, [.ReloadSettings], platform, mode)
+    assert a1.keymap.chords(.Copy) == [ch("cmd+c")?]
+    assert a1.keymap.chords(.OpenSettings) == [] && a1.keymap.chords(.ReloadSettings) == []
+    assert a1.user_keys.is_empty()
+
+    // Overlap: cmd+shift+= conflicts with ZoomIn's default cmd+plus, and assigning it strips cmd+plus from ZoomIn.
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
+    assert conflicts(default_km, .OpenSettings, ch("cmd+shift+=") ?, platform) == [.ZoomIn]
+    let a2 = assign([], .OpenSettings, false, ch("cmd+shift+=") ?, [.ZoomIn], platform, mode)
+    assert a2.keymap.chords(.OpenSettings) == [ch("cmd+shift+=") ?]
+    assert a2.keymap.chords(.ZoomIn) == [ch("cmd+=") ?]
+    assert conflicts(a2.keymap, .OpenSettings, ch("cmd+shift+=") ?, platform) == []
+    // And assigning cmd+plus to ReloadSettings strips cmd+shift+= from OpenSettings in user_keys.
+    assert conflicts(a2.keymap, .ReloadSettings, ch("cmd+plus")?, platform) == [.OpenSettings]
+    let a3 = assign(a2.user_keys, .ReloadSettings, false, ch("cmd+plus")?, [.OpenSettings], platform, mode)
+    assert a3.keymap.chords(.ReloadSettings) == [ch("cmd+plus")?]
+    assert a3.keymap.chords(.OpenSettings) == []
+
+    // reset_cmd reports when the command's default is currently claimed by another override.
+    let claimed: Vec<satchel.config.UserKey> = [
+        satchel.config.UserKey { cmd: .Copy, chords: [ch("f9")?] }
+        satchel.config.UserKey { cmd: .OpenSettings, chords: [ch("cmd+c")?] }
+    ]
+    let r1 = reset_cmd(claimed, .Copy, platform, mode)
+    assert r1.keymap.chords(.Copy) == [] && !r1.user_keys.any({ u => u.cmd == .Copy })
+    assert r1.note == "Reset Copy (default shortcut is in use by another command)"
+    // Once OpenSettings releases cmd+c, resetting Copy reports standard reset note.
+    let free: Vec<satchel.config.UserKey> = [satchel.config.UserKey { cmd: .Copy, chords: [ch("f9")?] }]
+    let r2 = reset_cmd(free, .Copy, platform, mode)
+    assert r2.keymap.chords(.Copy) == [ch("cmd+c")?] && r2.note == "Reset Copy to default"
+}

@@ -17,7 +17,8 @@ pub struct Heard {
     /// The card that's open, by its name, and what it says of how it's going.
     priv card: str = ""
     priv status: str = ""
-    /// The row the keys act on there, by its number, and what's typed above it.
+    /// The row the keys act on there, by its number, and what's typed above it; or on Shortcuts the command and its
+    /// keys.
     priv row: Option<(u64, str)> = .None
     /// Where the palette was then ([`satchel.palette.Palette.place`]): its rows are found again only once it's
     /// somewhere else.
@@ -64,7 +65,8 @@ priv fn Heard.of_card(mut h: Heard, s: satchel.app.State, app: satchel.app.App, 
     if card != h.card && card.len > 0 { out.push(Said { text: card.clone(), polite }) }
     h.card = move card
     let status = card_status(s, app)
-    if status != h.status && status.len > 0 { out.push(Said { text: status.clone() }) }
+    let told = status != h.status && status.len > 0
+    if told { out.push(Said { text: status.clone() }) }
     h.status = move status
     if s.palette is .Some(p) && s.asking is .None {
         let now: Option<(str, Option<u64>)> = .Some(p.place())
@@ -77,8 +79,10 @@ priv fn Heard.of_card(mut h: Heard, s: satchel.app.State, app: satchel.app.App, 
         return
     }
     h.palette = .None
-    let row = card_row(s)
-    if row != h.row && row is .Some(r) { if row_says(s, r.0) is .Some(text) { out.push(Said { text: move text }) } }
+    let row = card_row(s, app)
+    // What was just done to a command's shortcuts says what they are now.
+    if told && shortcut_open(s) && row is .Some(a) && h.row is .Some(b) && a.0 == b.0 { h.row = move row; return }
+    if row != h.row && row is .Some(r) { if row_says(s, app, r.0) is .Some(text) { out.push(Said { text: move text }) } }
     h.row = move row
 }
 
@@ -117,28 +121,45 @@ priv fn card_status(s: satchel.app.State, app: satchel.app.App) -> str {
     if s.batch is .Some(b) { return batch_says(b) }
     if s.open_with is .Some(o) { return match o.apps { .None => "Looking for apps…", .Some(.Err(why)) => why.clone(), .Some(.Ok(_)) => "" } }
     if s.updates is .Some(u) { return update_news(u.phase) }
+    if s.prefs is .Some(b) && b.tab is .Shortcuts { return shortcuts_news(b.shortcuts) }
     ""
 }
 
 /// The row the keys act on in a card whose field keeps the keyboard, and what's typed there: the same row
-/// under another query is another one.
-priv fn card_row(s: satchel.app.State) -> Option<(u64, str)> {
+/// under another query is another one. On Shortcuts it's the command by its place in [`satchel.commands.Cmd.ALL`],
+/// and its keys, whichever row it's on.
+priv fn card_row(s: satchel.app.State, app: satchel.app.App) -> Option<(u64, str)> {
     if s.asking is .Some(_) || s.menu is .Some(_) { return .None }
     if s.jump is .Some(j) { return if j.hits.is_empty() { .None } else { .Some((j.sel(), j.edit.value.clone())) } }
+    if s.prefs is .Some(b) {
+        if !(b.tab is .Shortcuts) { return .None }
+        let rows = s.shortcut_rows(app)
+        if rows.is_empty() { return .Some((std.u64.MAX, "")) }
+        let r = rows[std.num.min(b.shortcuts.sel, rows.len() - 1)]
+        return .Some((satchel.commands.Cmd.ALL.find_index({ c => c == r.cmd }) ?? 0, shortcut_says(r)))
+    }
     if s.completion() is .Some(c) && c.at is .Some(i) { return .Some((i, s.panes[s.active].f.filter.clone())) }
     .None
 }
 
 /// A row in words, with its place among the others.
-priv fn row_says(s: satchel.app.State, i: u64) -> Option<str> {
+priv fn row_says(s: satchel.app.State, app: satchel.app.App, i: u64) -> Option<str> {
     if s.jump is .Some(j) {
         if i >= j.hits.len() { return .None }
         let to = if j.path_mode() && i == 0 { "Go to ${j.hits[i].shown}" } else { j.hits[i].shown.clone() }
         return .Some(placed_in(to, i, j.hits.len()))
     }
+    if s.prefs is .Some(b) {
+        let rows = s.shortcut_rows(app)
+        if rows.is_empty() { return .Some(no_shortcuts(b.shortcuts)) }
+        let at = std.num.min(b.shortcuts.sel, rows.len() - 1)
+        return .Some(placed_in("${rows[at].title}, ${shortcut_says(rows[at])}", at, rows.len()))
+    }
     let c = s.completion()?
     if i < c.cands.len() { .Some(placed_in(c.cands[i], i, c.cands.len())) } else { .None }
 }
+
+priv fn shortcut_open(s: satchel.app.State) -> bool { s.prefs is .Some(b) && b.tab is .Shortcuts }
 
 priv fn placed_in(what: str, i: u64, n: u64) -> str { "$what, ${i + 1} of $n" }
 

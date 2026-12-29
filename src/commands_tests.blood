@@ -186,6 +186,25 @@ test "punctuation with shift, as each platform reports it" {
     }
 }
 
+test "Chord.overlaps matches shifted punctuation chords like runtime matching" {
+    for p in PLATFORMS {
+        assert chord("cmd+plus")?.overlaps(chord("cmd+shift+=") ?, p)
+        assert chord("cmd+shift+=")?.overlaps(chord("cmd+plus")?, p)
+        assert chord("cmd+shift+plus")?.overlaps(chord("cmd+shift+=") ?, p)
+        assert chord("cmd+plus")?.overlaps(chord("cmd+shift+plus")?, p)
+        assert !chord("cmd+plus")?.overlaps(chord("cmd+=") ?, p)
+        assert chord("?")?.overlaps(chord("shift+/")?, p)
+        assert chord("shift+/")?.overlaps(chord("?")?, p)
+        assert chord("cmd+!")?.overlaps(chord("cmd+shift+1")?, p)
+        assert !chord("cmd+1")?.overlaps(chord("cmd+shift+1")?, p)
+        assert !chord("cmd+a")?.overlaps(chord("cmd+shift+a")?, p)
+    }
+    // Platform modifier folding applies to overlaps as well.
+    assert chord("cmd+plus")?.overlaps(chord("ctrl+shift+=") ?, .Linux)
+    assert chord("cmd+plus")?.overlaps(chord("ctrl+shift+=") ?, .Windows)
+    assert !chord("cmd+plus")?.overlaps(chord("ctrl+shift+=") ?, .Mac)
+}
+
 /// Delete Permanently follows each platform: ⌥⌘⌫ on macOS (Finder), Shift+Delete on Windows and Linux
 /// (Explorer, Files, Dolphin), and nothing else on either.
 test "delete permanently has each platform's key" {
@@ -246,6 +265,74 @@ test "ranking prefers prefixes and word starts" {
 test "closest id suggests typos" {
     assert closest_id("file.trahs") == .Some("file.trash")
     assert closest_id("totally.wrong") is .None
+}
+
+test "every command belongs to a group" {
+    for g in Group.ALL {
+        assert !g.title().is_empty()
+        assert Cmd.ALL.any({ c => c.group() == g })
+    }
+    assert Cmd.ZoomIn.group() is .View && Cmd.Shortcuts.group() is .App && Cmd.NewTab.group() is .Windows
+}
+
+test "Chord.from_key matches and round-trips across all platforms" {
+    let mod_sets: [ui.Mods; 8] = [
+        ui.Mods {}
+        ui.Mods { cmd: true }
+        ui.Mods { ctrl: true }
+        ui.Mods { opt: true }
+        ui.Mods { shift: true }
+        ui.Mods { cmd: true, shift: true }
+        ui.Mods { cmd: true, opt: true }
+        ui.Mods { cmd: true, opt: true, shift: true }
+    ]
+    let named_keys: [ui.KeyIn; 16] = [
+        .Space, .Tab, .Enter, .Escape, .Backspace, .Delete, .Home, .End,
+        .PageUp, .PageDown, .Left, .Right, .Up, .Down, .F(1), .F(24),
+    ]
+    for p in PLATFORMS {
+        for mods in mod_sets {
+            for k in named_keys {
+                let .Some(c) = Chord.from_key(k, mods, p) else { assert false; return }
+                assert c.matches_on(k, mods, p)
+                assert (try parse_chord(chord_spec(c))) == .Ok(c)
+            }
+            for ch_u8 in b"az09-=[];',./" {
+                let k = ui.KeyIn.Char { ch: ch_u8.to_u32() }
+                let .Some(c) = Chord.from_key(k, mods, p) else { assert false; return }
+                assert c.matches_on(k, mods, p)
+                assert (try parse_chord(chord_spec(c))) == .Ok(c)
+            }
+        }
+        // Shifted keys on US layout (Linux reports shifted char; Mac/Win reports base when cmd held).
+        let cmd_shift = ui.Mods { cmd: true, shift: true }
+        let shifted_pairs: [(u32, u32, str); 5] = [
+            ('[', '{', "cmd+shift+[")
+            (']', '}', "cmd+shift+]")
+            ('1', '!', "cmd+shift+1")
+            ('/', '?', "cmd+shift+/")
+            ('=', '+', "cmd+plus")
+        ]
+        for (plain, shifted, expect_spec) in shifted_pairs {
+            let k = us_key(p, plain, shifted)
+            let .Some(c) = Chord.from_key(k, cmd_shift, p) else { assert false; return }
+            assert chord_spec(c) == expect_spec
+            assert c.matches_on(k, cmd_shift, p)
+            assert (try parse_chord(chord_spec(c))) == .Ok(c)
+        }
+        // Plain shifted punctuation (Shift+/ -> ?).
+        let .Some(qmark) = Chord.from_key(.Char('?'), ui.Mods { shift: true }, p) else { assert false; return }
+        assert qmark.matches_on(.Char('?'), ui.Mods { shift: true }, p)
+        assert (try parse_chord(chord_spec(qmark))) == .Ok(qmark)
+        // Rejected keys.
+        assert Chord.from_key(.Hotkey(1), ui.Mods {}, p) is .None
+        assert Chord.from_key(.Insert, ui.Mods {}, p) is .None
+        assert Chord.from_key(.F(0), ui.Mods {}, p) is .None
+        assert Chord.from_key(.F(25), ui.Mods {}, p) is .None
+        assert Chord.from_key(.Char(0), ui.Mods {}, p) is .None
+        assert Chord.from_key(.Char('\n'), ui.Mods {}, p) is .None
+        assert Chord.from_key(.Char('{'), ui.Mods {}, p) is .None
+    }
 }
 
 /// The key table in `docs/GUIDE.md` is generated from the table here. To refresh it after changing a command:

@@ -120,13 +120,29 @@ pub struct Button {
     /// out of what can't be undone.
     pub on_release: bool = false
     pub h: f32 = 28.0
+    /// The room at each side of its name.
+    pub x: f32 = 14.0
 }
 
 pub fn button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Button, l: Look, move msg: Msg) {
+    let again = msg.clone()
+    button_face(mut v, key, label, how, l, move msg)
+    if how.enabled && !how.on_release { on_down(mut v, l, again) }
+}
+
+/// A [`button`] on a row of a list that `wheel` scrolls.
+fn button_or<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Button, l: Look, move msg: Msg, wheel: |f32| -> Option<Msg>) {
+    let again = msg.clone()
+    button_face(mut v, key, label, how, l, move msg)
+    on_down_or(mut v, Look { press: l.press && how.enabled && !how.on_release, ..l }, again, wheel)
+}
+
+/// A button whose presses its caller hears.
+priv fn button_face<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Button, l: Look, move msg: Msg) {
     let ink = if how.tone is .Plain { l.t.text } else { WHITE }
     let ring = if how.tone is .Primary { l.t.text } else { l.accent }
     let base = ui.Style {
-        font: l.font(BUTTON, .Center), color: .Some(if how.enabled { ink } else { ink.scale_alpha(0.4) }), pad: pad(14.0, 0.0), radius: l.button_radius()
+        font: l.font(BUTTON, .Center), color: .Some(if how.enabled { ink } else { ink.scale_alpha(0.4) }), pad: pad(how.x, 0.0), radius: l.button_radius()
         border_w: if how.focused { 2.0 } else { 0.0 }, border: .Some(ring), ..ui.Style {}
     }
     let s = v.style(match how.tone {
@@ -134,9 +150,8 @@ pub fn button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, how: Bu
         .Primary => filled(base, l, if how.enabled { l.accent } else { l.accent.scale_alpha(0.4) })
         .Danger => filled(base, l, if how.enabled { red() } else { red().scale_alpha(0.4) })
     })
-    let again = msg.clone()
     v.button_box(key, label, .Hug, .Fixed(how.h), s, move msg)
-    if !how.enabled { v.describe(ui.DISABLED, "") } else if !how.on_release { on_down(mut v, l, again) }
+    if !how.enabled { v.describe(ui.DISABLED, "") }
 }
 
 /// A box to press, filling the box it's in. Its name is there for who can't see what's drawn over it,
@@ -258,15 +273,27 @@ pub fn choices<Msg>(mut v: ui.View<Msg>, key: str, name: str, l: Look, body: |mu
 
 /// One choice of several, of which one is on. `x` is the room at each side of its name.
 pub fn choice<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, on: bool, x: f32, l: Look, move msg: Msg) {
+    let again = msg.clone()
+    choice_face(mut v, key, name, on, x, l, move msg)
+    on_down(mut v, l, again)
+}
+
+/// A [`choice`] on a row of a list that `wheel` scrolls.
+fn choice_or<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, on: bool, x: f32, l: Look, move msg: Msg, wheel: |f32| -> Option<Msg>) {
+    let again = msg.clone()
+    choice_face(mut v, key, name, on, x, l, move msg)
+    on_down_or(mut v, l, again, wheel)
+}
+
+/// A choice whose presses its caller hears.
+priv fn choice_face<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, name: str, on: bool, x: f32, l: Look, move msg: Msg) {
     let base = ui.Style {
         font: l.font(SMALL, .Center), color: .Some(if on { l.t.text } else { l.t.text_secondary }), pad: pad(x, 0.0), radius: l.row_radius()
         border_w: if on { 1.0 } else { 0.0 }, border: .Some(l.t.card_border), ..ui.Style {}
     }
     let s = v.style(if on { filled(base, l, l.t.card) } else { hovers(base, l, CLEAR) })
-    let again = msg.clone()
     v.button_box(key, name, .Hug, .Fixed(22.0), s, move msg)
     chosen(mut v, on)
-    on_down(mut v, l, again)
 }
 
 /// Something that's on or off, as its name on a chip that lights up (".*", "Aa"). `label` says it in
@@ -294,8 +321,8 @@ priv fn switch_mark<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, on: bool, l: Look)
 }
 
 /// A setting that's on or off, on a row `w` points wide: what it is, a line about it (none when
-/// empty), and its switch. The whole row is pressed. `at`: the keys act on it.
-pub fn switch_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, detail: str, on: bool, at: bool, w: f32, l: Look, move msg: Msg) {
+/// empty), and its switch. The whole row is pressed. `at`: the keys act on it. `wheel` scrolls the list it's in.
+pub fn switch_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, detail: str, on: bool, at: bool, w: f32, l: Look, move msg: Msg, wheel: |f32| -> Option<Msg>) {
     let h = setting_h(detail)
     let box = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) })
     // Its name is the button's own text, so it needs no see-through one.
@@ -305,7 +332,7 @@ pub fn switch_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, det
     v.button_box("press", title, .Fill, .Fill, s, move msg)
     v.describe_switch(on)
     v.describe(0, detail)
-    on_down(mut v, l, again)
+    on_down_or(mut v, l, again, wheel)
     let marks = open_marks(mut v)
     let l = if at { l.over(l.t.hover) } else { l }
     setting_detail(mut v, detail, w, h, 52.0, l)
@@ -317,6 +344,13 @@ pub fn switch_row<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, det
 /// A setting with choices, on a row `w` points wide: what it is and a line about it, then `body` draws
 /// the choices ([`choice`]) at the right edge.
 pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, at: bool, w: f32, l: Look, body: |mut ui.View<Msg>, move Look| -> ()) {
+    let (row, l) = open_setting(mut v, key, title, detail, at, w, l)
+    choices(mut v, "choices", title, l, body)
+    v.end(move row)
+}
+
+/// Opens a setting's row, `w` points wide: what sets it is drawn next, at its right edge, in the look this gives.
+pub fn open_setting<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, at: bool, w: f32, l: Look) -> (ui.Group, Look) {
     let h = setting_h(detail)
     let s = v.style(filled(ui.Style { radius: l.button_radius(), ..ui.Style {} }, l, if at { l.t.hover } else { CLEAR }))
     let row = v.open_row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, gap: 12.0, pad: pad(8.0, 0.0), style: s })
@@ -325,11 +359,86 @@ pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, a
     line(mut v, "title", title, BODY, l.t.text, l)
     if detail.len > 0 { line(mut v, "detail", detail, SMALL, l.t.text_secondary, l) }
     v.end(move words)
-    choices(mut v, "choices", title, l, body)
-    v.end(move row)
+    (move row, l)
 }
 
-priv fn setting_h(detail: str) -> f32 { if detail.len > 0 { std.f32.max(36.0, 10.0 + BODY.line() + 1.0 + SMALL.line()) } else { 36.0 } }
+/// The − or the + (`up`) of a stepper. `label` says what it does to who can't see it. `wheel` scrolls the list
+/// it's in.
+pub fn step_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, up: bool, label: str, enabled: bool, l: Look, move msg: Msg, wheel: |f32| -> Option<Msg>) {
+    let ink = if enabled { l.t.text } else { l.t.text_secondary.with_alpha(0.4) }
+    let box = v.open_stack(key, ui.Box { w: .Fixed(26.0), h: .Fixed(22.0) })
+    let again = msg.clone()
+    press_box(mut v, label, l.row_radius(), enabled, CLEAR, l, move msg)
+    on_down_or(mut v, Look { press: l.press && enabled, ..l }, again, wheel)
+    let marks = open_marks(mut v)
+    shape(mut v, l, 8.0, 10.0, 10.0, 2.0, 0.0, ink)
+    if up { shape(mut v, l, 12.0, 6.0, 2.0, 10.0, 0.0, ink) }
+    v.end(move marks)
+    v.end(move box)
+}
+
+/// How tall a drawn key is.
+pub const KEY_H: f32 = 20.0
+
+/// A drawn key's colours: its top, its edge and what's written on it.
+@derive(Copy)
+pub struct KeyShade { pub face: ui.Color, pub edge: ui.Color, pub ink: ui.Color }
+
+/// A key's colours on the surface `l` draws on; `lit`: that's the accent colour itself, where a key keeps the
+/// card's own colours to be read.
+pub fn key_shade(lit: bool, l: Look) -> KeyShade {
+    if lit { return KeyShade { face: l.t.card, edge: l.sel_text.with_alpha(0.4), ink: l.t.text } }
+    KeyShade { face: if l.dark { l.t.control_track } else { l.t.card }, edge: l.t.control_off, ink: l.t.text }
+}
+
+/// The key that stands for the one being waited for.
+pub fn key_wanted(lit: bool, l: Look) -> KeyShade {
+    if lit { KeyShade { face: l.t.card, edge: l.sel_text, ink: l.accent_text } } else { KeyShade { face: l.accent, edge: l.accent, ink: WHITE } }
+}
+
+/// How wide a key with `text` on it is.
+pub fn key_w<Msg>(mut v: ui.View<Msg>, l: Look, text: str) -> f32 { std.f32.max(std.f32.ceil(v.measure_text(text, l.font(NUM, .Center))) + 14.0, 24.0) }
+
+/// Draws a key [`key_w`] wide at (`x`, `y`) of the open box, its edge thicker at the bottom.
+pub fn key_mark<Msg>(mut v: ui.View<Msg>, l: Look, text: str, x: f32, y: f32, w: f32, c: KeyShade) {
+    let r = l.control_radius()
+    shape(mut v, l, x, y, w, KEY_H, r, c.edge)
+    shape(mut v, l, x + 1.0, y + 1.0, w - 2.0, KEY_H - 3.0, r - 1.0, c.face)
+    print(mut v, l.over(c.face), text, ui.PaintText { at: ui.Rect.new(x, y + 2.0, w, NUM.line()), color: c.ink, font: l.font(NUM, .Center) })
+}
+
+/// A key by itself, for who can see it: what's around it says it in words.
+pub fn key_badge<Msg>(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    let w = key_w(mut v, l, text)
+    let g = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(KEY_H) })
+    v.decorative()
+    key_mark(mut v, l, text, 0.0, 0.0, w, key_shade(false, l))
+    v.end(move g)
+}
+
+/// A shortcut to press to take it away: `text` and a ×.
+pub fn key_button<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, text: str, label: str, w: f32, l: Look, move msg: Msg) {
+    let c = key_shade(false, l)
+    let box = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(KEY_BUTTON_H) })
+    let base = ui.Style { radius: l.control_radius(), color: .Some(CLEAR), font: l.font(SMALL, .Center), border_w: 1.0, border: .Some(c.edge), ..ui.Style {} }
+    let s = v.style(hovers(base, l, c.face))
+    let again = msg.clone()
+    v.button_box("press", label, .Fill, .Fill, s, move msg)
+    on_down(mut v, l, again)
+    let marks = open_marks(mut v)
+    let l = l.over(c.face)
+    print(mut v, l, text, row_text(8.0, w - 26.0, l, NUM, c.ink))
+    print(mut v, l, "×", row_text(w - 17.0, 12.0, l, BODY, l.t.text_secondary))
+    v.end(move marks)
+    v.end(move box)
+}
+pub const KEY_BUTTON_H: f32 = 24.0
+
+/// How wide a [`key_button`] with `text` on it is.
+pub fn key_button_w<Msg>(mut v: ui.View<Msg>, l: Look, text: str) -> f32 { std.f32.ceil(v.measure_text(text, l.font(NUM, .Left))) + 28.0 }
+
+/// How tall a setting's row is.
+fn setting_h(detail: str) -> f32 { if detail.len > 0 { std.f32.max(36.0, 10.0 + BODY.line() + 1.0 + SMALL.line()) } else { 36.0 } }
 
 /// The room around a setting's title: beside the switch on its right, and over its detail.
 priv fn setting_pad(detail: str, h: f32, right: f32) -> ui.Insets {

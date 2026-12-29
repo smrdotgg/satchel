@@ -178,6 +178,25 @@ pub fn Chord.same_keys(c: Chord, other: Chord, platform: KeyPlatform) -> bool {
     c.ends == other.ends && fold(c.mods, platform) == fold(other.mods, platform)
 }
 
+/// Whether `c` and `other` can match the same keystroke on `platform`: identical keys under
+/// [`Chord.same_keys`], or a shifted punctuation chord (e.g. "cmd+plus") overlapping its unshifted
+/// base key with Shift ("cmd+shift+="), matching [`Chord.matches_on`].
+pub fn Chord.overlaps(c: Chord, other: Chord, platform: KeyPlatform) -> bool {
+    c.same_keys(other, platform) || shifts_overlap(c, other, platform) || shifts_overlap(other, c, platform)
+}
+
+priv fn shifts_overlap(a: Chord, b: Chord, platform: KeyPlatform) -> bool {
+    let .Char(shifted) = a.ends else { return false }
+    if shifted == ' ' || is_word(shifted) { return false }
+    let .Some(base) = us_unshifted(shifted) else { return false }
+    let (am, bm) = (fold(a.mods, platform), fold(b.mods, platform))
+    if bm != (am | SHIFT) { return false }
+    match b.ends {
+        .Char(ch) => ch == base || (ch == shifted && (am & SHIFT) == 0)
+        _ => false
+    }
+}
+
 /// `bits` with the modifiers that are one key on `platform` merged: Ctrl into the primary off macOS,
 /// the logo key into it on macOS.
 priv fn fold(bits: u8, platform: KeyPlatform) -> u8 {
@@ -282,3 +301,55 @@ priv fn us_unshifted(c: u32) -> Option<u32> {
 
 priv const US_SHIFTED: [u8; 21] = b"~!@#$%^&*()_+{}|:\"<>?"
 priv const US_PLAIN: [u8; 21] = b"`1234567890-=[]\\;',./"
+
+/// Turns a key event reported by a window on `platform` into a canonical [`Chord`], or `None` for
+/// keys that can't be bound (hotkeys, Insert, control characters, or keys that don't round-trip).
+pub fn Chord.from_key(key: ui.KeyIn, mods: ui.Mods, platform: KeyPlatform) -> Option<Chord> {
+    let bits = held_on(mods, platform)
+    let c: Chord = match key {
+        .Hotkey(_) | .Insert => return .None
+        .Space => Chord { mods: bits, ends: .Char(' ') }
+        .Char(raw) => {
+            if raw < 0x20 || raw == 0x7f { return .None }
+            if raw == ' ' {
+                Chord { mods: bits, ends: .Char(' ') }
+            } else {
+                let .Some(sc) = std.text.Char.check(raw) else { return .None }
+                if std.text.is_whitespace(sc) { return .None }
+                let ch = lower(raw)
+                if mods.shift {
+                    if !reports_base(mods, platform) {
+                        if ch == '+' {
+                            Chord { mods: bits & ~SHIFT, ends: .Char('+') }
+                        } else if us_unshifted(ch) is .Some(plain) {
+                            Chord { mods: bits, ends: .Char(plain) }
+                        } else {
+                            let base = Chord.new(.Char(ch))
+                            Chord { mods: bits | base.mods, ends: base.ends }
+                        }
+                    } else if ch == '=' {
+                        Chord { mods: bits & ~SHIFT, ends: .Char('+') }
+                    } else {
+                        let base = Chord.new(.Char(ch))
+                        Chord { mods: bits | base.mods, ends: base.ends }
+                    }
+                } else {
+                    if ch == '{' || ch == '}' { return .None }
+                    let base = Chord.new(.Char(ch))
+                    Chord { mods: bits | base.mods, ends: base.ends }
+                }
+            }
+        }
+        other => {
+            let .Some(k) = named(other) else { return .None }
+            if k is .Function(n) && (n < 1 || n > 24) { return .None }
+            Chord { mods: bits, ends: k }
+        }
+    }
+    if !c.matches_on(key, mods, platform) { return .None }
+    if (try parse_chord(chord_spec(c))) != .Ok(c) { return .None }
+    .Some(c)
+}
+
+/// [`Chord.from_key`] on this platform.
+pub fn Chord.from_key_now(key: ui.KeyIn, mods: ui.Mods) -> Option<Chord> { Chord.from_key(key, mods, KeyPlatform.current()) }

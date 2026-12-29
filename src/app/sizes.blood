@@ -74,3 +74,16 @@ fn State.step_icons(mut s: State, by: i32) {
     for p in mut s.panes { p.f.regrid(size) }
     s.reveal()
 }
+
+/// Sets the UI zoom level across every open window and saves it to the settings file.
+pub fn State.set_scale(mut s: State, mut app: App, next: satchel.scale.Scale) needs { satchel.Os } {
+    s.scale_set = true
+    if s.settings.scale == next { return }
+    let new = s.settings.clone()
+    new.scale = next
+    let all = satchel.config.Config { settings: move new, keymap: s.keymap.clone(), user_keys: s.user_keys.clone(), errors: [] }
+    app.tell_others(s.win, .Settings(all.clone()))
+    s.apply_settings(mut app, all, false)
+    s.note = .Some("Zoom ${next.label()}")
+    app.settings_saver.save(satchel.config.Change { section: "view", name: "scale", value: "${next.pct}" })
+}

@@ -11,8 +11,14 @@ namespace satchel.app
 pub const PALETTE_FIELD: str = "palette-field"
 pub const JUMP_FIELD: str = "jump-field"
 pub const PICK_FIELD: str = "pick-field"
+pub const SHORTCUTS_FIELD: str = "shortcuts-field"
 pub const PALETTE_LIST: str = "palette-list"
 pub const JUMP_LIST: str = "jump-list"
+pub const GENERAL_LIST: str = "settings-general"
+pub const SHORTCUTS_LIST: str = "shortcuts-list"
+
+/// The list on a tab of Settings.
+pub fn prefs_list(tab: satchel.shortcuts.SettingsTab) -> str { if tab is .General { GENERAL_LIST } else { SHORTCUTS_LIST } }
 
 /// Closes whatever is open over the panes: only one card is open at a time.
 pub fn State.close_overlays(mut s: State, app: App) {
@@ -21,8 +27,13 @@ pub fn State.close_overlays(mut s: State, app: App) {
     s.close_jump()
     s.close_pick()
     s.close_updates(app)
-    s.prefs = .None
+    s.close_prefs()
     s.card_paste = .None
+}
+
+/// Whether the Shortcuts tab is capturing a key chord or confirming a conflict.
+pub fn State.recording_shortcut(s: State) -> bool {
+    s.prefs is .Some(b) && b.tab is .Shortcuts && b.shortcuts.recording()
 }
 
 /// Whether a card is open that has every key.
@@ -36,7 +47,7 @@ fn State.card_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> b
     else if s.jump is .Some(_) { s.jump_key(mut app, key, mods) }
     else if s.pick is .Some(_) { s.pick_key(mut app, key, mods) }
     else if s.updates is .Some(_) { s.update_key(mut app, key) }
-    else if s.prefs is .Some(at) { s.prefs_key(mut app, at, key, mods) }
+    else if s.prefs is .Some(_) { s.prefs_key(mut app, key, mods) }
     else { return false }
     true
 }
@@ -49,18 +60,29 @@ fn State.on_box(mut s: State, mut app: App, move m: satchel.view.BoxMsg) needs {
             .Palette => s.palette_text(app, change)
             .Jump => s.jump_text(app, change)
             .Pattern => s.pick_text(change)
+            .Shortcuts => s.shortcuts_text(change)
         }
         .Close(over) => match over {
             .Palette => s.close_palette()
             .Jump => s.close_jump()
             .Pattern => s.close_pick()
             .Updates => s.close_updates(app)
-            .Settings => s.prefs = .None
+            .Settings => s.close_prefs()
         }
         .Command(cmd) => if s.palette is .Some(_) { s.pick_command(mut app, cmd) }
         .Go(i) => s.pick_jump(mut app, i)
         .Set(p, v) => s.set_pref(mut app, p, v)
-        .OpenSettings => { s.prefs = .None; s.open_settings(mut app) }
+        .OpenSettings => { s.close_prefs(); s.open_settings(mut app) }
+        .SettingsTab(tab) => s.switch_settings_tab(tab)
+        .ShortcutStart { cmd, add } => s.shortcut_start(cmd, add)
+        .ShortcutCancel => s.shortcut_cancel()
+        .ShortcutConfirm => s.shortcut_confirm(mut app)
+        .ShortcutRemove { cmd, idx } => s.shortcut_remove(mut app, cmd, idx)
+        .ShortcutUnbind(cmd) => s.shortcut_unbind(mut app, cmd)
+        .ShortcutReset(cmd) => s.shortcut_reset(mut app, cmd)
+        .ShortcutResetAll => s.shortcut_reset_all()
+        .ShortcutToggleCustom => s.shortcut_toggle_custom()
+        .ShortcutSelect(i) => s.shortcut_select(app, i)
         .CheckAgain => if s.updates is .Some(_) { s.check_updates(mut app) }
         .Install => if s.updates is .Some(u) && u.phase is .Available(_) { s.update_does(mut app, .Install) }
         .Restart => if s.updates is .Some(u) && u.phase is .ReadyToRestart { launch_target, .. } { s.update_does(mut app, .Restart(launch_target.clone())) }
@@ -96,6 +118,7 @@ priv fn State.focus_card(mut s: State) {
     if s.palette is .Some(_) { s.fx.push(.Focus(PALETTE_FIELD)) }
     if s.jump is .Some(_) { s.fx.push(.Focus(JUMP_FIELD)) }
     if s.pick is .Some(_) { s.fx.push(.Focus(PICK_FIELD)) }
+    if s.prefs is .Some(b) && b.tab is .Shortcuts && !b.shortcuts.recording() { s.fx.push(.Focus(SHORTCUTS_FIELD)) }
 }
 
 /// Text typed while the open card's field didn't have the keyboard: it goes at its end, and the field gets the
@@ -104,6 +127,7 @@ fn State.type_in_card(mut s: State, app: App, text: str) needs { satchel.Os } {
     if s.palette is .Some(p) { s.palette_text(app, at_end(p.edit, text)) }
     else if s.jump is .Some(j) { s.jump_text(app, at_end(j.edit, text)) }
     else if s.pick is .Some(p) { s.pick_text(at_end(p.edit, text)) }
+    else if s.prefs is .Some(b) && b.tab is .Shortcuts && !b.shortcuts.recording() { s.shortcuts_text(at_end(b.shortcuts.edit, text)) }
     s.focus_card()
 }
 
@@ -247,22 +271,314 @@ pub fn State.apply_pick(mut s: State, how: satchel.select.How) {
 
 pub fn State.open_prefs(mut s: State, app: App) {
     s.close_overlays(app)
-    s.prefs = .Some(0)
+    s.prefs = .Some(satchel.settings.SettingsBox.general())
 }
 
-priv fn State.prefs_key(mut s: State, mut app: App, at: u64, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
-    match satchel.settings.act(at, key, mods, s.keymap, s.settings) {
-        .Nothing => ()
-        .Close => s.prefs = .None
-        .Move(to) => s.prefs = .Some(to)
-        .Set(p, v) => s.set_pref(mut app, p, v)
+pub fn State.open_shortcuts(mut s: State, app: App) {
+    s.close_overlays(app)
+    s.prefs = .Some(satchel.settings.SettingsBox.shortcuts())
+    s.fx.push(.Focus(SHORTCUTS_FIELD))
+}
+
+pub fn State.close_prefs(mut s: State) {
+    if s.prefs is .Some(b) && b.tab is .Shortcuts { s.fx.push(.Blur) }
+    s.prefs = .None
+}
+
+/// The rows currently shown on the Shortcuts tab; empty when Settings is closed.
+pub fn State.shortcut_rows(s: State, app: App) -> Vec<satchel.shortcuts.Row> {
+    let .Some(b) = s.prefs else { return [] }
+    satchel.shortcuts.rows(
+        b.shortcuts.edit.value,
+        b.shortcuts.only_custom,
+        s.keymap,
+        s.user_keys,
+        satchel.commands.KeyPlatform.current(),
+        s.settings.mode,
+        { c => s.title(app, c) },
+    )
+}
+
+priv fn State.switch_settings_tab(mut s: State, tab: satchel.shortcuts.SettingsTab) {
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if b.tab == tab {
+        s.prefs = .Some(move b)
+        return
+    }
+    b.tab = tab
+    b.shortcuts.mode = .Browse
+    let row = if tab is .General { b.at } else { b.shortcuts.sel }
+    s.prefs = .Some(move b)
+    // The other tab's list took its place, so it's at its top.
+    s.fx.push(.Reveal { list: prefs_list(tab), row })
+    if tab is .Shortcuts { s.fx.push(.Focus(SHORTCUTS_FIELD)) } else { s.fx.push(.Blur) }
+}
+
+priv fn State.prefs_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    let tab = match s.prefs { .Some(b) => b.tab, .None => return }
+    match tab {
+        .General => {
+            if s.keymap.pressed(key, mods) == .Some(.Shortcuts) {
+                s.switch_settings_tab(.Shortcuts)
+                return
+            }
+            let at = match s.prefs { .Some(b) => b.at, .None => return }
+            match satchel.settings.act(at, key, mods, s.keymap, s.settings) {
+                .Nothing => ()
+                .Close => s.close_prefs()
+                .Move(to) => if std.mem.take(mut s.prefs) is .Some(took) {
+                    let b = move took
+                    b.at = to
+                    s.prefs = .Some(move b)
+                    s.fx.push(.Reveal { list: GENERAL_LIST, row: to })
+                }
+                // It may have been scrolled out of sight by the wheel.
+                .Set(p, v) => { s.set_pref(mut app, p, v); s.fx.push(.Reveal { list: GENERAL_LIST, row: at }) }
+            }
+        }
+        .Shortcuts => s.shortcuts_key(mut app, key, mods)
+    }
+}
+
+priv fn State.shortcuts_text(mut s: State, change: ui.FieldChange) {
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if !(b.tab is .Shortcuts) {
+        s.prefs = .Some(move b)
+        return
+    }
+    let was = b.shortcuts.edit.value.clone()
+    let _ = b.shortcuts.edit.apply_change(change)
+    let changed = b.shortcuts.edit.value != was
+    if changed {
+        b.shortcuts.sel = 0
+        b.shortcuts.mode = .Browse
+    }
+    s.prefs = .Some(move b)
+    if changed { s.fx.push(.Reveal { list: SHORTCUTS_LIST, row: 0 }) }
+}
+
+priv fn State.shortcuts_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) needs { satchel.Os } {
+    let mode = match s.prefs {
+        .Some(b) => b.shortcuts.mode.clone()
+        .None => return
+    }
+    let plain_esc = key is .Escape && !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift
+    match move mode {
+        .Recording { cmd, add } => {
+            if plain_esc { s.shortcut_cancel(); return }
+            let .Some(chord) = satchel.commands.Chord.from_key_now(key, mods) else { return }
+            let platform = satchel.commands.KeyPlatform.current()
+            let taken = satchel.shortcuts.conflicts(s.keymap, cmd, chord, platform)
+            if taken.is_empty() {
+                let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, [], platform, s.settings.mode)
+                s.apply_shortcuts(mut app, move applied)
+            } else if std.mem.take(mut s.prefs) is .Some(took) {
+                let b = move took
+                b.shortcuts.mode = .Conflict { cmd, add, chord, taken_by: move taken }
+                b.shortcuts.status = .None
+                s.prefs = .Some(move b)
+            }
+            return
+        }
+        .Conflict { .. } => {
+            if plain_esc { s.shortcut_cancel(); return }
+            if key is .Enter && !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift { s.shortcut_confirm(mut app) }
+            return
+        }
+        .ConfirmResetAll { .. } => {
+            if plain_esc { s.shortcut_cancel() }
+            return
+        }
+        .Browse => ()
+    }
+    match s.keymap.pressed(key, mods) {
+        .Some(.Settings) | .Some(.Shortcuts) => { s.close_prefs(); return }
+        .Some(.Paste) => { s.paste_in_card(mut app); return }
+        _ => ()
+    }
+    if !mods.cmd && !mods.ctrl && !mods.opt {
+        if key is .Escape && !mods.shift { s.close_prefs(); return }
+        let by: Option<i64> = match key {
+            .Up => .Some(-1)
+            .Down => .Some(1)
+            .PageUp => .Some(-satchel.palette.PAGE)
+            .PageDown => .Some(satchel.palette.PAGE)
+            _ => .None
+        }
+        if by is .Some(delta) {
+            let rows = s.shortcut_rows(app)
+            if !rows.is_empty() && std.mem.take(mut s.prefs) is .Some(took) {
+                let b = move took
+                let cur = std.num.min(b.shortcuts.sel, rows.len() - 1)
+                let next = std.num.clamp(cur.to_i64() + delta, 0, rows.len().to_i64() - 1).to_u64()
+                b.shortcuts.sel = next
+                s.prefs = .Some(move b)
+                s.fx.push(.Reveal { list: SHORTCUTS_LIST, row: next })
+            }
+            return
+        }
+        if key is .Enter {
+            let rows = s.shortcut_rows(app)
+            if !rows.is_empty() && s.prefs is .Some(b) {
+                let at = std.num.min(b.shortcuts.sel, rows.len() - 1)
+                s.shortcut_start(rows[at].cmd, mods.shift)
+            }
+            return
+        }
+    }
+    if typed(key, mods) is .Some(text) { s.type_in_card(app, text) }
+}
+
+priv fn State.shortcut_start(mut s: State, cmd: satchel.commands.Cmd, add: bool) {
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if !(b.tab is .Shortcuts) {
+        s.prefs = .Some(move b)
+        return
+    }
+    b.shortcuts.mode = .Recording { cmd, add }
+    b.shortcuts.status = .None
+    s.prefs = .Some(move b)
+    s.fx.push(.Blur)
+}
+
+priv fn State.shortcut_cancel(mut s: State) {
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if !(b.tab is .Shortcuts) {
+        s.prefs = .Some(move b)
+        return
+    }
+    b.shortcuts.mode = .Browse
+    b.shortcuts.status = .None
+    s.prefs = .Some(move b)
+    s.fx.push(.Focus(SHORTCUTS_FIELD))
+}
+
+priv fn State.shortcut_confirm(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(b) = s.prefs else { return }
+    if !(b.tab is .Shortcuts) { return }
+    match b.shortcuts.mode.clone() {
+        .Conflict { cmd, add, chord, taken_by } => {
+            let platform = satchel.commands.KeyPlatform.current()
+            let now_taken = satchel.shortcuts.conflicts(s.keymap, cmd, chord, platform)
+            if now_taken != taken_by && !now_taken.is_empty() {
+                if std.mem.take(mut s.prefs) is .Some(took) {
+                    let b = move took
+                    b.shortcuts.mode = .Conflict { cmd, add, chord, taken_by: move now_taken }
+                    b.shortcuts.status = .None
+                    s.prefs = .Some(move b)
+                }
+                return
+            }
+            let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, now_taken, platform, s.settings.mode)
+            s.apply_shortcuts(mut app, move applied)
+        }
+        .ConfirmResetAll { .. } => {
+            let applied = satchel.shortcuts.reset_all(s.user_keys, satchel.commands.KeyPlatform.current(), s.settings.mode)
+            s.apply_shortcuts(mut app, move applied)
+        }
+        _ => ()
+    }
+}
+
+priv fn State.shortcut_remove(mut s: State, mut app: App, cmd: satchel.commands.Cmd, idx: u64) needs { satchel.Os } {
+    if !(s.prefs is .Some(b) && b.tab is .Shortcuts) { return }
+    let applied = satchel.shortcuts.remove_chord(s.user_keys, s.keymap, cmd, idx, satchel.commands.KeyPlatform.current(), s.settings.mode)
+    s.apply_shortcuts(mut app, move applied)
+}
+
+priv fn State.shortcut_unbind(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    if !(s.prefs is .Some(b) && b.tab is .Shortcuts) { return }
+    let applied = satchel.shortcuts.unbind(s.user_keys, cmd, satchel.commands.KeyPlatform.current(), s.settings.mode)
+    s.apply_shortcuts(mut app, move applied)
+}
+
+priv fn State.shortcut_reset(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { satchel.Os } {
+    if !(s.prefs is .Some(b) && b.tab is .Shortcuts) { return }
+    let applied = satchel.shortcuts.reset_cmd(s.user_keys, cmd, satchel.commands.KeyPlatform.current(), s.settings.mode)
+    s.apply_shortcuts(mut app, move applied)
+}
+
+priv fn State.shortcut_reset_all(mut s: State) {
+    if s.user_keys.is_empty() { return }
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if !(b.tab is .Shortcuts) {
+        s.prefs = .Some(move b)
+        return
+    }
+    b.shortcuts.mode = .ConfirmResetAll { count: s.user_keys.len() }
+    b.shortcuts.status = .None
+    s.prefs = .Some(move b)
+    s.fx.push(.Blur)
+}
+
+priv fn State.shortcut_toggle_custom(mut s: State) {
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if !(b.tab is .Shortcuts) {
+        s.prefs = .Some(move b)
+        return
+    }
+    b.shortcuts.only_custom = !b.shortcuts.only_custom
+    b.shortcuts.sel = 0
+    b.shortcuts.mode = .Browse
+    s.prefs = .Some(move b)
+    s.scroll_card(SHORTCUTS_LIST, 0.0)
+}
+
+priv fn State.shortcut_select(mut s: State, app: App, i: u64) {
+    let rows = s.shortcut_rows(app)
+    let .Some(took) = std.mem.take(mut s.prefs) else { return }
+    let b = move took
+    if !(b.tab is .Shortcuts) {
+        s.prefs = .Some(move b)
+        return
+    }
+    let to = if rows.is_empty() { 0 } else { std.num.min(i, rows.len() - 1) }
+    // A click on the row that's selected already, so a double-click too, is Record.
+    let again = !rows.is_empty() && b.shortcuts.sel == to && b.shortcuts.mode is .Browse
+    b.shortcuts.sel = to
+    b.shortcuts.mode = .Browse
+    s.prefs = .Some(move b)
+    if again { s.shortcut_start(rows[to].cmd, false) }
+}
+
+priv fn State.apply_shortcuts(mut s: State, mut app: App, move applied: satchel.shortcuts.Applied) needs { satchel.Os } {
+    s.keys_set = true
+    let all = satchel.config.Config {
+        settings: s.settings.clone()
+        keymap: applied.keymap
+        user_keys: applied.user_keys
+        errors: []
+    }
+    app.tell_others(s.win, .Settings(all.clone()))
+    s.apply_settings(mut app, all, false)
+    for c in applied.changes { app.settings_saver.save(c) }
+    if std.mem.take(mut s.prefs) is .Some(took) {
+        let b = move took
+        b.shortcuts.mode = .Browse
+        b.shortcuts.status = .Some(applied.note.clone())
+        s.prefs = .Some(move b)
+        // The button that was pressed may be gone, or dimmed.
+        s.fx.push(.Focus(SHORTCUTS_FIELD))
     }
 }
 
 /// Sets `p` to `v`, from the page: now, in every window, and in the settings file.
 pub fn State.set_pref(mut s: State, mut app: App, p: satchel.settings.Pref, v: satchel.settings.Value) needs { satchel.Os } {
     if s.prefs is .None { return }
-    if satchel.settings.Pref.ALL.find_index({ q => q == p }) is .Some(i) { s.prefs = .Some(i) }
+    if satchel.settings.Pref.ALL.find_index({ q => q == p }) is .Some(i) {
+        if std.mem.take(mut s.prefs) is .Some(took) {
+            let b = move took
+            b.at = i
+            s.prefs = .Some(move b)
+        }
+    }
+    if p is .Scale { s.scale_set = true }
     let new = s.settings.clone()
     let .Some(change) = p.set(mut new, v) else { return }
     if new == s.settings { return }

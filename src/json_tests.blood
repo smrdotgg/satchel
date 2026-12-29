@@ -83,3 +83,88 @@ test "one name over and over costs no more than another" {
     t.push("}")
     assert down(parse(t)?, "a")?.as_u64() == .Some(99_999)
 }
+
+test "remove deletes one key cleanly and preserves comments and formatting" {
+    // Missing section or key returns text unchanged.
+    let base = "{\n  // keep\n  \"keys\": {\n    \"a\": [\"f1\"],\n    \"b\": [\"f2\"],\n    \"c\": [\"f3\"]\n  }\n}\n"
+    assert remove(base, "nope", "a")? == base
+    assert remove(base, "keys", "missing")? == base
+
+    // Remove first, middle, last of multi-line object.
+    let no_a = remove(base, "keys", "a")?
+    assert ok(no_a) && no_a.contains("// keep") && down(parse(no_a)?, "keys")?.get("a") is .None
+    assert (try down(parse(no_a)?, "keys/b")) is .Ok(_) && (try down(parse(no_a)?, "keys/c")) is .Ok(_)
+    let no_b = remove(base, "keys", "b")?
+    assert ok(no_b) && down(parse(no_b)?, "keys")?.get("b") is .None
+    assert (try down(parse(no_b)?, "keys/a")) is .Ok(_) && (try down(parse(no_b)?, "keys/c")) is .Ok(_)
+    let no_c = remove(base, "keys", "c")?
+    assert ok(no_c) && !no_c.contains(",\n  }") && down(parse(no_c)?, "keys")?.get("c") is .None
+    assert (try down(parse(no_c)?, "keys/a")) is .Ok(_) && (try down(parse(no_c)?, "keys/b")) is .Ok(_)
+
+    // Removing the only key collapses the section to {}.
+    let one = remove(remove(no_c, "keys", "b")?, "keys", "a")?
+    assert ok(one) && one.contains("\"keys\": {}") && one.contains("// keep")
+
+    // Single-line, trailing commas, comments, and duplicate keys.
+    let cases = [
+        "{\"keys\":{\"a\":1}}"
+        "{\"keys\":{ \"a\": 1, }}"
+        "{\"keys\":{\"a\":1, \"b\":2, \"c\":3}}"
+        "{\"keys\":{\"b\":2, \"a\":1}}"
+        "{\"keys\":{\"b\":2, \"a\":1, \"c\":3}}"
+        "{\"keys\":{\"a\":1, \"a\":2, \"b\":3}}"
+        "{\n  \"keys\": {\n    // inside comment\n    \"a\": 1\n  }\n}\n"
+        "{\n  \"keys\": {\n    \"b\": 2, // note on b\n    \"a\": 1\n  }\n}\n"
+        "{\n  \"keys\": {\n    \"a\": 1, // note on a\n    \"b\": 2\n  }\n}\n"
+        "{\n  \"keys\": {\n    \"a\": 1 /* before comma */ ,\n    \"b\": 2\n  }\n}\n"
+        "{\"keys\": { /* c */ \"a\": 1 }}"
+    ]
+    for src in cases {
+        let out = remove(src, "keys", "a")?
+        let (root, problems) = read(out)
+        assert problems.is_empty() && root is .Some(_)
+        let n = parse(out)?
+        assert down(n, "keys")?.get("a") is .None
+        assert src.contains("\"b\"") == (down(n, "keys")?.get("b") is .Some(_))
+        assert src.contains("\"c\"") == (down(n, "keys")?.get("c") is .Some(_))
+        if src.contains("inside comment") { assert out.contains("inside comment") }
+        if src.contains("note on b") { assert out.contains("note on b") }
+        if src.contains("note on a") { assert out.contains("note on a") }
+        if src.contains("before comma") { assert out.contains("before comma") }
+        if src.contains("/* c */") { assert out.contains("/* c */") }
+    }
+
+    // Invalid JSON or non-object section fails.
+    for bad in ["{\"keys\": {\"a\": 1} \"t\": 2}", "{\"keys\": 3}", "[]", ""] {
+        assert (try remove(bad, "keys", "a")).is_err()
+    }
+}
+
+test "remove preserves line comments and newlines in LF and CRLF JSONC" {
+    let cases = [
+        // Exact reported case: last key on next line after // comment, closing braces on same line (LF & CRLF).
+        ("{\"keys\":{\"file.copy\":\"f8\", // keep\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.copy\":\"f8\", // keep\r\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        // Block comment between comma and removed last key with braces on same line.
+        ("{\"keys\":{\"file.copy\":\"f8\", /* keep */\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.copy\":\"f8\", /* keep */\r\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        // Comment on its own line before removed last key.
+        ("{\"keys\":{\"file.copy\":\"f8\",\n  // keep\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.copy\":\"f8\",\r\n  // keep\r\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        // Removing first and middle keys with inline comments (LF & CRLF).
+        ("{\"keys\":{\"file.cut\":\"f9\", // keep\n  \"file.copy\":\"f8\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.cut\":\"f9\", // keep\r\n  \"file.copy\":\"f8\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\n  \"file.copy\":\"f8\", // keep1\n  \"file.cut\":\"f9\", // keep2\n  \"file.paste\":\"f10\"\n}}", "file.cut", "keep2", "file.copy")
+        ("{\"keys\":{\r\n  \"file.copy\":\"f8\", // keep1\r\n  \"file.cut\":\"f9\", // keep2\r\n  \"file.paste\":\"f10\"\r\n}}", "file.cut", "keep2", "file.copy")
+    ]
+    for (src, drop_key, comment, keep_key) in cases {
+        let out = remove(src, "keys", drop_key)?
+        let (root, problems) = read(out)
+        assert problems.is_empty() && root is .Some(_)
+        let n = parse(out)?
+        assert down(n, "keys")?.get(drop_key) is .None
+        assert down(n, "keys")?.get(keep_key) is .Some(_)
+        assert out.contains(comment)
+        if src.contains("\r\n") { assert out.contains("\r\n") }
+    }
+}
