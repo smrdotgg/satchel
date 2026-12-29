@@ -17,6 +17,7 @@ pub enum Mode {
         chord: satchel.commands.Chord
         taken_by: Vec<satchel.commands.Cmd>
     }
+    ConfirmResetAll { count: u64 }
 }
 
 /// One row shown in the Keyboard Shortcuts list.
@@ -41,8 +42,10 @@ pub struct ShortcutsBox {
 
 pub fn ShortcutsBox.new() -> ShortcutsBox { ShortcutsBox {} }
 
-/// Whether the Shortcuts tab is capturing a key chord or confirming a conflict.
-pub fn ShortcutsBox.recording(b: ShortcutsBox) -> bool { b.mode is .Recording { .. } | .Conflict { .. } }
+/// Whether the Shortcuts tab is capturing a key chord or showing a confirmation banner.
+pub fn ShortcutsBox.recording(b: ShortcutsBox) -> bool {
+    b.mode is .Recording { .. } | .Conflict { .. } | .ConfirmResetAll { .. }
+}
 
 /// The result of a shortcut edit: the updated custom bindings, rebuilt keymap, JSON file changes,
 /// and a short status note.
@@ -111,7 +114,7 @@ priv fn matches_query(
     false
 }
 
-/// Every other command currently bound to a chord equivalent to `chord` on `platform`.
+/// Every other command currently bound to a chord overlapping `chord` on `platform`.
 pub fn conflicts(
     keymap: satchel.commands.Keymap,
     cmd: satchel.commands.Cmd,
@@ -121,19 +124,19 @@ pub fn conflicts(
     let out: Vec<satchel.commands.Cmd> = []
     for other in satchel.commands.Cmd.ALL {
         if other == cmd { continue }
-        if keymap.chords(other).any({ c => c.same_keys(chord, platform) }) { out.push(other) }
+        if keymap.chords(other).any({ c => c.overlaps(chord, platform) }) { out.push(other) }
     }
     out
 }
 
-/// Binds `cmd` to `chord` (replacing its chords unless `add` is true), clearing `chord` from any
-/// conflicting custom bindings in `taken_by`.
+/// Binds `cmd` to `chord` (replacing its chords unless `add` is true), clearing any overlapping
+/// chords from all other custom overrides in `user_keys` so shadowed entries cannot resurface.
 pub fn assign(
     user_keys: Vec<satchel.config.UserKey>,
     cmd: satchel.commands.Cmd,
     add: bool,
     chord: satchel.commands.Chord,
-    taken_by: Vec<satchel.commands.Cmd>,
+    _taken_by: Vec<satchel.commands.Cmd>,
     platform: satchel.commands.KeyPlatform,
     mode: satchel.mode.Mode,
 ) -> Applied {
@@ -141,18 +144,19 @@ pub fn assign(
     let cur_km = satchel.config.keymap_for(user_keys, platform, mode)
     let next: Vec<satchel.commands.Chord> = if add {
         let v = cur_km.chords(cmd)
-        if !v.any({ c => c.same_keys(chord, platform) }) { v.push(chord) }
+        if !v.any({ c => c.overlaps(chord, platform) }) { v.push(chord) }
         v
     } else {
         [chord]
     }
     let keys = user_keys.clone()
     let changes: Vec<satchel.config.Change> = []
-    for other in taken_by {
-        if other == cmd { continue }
+    let others = [u.cmd for u in keys if u.cmd != cmd]
+    for other in others {
         if keys.find_index({ u => u.cmd == other }) is .Some(idx) {
+            if !keys[idx].chords.any({ c => c.overlaps(chord, platform) }) { continue }
             let stripped: Vec<satchel.commands.Chord> = []
-            for c in keys[idx].chords { if !c.same_keys(chord, platform) { stripped.push(c) } }
+            for c in keys[idx].chords { if !c.overlaps(chord, platform) { stripped.push(c) } }
             set_user_key(mut keys, other, move stripped, default_km.chords(other), platform, mut changes)
         }
     }
@@ -204,6 +208,7 @@ pub fn reset_cmd(
     platform: satchel.commands.KeyPlatform,
     mode: satchel.mode.Mode,
 ) -> Applied {
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
     let keys = user_keys.clone()
     let changes: Vec<satchel.config.Change> = []
     if keys.find_index({ u => u.cmd == cmd }) is .Some(i) {
@@ -211,7 +216,12 @@ pub fn reset_cmd(
         changes.push(satchel.config.Change { section: "keys", name: cmd.id(), value: "", remove: true })
     }
     let keymap = satchel.config.keymap_for(keys, platform, mode)
-    Applied { user_keys: move keys, keymap, changes, note: "Reset ${cmd.title()} to default" }
+    let note = if same_chord_list(keymap.chords(cmd), default_km.chords(cmd), platform) {
+        "Reset ${cmd.title()} to default"
+    } else {
+        "Reset ${cmd.title()} (default shortcut is in use by another command)"
+    }
+    Applied { user_keys: move keys, keymap, changes, note }
 }
 
 /// Resets every custom shortcut override to defaults.

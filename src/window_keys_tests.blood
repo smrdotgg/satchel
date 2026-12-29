@@ -1,0 +1,89 @@
+/// Regression tests for window key/IME pre-filtering and drift-free zoom-in-place sizing.
+namespace satchel.window
+
+priv fn host_ev(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a, b, t_ns: 0u64 }
+}
+
+test "auto-repeat Enter and repeats while recording/confirming shortcuts are ignored" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = satchel.app.Rig.new("satchel-win-repeat")?
+        defer rig.close()
+        rig.run(.Shortcuts)
+        let enter_fresh = host_ev(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0)
+        let enter_repeat = host_ev(ui.engine.EV_KEY, ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_ENTER, 0)
+        let down_repeat = host_ev(ui.engine.EV_KEY, ui.engine.MOD_REPEAT, ui.engine.HOST_KEY_DOWN, 0)
+        let char_repeat = host_ev(ui.engine.EV_KEY, ui.engine.MOD_REPEAT, 'a', 0)
+
+        // On Shortcuts Browse: fresh Enter passes through, repeat Enter is dropped, repeat Down passes through.
+        assert pre_key_action(rig.s, true, enter_fresh) is .None
+        assert pre_key_action(rig.s, true, enter_repeat) == .Some(true)
+        assert pre_key_action(rig.s, false, enter_repeat) == .Some(true)
+        assert pre_key_action(rig.s, true, down_repeat) is .None
+
+        // While Recording: any repeat event (Enter, letter, text) is dropped.
+        assert rig.key("enter")
+        assert rig.s.recording_shortcut()
+        assert pre_key_action(rig.s, false, enter_repeat) == .Some(true)
+        assert pre_key_action(rig.s, false, char_repeat) == .Some(true)
+        assert pre_key_action(rig.s, false, host_ev(ui.engine.EV_TEXT, ui.engine.MOD_REPEAT, 0, 'a')) == .Some(true)
+        assert pre_key_action(rig.s, false, enter_fresh) is .None
+
+        // While in Conflict: repeat Enter is dropped so holding Enter cannot confirm stealing a key.
+        assert rig.key("mod+c")
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .Conflict { .. }
+        assert pre_key_action(rig.s, false, enter_repeat) == .Some(true)
+        assert pre_key_action(rig.s, false, enter_fresh) is .None
+
+        // Confirm, then open ConfirmResetAll: repeats are dropped there too.
+        assert rig.key("enter")
+        rig.on(.Box(.ShortcutResetAll))
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .ConfirmResetAll { .. }
+        assert pre_key_action(rig.s, false, enter_repeat) == .Some(true)
+    }
+}
+
+test "EV_COMMIT bypasses event_input while typing and is dropped while recording shortcuts" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = satchel.app.Rig.new("satchel-win-ime")?
+        defer rig.close()
+        let commit = host_ev(ui.engine.EV_COMMIT, 0u32, 3, 0x3042i32)
+
+        // Normal focused text field: return Some(false) before event_input so route_event_with drains FIFO once.
+        assert pre_key_action(rig.s, true, commit) == .Some(false)
+        // Not typing and not recording: decode commit normally for type-ahead filtering.
+        assert pre_key_action(rig.s, false, commit) is .None
+
+        // While recording a shortcut (or confirming conflict / reset all): drop EV_COMMIT without draining.
+        rig.run(.Shortcuts)
+        assert pre_key_action(rig.s, true, commit) == .Some(false)
+        assert rig.key("enter")
+        assert rig.s.recording_shortcut()
+        assert pre_key_action(rig.s, false, commit) == .Some(true)
+        assert pre_key_action(rig.s, true, commit) == .Some(true)
+    }
+}
+
+test "zoom-in-place keeps phys_size drift-free across zoom steps and respects OS resizes" {
+    let phys: [f32; 2] = [980.0, 620.0]
+    let pending: Option<[f32; 2]> = .None
+
+    // Step across many zoom stops with multiple EV_RESIZE echoes (synthetic + WM ConfigureNotify).
+    for pct in [110u64, 125, 140, 160, 75, 85, 90, 110, 100] {
+        let scale = pct.to_f32() / 100.0
+        let next = zoom_logical_size(phys, scale)
+        pending = .Some([next[0].to_f32(), next[1].to_f32()])
+        assert update_phys_size(mut phys, mut pending, [next[0].to_f32(), next[1].to_f32()], scale)
+        // A second identical echo still does not overwrite phys_size.
+        assert update_phys_size(mut phys, mut pending, [next[0].to_f32(), next[1].to_f32()], scale)
+        assert phys == [980.0, 620.0]
+    }
+    assert zoom_logical_size(phys, 1.0) == [980u32, 620u32]
+
+    // User resizes the OS window while zoomed at 110%: phys_size updates cleanly.
+    let next110 = zoom_logical_size(phys, 1.1)
+    pending = .Some([next110[0].to_f32(), next110[1].to_f32()])
+    assert !update_phys_size(mut phys, mut pending, [1000.0, 600.0], 1.1)
+    assert pending is .None
+    assert zoom_logical_size(phys, 1.0) == [1100u32, 660u32]
+}

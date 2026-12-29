@@ -139,3 +139,32 @@ test "remove deletes one key cleanly and preserves comments and formatting" {
         assert (try remove(bad, "keys", "a")).is_err()
     }
 }
+
+test "remove preserves line comments and newlines in LF and CRLF JSONC" {
+    let cases = [
+        // Exact reported case: last key on next line after // comment, closing braces on same line (LF & CRLF).
+        ("{\"keys\":{\"file.copy\":\"f8\", // keep\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.copy\":\"f8\", // keep\r\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        // Block comment between comma and removed last key with braces on same line.
+        ("{\"keys\":{\"file.copy\":\"f8\", /* keep */\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.copy\":\"f8\", /* keep */\r\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        // Comment on its own line before removed last key.
+        ("{\"keys\":{\"file.copy\":\"f8\",\n  // keep\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.copy\":\"f8\",\r\n  // keep\r\n  \"file.cut\":\"f9\"}}", "file.cut", "keep", "file.copy")
+        // Removing first and middle keys with inline comments (LF & CRLF).
+        ("{\"keys\":{\"file.cut\":\"f9\", // keep\n  \"file.copy\":\"f8\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\"file.cut\":\"f9\", // keep\r\n  \"file.copy\":\"f8\"}}", "file.cut", "keep", "file.copy")
+        ("{\"keys\":{\n  \"file.copy\":\"f8\", // keep1\n  \"file.cut\":\"f9\", // keep2\n  \"file.paste\":\"f10\"\n}}", "file.cut", "keep2", "file.copy")
+        ("{\"keys\":{\r\n  \"file.copy\":\"f8\", // keep1\r\n  \"file.cut\":\"f9\", // keep2\r\n  \"file.paste\":\"f10\"\r\n}}", "file.cut", "keep2", "file.copy")
+    ]
+    for (src, drop_key, comment, keep_key) in cases {
+        let out = remove(src, "keys", drop_key)?
+        let (root, problems) = read(out)
+        assert problems.is_empty() && root is .Some(_)
+        let n = parse(out)?
+        assert down(n, "keys")?.get(drop_key) is .None
+        assert down(n, "keys")?.get(keep_key) is .Some(_)
+        assert out.contains(comment)
+        if src.contains("\r\n") { assert out.contains("\r\n") }
+    }
+}

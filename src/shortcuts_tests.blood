@@ -138,3 +138,45 @@ test "assign, conflicts, add, remove_chord, unbind, reset and json round-trip" {
     let (t9, c9) = apply_to_json(text, a9.changes, platform)?
     assert c9.errors == [] && c9.user_keys.is_empty() && c9.keymap == a9.keymap && t9.contains("// keep")
 }
+
+test "assign strips shadowed overrides and overlapping shifted chords; reset_cmd notes claimed default" {
+    let platform = satchel.commands.KeyPlatform.Linux
+    let mode = satchel.mode.Mode.Windows
+
+    // Shadowed override: both OpenSettings (earlier) and ReloadSettings (later) hold cmd+c in user_keys.
+    // Re-assigning Copy its default must strip cmd+c from BOTH so OpenSettings cannot resurface.
+    let shadowed: Vec<satchel.config.UserKey> = [
+        satchel.config.UserKey { cmd: .OpenSettings, chords: [ch("cmd+c")?] }
+        satchel.config.UserKey { cmd: .ReloadSettings, chords: [ch("cmd+c")?] }
+    ]
+    let a1 = assign(shadowed, .Copy, false, ch("cmd+c")?, [.ReloadSettings], platform, mode)
+    assert a1.keymap.chords(.Copy) == [ch("cmd+c")?]
+    assert a1.keymap.chords(.OpenSettings) == [] && a1.keymap.chords(.ReloadSettings) == []
+    assert a1.user_keys.is_empty()
+
+    // Overlap: cmd+shift+= conflicts with ZoomIn's default cmd+plus, and assigning it strips cmd+plus from ZoomIn.
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
+    assert conflicts(default_km, .OpenSettings, ch("cmd+shift+=") ?, platform) == [.ZoomIn]
+    let a2 = assign([], .OpenSettings, false, ch("cmd+shift+=") ?, [.ZoomIn], platform, mode)
+    assert a2.keymap.chords(.OpenSettings) == [ch("cmd+shift+=") ?]
+    assert a2.keymap.chords(.ZoomIn) == [ch("cmd+=") ?]
+    assert conflicts(a2.keymap, .OpenSettings, ch("cmd+shift+=") ?, platform) == []
+    // And assigning cmd+plus to ReloadSettings strips cmd+shift+= from OpenSettings in user_keys.
+    assert conflicts(a2.keymap, .ReloadSettings, ch("cmd+plus")?, platform) == [.OpenSettings]
+    let a3 = assign(a2.user_keys, .ReloadSettings, false, ch("cmd+plus")?, [.OpenSettings], platform, mode)
+    assert a3.keymap.chords(.ReloadSettings) == [ch("cmd+plus")?]
+    assert a3.keymap.chords(.OpenSettings) == []
+
+    // reset_cmd reports when the command's default is currently claimed by another override.
+    let claimed: Vec<satchel.config.UserKey> = [
+        satchel.config.UserKey { cmd: .Copy, chords: [ch("f9")?] }
+        satchel.config.UserKey { cmd: .OpenSettings, chords: [ch("cmd+c")?] }
+    ]
+    let r1 = reset_cmd(claimed, .Copy, platform, mode)
+    assert r1.keymap.chords(.Copy) == [] && !r1.user_keys.any({ u => u.cmd == .Copy })
+    assert r1.note == "Reset Copy (default shortcut is in use by another command)"
+    // Once OpenSettings releases cmd+c, resetting Copy reports standard reset note.
+    let free: Vec<satchel.config.UserKey> = [satchel.config.UserKey { cmd: .Copy, chords: [ch("f9")?] }]
+    let r2 = reset_cmd(free, .Copy, platform, mode)
+    assert r2.keymap.chords(.Copy) == [ch("cmd+c")?] && r2.note == "Reset Copy to default"
+}

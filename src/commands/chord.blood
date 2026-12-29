@@ -178,6 +178,25 @@ pub fn Chord.same_keys(c: Chord, other: Chord, platform: KeyPlatform) -> bool {
     c.ends == other.ends && fold(c.mods, platform) == fold(other.mods, platform)
 }
 
+/// Whether `c` and `other` can match the same keystroke on `platform`: identical keys under
+/// [`Chord.same_keys`], or a shifted punctuation chord (e.g. "cmd+plus") overlapping its unshifted
+/// base key with Shift ("cmd+shift+="), matching [`Chord.matches_on`].
+pub fn Chord.overlaps(c: Chord, other: Chord, platform: KeyPlatform) -> bool {
+    c.same_keys(other, platform) || shifts_overlap(c, other, platform) || shifts_overlap(other, c, platform)
+}
+
+priv fn shifts_overlap(a: Chord, b: Chord, platform: KeyPlatform) -> bool {
+    let .Char(shifted) = a.ends else { return false }
+    if shifted == ' ' || is_word(shifted) { return false }
+    let .Some(base) = us_unshifted(shifted) else { return false }
+    let (am, bm) = (fold(a.mods, platform), fold(b.mods, platform))
+    if bm != (am | SHIFT) { return false }
+    match b.ends {
+        .Char(ch) => ch == base || (ch == shifted && (am & SHIFT) == 0)
+        _ => false
+    }
+}
+
 /// `bits` with the modifiers that are one key on `platform` merged: Ctrl into the primary off macOS,
 /// the logo key into it on macOS.
 priv fn fold(bits: u8, platform: KeyPlatform) -> u8 {

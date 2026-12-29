@@ -11,6 +11,27 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-29 · UI scaling and First-Class Keyboard Shortcuts (`feature/shortcuts-and-scaling`; Review).**
+  Added whole-UI zoom and an in-app Keyboard Shortcuts editor inside Settings:
+  - **UI scaling (`src/scale.blood`, `view.scale`):** whole percent from `75%` to `160%` (matching
+    `ui`'s native clamp across Linux, Windows, and macOS), stepped through presets
+    `75 / 85 / 90 / 100 / 110 / 125 / 140 / 150 / 160` via `Cmd/Ctrl++` (`=`), `Cmd/Ctrl+-`,
+    `Cmd/Ctrl+0`, or the Settings → General zoom stepper. Zoom applies in place without growing or
+    shrinking the OS window footprint, broadcasts to all open windows, and persists to `view.scale`.
+  - **Icon-size shortcuts moved (`src/commands/table.blood`):** Larger / Smaller Icons moved from
+    `Cmd/Ctrl++`/`-` to `Cmd/Ctrl+Alt++`/`-` so standard `Cmd/Ctrl++`/`-`/`0` belong to UI zoom.
+  - **Keyboard Shortcuts editor (`src/shortcuts.blood`, `src/view/settings.blood`):** Settings gained
+    **General** and **Shortcuts** tabs (`Cmd/Ctrl+/` opens the Shortcuts tab directly). Commands are
+    grouped, searchable by title/group/id/chord, filterable by modified state, and support Record,
+    Add, Clear, Remove individual chord, Reset, and Reset All, editing `settings.json` in place while
+    preserving comments and layout.
+  - **Enriched defaults & safety confirmations (`src/commands/table.blood`, `src/app/boxes.blood`):**
+    expanded cross-platform defaults, conflict detection unified with runtime chord matching
+    (`Chord.overlaps`) with an inline Replace/Cancel banner (revalidated on confirm), and a two-step
+    "can't be undone" confirmation banner for **Reset All** (Esc cancels; Enter does not confirm).
+  - Undo: revert `feature/shortcuts-and-scaling`, or adjust individual defaults in `src/scale.blood`
+    and `src/commands/table.blood`.
+
 - **2026-12-29 · macOS and Windows UI modes (`ui-modes`; Review).** The owner approved updating
   `NORTHSTAR.md` from "one identical app" to "one engine, two modes" and asked for a running log of
   mode defaults and judgment calls so any of them can be revisited:

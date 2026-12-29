@@ -413,13 +413,33 @@ test "shortcuts editor records, handles conflicts, unbinds, resets and persists"
         let custom = rig.s.shortcut_rows(rig.app)
         assert custom.any({ r => r.cmd == .OpenSettings }) && custom.any({ r => r.cmd == .Copy })
 
-        // Unbind Reload and Reset All.
+        // Unbind Reload and test Reset All two-step confirmation safety.
         rig.on(.Box(.ShortcutUnbind(.Reload)))
         assert rig.s.keymap.chords(.Reload) == []
         rig.on(.Box(.ShortcutReset(.OpenSettings)))
         assert rig.s.keymap.chords(.OpenSettings) == [] && rig.s.keymap.chords(.Copy) == [cmd_c]
+
+        // Clicking Reset All enters ConfirmResetAll (does not wipe yet); Enter does NOT confirm; Esc cancels.
+        rig.fx.clear()
         rig.on(.Box(.ShortcutResetAll))
-        assert rig.s.user_keys.is_empty() && rig.s.keymap.chords(.Reload).len() == 1
+        assert rig.s.recording_shortcut() && rig.fx.any({ f => f is .Blur })
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .ConfirmResetAll { count } && count == 1
+        assert !rig.s.user_keys.is_empty()
+        assert rig.key("enter")
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .ConfirmResetAll { .. } && !rig.s.user_keys.is_empty()
+        assert rig.key("escape")
+        assert !rig.s.recording_shortcut() && !rig.s.user_keys.is_empty()
+        // Explicit Cancel button also cancels back to Browse without wiping.
+        rig.on(.Box(.ShortcutResetAll))
+        rig.on(.Box(.ShortcutCancel))
+        assert !rig.s.recording_shortcut() && !rig.s.user_keys.is_empty()
+        // Explicit Confirm actually resets all custom shortcuts.
+        rig.on(.Box(.ShortcutResetAll))
+        rig.on(.Box(.ShortcutConfirm))
+        assert !rig.s.recording_shortcut() && rig.s.user_keys.is_empty() && rig.s.keymap.chords(.Reload).len() == 1
+        // Reset All when already empty is a no-op.
+        rig.on(.Box(.ShortcutResetAll))
+        assert !rig.s.recording_shortcut()
         rig.settle()
         let t2 = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
         let c2 = satchel.config.Config.parse(t2, satchel.commands.KeyPlatform.current(), rig.home)
@@ -428,5 +448,67 @@ test "shortcuts editor records, handles conflicts, unbinds, resets and persists"
         // Closing Shortcuts via its shortcut chord closes Settings.
         assert rig.key("mod+/")
         assert rig.s.prefs is .None
+    }
+}
+
+test "conflict confirm revalidates against concurrent edits and late boot merges live shortcut edits" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-shortcuts-revalidate")?
+        defer rig.close()
+        rig.fill(["d/", "d/a"])?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        rig.run(.NewWindow)
+        rig.settle()
+        let (w1, w2) = (rig.s.win, rig.more[0].win)
+
+        // Window 1 triggers a conflict for OpenSettings on mod+c (held by Copy).
+        rig.can(.Shortcuts)
+        say(mut rig, .Shortcuts, "app.settings_file")
+        assert rig.key("enter")
+        assert rig.key("mod+c")
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .Conflict { taken_by, .. } && taken_by == [.Copy]
+
+        // Meanwhile window 2 binds Reload to mod+c, broadcasting the updated keymap to window 1.
+        rig.turn_to(w2)
+        rig.can(.Shortcuts)
+        say(mut rig, .Shortcuts, "nav.reload")
+        assert rig.key("enter")
+        assert rig.key("mod+c")
+        assert rig.key("enter")
+        let cmd_c = satchel.commands.parse_chord("cmd+c")?
+        assert rig.s.keymap.chords(.Reload) == [cmd_c]
+
+        // Window 1 confirms: because mod+c is now held by Reload (not Copy), the banner refreshes instead of stealing silently.
+        rig.turn_to(w1)
+        rig.on(.Box(.ShortcutConfirm))
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .Conflict { taken_by, .. } && taken_by == [.Reload]
+        assert rig.s.keymap.chords(.Reload) == [cmd_c] && rig.s.keymap.chords(.OpenSettings).is_empty()
+        // Confirming again now matches live conflict and succeeds.
+        rig.on(.Box(.ShortcutConfirm))
+        assert !rig.s.recording_shortcut() && rig.s.keymap.chords(.OpenSettings) == [cmd_c] && rig.s.keymap.chords(.Reload).is_empty()
+
+        // Late startup config merges live shortcut edits and keeps user scale.
+        rig.start_by_hand()
+        rig.can(.ZoomIn)
+        rig.can(.Shortcuts)
+        say(mut rig, .Shortcuts, "app.settings_file")
+        let f9 = satchel.commands.parse_chord("f9")?
+        let f8 = satchel.commands.parse_chord("f8")?
+        let f7 = satchel.commands.parse_chord("f7")?
+        assert rig.key("enter")
+        assert rig.key("f9")
+        assert rig.s.keys_set && rig.s.scale_set
+        let late_cfg = satchel.config.Config.defaults()
+        late_cfg.settings.scale = satchel.scale.Scale { pct: 150 }
+        late_cfg.user_keys = [
+            satchel.config.UserKey { cmd: .Cut, chords: [f8] }
+            satchel.config.UserKey { cmd: .OpenSettings, chords: [f7] }
+        ]
+        late_cfg.keymap = satchel.config.keymap_for(late_cfg.user_keys, satchel.commands.KeyPlatform.current(), late_cfg.settings.mode)
+        let _ = rig.s.land_boot(mut rig.app, .Start(Start { config: late_cfg, start: rig.path("d"), places: [], cols: satchel.listcols.ListCols.defaults() }))
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 110 }
+        assert rig.s.keymap.chords(.OpenSettings) == [f9]
+        assert rig.s.keymap.chords(.Cut) == [f8]
     }
 }

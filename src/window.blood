@@ -49,41 +49,74 @@ struct Win {
     active: bool = false
     /// The UI scale (in milli-units, `1000` = 100%) last applied to `sh`.
     applied_scale: u64 = 1000
+    /// Stable unzoomed screen-point size of the OS window, kept free of zoom rounding drift.
+    phys_size: [f32; 2] = SIZE
+    /// Expected logical viewport size from our own zoom step, so matching `EV_RESIZE` echoes do not
+    /// overwrite `phys_size` with a rounded value.
+    zoom_resize: Option<[f32; 2]> = .None
     /// What a screen reader was told last.
     heard: satchel.view.Heard = satchel.view.Heard.new()
 }
 
+/// Computes the target logical window size `[w, h]` for zooming a window with unzoomed footprint
+/// `phys_size` to `scale`.
+fn zoom_logical_size(phys_size: [f32; 2], scale: f32) -> [u32; 2] {
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    let w = std.num.max(std.f32.round(phys_size[0] / s).to_u32(), 10u32)
+    let h = std.num.max(std.f32.round(phys_size[1] / s).to_u32(), 10u32)
+    [w, h]
+}
+
+/// Updates `phys_size` when an `EV_RESIZE` arrives at logical viewport `vp` under `scale`.
+/// Returns `true` if `vp` matched an in-flight `zoom_resize` (leaving `phys_size` untouched).
+fn update_phys_size(mut phys_size: [f32; 2], mut zoom_resize: Option<[f32; 2]>, vp: [f32; 2], scale: f32) -> bool {
+    if zoom_resize is .Some(want) {
+        if std.f32.abs(vp[0] - want[0]) <= 1.5 && std.f32.abs(vp[1] - want[1]) <= 1.5 { return true }
+        zoom_resize = .None
+    }
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    phys_size = [vp[0] * s, vp[1] * s]
+    false
+}
+
 /// Applies `w.state.settings.scale` to `w.sh` whenever it differs from `w.applied_scale`.
-/// On Linux and Windows, adjusts logical size and minimum size so the window zooms in place
-/// without growing or shrinking its physical footprint on screen.
-priv fn Win.sync_scale(mut w: Win) needs { ui.WindowHost } {
+/// On Linux and Windows, adjusts logical size and minimum size from `w.phys_size` so the window
+/// zooms in place without growing, shrinking, or accumulating rounding drift.
+priv fn Win.sync_scale(mut w: Win) -> bool needs { ui.WindowHost } {
     let target_milli = w.state.settings.scale.milli()
-    if target_milli == w.applied_scale { return }
-    let old_scale = w.applied_scale.to_f32() / 1000.0
-    let new_scale = target_milli.to_f32() / 1000.0
+    if target_milli == w.applied_scale { return false }
+    if !w.sh.set_ui_scale(target_milli) { return false }
+    let actual = w.sh.ui_scale()
+    let scale = if actual > 0.0 { actual } else { target_milli.to_f32() / 1000.0 }
     if std.os.target() is .MacOs {
-        let _ = w.sh.set_ui_scale(target_milli)
+        w.zoom_resize = .Some([w.phys_size[0] / scale, w.phys_size[1] / scale])
     } else {
-        let vp = w.scene.vp()
-        let phys_w = vp.w * old_scale
-        let phys_h = vp.h * old_scale
-        let next_w = std.num.max(std.f32.round(phys_w / new_scale).to_u32(), 10u32)
-        let next_h = std.num.max(std.f32.round(phys_h / new_scale).to_u32(), 10u32)
-        let _ = w.sh.set_min_size(MIN_SIZE[0] / new_scale, MIN_SIZE[1] / new_scale)
-        let _ = w.sh.set_ui_scale(target_milli)
-        w.sh.set_logical_size(next_w, next_h)
+        let next = zoom_logical_size(w.phys_size, scale)
+        w.zoom_resize = .Some([next[0].to_f32(), next[1].to_f32()])
+        let _ = w.sh.set_min_size(MIN_SIZE[0] / scale, MIN_SIZE[1] / scale)
+        w.sh.set_logical_size(next[0], next[1])
         let ignored: u8 = 0
-        w.scene.input_with(mut ignored, .Resize { width: next_w.to_f32(), height: next_h.to_f32() }, { _, mut _ => () }, { mut _, move _, move c => c })
+        w.scene.input_with(mut ignored, .Resize { width: next[0].to_f32(), height: next[1].to_f32() }, { _, mut _ => () }, { mut _, move _, move c => c })
     }
     w.applied_scale = target_milli
     w.scene.invalidate()
+    true
 }
 
 /// Builds what changed.
 priv fn Win.build(mut w: Win, mut app: satchel.app.App) -> ui.engine.FrameKind needs { ui.WindowHost, satchel.Os } {
-    w.sync_scale()
+    let scaled = w.sync_scale()
     let vp = w.scene.vp()
-    w.state.fit([vp.w, vp.h], w.sh.ui_scale())
+    let ui_scale = w.sh.ui_scale()
+    w.state.fit([vp.w, vp.h], ui_scale)
+    if scaled {
+        let saved = std.mem.take(mut w.state.fx)
+        w.state.reveal()
+        let rev = std.mem.take(mut w.state.fx)
+        w.state.fx = move saved
+        for fx in move rev { w.state.scroll_as_asked(fx) }
+        w.state.fit([vp.w, vp.h], ui_scale)
+    }
     // The cells on screen are known now: their thumbnails are asked for, and no others.
     let _ = w.state.sync_tiles(mut app)
     // Decoded pictures become the window's here, and those nobody shows any more leave it.
@@ -206,8 +239,8 @@ priv fn Shell.add(mut s: Shell, move sh: ui.Window, move state: satchel.app.Stat
     state.faces = satchel.view.Faces.load(mut sh, (try satchel.update.current_exe()).ok())
     let scene = ui.Scene.new<satchel.app.Msg>(size[0], size[1])
     satchel.view.calm(mut scene)
-    let w = Win { sh: move sh, scene: move scene, state: move state, native }
-    w.sync_scale()
+    let w = Win { sh: move sh, scene: move scene, state: move state, native, phys_size: size }
+    let _ = w.sync_scale()
     s.wins.push(move w)
 }
 
@@ -341,9 +374,7 @@ priv fn Shell.does(mut s: Shell, move fx: satchel.app.AppFx) needs { ui.WindowHo
 /// Another window on `path`, as the window `from` is and the same size.
 priv fn Shell.open_window(mut s: Shell, from: u64, move path: std.path.OsPath) needs { ui.WindowHost, satchel.Os } {
     let .Some(i) = s.wins.find_index({ w => w.state.win == from }) else { return }
-    let vp = s.wins[i].scene.vp()
-    let z = s.wins[i].applied_scale.to_f32() / 1000.0
-    let size: [f32; 2] = [vp.w * z, vp.h * z]
+    let size = s.wins[i].phys_size
     // The read starts here and overlaps the making of the window.
     let state = s.wins[i].state.new_window(mut s.app, path)
     s.window_opens(state)
@@ -420,7 +451,17 @@ priv fn Shell.pump(mut s: Shell, i: u64, mut ev: [ui.engine.HostEvent]) -> bool 
         if s.key(i, ev[k]) { continue }
         let said: Vec<satchel.app.Msg> = []
         let seen = s.seen(i, ev[k])
+        let is_resize = seen.kind == ui.engine.EV_RESIZE
         let open = s.wins[i].route(s.app, seen, mut said)
+        if is_resize {
+            let vp = s.wins[i].scene.vp()
+            let cur_scale = s.wins[i].sh.ui_scale()
+            let was_zoom = update_phys_size(mut s.wins[i].phys_size, mut s.wins[i].zoom_resize, [vp.w, vp.h], cur_scale)
+            if was_zoom {
+                s.wins[i].state.fit([vp.w, vp.h], cur_scale)
+                s.wins[i].state.reveal()
+            }
+        }
         if s.wins[i].into_search() is .Some(id) { said.push(.Pane(.InSearch(id))) }
         for m in move said { s.tell(i, move m) }
         if !open { s.tell(i, .Close); break }
