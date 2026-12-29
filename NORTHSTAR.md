@@ -3,8 +3,9 @@
 > **Satchel: every action, instantly. Everything you need, nothing you didn't ask for.**
 
 Satchel is the fastest file manager on every computer, and the only one you need. It replaces Finder
-and Explorer with one identical app on macOS, Windows and Linux. Anyone can use it on day one, and
-it has no ceiling for power users.
+and Explorer on macOS, Windows and Linux, with the same speed, power and safety everywhere and a
+mode that feels at home on your system. Anyone can use it on day one, and it has no ceiling for
+power users.
 
 When two good ideas compete, this document decides. If a change conflicts with it, the change
 loses, or this document is changed first by the owner.
@@ -102,13 +103,14 @@ Local files.
 **Later:** network shares, SFTP, remote storage.
 
 **Out, permanently:** desktop icons and desktop handling, replacing Open/Save dialogs in other
-apps. The OS owns these, and fighting it would cost speed and break "same everywhere."
+apps. The OS owns these, and fighting it would cost speed and tie Satchel to OS internals.
 
 ## Cross-platform
 
-**One identical app** on macOS, Windows and Linux, with the same keys, layout and behaviour. Native
-touches only where muscle memory demands it (⌘ vs Ctrl, each OS's trash, reveal in the system
-file manager).
+**One engine, two modes.** The core—speed budgets, hard rules, safety, features and file
+operations—is identical on macOS, Windows and Linux. Look, layout and conventions follow the chosen
+**mode**: **macOS** (default on macOS) or **Windows** (default on Windows and Linux), switchable in
+settings so anyone can pick the feel they prefer on any computer.
 
 All three platforms are first-class: CI builds all three, and **a feature isn't done until it works
 on all of them.**
