@@ -186,11 +186,42 @@ priv fn before_in(list: Vec<std.path.OsPath>, before: Option<std.path.OsPath>) -
     if before is .Some(b) { place_of(list, b) ?? list.len() } else { list.len() }
 }
 
-/// The favorite or volume at sidebar index `i` (favorites first): its name and folder.
+/// Number of regular drive volumes (non-disk-image) in `volumes`.
+pub fn drive_volume_count(volumes: Vec<satchel.volumes.Volume>) -> u64 {
+    let n: u64 = 0
+    for v in volumes { if !v.is_disk_image() { n += 1 } }
+    n
+}
+
+/// Number of mounted disk image volumes in `volumes`.
+pub fn image_volume_count(volumes: Vec<satchel.volumes.Volume>) -> u64 { volumes.len() - drive_volume_count(volumes) }
+
+/// The `k`-th volume in sidebar display order: regular drive volumes first (`0..drive_volume_count`),
+/// then mounted disk images (`drive_volume_count..volumes.len()`), preserving relative order within
+/// each group. Keeps `⌘1–9` shortcut numbering, clicks, context menus and eject lookups aligned
+/// with the grouped sidebar layout.
+pub fn volume_at(volumes: Vec<satchel.volumes.Volume>, k: u64) -> Option<satchel.volumes.Volume> {
+    let seen: u64 = 0
+    for v in volumes {
+        if !v.is_disk_image() {
+            if seen == k { return .Some(v.clone()) }
+            seen += 1
+        }
+    }
+    for v in volumes {
+        if v.is_disk_image() {
+            if seen == k { return .Some(v.clone()) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// The favorite or volume at sidebar index `i` (favorites first, then drive volumes, then disk
+/// images): its name and folder.
 pub fn place_at(places: Vec<(str, std.path.OsPath)>, volumes: Vec<satchel.volumes.Volume>, i: u64) -> Option<(str, std.path.OsPath)> {
     if i < places.len() { return .Some((places[i].0.clone(), places[i].1.clone())) }
-    let at = i - places.len()
-    if at < volumes.len() { .Some((volumes[at].name.clone(), volumes[at].path.clone())) } else { .None }
+    if volume_at(volumes, i - places.len()) is .Some(v) { .Some((v.name, v.path)) } else { .None }
 }
 
 /// How many sidebar items there are (favorites and volumes).

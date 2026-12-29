@@ -5,26 +5,63 @@
 /// waits for. A cell that leaves the screen stops its decode, and its picture goes from the window.
 namespace satchel.app
 
+/// Point size of disk-image app/volume icons in Drives (32 pt compact chips).
+pub const DRIVE_ICON_PT: f32 = 32.0
+
+priv enum DriveIconState {
+    Waiting
+    Shown(Pic)
+    Nothing
+}
+
+priv struct DriveIconEntry {
+    path: std.path.OsPath
+    state: DriveIconState
+}
+
+priv struct DriveIconJob {
+    gen: u64
+    path: std.path.OsPath
+    fit: u32
+}
+
+priv enum SeatOn {
+    Tile(satchel.tiles.Stop)
+    DriveIcon { gen: u64, path: std.path.OsPath }
+}
+
 pub struct Thumbs {
     /// Where they're decoded.
     priv seats: Vec<Seat>
     /// What each is decoding.
-    priv on: Vec<Option<satchel.tiles.Stop>>
+    priv on: Vec<Option<SeatOn>>
     priv queue: satchel.tiles.Queue
     /// How many grids there have been: each has a number of its own.
     priv grids: u64 = 0
     /// Each pane's grid, by the pane's id. A grid with nothing to thumbnail isn't here.
     priv panes: Vec<(u64, satchel.tiles.Tiles<Pic>)> = []
+    /// Mounted disk image icons currently shown in Drives panes (dropped immediately on leaving).
+    priv drive_icons: Vec<DriveIconEntry> = []
+    priv drive_queue: Vec<DriveIconJob> = []
+    /// Generation of the active drive-icon batch; bumps on reload, scale change, or leave.
+    priv drive_gen: u64 = 0
+    priv drive_fit: u32 = 0
 }
 
 /// What a worker is asked.
-pub struct ThumbAsk { pub job: satchel.tiles.Job, pub hold: Hold }
+pub struct ThumbAsk { pub job: satchel.tiles.Job, pub hold: Hold, pub volume_icon: bool = false }
 
 /// Decodes it. `None`: there's none to show, or it was stopped.
 pub fn run_thumb(ask: ThumbAsk, task: satchel.Task) -> Option<satchel.thumb.Rgba> needs { satchel.Os } {
     let stop = task.stop_of(ask.hold.lane, ask.hold.req)
     defer stop.release()
     if stop.now() { return .None }
+    if ask.volume_icon {
+        return match move satchel.thumb.volume_icon(ask.job.path, ask.job.fit, stop) {
+            .Some(d) => .Some(move d.rgba)
+            .None => .None
+        }
+    }
     let fit: [u32; 2] = [ask.job.fit, ask.job.fit]
     if !ask.job.os { return satchel.preview.image_thumbnail(ask.job.path, fit, stop) }
     match move satchel.thumb.thumbnail(ask.job.path, fit, stop, ask.hold.bell) { .Some(.Image(px)) => .Some(move px), _ => .None }
@@ -42,6 +79,27 @@ fn Thumbs.lend(mut app: App, win: u64) -> Thumbs {
 pub fn Thumbs.shown(t: Thumbs, pane: u64, i: u64) -> Option<Pic> {
     for p in t.panes { if p.0 == pane { return p.1.shown.lookup(i) } }
     .None
+}
+
+/// The decoded picture handle for a mounted disk image at `path`, if loaded for the current Drives view.
+pub fn Thumbs.drive_pic(t: Thumbs, path: std.path.OsPath) -> Option<Pic> {
+    for e in t.drive_icons {
+        if e.path == path && e.state is .Shown(pic) { return .Some(pic) }
+    }
+    .None
+}
+
+/// How many drive icons are decoded and how many are still waiting.
+pub fn Thumbs.drive_counts(t: Thumbs) -> (u64, u64) {
+    let (shown, waiting) = (0u64, 0u64)
+    for e in t.drive_icons {
+        match e.state {
+            .Shown(_) => shown += 1
+            .Waiting => waiting += 1
+            .Nothing => ()
+        }
+    }
+    (shown, waiting)
 }
 
 /// How many are on screen in pane `pane`, and how many are waited for.
@@ -68,6 +126,20 @@ priv fn pics(grid: Option<satchel.tiles.Tiles<Pic>>) -> Vec<Pic> { if grid is .S
 
 /// The icon's side in pane `ix`'s grid, in device pixels: what its thumbnails decode to.
 pub fn State.tile_fit(s: State, ix: u64) -> u32 { satchel.tiles.tile_fit(s.panes[ix].f.view.icon(s.icon_size), s.ui_scale) }
+
+/// Side in device pixels that mounted disk-image icons decode to.
+pub fn State.drive_icon_fit(s: State) -> u32 { satchel.tiles.tile_fit(DRIVE_ICON_PT, s.ui_scale) }
+
+/// Decoded picture handle for a mounted disk image at `path`, if loaded in the active Drives view.
+pub fn State.drive_icon_pic(s: State, path: std.path.OsPath) -> Option<Pic> { s.thumbs.drive_pic(path) }
+
+/// Uploaded GPU image id for a mounted disk image at `path`, if loaded and settled for drawing.
+/// Returns `.None` while loading or when the volume has no custom icon (caller draws the disc icon).
+pub fn State.drive_icon(s: State, path: std.path.OsPath) -> Option<ui.ImageId> {
+    let p = s.thumbs.drive_pic(path)?
+    let id = s.pictures.id(p)
+    if id.is_none() { .None } else { .Some(id) }
+}
 
 /// Whether pane `ix` shows a grid with cells in it.
 pub fn State.grid_on_screen(s: State, ix: u64) -> bool {
@@ -118,34 +190,135 @@ priv fn State.settle_grid(mut s: State, app: App, pane: u64, move grid: Option<s
     let satchel.tiles.Work { stop, jobs, .. } = move work
     s.thumbs.queue.stop(stop)
     for i in 0..s.thumbs.seats.len() {
-        if s.thumbs.on[i] is .Some(on) && stop.contains(on) { s.thumbs.seats[i].halt(app); s.thumbs.on[i] = .None }
+        if s.thumbs.on[i] is .Some(.Tile(on)) && stop.contains(on) { s.thumbs.seats[i].halt(app); s.thumbs.on[i] = .None }
     }
     s.thumbs.queue.submit(move jobs)
+}
+
+/// Cancels all in-flight/queued drive-icon requests and drops their pictures immediately
+/// (NORTHSTAR: nothing stored after leaving Drives or reloading volumes).
+pub fn State.drop_drive_icons(mut s: State, app: App) -> bool needs { satchel.Os } {
+    let had = !s.thumbs.drive_icons.is_empty() || !s.thumbs.drive_queue.is_empty()
+    for i in 0..s.thumbs.seats.len() {
+        if s.thumbs.on[i] is .Some(.DriveIcon { .. }) {
+            s.thumbs.seats[i].halt(app)
+            s.thumbs.on[i] = .None
+            had = true
+        }
+    }
+    if !had { return false }
+    for entry in move std.mem.take(mut s.thumbs.drive_icons) {
+        if entry.state is .Shown(pic) { s.pictures.drop(pic) }
+    }
+    s.thumbs.drive_queue = []
+    s.thumbs.drive_gen += 1
+    s.thumbs.drive_fit = 0
+    true
+}
+
+/// Keeps mounted disk-image icons scoped strictly to visible `DiskImage` volumes in uncovered
+/// Drives panes. Leaving Drives, filtering items out, or changing scale immediately cancels
+/// unwanted decodes and drops their pictures.
+pub fn State.sync_drive_icons(mut s: State, mut app: App) -> bool needs { satchel.Os } {
+    let want: Vec<std.path.OsPath> = []
+    for ix in 0..s.panes.len() {
+        if s.covered(ix) { continue }
+        let f = s.panes[ix].f
+        if !f.is_drives() { continue }
+        let .Some(d) = f.drives else { continue }
+        for i in d.visible {
+            let drv = d.items[i]
+            if drv.is_disk_image() && !want.contains(drv.path) { want.push(drv.path.clone()) }
+        }
+    }
+    if want.is_empty() { return s.drop_drive_icons(app) }
+    let fit = s.drive_icon_fit()
+    let changed = false
+    if s.thumbs.drive_fit != fit {
+        if s.drop_drive_icons(app) { changed = true }
+        s.thumbs.drive_fit = fit
+        s.thumbs.drive_gen += 1
+    }
+    let kept: Vec<DriveIconEntry> = []
+    for entry in move std.mem.take(mut s.thumbs.drive_icons) {
+        if want.contains(entry.path) {
+            kept.push(move entry)
+        } else {
+            if entry.state is .Shown(pic) {
+                s.pictures.drop(pic)
+                changed = true
+            }
+            let gone = entry.path.clone()
+            s.thumbs.drive_queue.retain { j => j.path != gone }
+            for i in 0..s.thumbs.seats.len() {
+                if s.thumbs.on[i] is .Some(.DriveIcon { path, .. }) && path == gone {
+                    s.thumbs.seats[i].halt(app)
+                    s.thumbs.on[i] = .None
+                }
+            }
+        }
+    }
+    s.thumbs.drive_icons = move kept
+    for p in want {
+        if !s.thumbs.drive_icons.any({ e => e.path == p }) {
+            s.thumbs.drive_icons.push(DriveIconEntry { path: p.clone(), state: .Waiting })
+            s.thumbs.drive_queue.push(DriveIconJob { gen: s.thumbs.drive_gen, path: p.clone(), fit })
+        }
+    }
+    s.decode(mut app)
+    changed
 }
 
 /// Starts what waits, wherever there's room.
 priv fn State.decode(mut s: State, mut app: App) needs { satchel.Os } {
     for i in 0..s.thumbs.seats.len() {
         if !s.thumbs.seats[i].free() { continue }
-        let .Some(job) = s.thumbs.queue.next() else { return }
-        s.thumbs.on[i] = .Some(satchel.tiles.Stop { grid: job.grid, item: job.item })
-        let hold = s.thumbs.seats[i].take(mut app)
-        app.ask_as(s.thumbs.seats[i].lane, hold.req, .Thumb(ThumbAsk { job: move job, hold }))
+        if s.thumbs.queue.next() is .Some(job) {
+            s.thumbs.on[i] = .Some(.Tile(satchel.tiles.Stop { grid: job.grid, item: job.item }))
+            let hold = s.thumbs.seats[i].take(mut app)
+            app.ask_as(s.thumbs.seats[i].lane, hold.req, .Thumb(ThumbAsk { job: move job, hold }))
+        } else if s.thumbs.drive_queue.try_remove(0) is .Some(djob) {
+            let path = djob.path.clone()
+            s.thumbs.on[i] = .Some(.DriveIcon { gen: djob.gen, path: path.clone() })
+            let hold = s.thumbs.seats[i].take(mut app)
+            let job = satchel.tiles.Job { grid: djob.gen, item: 0, path: move path, os: true, fit: djob.fit }
+            app.ask_as(s.thumbs.seats[i].lane, hold.req, .Thumb(ThumbAsk { job: move job, hold, volume_icon: true }))
+        } else {
+            return
+        }
     }
 }
 
-/// A decode ended: its thumbnail shows in its cell, unless that has left meanwhile. True when it does.
+/// A decode ended: its thumbnail (or disk-image icon) shows, unless that has left meanwhile. True when it does.
 fn State.land_thumb(mut s: State, mut app: App, lane: u64, req: u64, move got: Option<satchel.thumb.Rgba>) -> bool needs { satchel.Os } {
     let .Some(i) = s.thumbs.seats.find_index({ x => x.lane == lane }) else { return false }
     let wanted = s.thumbs.seats[i].ended(app, req)
     let on = std.mem.take(mut s.thumbs.on[i])
     let changed = false
-    if wanted && on is .Some(at) {
-        for p in mut s.thumbs.panes {
-            if p.1.id != at.grid { continue }
-            let pic: Option<Pic> = if std.mem.take(mut got) is .Some(px) { .Some(s.pictures.add(move px)) } else { .None }
-            changed = p.1.land(at.item, pic)
-            if !changed && pic is .Some(x) { s.pictures.drop(x) }
+    if wanted && on is .Some(which) {
+        match move which {
+            .Tile(at) => {
+                for p in mut s.thumbs.panes {
+                    if p.1.id != at.grid { continue }
+                    let pic: Option<Pic> = if std.mem.take(mut got) is .Some(px) { .Some(s.pictures.add(move px)) } else { .None }
+                    changed = p.1.land(at.item, pic)
+                    if !changed && pic is .Some(x) { s.pictures.drop(x) }
+                }
+            }
+            .DriveIcon { gen, path } => {
+                if gen == s.thumbs.drive_gen {
+                    for entry in mut s.thumbs.drive_icons {
+                        if entry.path != path || !(entry.state is .Waiting) { continue }
+                        if std.mem.take(mut got) is .Some(px) {
+                            let pic = s.pictures.add(move px)
+                            entry.state = .Shown(pic)
+                            changed = true
+                        } else {
+                            entry.state = .Nothing
+                        }
+                    }
+                }
+            }
         }
     }
     s.decode(mut app)
@@ -177,12 +350,16 @@ pub fn State.sync_tiles(mut s: State, mut app: App) -> bool needs { satchel.Os }
         let seen = satchel.tiles.Seen { rows, cols: std.num.max(s.panes[ix].f.grid_cols, 1), version: s.panes[ix].f.version, fit: s.tile_fit(ix) }
         if s.panes[ix].f.tiles_for != .Some(seen) && s.ask_tiles(mut app, ix, seen) { changed = true }
     }
+    if s.sync_drive_icons(mut app) { changed = true }
     changed
 }
 
 /// The window closes: every decode stops.
 fn Thumbs.leave(mut t: Thumbs, mut app: App) needs { satchel.Os } {
     t.queue = satchel.tiles.Queue.new()
+    t.drive_queue = []
+    t.drive_icons = []
+    for i in 0..t.on.len() { t.on[i] = .None }
     for s in mut t.seats { s.leave(mut app) }
     t.panes = []
 }

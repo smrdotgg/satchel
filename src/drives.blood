@@ -67,7 +67,14 @@ pub struct Drive {
     pub device: Option<str> = .None
     /// Volume identity read with the list for ejectable drives ([`satchel.volumes.identity`]).
     pub id: Option<str> = .None
+    /// Whether this entry is a normal drive/share or a mounted disk image (e.g. a macOS `.dmg`).
+    pub volume_kind: satchel.volumes.VolumeKind = .Drive
+    /// Whether the volume is mounted read-only.
+    pub readonly: bool = false
 }
+
+/// True when `d` is a mounted disk image (e.g. a macOS `.dmg`).
+pub fn Drive.is_disk_image(d: Drive) -> bool { d.volume_kind is .DiskImage }
 
 /// The space, once it's read and there is any.
 priv fn Drive.room(d: Drive) -> Option<satchel.fs.DiskSpace> {
@@ -96,13 +103,17 @@ pub fn Drive.subtitle(d: Drive) -> Option<str> {
 
 /// The drive as Eject takes it.
 pub fn Drive.to_volume(d: Drive) -> satchel.volumes.Volume {
-    satchel.volumes.Volume { name: d.name.clone(), path: d.path.clone(), eject: d.eject, device: d.device.clone(), id: d.id.clone() }
+    satchel.volumes.Volume {
+        name: d.name.clone(), path: d.path.clone(), eject: d.eject, device: d.device.clone(), id: d.id.clone()
+        kind: d.volume_kind, readonly: d.readonly
+    }
 }
 
 /// Live state of a pane showing the Drives view.
 pub struct Drives {
     pub items: Vec<Drive>
-    /// Indices into `items` passing the current filter.
+    /// Indices into `items` passing the current filter, ordered with all matching real drives
+    /// (`0..drive_count`) first, then all matching mounted disk images (`drive_count..visible.len()`).
     pub visible: Vec<u64>
     /// The cursor, an index into `visible`: the selected drive, unless `none`.
     pub sel: u64 = 0
@@ -112,10 +123,35 @@ pub struct Drives {
     pub inbox: satchel.volinfo.DrivesInbox
 }
 
+priv fn matches_drive(d: Drive, q: str) -> bool {
+    q.is_empty() || d.lower.contains(q) || d.path.to_str_lossy().lower().contains(q)
+}
+
+priv fn partition_visible(items: Vec<Drive>, q: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if !items[i].is_disk_image() && matches_drive(items[i], q) { out.push(i) }
+    }
+    for i in 0..items.len() {
+        if items[i].is_disk_image() && matches_drive(items[i], q) { out.push(i) }
+    }
+    out
+}
+
 pub fn Drives.new(move items: Vec<Drive>) -> Drives {
-    let visible: Vec<u64> = [i for i in 0..items.len()]
+    let visible = partition_visible(items, "")
     Drives { items: move items, visible: move visible, inbox: satchel.volinfo.DrivesInbox.new() }
 }
+
+/// Number of real drives currently shown (`0..drive_count` in `visible`).
+pub fn Drives.drive_count(d: Drives) -> u64 {
+    let n: u64 = 0
+    for i in d.visible { if !d.items[i].is_disk_image() { n += 1 } }
+    n
+}
+
+/// Number of mounted disk images currently shown (`drive_count..visible.len()` in `visible`).
+pub fn Drives.image_count(d: Drives) -> u64 { d.visible.len() - d.drive_count() }
 
 /// The view is left, hidden or closed: no space answer is wanted any more.
 pub fn Drives.leave(mut d: Drives, mut q: satchel.volinfo.Queue) { d.inbox.forget(mut q) }
@@ -153,11 +189,12 @@ pub fn Drives.spaces_pending(d: Drives) -> bool { d.items.any { x => !x.space_kn
 pub fn Drives.selected(d: Drives) -> Option<u64> { if d.none { .None } else { d.visible.get_cloned(d.sel) } }
 
 /// Filters visible drives by `query` (case-insensitive substring match on name or path), keeping
-/// selection on `keep` (a drive's path) when it still matches. With nothing selected, only a query
-/// selects a drive: clearing one, or a refresh, doesn't.
+/// real drives before disk images (preserving relative order in each section) and keeping selection
+/// on `keep` (a drive's path) when it still matches. With nothing selected, only a query selects a
+/// drive: clearing one, or a refresh, doesn't.
 pub fn Drives.refilter(mut d: Drives, query: str, keep: Option<std.path.OsPath>) {
     let q = query.trim().lower()
-    d.visible = [i for i in 0..d.items.len() if q.is_empty() || d.items[i].lower.contains(q) || d.items[i].path.to_str_lossy().lower().contains(q)]
+    d.visible = partition_visible(d.items, q)
     let by_path: Option<u64> = if keep is .Some(k) { d.visible.find_index({ i => d.items[i].path == k }) } else { .None }
     let by_prefix: Option<u64> = if q.is_empty() { .None } else { d.visible.find_index({ i => d.items[i].lower.starts_with(q) }) }
     d.none = d.none && q.is_empty() && by_path is .None
@@ -173,9 +210,54 @@ pub fn Drives.select(mut d: Drives, i: u64) {
 /// Selects nothing.
 pub fn Drives.deselect(mut d: Drives) { d.none = true }
 
-pub fn Drives.step(mut d: Drives, cols: u64, dx: i64, dy: i64) {
-    if d.visible.is_empty() { return }
-    d.select(satchel.grid.step(d.sel, std.num.max(cols, 1), d.visible.len(), dx, dy))
+/// Moves selection in the two-section Drives layout: real drives (`drive_cols` per row) followed by
+/// mounted disk images (`image_cols` per row).
+/// - `dx != 0` (Left/Right) steps linearly across all visible items, crossing seamlessly between
+///   the last real drive and the first disk image.
+/// - `dy != 0` (Up/Down/PageUp/PageDown) moves by rows within each section and transitions cleanly
+///   across the section boundary while preserving approximate horizontal column position.
+pub fn Drives.step(mut d: Drives, drive_cols: u64, image_cols: u64, dx: i64, dy: i64) {
+    let total = d.visible.len()
+    if total == 0 { return }
+    let cur = std.num.min(d.sel, total - 1)
+    if dx != 0 {
+        let to = std.num.clamp(cur.to_i64() + dx, 0, total.to_i64() - 1).to_u64()
+        d.select(to)
+        return
+    }
+    if dy == 0 {
+        d.select(cur)
+        return
+    }
+    let drives = d.drive_count()
+    let images = total - drives
+    let dc = std.num.max(drive_cols, 1)
+    let ic = std.num.max(image_cols, 1)
+    let drive_rows = if drives == 0 { 0u64 } else { (drives + dc - 1) / dc }
+    let image_rows = if images == 0 { 0u64 } else { (images + ic - 1) / ic }
+    let total_rows = drive_rows + image_rows
+    if total_rows == 0 { return }
+    let (row, col, from_cols): (u64, u64, u64) = if cur < drives {
+        (cur / dc, cur % dc, dc)
+    } else {
+        let rel = cur - drives
+        (drive_rows + rel / ic, rel % ic, ic)
+    }
+    let target_row = std.num.clamp(row.to_i64() + dy, 0, total_rows.to_i64() - 1).to_u64()
+    if target_row == row {
+        d.select(cur)
+        return
+    }
+    let (section_start, section_end, local_row, to_cols): (u64, u64, u64, u64) = if target_row < drive_rows {
+        (0u64, drives, target_row, dc)
+    } else {
+        (drives, total, target_row - drive_rows, ic)
+    }
+    let target_col = if from_cols == to_cols { col } else { (col * to_cols) / from_cols }
+    let row_start = section_start + local_row * to_cols
+    let row_end = std.num.min(row_start + to_cols, section_end)
+    let to = std.num.min(row_start + target_col, row_end - 1)
+    d.select(to)
 }
 
 /// Lists the drives on this machine, for the user named `user` ([`satchel.volumes.user_name`]).
@@ -269,6 +351,7 @@ pub fn from_mac_volumes(boot_name: Option<str>, mounted: Vec<satchel.volumes.Vol
         out.push(Drive {
             name: v.name.clone(), lower: v.name.lower(), path: v.path.clone(), kind: .Removable
             eject: v.eject, device: v.device.clone(), id: v.id.clone()
+            volume_kind: v.kind, readonly: v.readonly
         })
     }
     out
@@ -326,6 +409,7 @@ pub fn from_linux_mounts(text: [u8], user: str) -> Vec<Drive> {
         out.push(Drive {
             name: v.name.clone(), lower: v.name.lower(), path: v.path.clone(), kind, fs_type: move system
             space_known: kind is .Network, eject: v.eject, device: v.device.clone(), id: v.id.clone()
+            volume_kind: v.kind, readonly: v.readonly
         })
     }
     for d in move extra {

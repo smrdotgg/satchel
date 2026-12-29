@@ -237,6 +237,36 @@ test "the Windows shell gives thumbnails" {
     }
 }
 
+test "volume_icon_target picks single app bundle, else .VolumeIcon.icns, else none" {
+    let root = std.path.OsPath.from_str("/Volumes/Firefox")
+    // Exactly one non-hidden .app bundle wins over .VolumeIcon.icns.
+    assert volume_icon_target(root, [".VolumeIcon.icns", ".DS_Store", "Applications", "Firefox.app"]) == .Some(root.join_str("Firefox.app"))
+    // Case-insensitive .APP match, ignoring hidden .foo.app.
+    assert volume_icon_target(root, [".hidden.app", "MyTool.APP"]) == .Some(root.join_str("MyTool.APP"))
+    // Multiple .app bundles fall back to .VolumeIcon.icns on the volume root.
+    assert volume_icon_target(root, [".VolumeIcon.icns", "One.app", "Two.app"]) == .Some(root.clone())
+    // Multiple .app bundles with no .VolumeIcon.icns return none (drawn disc icon).
+    assert volume_icon_target(root, ["One.app", "Two.app"]) is .None
+    // No .app bundles: .VolumeIcon.icns targets the volume root itself.
+    assert volume_icon_target(root, [".VolumeIcon.icns", "README.txt"]) == .Some(root.clone())
+    // Plain folder with neither returns none.
+    assert volume_icon_target(root, ["README.txt", "Applications"]) is .None
+}
+
+test "volume_icon returns none when stopped or on non-macOS" {
+    provide { satchel.Live, std.Unsafe } {
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        stop.set()
+        assert volume_icon(std.path.OsPath.from_str("/Volumes/Any"), 64, stop) is .None
+        if !(std.os.target() is .MacOs) {
+            let live = satchel.Stop.new()
+            defer live.release()
+            assert volume_icon(std.path.OsPath.from_str("/Volumes/Any"), 64, live) is .None
+        }
+    }
+}
+
 /// How long the OS takes for a generated PDF, a broken one and every file in `SATCHEL_THUMB_DIR`
 /// (videos, real PDFs): on Windows from the cache alone and in full, twice each. In full can't be
 /// cancelled there, so this is the work that would go on after a cancel. Run by hand, by the "OS

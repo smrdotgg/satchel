@@ -58,6 +58,61 @@ pub shareable service Thumbs default Thumbs.System {
 
 pub layer Thumbs.System: Thumbs { fn instead(_path: std.path.OsPath, _stop: satchel.Stop, _bell: Bell) -> Option<Thumb> { .None } }
 
+/// Answers in place of macOS's volume icon loader. Satchel's own never does; tests can provide a
+/// layer to exercise drive-icon loading, cancellation and cleanup on every platform.
+pub shareable service VolumeIcons default VolumeIcons.System {
+    fn instead(path: std.path.OsPath, max_px: u32, stop: satchel.Stop) -> Option<Thumb>;
+}
+
+pub layer VolumeIcons.System: VolumeIcons { fn instead(_path: std.path.OsPath, _max_px: u32, _stop: satchel.Stop) -> Option<Thumb> { .None } }
+
+/// Picks what to ask macOS's `NSWorkspace.iconForFile:` for on a mounted volume at `path`, given
+/// its shallow top-level entry names:
+/// - If there is **exactly one** non-hidden `.app` bundle (case-insensitive), target that `.app`.
+/// - Otherwise, if `.VolumeIcon.icns` exists at the volume root, target `path` itself.
+/// - Otherwise return `.None` (falls back to the drawn disc icon).
+pub fn volume_icon_target(path: std.path.OsPath, entries: [str]) -> Option<std.path.OsPath> {
+    let app: Option<str> = .None
+    let app_count: u64 = 0
+    let has_vol_icon = false
+    for name in entries {
+        let lower = name.lower()
+        if lower == ".volumeicon.icns" { has_vol_icon = true; continue }
+        if name.starts_with(".") { continue }
+        if lower.ends_with(".app") {
+            app_count += 1
+            if app_count == 1 { app = .Some(name.clone()) }
+        }
+    }
+    if app_count == 1 && app is .Some(a) { return .Some(path.join_str(a)) }
+    if has_vol_icon { return .Some(path.clone()) }
+    .None
+}
+
+/// Loads a mounted volume's app or `.VolumeIcon.icns` icon on macOS, rasterized to at most
+/// `max_px × max_px` straight-alpha RGBA. Returns `.None` on Linux/Windows or when no custom icon
+/// is found (caller falls back to the drawn disc icon). Never caches; checks `stop` before and
+/// after work.
+pub fn volume_icon(path: std.path.OsPath, max_px: u32, stop: satchel.Stop) -> Option<satchel.preview.Decoded> needs { satchel.Os } {
+    if stop.now() { return .None }
+    if move VolumeIcons.instead(path, max_px, stop) is .Some(t) {
+        return match move t {
+            .Image(rgba) => {
+                let shown = [rgba.w, rgba.h]
+                .Some(satchel.preview.Decoded {
+                    picture: satchel.preview.Picture { width: rgba.w, height: rgba.h, format: .Thumbnail, shown }
+                    rgba: move rgba
+                })
+            }
+            _ => .None
+        }
+    }
+    match std.os.target() {
+        .MacOs => mac_volume_icon(path, max_px, stop)
+        _ => .None
+    }
+}
+
 /// Premultiplied RGBA (or BGRA) to straight alpha, in place.
 fn unpremultiply(mut px: Vec<u8>) {
     for i in 0..px.len() / 4 {

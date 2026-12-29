@@ -182,3 +182,106 @@ test "a window that closes stops its decodes" {
         assert rig.s.thumbs.busy() == 0
     }
 }
+
+/// Fake volume icon provider: returns a 16×16 RGBA icon for any path whose name starts with `icon-`,
+/// and `.Nothing` for anything else.
+priv layer FakeVolumeIcons: satchel.thumb.VolumeIcons {
+    fn instead(path: std.path.OsPath, max_px: u32, stop: satchel.Stop) -> Option<satchel.thumb.Thumb> {
+        if stop.now() { return .Some(.Stopped) }
+        let name = path.to_str_lossy()
+        if name.contains("icon-") {
+            let s = std.num.min(std.num.max(max_px, 1u32), 16u32)
+            return .Some(.Image(satchel.thumb.Rgba { w: s, h: s, px: Vec.filled(s.to_u64() * s.to_u64() * 4, 255u8) }))
+        }
+        .Some(.Nothing)
+    }
+}
+
+priv fn fake_drives_list() -> Vec<satchel.drives.Drive> {
+    [
+        satchel.drives.Drive { name: "Macintosh HD", lower: "macintosh hd", path: std.path.OsPath.from_str("/"), kind: .Fixed },
+        satchel.drives.Drive { name: "Backup", lower: "backup", path: std.path.OsPath.from_str("/Volumes/Backup"), kind: .Removable, eject: true },
+        satchel.drives.Drive { name: "Chrome", lower: "chrome", path: std.path.OsPath.from_str("/Volumes/icon-chrome"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        satchel.drives.Drive { name: "Figma", lower: "figma", path: std.path.OsPath.from_str("/Volumes/icon-figma"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        satchel.drives.Drive { name: "Slack", lower: "slack", path: std.path.OsPath.from_str("/Volumes/icon-slack"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        satchel.drives.Drive { name: "Plain", lower: "plain", path: std.path.OsPath.from_str("/Volumes/plain-dmg"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+    ]
+}
+
+priv fn put_drives(mut r: Rig, move items: Vec<satchel.drives.Drive>) needs { satchel.Os } {
+    let ix = r.s.active
+    r.s.panes[ix].f.cwd = satchel.drives.path()
+    r.s.panes[ix].f.drives = .Some(satchel.drives.Drives.new(move items))
+    r.s.panes[ix].f.bump()
+    let _ = r.s.sync_tiles(mut r.app)
+    r.carry()
+}
+
+test "disk image icons load on demand, cap at 2 in flight, and drop on filter or leave" {
+    provide { satchel.Live, std.Unsafe } {
+        provide { FakeVolumeIcons } {
+            let rig = Rig.new("satchel-drive-icons")?
+            defer rig.close()
+            // Outside Drives, no drive icons are requested.
+            assert rig.s.thumbs.drive_counts() == (0, 0) && rig.s.pictures.len() == 0
+
+            // Enter Drives with 2 real drives and 4 disk images (3 with icons, 1 falling back to disc).
+            rig.app.desk.hold(true)
+            put_drives(mut rig, fake_drives_list())
+            // Only the 4 disk images are requested (never real drives), and at most 2 seats are busy.
+            assert rig.s.thumbs.drive_counts() == (0, 4) && rig.s.thumbs.busy() == 2
+            rig.app.desk.hold(false)
+            rig.settle()
+            // 3 decoded icons landed; the 4th ("Plain") settled to Nothing; zero still waiting.
+            assert rig.s.thumbs.drive_counts() == (3, 0) && rig.s.thumbs.busy() == 0 && rig.s.pictures.len() == 3
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-chrome")) is .Some(_)
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-figma")) is .Some(_)
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-slack")) is .Some(_)
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/plain-dmg")) is .None
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/")) is .None
+
+            // Filtering hides Figma and Slack -> their pictures drop immediately from s.pictures.
+            rig.type("chr")
+            assert rig.s.thumbs.drive_counts() == (1, 0) && rig.s.pictures.len() == 1
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-chrome")) is .Some(_)
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-figma")) is .None
+
+            // Clearing filter re-requests the hidden disk images fresh.
+            let _ = rig.key("escape")
+            rig.settle()
+            assert rig.s.thumbs.drive_counts() == (3, 0) && rig.s.pictures.len() == 3
+
+            // Scale change drops old-resolution icons and re-requests at the new device pixel size.
+            let before = rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-chrome"))
+            rig.s.ui_scale = 2.0
+            let _ = rig.s.sync_tiles(mut rig.app)
+            rig.settle()
+            let after = rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-chrome"))
+            assert after is .Some(_) && after != before && rig.s.pictures.len() == 3
+
+            // Leaving Drives cancels pending icons and releases every picture handle immediately.
+            rig.go(rig.home.clone())
+            assert rig.s.thumbs.drive_counts() == (0, 0) && rig.s.pictures.len() == 0
+            assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-chrome")) is .None
+        }
+    }
+}
+
+test "leaving Drives mid-load cancels pending disk image icon requests" {
+    provide { satchel.Live, std.Unsafe } {
+        provide { FakeVolumeIcons } {
+            let rig = Rig.new("satchel-drive-icons-cancel")?
+            defer rig.close()
+            rig.app.desk.hold(true)
+            put_drives(mut rig, fake_drives_list())
+            assert rig.s.thumbs.drive_counts() == (0, 4) && rig.s.thumbs.busy() == 2
+            // Leave Drives while requests are still in flight.
+            rig.go(rig.home.clone())
+            assert rig.s.thumbs.drive_counts() == (0, 0) && rig.s.pictures.len() == 0
+            rig.app.desk.hold(false)
+            rig.settle()
+            // Late answers are discarded; nothing lands in s.pictures.
+            assert rig.s.thumbs.drive_counts() == (0, 0) && rig.s.thumbs.busy() == 0 && rig.s.pictures.len() == 0
+        }
+    }
+}

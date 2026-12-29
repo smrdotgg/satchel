@@ -102,9 +102,23 @@ test "Linux mounts include root, user mounts and extra partitions" {
     assert [d.path.to_str_lossy() for d in from_linux_mounts("", "smr")] == ["/"]
 }
 
-test "macOS puts the startup disk first" {
-    let drives = from_mac_volumes(.Some("Macintosh HD"), [satchel.volumes.Volume { name: "Backup", path: os("/Volumes/Backup"), eject: true }])
-    assert [(d.name.clone(), d.path.to_str_lossy(), d.eject) for d in drives] == [("Macintosh HD", "/", false), ("Backup", "/Volumes/Backup", true)]
+test "macOS puts the startup disk first and preserves disk image metadata" {
+    let drives = from_mac_volumes(.Some("Macintosh HD"), [
+        satchel.volumes.Volume { name: "Backup", path: os("/Volumes/Backup"), eject: true },
+        satchel.volumes.Volume { name: "Firefox", path: os("/Volumes/Firefox"), eject: true, kind: .DiskImage, readonly: true },
+    ])
+    assert [(d.name.clone(), d.path.to_str_lossy(), d.eject) for d in drives] == [
+        ("Macintosh HD", "/", false),
+        ("Backup", "/Volumes/Backup", true),
+        ("Firefox", "/Volumes/Firefox", true),
+    ]
+    assert [(d.is_disk_image(), d.readonly) for d in drives] == [
+        (false, false),
+        (false, false),
+        (true, true),
+    ]
+    let back = drives[2].to_volume()
+    assert back.kind == .DiskImage && back.readonly && back.is_disk_image()
     assert from_mac_volumes(.Some(" "), [])[0].name == "Macintosh HD"
 }
 
@@ -117,7 +131,7 @@ priv fn name(d: Drives) -> str { if d.selected() is .Some(i) { d.items[i].name.c
 test "drives filter and navigation" {
     let d = three("Data", "Backup")
     assert d.visible.len() == 3 && name(d) == "Local Disk (C:)"
-    d.step(2, 1, 0)
+    d.step(2, 2, 1, 0)
     assert name(d) == "Data (D:)"
     d.refilter("back", .None)
     assert d.visible.len() == 1 && name(d) == "Backup (E:)"
@@ -125,7 +139,7 @@ test "drives filter and navigation" {
     assert d.visible.len() == 3 && name(d) == "Backup (E:)"
     d.refilter("nothing like it", .None)
     assert d.visible.is_empty() && name(d) == ""
-    d.step(2, 1, 0)
+    d.step(2, 2, 1, 0)
     d.select(4)
     assert name(d) == ""
 }
@@ -136,11 +150,11 @@ test "drives deselect until something selects again" {
     d.deselect()
     assert name(d) == ""
     // The arrows carry on from the cursor.
-    d.step(3, 1, 0)
+    d.step(3, 3, 1, 0)
     assert name(d) == "Local Disk (E:)"
     // At the edge, where the cursor can't move, an arrow still selects.
     d.deselect()
-    d.step(3, 1, 0)
+    d.step(3, 3, 1, 0)
     assert name(d) == "Local Disk (E:)"
     // Nothing stays nothing without a query; a query selects its match, and clearing it keeps that.
     d.deselect()
@@ -150,6 +164,105 @@ test "drives deselect until something selects again" {
     assert name(d) == "Local Disk (D:)"
     d.refilter("", .Some(os("D:\\")))
     assert name(d) == "Local Disk (D:)"
+}
+
+priv fn mixed_drives() -> Drives {
+    // Interleaved drives and disk images to verify partitioning preserves relative order per section.
+    let items: Vec<Drive> = [
+        Drive { name: "Macintosh HD", lower: "macintosh hd", path: os("/"), kind: .Fixed },
+        Drive { name: "Chrome", lower: "chrome", path: os("/Volumes/Chrome"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        Drive { name: "Backup", lower: "backup", path: os("/Volumes/Backup"), kind: .Removable, eject: true },
+        Drive { name: "Figma", lower: "figma", path: os("/Volumes/Figma"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        Drive { name: "Scratch", lower: "scratch", path: os("/Volumes/Scratch"), kind: .Removable, eject: true },
+        Drive { name: "Obsidian", lower: "obsidian", path: os("/Volumes/Obsidian"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        Drive { name: "Slack", lower: "slack", path: os("/Volumes/Slack"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+        Drive { name: "Zoom", lower: "zoom", path: os("/Volumes/Zoom"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true },
+    ]
+    Drives.new(move items)
+}
+
+test "two-section Drives partitions drives before disk images and filters cleanly" {
+    let d = mixed_drives()
+    assert d.drive_count() == 3 && d.image_count() == 5
+    assert [d.items[i].name.clone() for i in d.visible] == [
+        "Macintosh HD", "Backup", "Scratch",
+        "Chrome", "Figma", "Obsidian", "Slack", "Zoom",
+    ]
+    // Filtering keeps matching drives before matching disk images.
+    d.refilter("c", .None)
+    assert d.drive_count() == 3 && d.image_count() == 2
+    assert [d.items[i].name.clone() for i in d.visible] == ["Macintosh HD", "Backup", "Scratch", "Chrome", "Slack"]
+    // Filtering to only disk images yields drive_count == 0.
+    d.refilter("fig", .None)
+    assert d.drive_count() == 0 && d.image_count() == 1 && name(d) == "Figma"
+    // Clearing restores both sections and keeps selected disk image.
+    d.refilter("", .Some(os("/Volumes/Figma")))
+    assert d.drive_count() == 3 && d.image_count() == 5 && name(d) == "Figma"
+}
+
+test "two-section Drives keyboard navigation crosses sections cleanly" {
+    // 3 real drives (drive_cols = 2 -> row0: [Mac, Backup], row1: [Scratch])
+    // 5 disk images (image_cols = 4 -> row2: [Chrome, Figma, Obsidian, Slack], row3: [Zoom])
+    let d = mixed_drives()
+    assert name(d) == "Macintosh HD"
+    // Left/Right steps linearly across the section boundary (Scratch -> Chrome and back).
+    d.select(2)
+    assert name(d) == "Scratch"
+    d.step(2, 4, 1, 0)
+    assert name(d) == "Chrome"
+    d.step(2, 4, -1, 0)
+    assert name(d) == "Scratch"
+
+    // Down from row 0 col 1 (Backup) into partial row 1 -> clamps to last item of row 1 (Scratch).
+    d.select(1)
+    assert name(d) == "Backup"
+    d.step(2, 4, 0, 1)
+    assert name(d) == "Scratch"
+    // Down from row 1 col 0 (Scratch) into disk images row 2 -> Chrome (col 0).
+    d.step(2, 4, 0, 1)
+    assert name(d) == "Chrome"
+    // Down from row 2 col 2 (Obsidian) into partial row 3 -> clamps to Zoom.
+    d.select(5)
+    assert name(d) == "Obsidian"
+    d.step(2, 4, 0, 1)
+    assert name(d) == "Zoom"
+    // Down from last row stays on Zoom.
+    d.step(2, 4, 0, 1)
+    assert name(d) == "Zoom"
+
+    // Up from disk images row 2 col 3 (Slack, image_cols=4 -> drive_cols=2: col 3*2/4 = 1)
+    // lands on row 1 clamped to Scratch; up again from row 1 col 0 -> Macintosh HD.
+    d.select(6)
+    assert name(d) == "Slack"
+    d.step(2, 4, 0, -1)
+    assert name(d) == "Scratch"
+    d.step(2, 4, 0, -1)
+    assert name(d) == "Macintosh HD"
+    // Up from first row stays on Macintosh HD.
+    d.step(2, 4, 0, -1)
+    assert name(d) == "Macintosh HD"
+
+    // Exact column mapping when crossing between full rows: drive_cols=2 -> image_cols=4.
+    // Remove Scratch so drives has 1 full row [Mac, Backup].
+    let two_by_four = Drives.new([
+        Drive { name: "Macintosh HD", lower: "macintosh hd", path: os("/"), kind: .Fixed },
+        Drive { name: "Backup", lower: "backup", path: os("/Volumes/Backup"), kind: .Removable, eject: true },
+        Drive { name: "Chrome", lower: "chrome", path: os("/Volumes/Chrome"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+        Drive { name: "Figma", lower: "figma", path: os("/Volumes/Figma"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+        Drive { name: "Obsidian", lower: "obsidian", path: os("/Volumes/Obsidian"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+        Drive { name: "Slack", lower: "slack", path: os("/Volumes/Slack"), kind: .Removable, eject: true, volume_kind: .DiskImage },
+    ])
+    // Down from right drive (col 1 of 2) -> col 2 of 4 (Obsidian).
+    two_by_four.select(1)
+    two_by_four.step(2, 4, 0, 1)
+    assert name(two_by_four) == "Obsidian"
+    // Up from col 2 of 4 -> col 1 of 2 (Backup).
+    two_by_four.step(2, 4, 0, -1)
+    assert name(two_by_four) == "Backup"
+    // Up from col 1 of 4 (Figma) -> col 0 of 2 (Macintosh HD).
+    two_by_four.select(3)
+    two_by_four.step(2, 4, 0, -1)
+    assert name(two_by_four) == "Macintosh HD"
 }
 
 // The space of all but network drives is asked, and lands on the drive it's for; a view that was
