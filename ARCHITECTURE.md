@@ -48,7 +48,7 @@ A module is a namespace. `foo.blood` holds what others use of it, `foo/*.blood` 
 | Commands | `commands`, `commands/` | The command table (`Cmd`: id, title, default keys), key chords and their labels, palette scoring |
 | | `config`, `config/`, `json`, `toml` | `settings.json`: settings and key bindings, its writer, taking over an older `config.toml`; the JSON and TOML readers |
 | | `settings` | The Settings page: which settings it has, changing one in every window |
-| | `theme` | The themes' names; their colours are in `view/themes` |
+| | `theme`, `mode` | The themes' names (`view/themes` has their colours) and UI modes (`macOS`, `Windows`) |
 | | `click` | When a click acts, as the button goes down or comes up |
 | | `palette`, `menu`, `confirm` | The palette, the in-window context menu, the one dialog |
 | File ops | `ops`, `ops/` | The operation worker (`worker`), copies and moves (`copy`), undo and redo (`undo`), batch rename (`batch`), fingerprints (`print`), Empty Trash and Put Back (`trashed`), New File and Make Symbolic Link (`links`, `lnk`), Compress and Extract Here (`archive`) |

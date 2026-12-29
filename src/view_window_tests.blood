@@ -328,11 +328,31 @@ test "the path bar goes back, up and to a folder on the way" {
         g.click(at.0, at.1)
         g.settle()
         assert g.rig.at() == g.rig.path("one") && g.rig.cursor() == "deep"
-        // The view switch.
-        let at = g.mid(g.of_pane(0, "pathbar/view-mode/icons"))
+        // The view switch: in the path bar in macOS mode, in the status bar in Windows mode.
+        let switch_id = if g.rig.s.settings.mode is .Windows { g.part("main/status/view-mode/icons") } else { g.of_pane(0, "pathbar/view-mode/icons") }
+        let at = g.mid(switch_id)
         g.click(at.0, at.1)
         g.settle()
         assert g.rig.s.panes[0].f.view is .Icons
+        // In Windows mode, tabs sit above the address bar and clicking empty space in the address box opens Go to Path.
+        g.rig.s.settings.mode = .Windows
+        g.rig.run(.NewTab)
+        g.settle()
+        let p_win = g.pane(0)
+        assert p_win.tabs is .Some(t) && t.y < p_win.bar.y
+        let box = g.rect(g.of_pane(0, "pathbar/crumbs"))
+        g.click(box.right() - 10.0, box.y + box.h / 2.0)
+        assert g.rig.s.panes[0].f.goto
+        g.rig.run(.Clear)
+        // Switching to macOS mode puts tabs back under the path bar and the view switch in the path bar.
+        g.rig.s.settings.mode = .MacOs
+        g.show()
+        let p_mac = g.pane(0)
+        assert p_mac.tabs is .Some(t) && t.y > p_mac.bar.y
+        let at = g.mid(g.of_pane(0, "pathbar/view-mode/list"))
+        g.click(at.0, at.1)
+        g.settle()
+        assert g.rig.s.panes[0].f.view is .List
         g.close()
     }
 }

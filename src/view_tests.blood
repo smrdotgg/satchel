@@ -55,6 +55,14 @@ test "every theme can be read, light and dark" {
             assert (used.r - full.r).abs() + (used.g - full.g).abs() + (used.b - full.b).abs() > 0.2
             let (tip, says, _) = tip_colors(t, dark)
             assert contrast(says, tip) >= 4.0
+            // Windows mode selected row keeps text and secondary text legible on the tinted selection fill.
+            let win = l.in_mode(.Windows)
+            let sel = row_shade(Mark { selected: true, focused: true }, win)
+            let on_sel = win.over(sel.fill).on
+            assert contrast(sel.ink, on_sel) >= 4.5 && contrast(sel.dim, on_sel) >= 3.0
+            // Windows mode has no zebra striping on odd rows, macOS mode does.
+            assert row_shade(Mark { odd: true }, win).fill.a == 0.0
+            assert row_shade(Mark { odd: true }, l.in_mode(.MacOs)).fill.a > 0.0
         }
     }
 }
@@ -289,16 +297,26 @@ test "the part of a selection rectangle that's in view" {
 }
 
 test "a row's colours say what it is" {
-    let l = look(.Blue, true, true, Faces.system())
+    let mac = look(.Blue, true, true, Faces.system()).in_mode(.MacOs)
     let m = Mark { focused: true }
-    assert row_shade(m, l).fill == CLEAR && row_shade(Mark { odd: true, ..m }, l).fill == l.stripe
-    let on = row_shade(Mark { selected: true, odd: true, hover: true, ..m }, l)
-    assert on.fill == l.accent && on.ink == WHITE && on.dim.a == 0.8
-    let grey = row_shade(Mark { selected: true }, l)
-    assert grey.fill == l.t.control_off && grey.ink == l.t.text
-    assert row_shade(Mark { cursor: true, ..m }, l).fill == l.accent.with_alpha(0.18)
-    let drop = row_shade(Mark { selected: true, drop: true, ..m }, l)
-    assert drop.fill == l.accent.with_alpha(0.25) && drop.edge_w == 1.5 && drop.edge == l.accent
-    let cell = cell_shade(Mark { cursor: true, ..m }, l)
-    assert cell.fill == CLEAR && cell.edge_w == 1.0 && cell_shade(Mark { selected: true, ..m }, l).fill == l.t.text.with_alpha(0.06)
+    assert row_shade(m, mac).fill == CLEAR && row_shade(Mark { odd: true, ..m }, mac).fill == mac.stripe
+    let on = row_shade(Mark { selected: true, odd: true, hover: true, ..m }, mac)
+    assert on.fill == mac.accent && on.ink == WHITE && on.dim.a == 0.8
+    let grey = row_shade(Mark { selected: true }, mac)
+    assert grey.fill == mac.t.control_off && grey.ink == mac.t.text
+    assert row_shade(Mark { cursor: true, ..m }, mac).fill == mac.accent.with_alpha(0.18)
+    let drop = row_shade(Mark { selected: true, drop: true, ..m }, mac)
+    assert drop.fill == mac.accent.with_alpha(0.25) && drop.edge_w == 1.5 && drop.edge == mac.accent
+    let cell = cell_shade(Mark { cursor: true, ..m }, mac)
+    assert cell.fill == CLEAR && cell.edge_w == 1.0 && cell_shade(Mark { selected: true, ..m }, mac).fill == mac.t.text.with_alpha(0.06)
+
+    // Windows mode: no zebra striping, tinted selection with border and normal text ink.
+    let win = mac.in_mode(.Windows)
+    assert row_shade(Mark { odd: true, ..m }, win).fill == CLEAR
+    let w_on = row_shade(Mark { selected: true, ..m }, win)
+    assert w_on.ink == win.t.text && w_on.edge_w == 1.0 && w_on.fill.a > 0.0
+    let w_grey = row_shade(Mark { selected: true }, win)
+    assert w_grey.fill == win.t.control_off && w_grey.ink == win.t.text
+    let w_cell = cell_shade(Mark { selected: true, ..m }, win)
+    assert w_cell.edge_w == 1.0 && w_cell.fill.a > 0.0
 }

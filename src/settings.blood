@@ -12,7 +12,7 @@ namespace satchel.settings
 
 /// A setting on the page.
 @derive(Copy, Eq, Show)
-pub enum Pref { ClickOnPress, ShowHidden, FoldersFirst, Theme, View, IconSize, Jump, CrossDevices, Prereleases }
+pub enum Pref { ClickOnPress, ShowHidden, FoldersFirst, Theme, Mode, View, IconSize, Jump, CrossDevices, Prereleases }
 
 /// What a setting is set to: a switch, or which of its choices.
 @derive(Copy, Eq, Show)
@@ -22,7 +22,7 @@ priv const VIEWS: [satchel.grid.ViewMode; 4] = [.List, .Icons, .Columns, .Tiles]
 priv const SIZES: [satchel.grid.IconSize; 3] = [.Small, .Medium, .Large]
 
 /// The page's settings, top to bottom.
-pub const Pref.ALL: [Pref; 9] = [.ClickOnPress, .ShowHidden, .FoldersFirst, .Theme, .View, .IconSize, .Jump, .CrossDevices, .Prereleases]
+pub const Pref.ALL: [Pref; 10] = [.ClickOnPress, .ShowHidden, .FoldersFirst, .Theme, .Mode, .View, .IconSize, .Jump, .CrossDevices, .Prereleases]
 
 /// Its section and name in the settings file.
 pub fn Pref.id(p: Pref) -> (str, str) {
@@ -31,6 +31,7 @@ pub fn Pref.id(p: Pref) -> (str, str) {
         .ShowHidden => ("general", "show_hidden")
         .FoldersFirst => ("general", "folders_first")
         .Theme => ("view", "theme")
+        .Mode => ("view", "mode")
         .View => ("view", "default")
         .IconSize => ("view", "icon_size")
         .Jump => ("jump", "enabled")
@@ -45,6 +46,7 @@ pub fn Pref.title(p: Pref) -> str {
         .ShowHidden => "Show hidden files"
         .FoldersFirst => "Folders first"
         .Theme => "Theme"
+        .Mode => "Mode"
         .View => "New tabs open as"
         .IconSize => "Icon size"
         .Jump => "Remember visited folders for Jump"
@@ -62,6 +64,7 @@ pub fn Pref.detail(p: Pref) -> Option<str> {
 pub fn Pref.choices(p: Pref) -> Vec<str> {
     match p {
         .Theme => [t.title() for t in satchel.theme.Theme.ALL]
+        .Mode => [m.title() for m in satchel.mode.Mode.ALL]
         .View => ["List", "Icons", "Columns", "Tiles"]
         .IconSize => ["Small", "Medium", "Large"]
         _ => []
@@ -74,6 +77,7 @@ pub fn Pref.get(p: Pref, s: satchel.config.Settings) -> Value {
         .ShowHidden => .On(s.show_hidden)
         .FoldersFirst => .On(s.sort.dirs_first)
         .Theme => .Choice(for i in 0..satchel.theme.Theme.ALL.len() { if satchel.theme.Theme.ALL[i] == s.theme { break i } } else { 0 })
+        .Mode => .Choice(for i in 0..satchel.mode.Mode.ALL.len() { if satchel.mode.Mode.ALL[i] == s.mode { break i } } else { 0 })
         .View => .Choice(for i in 0..VIEWS.len() { if VIEWS[i] == s.view_default { break i } } else { 0 })
         .IconSize => .Choice(for i in 0..SIZES.len() { if SIZES[i] == s.icon_size { break i } } else { 0 })
         .Jump => .On(s.jump_enabled)
@@ -90,6 +94,11 @@ pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<sat
                 if i >= satchel.theme.Theme.ALL.len() { return .None }
                 s.theme = satchel.theme.Theme.ALL[i]
                 satchel.json.quote(s.theme.id())
+            }
+            .Mode => {
+                if i >= satchel.mode.Mode.ALL.len() { return .None }
+                s.mode = satchel.mode.Mode.ALL[i]
+                satchel.json.quote(s.mode.id())
             }
             .View => {
                 if i >= VIEWS.len() { return .None }
@@ -111,7 +120,7 @@ pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<sat
                 .Jump => s.jump_enabled = on
                 .CrossDevices => s.search_cross_devices = on
                 .Prereleases => s.updates_include_prereleases = on
-                .Theme | .View | .IconSize => return .None
+                .Theme | .Mode | .View | .IconSize => return .None
             }
             if on { "true" } else { "false" }
         }

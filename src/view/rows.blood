@@ -243,8 +243,18 @@ pub struct Mark {
 pub struct Shade { pub fill: ui.Color, pub edge_w: f32, pub edge: ui.Color, pub ink: ui.Color, pub dim: ui.Color }
 
 /// A list row's colours. The selection of a list the keys don't go to is grey.
+/// In Windows mode, rows have no zebra striping and a focused selection is a soft accent-tinted fill
+/// with an accent border (paired with a left accent indicator pill in [`file_row`]).
 pub fn row_shade(m: Mark, l: Look) -> Shade {
     let lit = m.selected && m.focused
+    if l.win() {
+        let (ink, dim) = (l.t.text, l.t.text_secondary)
+        if m.drop { return Shade { fill: l.accent.with_alpha(0.25), edge_w: 1.5, edge: l.accent, ink, dim } }
+        if lit { return Shade { fill: l.accent.with_alpha(if l.dark { 0.28 } else { 0.16 }), edge_w: 1.0, edge: l.accent.with_alpha(if l.dark { 0.55 } else { 0.45 }), ink, dim } }
+        if m.selected { return Shade { fill: l.t.control_off, edge_w: 0.0, edge: CLEAR, ink, dim } }
+        if m.cursor { return Shade { fill: if m.hover { l.t.hover } else { CLEAR }, edge_w: 1.0, edge: l.accent.with_alpha(0.5), ink, dim } }
+        return Shade { fill: if m.hover { l.t.hover } else { CLEAR }, edge_w: 0.0, edge: CLEAR, ink, dim }
+    }
     let (ink, dim) = if lit { (l.sel_text, l.sel_text.with_alpha(0.8)) } else { (l.t.text, l.t.text_secondary) }
     if m.drop { return Shade { fill: l.accent.with_alpha(0.25), edge_w: 1.5, edge: l.accent, ink, dim } }
     let fill = if lit { l.accent } else if m.selected { l.t.control_off } else if m.cursor { l.accent.with_alpha(0.18) } else if m.odd { l.stripe } else { CLEAR }
@@ -297,12 +307,16 @@ pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says:
     let g = v.open_stack_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW_H) })
     v.describe(ui.SELECTABLE | (if f.mark.selected { ui.SELECTED } else { 0 }), says)
     if c.fill.a > 0.0 || c.edge_w > 0.0 {
-        mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: c.fill, radius: 4.0, border_w: c.edge_w, border_color: c.edge })
+        mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, ROW_H), fill: c.fill, radius: l.row_radius(), border_w: c.edge_w, border_color: c.edge })
     }
     let l = l.over(c.fill)
+    if l.win() && f.mark.selected {
+        let bar = if lit { l.accent } else { l.t.text_secondary.with_alpha(0.55) }
+        mark(mut v, l, ui.PaintRect { at: ui.Rect.new(2.0, (ROW_H - 14.0) / 2.0, 3.0, 14.0), fill: bar, radius: 1.5 })
+    }
     let mid = (ROW_H - BODY.line()) / 2.0
     if f.folder {
-        print(mut v, l, "▸", ui.PaintText { at: ui.Rect.new(f.px, mid, MARK_W, BODY.line()), color: if lit { c.ink } else { l.accent_text }, font: l.font(BODY, .Left) })
+        print(mut v, l, "▸", ui.PaintText { at: ui.Rect.new(f.px, mid, MARK_W, BODY.line()), color: if lit && !l.win() { c.ink } else { l.accent_text }, font: l.font(BODY, .Left) })
     }
     if !f.renaming {
         let room = f.room(w, cols)
@@ -365,7 +379,14 @@ pub fn cell_shade(m: Mark, l: Look) -> Shade {
     // The name alone is on the accent colour: the lines under it aren't.
     let dim = if lit { l.t.text } else { l.t.text_secondary }
     if m.drop { return Shade { fill: l.accent.with_alpha(0.25), edge_w: 1.5, edge: l.accent, ink, dim } }
-    if m.selected { return Shade { fill: l.t.text.with_alpha(0.06), edge_w: 0.0, edge: CLEAR, ink, dim } }
+    if m.selected {
+        if l.win() {
+            let edge_w: f32 = if lit { 1.0 } else { 0.0 }
+            let fill = if lit { l.accent.with_alpha(if l.dark { 0.22 } else { 0.12 }) } else { l.t.text.with_alpha(0.06) }
+            return Shade { fill, edge_w, edge: l.accent.with_alpha(0.55), ink, dim }
+        }
+        return Shade { fill: l.t.text.with_alpha(0.06), edge_w: 0.0, edge: CLEAR, ink, dim }
+    }
     let fill = if m.hover { l.t.hover } else { CLEAR }
     if m.cursor { return Shade { fill, edge_w: 1.0, edge: l.accent.with_alpha(0.5), ink, dim } }
     Shade { fill, edge_w: 0.0, edge: CLEAR, ink, dim }
@@ -398,7 +419,7 @@ priv fn open_cell<Msg>(mut v: ui.View<Msg>, i: u64, m: Mark, says: str, w: f32, 
     let g = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h) })
     v.describe(ui.SELECTABLE | (if m.selected { ui.SELECTED } else { 0 }), says)
     if c.fill.a > 0.0 || c.edge_w > 0.0 {
-        mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: c.fill, radius: 6.0, border_w: c.edge_w, border_color: c.edge })
+        mark(mut v, l, ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: c.fill, radius: if l.win() { 4.0 } else { 6.0 }, border_w: c.edge_w, border_color: c.edge })
     }
     g
 }
@@ -422,7 +443,7 @@ pub fn icon_cell<Msg>(mut v: ui.View<Msg>, i: u64, f: FileCell, e: satchel.fs.En
         let fill = name_fill(f.mark, l)
         if fill.a > 0.0 {
             let bw = std.f32.min(wide + 8.0, w)
-            mark(mut v, l, ui.PaintRect { at: ui.Rect.new((w - bw) / 2.0, top, bw, lh * lines.len().to_f32() + 2.0), fill, radius: 4.0 })
+            mark(mut v, l, ui.PaintRect { at: ui.Rect.new((w - bw) / 2.0, top, bw, lh * lines.len().to_f32() + 2.0), fill, radius: l.row_radius() })
         }
         for k in 0..lines.len() {
             print(mut v, l.over(fill), lines[k], ui.PaintText { at: ui.Rect.new(0.0, top + 1.0 + lh * k.to_f32(), w, lh), color: tint, font: l.font(SMALL, .Center) })
@@ -467,7 +488,7 @@ pub fn tile_cell<Msg>(
         let name = names.fit_middle(full, room) ?? full
         let fill = name_fill(f.mark, l)
         if fill.a > 0.0 {
-            mark(mut v, l, ui.PaintRect { at: ui.Rect.new(x, y, std.f32.min(names.width(name), room) + 8.0, BODY.line() + 2.0), fill, radius: 4.0 })
+            mark(mut v, l, ui.PaintRect { at: ui.Rect.new(x, y, std.f32.min(names.width(name), room) + 8.0, BODY.line() + 2.0), fill, radius: l.row_radius() })
         }
         print(mut v, l.over(fill), name, ui.PaintText { at: ui.Rect.new(x + 4.0, y + 1.0, room + 1.0, BODY.line()), color: tint, font: l.font(BODY, .Left) })
     }

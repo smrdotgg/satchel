@@ -91,8 +91,8 @@ pub fn places_for(s: satchel.config.Settings, home: std.path.OsPath) -> Vec<(str
     if s.places is .Some(list) { satchel.sidebar.named(list, home) } else { satchel.fs.places_in(home) }
 }
 
-/// The folder named on the command line, else the settings' start folder, else This PC (drives) on
-/// Windows or the current folder (home when launched from `/`) on macOS and Linux. Also a note when
+/// The folder named on the command line, else the settings' start folder, else This PC (drives) in
+/// Windows mode or the current folder (home when launched from `/`) in macOS mode. Also a note when
 /// the start folder isn't there.
 pub fn start_dir(s: satchel.config.Settings, ask: Boot) -> (std.path.OsPath, Option<str>) needs { satchel.Os } {
     for p in ask.args { if satchel.fs.is_dir(p) { return (p.clone(), .None) } }
@@ -101,11 +101,11 @@ pub fn start_dir(s: satchel.config.Settings, ask: Boot) -> (std.path.OsPath, Opt
         if satchel.drives.is_drives(p) || satchel.fs.is_dir(p) { return (p.clone(), .None) }
         note = .Some("Settings: start_folder ${satchel.fs.pretty_in(p, ask.dirs.home)} isn't a folder")
     }
-    (default_start_dir(std.os.target() is .Windows, ask.cwd, ask.dirs.home), note)
+    (default_start_dir(s.mode is .Windows, ask.cwd, ask.dirs.home), note)
 }
 
-/// Where Satchel opens when neither the command line nor `start_folder` says: Drives ("This PC") on
-/// Windows, the current folder elsewhere (or home when launched from `/`).
+/// Where Satchel opens when neither the command line nor `start_folder` says: Drives ("This PC") in
+/// Windows mode, the current folder in macOS mode (or home when launched from `/`).
 pub fn default_start_dir(windows: bool, cwd: Option<std.path.OsPath>, home: std.path.OsPath) -> std.path.OsPath {
     if windows { return satchel.drives.path() }
     if cwd is .Some(p) && !p.eq_bytes("/") { p.clone() } else { home.clone() }
@@ -148,7 +148,7 @@ pub fn App.boot(mut app: App, first: First, ms: u64) -> State needs { satchel.Os
         left = s.leftovers.clone()
         (s.config.clone(), s.start.clone(), s.places.clone(), s.note.clone(), s.custom)
     } else {
-        (satchel.config.Config.defaults(), default_start_dir(std.os.target() is .Windows, current_folder(), app.dirs.home), move none, move silent, false)
+        (satchel.config.Config.defaults(), default_start_dir(satchel.mode.DEFAULT is .Windows, current_folder(), app.dirs.home), move none, move silent, false)
     }
     let side = satchel.sidebar.Side.new()
     side.custom = custom
@@ -247,6 +247,7 @@ fn State.land_start(mut s: State, mut app: App, move start: Start) needs { satch
     if summary is .Some(_) { s.note = summary } else if start.note is .Some(n) { s.note = .Some(n.clone()) }
     s.take_leftovers(start.leftovers)
     s.keymap = start.config.keymap.clone()
+    s.user_keys = start.config.user_keys.clone()
     s.settings = move new
 }
 

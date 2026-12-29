@@ -21,9 +21,13 @@ pub enum PaneMsg {
 /// Space between breadcrumbs (and their separators), and each crumb's padding on either side.
 pub const CRUMB_GAP: f32 = 2.0
 pub const CRUMB_PAD: f32 = 4.0
-/// What the path bar spends besides the crumbs: its padding, three buttons, a spacer, the gaps between
-/// those five, then another spacer and the view switch (four buttons 2 points apart) and their gaps.
+/// What the path bar spends besides the crumbs in macOS mode: its padding, three buttons, a spacer,
+/// the gaps between those five, then another spacer and the view switch (four buttons 2 points apart)
+/// and their gaps.
 pub const PATHBAR_CHROME: f32 = 2.0 * 8.0 + 3.0 * 24.0 + 6.0 + 4.0 * 2.0 + 6.0 + 4.0 * 24.0 + 3.0 * 2.0 + 2.0 * 2.0
+/// What the address bar spends besides the crumbs in Windows mode: the view switch sits in the status
+/// bar instead, and the framed address box adds 6 points of inner padding on each side plus 2 of border.
+pub const WIN_PATHBAR_CHROME: f32 = 2.0 * 8.0 + 3.0 * 24.0 + 6.0 + 4.0 * 2.0 + 2.0 * 6.0 + 2.0
 
 /// The path bar of `f`, `w` points wide.
 fn path_bar(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, w: f32, l: Look) {
@@ -33,11 +37,16 @@ fn path_bar(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, w: f32, l
     // As their keys do: in a search, Back leaves it and Up waits until it has.
     nav(mut v, "back", "‹", .Back, !f.back.is_empty() || f.searching(), id, l)
     nav(mut v, "forward", "›", .Forward, !f.fwd.is_empty(), id, l)
-    nav(mut v, "up", "↑", .Parent, !f.is_drives() && (f.cwd.parent() is .Some(_) || std.os.windows()) && !f.searching(), id, l)
+    nav(mut v, "up", "↑", .Parent, !f.is_drives() && (f.cwd.parent() is .Some(_) || l.win() || std.os.windows()) && !f.searching(), id, l)
     v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
-    let switch = !f.is_drives()
-    let room = w - if switch { PATHBAR_CHROME } else { PATHBAR_CHROME - 6.0 - 4.0 * 24.0 - 3.0 * 2.0 - 2.0 * 2.0 }
-    crumbs(mut v, f, w - PATHBAR_CHROME, room, l)
+    let switch = !f.is_drives() && !l.win()
+    if l.win() {
+        let room = std.f32.max(w - WIN_PATHBAR_CHROME, 0.0)
+        crumbs(mut v, f, room, room, l)
+    } else {
+        let room = w - if switch { PATHBAR_CHROME } else { PATHBAR_CHROME - 6.0 - 4.0 * 24.0 - 3.0 * 2.0 - 2.0 * 2.0 }
+        crumbs(mut v, f, w - PATHBAR_CHROME, room, l)
+    }
     if switch {
         v.spacer("room", .Fixed(6.0), .Fixed(1.0))
         let g = v.open_row("view-mode", ui.Box { w: .Hug, h: .Hug, gap: 2.0 })
@@ -52,15 +61,24 @@ fn path_bar(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, w: f32, l
 }
 
 priv fn nav(mut v: ui.View<satchel.app.Msg>, key: str, text: str, cmd: satchel.commands.Cmd, on: bool, id: u64, l: Look) {
-    glyph_button(mut v, key, text, cmd.title(), Glyph { color: l.t.text, enabled: on }, l, .Pane(.Run { pane: id, cmd }))
+    glyph_button(mut v, key, text, cmd.title(), Glyph { color: l.t.text, radius: l.control_radius(), enabled: on }, l, .Pane(.Run { pane: id, cmd }))
 }
 
 /// The folders `f` is in, each one a press away. `avail` decides which show, and they lie in `room`.
+/// In Windows mode, sits inside a framed address box whose empty space opens Go to Path.
 priv fn crumbs(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, avail: f32, room: f32, l: Look) {
-    let g = v.open_row("crumbs", ui.Box { w: .Fill, h: .Hug, gap: CRUMB_GAP, align: .Center })
+    let id = f.id
+    let box = if l.win() {
+        let s = v.style(filled(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(l.t.card_border), clip_children: true, ..ui.Style {} }, l, l.t.card))
+        ui.Box { w: .Fill, h: .Fixed(26.0), gap: CRUMB_GAP, align: .Center, pad: pad(6.0, 0.0), style: s }
+    } else {
+        ui.Box { w: .Fill, h: .Hug, gap: CRUMB_GAP, align: .Center }
+    }
+    let g = v.open_row("crumbs", box)
     v.describe(0, "Path")
-    let all = crumbs_of(f.cwd)
-    let font = l.font(CRUMB, .Left)
+    let inner = if l.win() { l.over(l.t.card) } else { l }
+    let all = crumbs_of_in(f.cwd, l.mode)
+    let font = inner.font(CRUMB, .Left)
     let widths: Vec<f32> = []
     for c in all { widths.push(v.measure_text(c.label, font)) }
     let (sep_w, more_w) = (v.measure_text("›", font), v.measure_text("…", font))
@@ -72,23 +90,31 @@ priv fn crumbs(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, avail:
         if ellipsis {
             // The deepest hidden folder: one click up from the first crumb shown.
             let w = std.f32.ceil(more_w) + 2.0 * CRUMB_PAD
-            crumb(mut v, "more", "…", w, all[k - 1].target, false, f.id, l)
+            crumb(mut v, "more", "…", w, all[k - 1].target, false, id, inner)
             v.describe(0, "Enclosing folders")
-            separator(mut v, "more-sep", sep_w, l)
+            separator(mut v, "more-sep", sep_w, inner)
             used = w + sep_w + 2.0 * CRUMB_GAP
         }
     }
     for i in first..all.len() {
         if all[i].sep && i > first {
-            separator(mut v, "sep-$i", sep_w, l)
+            separator(mut v, "sep-$i", sep_w, inner)
             used += sep_w + CRUMB_GAP
         }
         // Only the folder that's shown is cut, when it doesn't fit even alone.
         let w = std.f32.max(std.f32.min(std.f32.ceil(widths[i]) + 2.0 * CRUMB_PAD, room - used), 2.0 * CRUMB_PAD)
-        crumb(mut v, "crumb-$i", all[i].label, w, all[i].target, i + 1 == all.len(), f.id, l)
+        crumb(mut v, "crumb-$i", all[i].label, w, all[i].target, i + 1 == all.len(), id, inner)
         used += w + CRUMB_GAP
     }
     v.end(move g)
+    if l.win() {
+        let press = l.press
+        v.on_input({ move e => match e.kind {
+            .Down { button: .Left, .. } => if press { .Send(.Pane(.Run { pane: id, cmd: .GoTo })) } else { .Take }
+            .Up { button: .Left } => if press { .Take } else { .Send(.Pane(.Run { pane: id, cmd: .GoTo })) }
+            _ => .Pass
+        } })
+    }
 }
 
 priv fn separator(mut v: ui.View<satchel.app.Msg>, key: str, w: f32, l: Look) {
@@ -98,7 +124,7 @@ priv fn separator(mut v: ui.View<satchel.app.Msg>, key: str, w: f32, l: Look) {
 }
 
 priv fn crumb(mut v: ui.View<satchel.app.Msg>, key: str, label: str, w: f32, to: std.path.OsPath, last: bool, id: u64, l: Look) {
-    let base = ui.Style { font: l.font(CRUMB, .Left), color: .Some(if last { l.t.text } else { l.t.text_secondary }), pad: pad(CRUMB_PAD, 2.0), radius: 4.0, ..ui.Style {} }
+    let base = ui.Style { font: l.font(CRUMB, .Left), color: .Some(if last { l.t.text } else { l.t.text_secondary }), pad: pad(CRUMB_PAD, 2.0), radius: l.row_radius(), ..ui.Style {} }
     let s = v.style(hovers(base, l, CLEAR))
     let msg: satchel.app.Msg = .Pane(.Go { pane: id, path: to.clone() })
     v.button_box(key, label, .Fixed(w), .Fixed(CRUMB.line() + 4.0), s, msg.clone())
@@ -110,8 +136,10 @@ priv fn crumb(mut v: ui.View<satchel.app.Msg>, key: str, label: str, w: f32, to:
 @derive(Eq, Show)
 pub struct Crumb { pub label: str, pub target: std.path.OsPath, pub sep: bool }
 
-pub fn crumbs_of(path: std.path.OsPath) -> Vec<Crumb> {
-    if satchel.drives.is_drives(path) { return [Crumb { label: satchel.drives.TITLE, target: satchel.drives.path(), sep: false }] }
+pub fn crumbs_of(path: std.path.OsPath) -> Vec<Crumb> { crumbs_of_in(path, satchel.mode.DEFAULT) }
+
+pub fn crumbs_of_in(path: std.path.OsPath, mode: satchel.mode.Mode) -> Vec<Crumb> {
+    if satchel.drives.is_drives(path) { return [Crumb { label: mode.drives_title(), target: satchel.drives.path(), sep: false }] }
     crumbs_from(parts_of(path), if std.os.windows() { "\\" } else { "/" })
 }
 
@@ -259,15 +287,18 @@ priv fn strip_of(n: u64, active: u64, w: f32) -> Strip {
     Strip { from, to, tab_w: std.f32.clamp((room - TAB_GAP * (k - 1.0)) / k, 1.0, TAB_MAX), x: 6.0 + if from > 0 { TAB_MORE + TAB_GAP } else { 0.0 } }
 }
 
-/// Where a tab dragged over a pane at `r` with `n` tabs, `active` showing, would go in its strip, from
-/// the pointer at (`x`, `y`): before the tab under the pointer's left half or after one under its right
-/// half while it's over the strip, and at the end anywhere else in the pane (and when it has no strip,
-/// with one tab).
+/// Where a tab dragged over a pane at `r` with `n` tabs, `active` showing, would go in its strip (at the
+/// macOS position below the path bar), from the pointer at (`x`, `y`).
 pub fn strip_slot(r: ui.Rect, n: u64, active: u64, x: f32, y: f32) -> u64 {
-    let top = r.y + BAR_H + 1.0
-    if n < 2 || y < top || y >= top + TABS_H { return n }
-    let s = strip_of(n, active, r.w)
-    let i = std.f32.max(std.f32.floor((x - r.x - s.x) / (s.tab_w + TAB_GAP) + 0.5), 0.0).to_u64()
+    strip_slot_at(ui.Rect.new(r.x, r.y + BAR_H + 1.0, r.w, TABS_H), n, active, x, y)
+}
+
+/// [`strip_slot`] for a tab strip drawn at `tabs`: before the tab under the pointer's left half or after
+/// one under its right half while over the strip, and at the end anywhere else in the pane.
+pub fn strip_slot_at(tabs: ui.Rect, n: u64, active: u64, x: f32, y: f32) -> u64 {
+    if n < 2 || y < tabs.y || y >= tabs.bottom() { return n }
+    let s = strip_of(n, active, tabs.w)
+    let i = std.f32.max(std.f32.floor((x - tabs.x - s.x) / (s.tab_w + TAB_GAP) + 0.5), 0.0).to_u64()
     std.num.min(s.from + i, s.to)
 }
 
@@ -278,36 +309,44 @@ fn tab_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app
     let id = p.f.id
     let n = p.tabs.len()
     let at = strip_of(n, p.tab, w)
-    let bar = v.open_row("tabs", ui.Box { w: .Fill, h: .Fixed(TABS_H), gap: TAB_GAP, align: .Center, pad: pad(6.0, 0.0) })
+    let bar_fill = if l.win() { l.t.hover } else { CLEAR }
+    let bar_style = v.style(filled(ui.Style {}, l, bar_fill))
+    let bar = v.open_row("tabs", ui.Box { w: .Fill, h: .Fixed(TABS_H), gap: TAB_GAP, align: .Center, pad: pad(6.0, 0.0), style: bar_style })
     v.describe(0, "Tabs")
+    let l = l.over(bar_fill)
     if at.from > 0 { more_tabs(mut v, "before", "‹ ${at.from}", at.from, .Pane(.ShowTab { pane: id, j: at.from - 1 }), l) }
     let drag: Option<(u64, u64)> = if s.tab_drag is .Some((pane, from, to)) && pane == id { .Some((from, to)) } else { .None }
     for j in at.from..at.to {
         let on = j == p.tab
+        let active_fill = if l.win() { l.t.card } else { l.t.control_off }
         let (fill, k): (ui.Color, f32) = match drag {
             // The dragged tab, dimmed, and where it would land.
-            .Some((from, _)) if from == j => (l.t.control_off.scale_alpha(0.6), 0.6)
+            .Some((from, _)) if from == j => (active_fill.scale_alpha(0.6), 0.6)
             .Some((_, to)) if to == j => (l.accent.with_alpha(0.22), 1.0)
-            _ => (if on { l.t.control_off } else { CLEAR }, 1.0)
+            _ => (if on { active_fill } else { CLEAR }, 1.0)
         }
         let ink = (if on { l.t.text } else { l.t.text_secondary }).scale_alpha(k)
-        let base = ui.Style { font: l.font(TAB, .Center), color: .Some(ink), pad: pad(10.0, 0.0), radius: 5.0, ..ui.Style {} }
+        let border_w: f32 = if on && l.win() && drag is .None { 1.0 } else { 0.0 }
+        let base = ui.Style {
+            font: l.font(TAB, .Center), color: .Some(ink), pad: pad(10.0, 0.0), radius: if l.win() { 4.0 } else { 5.0 }
+            border_w, border: .Some(l.t.card_border), ..ui.Style {}
+        }
         let look = v.style(if on || drag is .Some(_) { filled(base, l, fill) } else { hovers(base, l, fill) })
-        v.button_box("tab-$j", satchel.folder.tab_label(p.tab_path(j)), .Fixed(at.tab_w), .Fixed(22.0), look, .Pane(.ShowTab { pane: id, j }))
+        v.button_box("tab-$j", satchel.app.title_in(p.tab_path(j), l.mode), .Fixed(at.tab_w), .Fixed(22.0), look, .Pane(.ShowTab { pane: id, j }))
         chosen(mut v, on)
         let held = s.held is .Some(h) && h.on is .Tab { pane, j: k, .. } && pane == id && k == j
         let step = at.tab_w + TAB_GAP
         on_touch(mut v, held, { t => .Pane(.Tab { pane: id, j, step, t }) })
     }
     if at.to < n { more_tabs(mut v, "after", "${n - at.to} ›", n - at.to, .Pane(.ShowTab { pane: id, j: at.to }), l) }
-    glyph_button(mut v, "new", "+", "New Tab", Glyph { w: 22.0, h: 22.0, t: PLUS, color: l.t.text_secondary }, l, .Pane(.NewTab(id)))
+    glyph_button(mut v, "new", "+", "New Tab", Glyph { w: 22.0, h: 22.0, t: PLUS, color: l.t.text_secondary, radius: l.control_radius() }, l, .Pane(.NewTab(id)))
     v.end(move bar)
 }
 
 priv const PLUS: TextStyle = TextStyle { size: 15.0, face: .Medium }
 
 priv fn more_tabs(mut v: ui.View<satchel.app.Msg>, key: str, text: str, hidden: u64, move msg: satchel.app.Msg, l: Look) {
-    let base = ui.Style { font: l.font(TAB, .Center), color: .Some(l.t.text_secondary), pad: pad(0.0, 0.0), radius: 5.0, ..ui.Style {} }
+    let base = ui.Style { font: l.font(TAB, .Center), color: .Some(l.t.text_secondary), pad: pad(0.0, 0.0), radius: l.control_radius(), ..ui.Style {} }
     let s = v.style(hovers(base, l, CLEAR))
     let again = msg.clone()
     v.button_box(key, text, .Fixed(TAB_MORE), .Fixed(22.0), s, move msg)

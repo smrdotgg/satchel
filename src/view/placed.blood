@@ -9,14 +9,15 @@ namespace satchel.view
 pub const SEARCH_H: f32 = 32.0
 pub const HEADER_H: f32 = 24.0
 
-/// A pane and its parts, in points from the window's top left corner. A line lies above each part but
-/// the path bar.
+/// A pane and its parts, in points from the window's top left corner. A line lies between each part.
 @derive(Copy, Eq)
 pub struct PaneAt {
     pub id: u64
-    /// All of it. The path bar is its top [`BAR_H`] points.
+    /// All of it.
     pub r: ui.Rect
-    /// Only with two tabs or more.
+    /// The path / address bar (`BAR_H` points tall; at the top in macOS mode, under tabs in Windows mode).
+    pub bar: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// Only with two tabs or more (under the path bar in macOS mode, at the top in Windows mode).
     pub tabs: Option<ui.Rect>
     /// Only while it's a search.
     pub search: Option<ui.Rect>
@@ -68,9 +69,17 @@ pub fn placed(s: satchel.app.State) -> Placed {
 
 priv fn pane_at(s: satchel.app.State, ix: u64, r: ui.Rect) -> PaneAt {
     let p = s.panes[ix]
-    let y = r.y + BAR_H
-    let at = PaneAt { id: p.f.id, r, tabs: .None, search: .None, head: .None, body: r }
-    if p.tabs.len() > 1 { at.tabs = .Some(strip(r, mut y, TABS_H)) }
+    let y = r.y
+    let at = PaneAt { id: p.f.id, r, bar: ui.Rect.new(r.x, r.y, r.w, BAR_H), tabs: .None, search: .None, head: .None, body: r }
+    if s.settings.mode is .Windows && p.tabs.len() > 1 {
+        at.tabs = .Some(ui.Rect.new(r.x, r.y, r.w, TABS_H))
+        y = r.y + TABS_H
+        at.bar = strip(r, mut y, BAR_H)
+    } else {
+        at.bar = ui.Rect.new(r.x, r.y, r.w, BAR_H)
+        y = r.y + BAR_H
+        if p.tabs.len() > 1 { at.tabs = .Some(strip(r, mut y, TABS_H)) }
+    }
     if p.f.searching() { at.search = .Some(strip(r, mut y, SEARCH_H)) }
     if has_header(p.f) { at.head = .Some(strip(r, mut y, HEADER_H)) }
     let left = std.f32.max(r.bottom() - y - 1.0, 0.0)
