@@ -22,6 +22,7 @@ test "presets and independent settings switch live, update keymap, broadcast, an
         rig.can(.Settings)
         rig.on(.Box(.Set(.Sidebar, .Choice(1))))
         rig.settle()
+        assert rig.s.style_set
         assert rig.s.settings.style.sidebar is .Tree
         assert rig.s.settings.style.tabs is .BelowBar
         assert rig.s.settings.style.preset() is .Custom
@@ -53,6 +54,77 @@ test "presets and independent settings switch live, update keymap, broadcast, an
     }
 }
 
+test "reselecting a named preset normalizes hand-edited mode=custom settings.json even when resolved Style matches" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-preset-normalize")?
+        defer rig.close()
+        rig.fill(["d/"])?
+        // Hand-edited file says mode=custom with all 5 keys matching Windows preset exactly.
+        rig.set("{\"view\": {\"mode\": \"custom\", \"sidebar\": \"tree\", \"tabs\": \"above\", \"address_bar\": \"framed\", \"row_style\": \"windows\", \"labels\": \"windows\"}}")?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        assert rig.s.settings.style == satchel.mode.Style.for_mode(.Windows)
+
+        // Explicitly choosing Windows preset in Settings must still save and clean the file.
+        rig.can(.Settings)
+        rig.on(.Box(.Set(.Mode, .Choice(1))))
+        rig.settle()
+        let txt = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        assert txt.contains("\"mode\": \"windows\"")
+        assert !txt.contains("\"sidebar\"") && !txt.contains("\"tabs\"") && !txt.contains("\"address_bar\"")
+        assert !txt.contains("\"row_style\"") && !txt.contains("\"labels\"")
+    }
+}
+
+test "live style edits survive late land_start, keep resolved keymap, and refresh surviving tree nodes on late show_hidden" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-late-style")?
+        defer rig.close()
+        rig.fill(["root/", "root/visible/", "root/.hidden/"])?
+        rig.start_by_hand()
+        // Ensure tree sidebar + Windows labels set by the user before startup settings land.
+        rig.can(.Settings)
+        rig.on(.Box(.Set(.Mode, .Choice(1))))
+        rig.on(.Box(.Set(.TabsPos, .Choice(0))))
+        rig.settle()
+        assert rig.s.style_set
+        let chosen_style = rig.s.settings.style
+        assert chosen_style.sidebar is .Tree && chosen_style.tabs is .BelowBar && chosen_style.labels is .Windows
+
+        // Expand a tree node while show_hidden is false.
+        let root = rig.path("root")
+        rig.on(.Side(.TreeToggle { root: root.clone(), path: root.clone() }))
+        rig.settle()
+        let .Some(i0) = rig.s.tree.find(root, root) else { assert false; return }
+        assert [c.name.clone() for c in rig.s.tree.nodes[i0].children] == ["visible"]
+
+        // Late startup settings arrive with macOS preset, show_hidden=true, and a custom shortcut.
+        let plat = satchel.commands.KeyPlatform.current()
+        let f9 = satchel.commands.parse_chord("f9")?
+        let late_cfg = satchel.config.Config.defaults()
+        late_cfg.settings.style = satchel.mode.Style.for_mode(.MacOs)
+        late_cfg.settings.show_hidden = true
+        late_cfg.user_keys = [satchel.config.UserKey { cmd: .Copy, chords: [f9] }]
+        late_cfg.keymap = satchel.config.keymap_for(late_cfg.user_keys, plat, late_cfg.settings.style.labels)
+        let _ = rig.s.land_boot(mut rig.app, .Start(Start { config: late_cfg, start: root.clone(), places: [], cols: satchel.listcols.ListCols.defaults() }))
+        rig.settle()
+
+        // User's live style survived, keymap uses preserved Windows labels (F4) + startup user key (F9).
+        assert rig.s.settings.style == chosen_style
+        assert rig.s.keymap.find({ k => k.matches_on(.F(4), ui.Mods {}, plat) }) == .Some(.GoTo)
+        assert rig.s.keymap.find({ k => k.matches_on(.F(9), ui.Mods {}, plat) }) == .Some(.Copy)
+        // Surviving expanded tree node refreshed for late show_hidden=true.
+        assert rig.s.show_hidden
+        let .Some(i1) = rig.s.tree.find(root, root) else { assert false; return }
+        assert [c.name.clone() for c in rig.s.tree.nodes[i1].children] == [".hidden", "visible"]
+
+        // New window inherits style_set.
+        rig.run(.NewWindow)
+        rig.settle()
+        assert rig.more[0].style_set && rig.more[0].settings.style == chosen_style
+    }
+}
+
 test "sidebar tree expands, navigates, collapses descendants, refreshes on reload/hidden/disk change, and clears when disabled" {
     provide { satchel.Live, std.Unsafe } {
         let rig = Rig.new("satchel-tree-app")?
@@ -70,17 +142,17 @@ test "sidebar tree expands, navigates, collapses descendants, refreshes on reloa
         let beta = rig.path("root/beta")
 
         // Expand root via SideMsg.TreeToggle.
-        rig.on(.Side(.TreeToggle(root.clone())))
-        assert rig.s.tree.is_expanded(root) && rig.s.tree.nodes[0].loading
+        rig.on(.Side(.TreeToggle { root: root.clone(), path: root.clone() }))
+        assert rig.s.tree.is_expanded(root, root) && rig.s.tree.nodes[0].loading
         rig.settle()
-        let .Some(ri) = rig.s.tree.find(root) else { assert false; return }
+        let .Some(ri) = rig.s.tree.find(root, root) else { assert false; return }
         assert !rig.s.tree.nodes[ri].loading
         assert [c.name.clone() for c in rig.s.tree.nodes[ri].children] == ["alpha", "beta"]
 
         // Expand alpha as well.
-        rig.on(.Side(.TreeToggle(alpha.clone())))
+        rig.on(.Side(.TreeToggle { root: root.clone(), path: alpha.clone() }))
         rig.settle()
-        let .Some(ai) = rig.s.tree.find(alpha) else { assert false; return }
+        let .Some(ai) = rig.s.tree.find(root, alpha) else { assert false; return }
         assert [c.name.clone() for c in rig.s.tree.nodes[ai].children] == ["nested"]
 
         // Navigate via SideMsg.TreeGo.
@@ -92,21 +164,21 @@ test "sidebar tree expands, navigates, collapses descendants, refreshes on reloa
         rig.can(.Hidden)
         rig.settle()
         assert rig.s.show_hidden
-        let .Some(ri2) = rig.s.tree.find(root) else { assert false; return }
+        let .Some(ri2) = rig.s.tree.find(root, root) else { assert false; return }
         assert [c.name.clone() for c in rig.s.tree.nodes[ri2].children] == [".dot", "alpha", "beta"]
 
         // Explicit Reload (⌘R) picks up a newly created folder on disk.
         rig.fill(["root/gamma/"])?
         rig.can(.Reload)
         rig.settle()
-        let .Some(ri3) = rig.s.tree.find(root) else { assert false; return }
+        let .Some(ri3) = rig.s.tree.find(root, root) else { assert false; return }
         assert [c.name.clone() for c in rig.s.tree.nodes[ri3].children] == [".dot", "alpha", "beta", "gamma"]
 
         // A file operation inside an expanded node (changed_on_disk) refreshes that node automatically.
         rig.go(root)
         rig.can(.NewFolder)
         rig.settle()
-        let .Some(ri4) = rig.s.tree.find(root) else { assert false; return }
+        let .Some(ri4) = rig.s.tree.find(root, root) else { assert false; return }
         assert rig.s.tree.nodes[ri4].children.any({ c => c.name.starts_with("untitled folder") || c.name.starts_with("New folder") })
 
         // Context menu on a tree folder offers Open, Open in New Tab, Open in New Window, Add to Sidebar, Reveal.
@@ -120,18 +192,164 @@ test "sidebar tree expands, navigates, collapses descendants, refreshes on reloa
         assert rig.s.places.any({ pl => pl.1 == nested })
 
         // Collapsing root drops root AND its expanded descendant `alpha`.
-        rig.on(.Side(.TreeToggle(root.clone())))
-        assert !rig.s.tree.is_expanded(root) && !rig.s.tree.is_expanded(alpha) && rig.s.tree.nodes.is_empty()
+        rig.on(.Side(.TreeToggle { root: root.clone(), path: root.clone() }))
+        assert !rig.s.tree.is_expanded(root, root) && !rig.s.tree.is_expanded(root, alpha) && rig.s.tree.nodes.is_empty()
 
         // Re-expand root & alpha, then switch Sidebar -> Places: tree state drops immediately!
-        rig.on(.Side(.TreeToggle(root.clone())))
-        rig.on(.Side(.TreeToggle(alpha.clone())))
+        rig.on(.Side(.TreeToggle { root: root.clone(), path: root.clone() }))
+        rig.on(.Side(.TreeToggle { root: root.clone(), path: alpha.clone() }))
         rig.settle()
         assert rig.s.tree.nodes.len() == 2
         rig.can(.Settings)
         rig.on(.Box(.Set(.Sidebar, .Choice(0))))
         rig.settle()
         assert rig.s.settings.style.sidebar is .Places && rig.s.tree.nodes.is_empty()
+    }
+}
+
+test "changed_on_disk refreshes expanded tree node accessed through a symlink via DirId" {
+    provide { satchel.Live, std.Unsafe } {
+        if std.os.target() is .Windows { return }
+        let rig = Rig.new("satchel-tree-dirid")?
+        defer rig.close()
+        rig.fill(["real/", "real/a/"])?
+        std.sys.Fs.symlink(rig.path("real").to_str_lossy(), rig.path("alias").to_str_lossy())?
+        rig.set("{\"view\": {\"mode\": \"windows\"}}")?
+        rig.start(rig.path("real"), 5000)
+        rig.settle()
+
+        let link = rig.path("alias")
+        rig.on(.Side(.TreeToggle { root: link.clone(), path: link.clone() }))
+        rig.settle()
+        let .Some(i0) = rig.s.tree.find(link, link) else { assert false; return }
+        assert rig.s.tree.nodes[i0].dir_id is .Some(_)
+        assert [c.name.clone() for c in rig.s.tree.nodes[i0].children] == ["a"]
+
+        // Perform NewFolder in `real` (not `alias`): `changed_on_disk` reports `real` + its DirId,
+        // and the expanded `alias` tree node refreshes automatically via DirId.
+        rig.go(rig.path("real"))
+        rig.can(.NewFolder)
+        rig.settle()
+        let .Some(i1) = rig.s.tree.find(link, link) else { assert false; return }
+        assert rig.s.tree.nodes[i1].children.len() == 2
+    }
+}
+
+test "eject and volume removal/identity change drop tree branches and cancel reads in every window" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tree-vol")?
+        defer rig.close()
+        rig.fill(["d/", "d/USB/", "d/USB/sub/", "d/Keep/", "d/Keep/c/"])?
+        rig.set("{\"view\": {\"mode\": \"windows\"}}")?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        rig.run(.NewWindow)
+        rig.settle()
+
+        let usb = rig.path("d/USB")
+        let usb_sub = rig.path("d/USB/sub")
+        let keep = rig.path("d/Keep")
+        let fs_root = rig.path("d")
+        let usb_id = satchel.volumes.identity(usb)
+        let vol_usb = satchel.volumes.Volume { name: "USB", path: usb.clone(), eject: true, device: .Some("/dev/sdb1"), id: usb_id.clone() }
+        let vol_keep = satchel.volumes.Volume { name: "Keep", path: keep.clone(), eject: false, device: .Some("/dev/sda1"), id: .Some("keep-id") }
+        rig.s.volumes = [vol_usb.clone(), vol_keep.clone()]
+        rig.more[0].volumes = [vol_usb.clone(), vol_keep.clone()]
+
+        // Expand USB (both as its own root and reached through `d`) + Keep in window 1, and USB + Keep in window 2.
+        rig.on(.Side(.TreeToggle { root: usb.clone(), path: usb.clone() }))
+        rig.on(.Side(.TreeToggle { root: usb.clone(), path: usb_sub.clone() }))
+        rig.on(.Side(.TreeToggle { root: fs_root.clone(), path: usb.clone() }))
+        rig.on(.Side(.TreeToggle { root: keep.clone(), path: keep.clone() }))
+        rig.more[0].tree_expand(mut rig.app, usb, usb)
+        rig.more[0].tree_expand(mut rig.app, keep, keep)
+        rig.settle()
+        assert rig.s.tree.is_expanded(usb, usb) && rig.s.tree.is_expanded(usb, usb_sub)
+        assert rig.s.tree.is_expanded(fs_root, usb) && rig.s.tree.is_expanded(keep, keep)
+        assert rig.more[0].tree.is_expanded(usb, usb) && rig.more[0].tree.is_expanded(keep, keep)
+
+        // 1) Ejecting USB immediately drops its tree branches (both dedicated root and under `d`) BEFORE eject finishes,
+        // leaving `Keep` untouched.
+        rig.on(.Eject(usb.clone()))
+        assert !rig.s.tree.is_expanded(usb, usb) && !rig.s.tree.is_expanded(usb, usb_sub) && !rig.s.tree.is_expanded(fs_root, usb)
+        assert rig.s.tree.is_expanded(keep, keep)
+        rig.settle()
+
+        // 2) Volume removal via `.Volumes` drops USB's branch in EVERY window (including window 2 via mail),
+        // while keeping `Keep` (re-expanding after eject's real `refresh_volumes` cleared synthetic volumes).
+        rig.s.volumes = [vol_usb.clone(), vol_keep.clone()]
+        rig.more[0].volumes = [vol_usb.clone(), vol_keep.clone()]
+        rig.on(.Side(.TreeToggle { root: usb.clone(), path: usb.clone() }))
+        rig.on(.Side(.TreeToggle { root: keep.clone(), path: keep.clone() }))
+        rig.more[0].tree_expand(mut rig.app, usb, usb)
+        rig.more[0].tree_expand(mut rig.app, keep, keep)
+        rig.settle()
+        assert rig.s.tree.is_expanded(usb, usb) && rig.more[0].tree.is_expanded(usb, usb)
+        assert rig.s.tree.is_expanded(keep, keep) && rig.more[0].tree.is_expanded(keep, keep)
+
+        let _ = rig.s.land(mut rig.app, rig.s.lanes.volumes, 0, .Volumes(satchel.volumes.Listed { list: [vol_keep.clone()], boot_name: .None }))
+        let _ = rig.more[0].read_mail(mut rig.app)
+        assert !rig.s.tree.is_expanded(usb, usb) && !rig.more[0].tree.is_expanded(usb, usb)
+        assert rig.s.tree.is_expanded(keep, keep) && rig.more[0].tree.is_expanded(keep, keep)
+
+        // 3) Volume identity/device swap at the same path drops the old branch in every window,
+        // while a volume whose path/id/device are unchanged (even if renamed) keeps its tree branch.
+        let _ = rig.s.land(mut rig.app, rig.s.lanes.volumes, 0, .Volumes(satchel.volumes.Listed { list: [vol_usb.clone(), vol_keep.clone()], boot_name: .None }))
+        let _ = rig.more[0].read_mail(mut rig.app)
+        rig.on(.Side(.TreeToggle { root: usb.clone(), path: usb.clone() }))
+        rig.more[0].tree_expand(mut rig.app, usb, usb)
+        rig.settle()
+        let swapped = satchel.volumes.Volume { id: .Some("new-stick-uuid"), ..vol_usb.clone() }
+        let renamed_keep = satchel.volumes.Volume { name: "Keep Renamed", ..vol_keep.clone() }
+        let _ = rig.s.land(mut rig.app, rig.s.lanes.volumes, 0, .Volumes(satchel.volumes.Listed { list: [move swapped, move renamed_keep], boot_name: .None }))
+        let _ = rig.more[0].read_mail(mut rig.app)
+        assert !rig.s.tree.is_expanded(usb, usb) && !rig.more[0].tree.is_expanded(usb, usb)
+        assert rig.s.tree.is_expanded(keep, keep) && rig.more[0].tree.is_expanded(keep, keep)
+    }
+}
+
+test "land_tree cancels orphaned descendant reads and prunes discarded queued entries" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tree-orphan")?
+        defer rig.close()
+        rig.fill(["r/", "r/a/", "r/b/", "r/b/c/", "r/d/"])?
+        rig.set("{\"view\": {\"mode\": \"windows\"}}")?
+        rig.start(rig.path("r"), 5000)
+        rig.settle()
+
+        let r = rig.path("r")
+        let a = rig.path("r/a")
+        let b = rig.path("r/b")
+        let c = rig.path("r/b/c")
+        let d = rig.path("r/d")
+
+        // Simulate expanded parent `r` + expanded descendants `b` (active) and `b/c` (queued) + sibling `d` (queued).
+        let req_r: u64 = 5001
+        let req_b: u64 = 5002
+        rig.s.tree.expand(r, r, req_r)
+        rig.s.tree.expand(r, b, req_b)
+        rig.s.tree.expand(r, c, 0)
+        rig.s.tree.expand(d, d, 0)
+        rig.s.tree_reqs[0] = req_r
+        rig.s.tree_reqs[1] = req_b
+        rig.s.tree_queue.push(satchel.tree.NodeKey { root: r.clone(), path: c.clone() })
+        rig.s.tree_queue.push(satchel.tree.NodeKey { root: d.clone(), path: d.clone() })
+
+        // Parent `r` lands with overflow `more = 10` containing only `a` (omitting `b` and `b/c`).
+        let ans = satchel.Answer.Tree {
+            root: r.clone(), path: r.clone()
+            result: .Ok(satchel.tree.ReadDirs { children: [satchel.tree.Child { name: "a", path: a.clone() }], more: 10, dir_id: .None })
+        }
+        assert rig.s.land(mut rig.app, rig.s.lanes.tree[0], req_r, move ans)
+        // Orphaned `b` and `b/c` were dropped, `b`'s slot was cancelled, `b/c` was pruned from queue,
+        // and surviving `d` was pumped onto a free slot!
+        assert !rig.s.tree.is_expanded(r, b) && !rig.s.tree.is_expanded(r, c)
+        assert rig.s.tree_reqs[1] != req_b
+        assert !rig.s.tree_queue.any({ q => q.path == c })
+        rig.settle()
+        assert rig.s.tree.is_expanded(d, d)
+        let .Some(di) = rig.s.tree.find(d, d) else { assert false; return }
+        assert !rig.s.tree.nodes[di].loading
     }
 }
 
@@ -146,18 +364,23 @@ test "refreshing more expanded tree nodes than worker lanes queues and completes
         rig.set("{\"view\": {\"mode\": \"windows\"}}")?
         rig.start(rig.home, 5000)
         rig.settle()
-        for i in 0..6 { rig.on(.Side(.TreeToggle(rig.path("d$i")))) }
+        for i in 0..6 {
+            let p = rig.path("d$i")
+            rig.on(.Side(.TreeToggle { root: p.clone(), path: p.clone() }))
+        }
         rig.settle()
         assert rig.s.tree.nodes.len() == 6
         for i in 0..6 {
-            let .Some(idx) = rig.s.tree.find(rig.path("d$i")) else { assert false; return }
+            let p = rig.path("d$i")
+            let .Some(idx) = rig.s.tree.find(p, p) else { assert false; return }
             assert !rig.s.tree.nodes[idx].loading && rig.s.tree.nodes[idx].children.len() == 1
         }
         // Reload refreshes all 6 without dropping any.
         rig.can(.Reload)
         rig.settle()
         for i in 0..6 {
-            let .Some(idx) = rig.s.tree.find(rig.path("d$i")) else { assert false; return }
+            let p = rig.path("d$i")
+            let .Some(idx) = rig.s.tree.find(p, p) else { assert false; return }
             assert !rig.s.tree.nodes[idx].loading && rig.s.tree.nodes[idx].children.len() == 1
         }
     }

@@ -32,17 +32,29 @@ pub struct Volume {
     pub id: Option<str> = .None
 }
 
+/// The volumes mounted now, along with the macOS startup disk's name (read on the same worker,
+/// never on the UI thread).
+@derive(Eq, Show)
+pub struct Listed {
+    pub list: Vec<Volume>
+    pub boot_name: Option<str> = .None
+}
+
 /// The volumes mounted now, for the user named `user` ([`user_name`]). Touches the disk: call on a
 /// worker.
-pub fn list(user: str) -> Vec<Volume> needs { satchel.Os } {
-    let v = match std.os.target() {
-        .MacOs => mac_list()
-        .Windows => win_list()
-        _ => from_mounts(std.sys.Fs.read("/proc/self/mounts") ?? [], user)
+pub fn list(user: str) -> Vec<Volume> needs { satchel.Os } { list_with_boot(user).list }
+
+/// Like [`list`], also returning the macOS boot volume's name on macOS without a second pass over
+/// `/Volumes`. Touches the disk: call on a worker.
+pub fn list_with_boot(user: str) -> Listed needs { satchel.Os } {
+    let (v, boot_name): (Vec<Volume>, Option<str>) = match std.os.target() {
+        .MacOs => mac_list_with_boot()
+        .Windows => (win_list(), .None)
+        _ => (from_mounts(std.sys.Fs.read("/proc/self/mounts") ?? [], user), .None)
     }
     // Only those that can be ejected: a dead network mount's `stat` could hang.
     for vol in mut v { if vol.eject { vol.id = identity(vol.path) } }
-    v
+    Listed { list: move v, boot_name }
 }
 
 /// What tells the volume mounted at `path` from another mounted there later: its device number,

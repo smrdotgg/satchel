@@ -53,19 +53,29 @@ pub fn tip_at(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, home: std.
 }
 
 /// What there's no room for on a row of the file tree: where the folder is, or all of why it can't be read.
+/// Looks up the single hovered row directly by its Y offset without re-flattening the tree.
 priv fn tree_tip(scene: ui.Scene<satchel.app.Msg>, places: ui.Id, s: satchel.app.State, home: std.path.OsPath, x: f32, y: f32) -> Option<Tip> {
-    let rows = s.tree.flatten(s.volumes)
-    for i in 0..rows.len() {
-        let part = tree_part(places, s, i, rows[i])
-        let .Some(of) = on_part(scene, part, x, y) else { continue }
-        let _ = scene.rect_of(part.child("marks").child("cut"))?
-        return match rows[i].kind {
-            .Root { path, .. } | .Folder { path, .. } => .Some(Tip { says: satchel.fs.pretty_in(path, home), of })
-            .Error { say, .. } => .Some(Tip { says: say.clone(), of })
-            _ => .None
-        }
+    let drives = scene.rect_of(places.child("drives"))?
+    let tree_y = y - (drives.bottom() + PLACES_GAP)
+    if tree_y < -0.5 { return .None }
+    if s.tree.row_at_y(s.volumes, s.boot_name, std.f32.max(tree_y, 0.0), PLACE_ROW.h, TREE_NOTE_H, PLACES_GAP) is .Some(row) {
+        if tree_tip_row(scene, places, s, home, x, y, row) is .Some(t) { return .Some(move t) }
+    }
+    if s.tree.row_at_y(s.volumes, s.boot_name, tree_y + 1.0, PLACE_ROW.h, TREE_NOTE_H, PLACES_GAP) is .Some(row) {
+        return tree_tip_row(scene, places, s, home, x, y, row)
     }
     .None
+}
+
+priv fn tree_tip_row(scene: ui.Scene<satchel.app.Msg>, places: ui.Id, s: satchel.app.State, home: std.path.OsPath, x: f32, y: f32, row: satchel.tree.FlatRow) -> Option<Tip> {
+    let part = tree_part(places, s, row)
+    let of = on_part(scene, part, x, y)?
+    let _ = scene.rect_of(part.child("marks").child("cut"))?
+    match row.kind {
+        .Root { path, .. } | .Folder { path, .. } => .Some(Tip { says: satchel.fs.pretty_in(path, home), of })
+        .Error { say, .. } => .Some(Tip { says: say.clone(), of })
+        _ => .None
+    }
 }
 
 /// The same on the card that's open.

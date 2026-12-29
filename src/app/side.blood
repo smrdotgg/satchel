@@ -64,34 +64,44 @@ fn State.land_dropped(mut s: State, mut app: App, d: satchel.sidebar.Dropped) ->
 
 // ---- Explorer-style sidebar file tree -----------------------------------------------------------
 
-/// Expands `path` if collapsed, or collapses it (dropping children/descendants and cancelling any
-/// pending worker reads) if expanded.
-pub fn State.tree_toggle(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } {
+/// Expands `(root, path)` if collapsed, or collapses it (dropping children/descendants in `root`
+/// and cancelling any pending worker reads) if expanded.
+pub fn State.tree_toggle(mut s: State, mut app: App, root: std.path.OsPath, path: std.path.OsPath) needs { satchel.Os } {
     if !(s.settings.style.sidebar is .Tree) { return }
-    if s.tree.is_expanded(path) { s.tree_collapse(mut app, path) } else { s.tree_expand(mut app, path) }
+    if s.tree.is_expanded(root, path) { s.tree_collapse(mut app, root, path) } else { s.tree_expand(mut app, root, path) }
 }
 
-/// Expands (or refreshes) `path` in the sidebar file tree, reading its immediate subdirectories on
-/// a worker thread.
-pub fn State.tree_expand(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } {
+/// Expands (or refreshes) `(root, path)` in the sidebar file tree, reading its immediate
+/// subdirectories on a worker thread.
+pub fn State.tree_expand(mut s: State, mut app: App, root: std.path.OsPath, path: std.path.OsPath) needs { satchel.Os } {
     if !(s.settings.style.sidebar is .Tree) { return }
     // Cancel any earlier in-flight read for this same node before starting a fresh one.
-    if s.tree.find(path) is .Some(i) && s.tree.nodes[i].req != 0 { s.cancel_tree_req(app, s.tree.nodes[i].req) }
-    s.tree_queue.retain { q => q != path }
+    if s.tree.find(root, path) is .Some(i) && s.tree.nodes[i].req != 0 { s.cancel_tree_req(app, s.tree.nodes[i].req) }
+    s.tree_queue.retain { q => !(satchel.tree.path_eq(q.root, root) && satchel.tree.path_eq(q.path, path)) }
     if s.free_tree_slot(app) is .Some(k) {
-        let req = app.ask(s.lanes.tree[k], .Tree { path: path.clone(), show_hidden: s.show_hidden })
+        let req = app.ask(s.lanes.tree[k], .Tree { root: root.clone(), path: path.clone(), show_hidden: s.show_hidden })
         s.tree_reqs[k] = req
-        s.tree.expand(path, req)
+        s.tree.expand(root, path, req)
     } else {
-        s.tree.expand(path, 0)
-        s.tree_queue.push(path.clone())
+        s.tree.expand(root, path, 0)
+        s.tree_queue.push(satchel.tree.NodeKey { root: root.clone(), path: path.clone() })
     }
 }
 
-/// Collapses `path` and every expanded descendant under it, cancelling any in-flight worker reads.
-pub fn State.tree_collapse(mut s: State, mut app: App, path: std.path.OsPath) needs { satchel.Os } {
-    let dropped = s.tree.collapse(path)
-    s.tree_queue.retain { q => !satchel.fs.is_under(q, path) }
+/// Collapses `(root, path)` and every expanded descendant in `root`, cancelling any in-flight
+/// worker reads and pumping queued reads.
+pub fn State.tree_collapse(mut s: State, mut app: App, root: std.path.OsPath, path: std.path.OsPath) needs { satchel.Os } {
+    let dropped = s.tree.collapse(root, path)
+    s.tree_queue.retain { q => !(satchel.tree.path_eq(q.root, root) && satchel.tree.path_under(q.path, path)) }
+    for r in dropped { s.cancel_tree_req(app, r) }
+    s.pump_tree(mut app)
+}
+
+/// Drops every expanded tree node whose root or path is on `vol_path`, cancelling active worker
+/// reads and pruning queued reads so nothing holds a volume open or lingers after unmount/swap.
+pub fn State.drop_tree_volume(mut s: State, mut app: App, vol_path: std.path.OsPath) needs { satchel.Os } {
+    let dropped = s.tree.drop_under(vol_path)
+    s.tree_queue.retain { q => !(satchel.tree.path_under(q.root, vol_path) || satchel.tree.path_under(q.path, vol_path)) }
     for r in dropped { s.cancel_tree_req(app, r) }
     s.pump_tree(mut app)
 }
@@ -115,26 +125,40 @@ pub fn State.refresh_tree_all(mut s: State, mut app: App) needs { satchel.Os } {
         app.cancel(s.lanes.tree[k])
         if k < s.tree_reqs.len() { s.tree_reqs[k] = 0 }
     }
-    let paths = [n.path.clone() for n in s.tree.nodes]
-    for p in paths { s.tree_expand(mut app, p) }
+    let keys = [satchel.tree.NodeKey { root: n.root.clone(), path: n.path.clone() } for n in s.tree.nodes]
+    for k in keys { s.tree_expand(mut app, k.root, k.path) }
 }
 
-/// Refreshes any expanded tree node whose folder changed after a Satchel file operation.
+/// Refreshes any expanded tree node whose folder changed after a Satchel file operation (matching
+/// either by `DirId` or platform-aware path equality).
 pub fn State.refresh_tree_changed(mut s: State, mut app: App, folders: Vec<(std.path.OsPath, Option<satchel.noclobber.DirId>)>) needs { satchel.Os } {
     if !(s.settings.style.sidebar is .Tree) || s.tree.nodes.is_empty() || folders.is_empty() { return }
-    let paths: Vec<std.path.OsPath> = []
+    let keys: Vec<satchel.tree.NodeKey> = []
     for n in s.tree.nodes {
-        if folders.any({ f => f.0 == n.path }) { paths.push(n.path.clone()) }
+        if folders.any({ f => n.matches_folder(f.0, f.1) }) {
+            keys.push(satchel.tree.NodeKey { root: n.root.clone(), path: n.path.clone() })
+        }
     }
-    for p in paths { s.tree_expand(mut app, p) }
+    for k in keys { s.tree_expand(mut app, k.root, k.path) }
 }
 
-/// Lands a tree read answer from worker `lane` / `req`, then dispatches any queued refreshes.
-fn State.land_tree(mut s: State, mut app: App, lane: u64, req: u64, path: std.path.OsPath, move result: Result<(Vec<satchel.tree.Child>, u64), str>) -> bool needs { satchel.Os } {
+/// Lands a tree read answer from worker `lane` / `req`, cancels any orphaned descendant reads,
+/// prunes discarded entries from the queue, and dispatches queued refreshes.
+fn State.land_tree(
+    mut s: State,
+    mut app: App,
+    lane: u64,
+    req: u64,
+    root: std.path.OsPath,
+    path: std.path.OsPath,
+    move result: Result<satchel.tree.ReadDirs, str>,
+) -> bool needs { satchel.Os } {
     for k in 0..s.lanes.tree.len() {
         if s.lanes.tree[k] == lane && k < s.tree_reqs.len() && s.tree_reqs[k] == req { s.tree_reqs[k] = 0 }
     }
-    let changed = s.tree.land(req, path, move result)
+    let (changed, discarded) = s.tree.land(req, root, path, move result)
+    for r in discarded { s.cancel_tree_req(app, r) }
+    if changed { s.tree_queue.retain { q => s.tree.is_expanded(q.root, q.path) } }
     s.pump_tree(mut app)
     changed
 }
@@ -167,10 +191,10 @@ priv fn State.pump_tree(mut s: State, mut app: App) needs { satchel.Os } {
     }
     while !s.tree_queue.is_empty() {
         let .Some(k) = s.free_tree_slot(app) else { return }
-        let .Some(path) = s.tree_queue.try_remove(0) else { return }
-        if !s.tree.is_expanded(path) { continue }
-        let req = app.ask(s.lanes.tree[k], .Tree { path: path.clone(), show_hidden: s.show_hidden })
+        let .Some(key) = s.tree_queue.try_remove(0) else { return }
+        if !s.tree.is_expanded(key.root, key.path) { continue }
+        let req = app.ask(s.lanes.tree[k], .Tree { root: key.root.clone(), path: key.path.clone(), show_hidden: s.show_hidden })
         s.tree_reqs[k] = req
-        s.tree.expand(path, req)
+        s.tree.expand(key.root, key.path, req)
     }
 }

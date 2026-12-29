@@ -44,18 +44,20 @@ pub shareable extern service MacVolumes {
 
 priv const VOLUMES: str = "/Volumes"
 
-priv fn mac_list() -> Vec<Volume> needs { satchel.Os } {
+priv fn mac_list_with_boot() -> (Vec<Volume>, Option<str>) needs { satchel.Os } {
     let dir = std.path.OsPath.from_str(VOLUMES)
-    let .Some(base) = (try std.sys.Fs.stat_follow_os(dir)).ok() else { return [] }
+    let .Some(base) = (try std.sys.Fs.stat_follow_os(dir)).ok() else { return ([], .None) }
     let entries: Vec<VolumesEntry> = []
+    let boot_name: Option<str> = .None
     for e in std.sys.Fs.list(VOLUMES) ?? [] {
         let at = dir.join_str(e.name)
         let link = e.kind is .Symlink
         let root_link = link && (std.sys.Fs.read_link(at.to_str_lossy()) ?? "") == "/"
+        if root_link && boot_name is .None { boot_name = .Some(e.name.clone()) }
         let mounted = !link && (if (try std.sys.Fs.stat_os(at)).ok() is .Some(s) { s.dev != base.dev } else { false })
         entries.push(VolumesEntry { name: e.name.clone(), root_link, mounted })
     }
-    from_volumes_dir(entries, dir)
+    (from_volumes_dir(entries, dir), boot_name)
 }
 
 /// What the startup disk is called: the name of the link to `/` in `/Volumes`.

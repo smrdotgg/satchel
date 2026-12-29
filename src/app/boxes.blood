@@ -581,12 +581,16 @@ pub fn State.set_pref(mut s: State, mut app: App, p: satchel.settings.Pref, v: s
     if p is .Scale { s.scale_set = true }
     let new = s.settings.clone()
     let .Some(changes) = p.set(mut new, v) else { return }
-    if new == s.settings { return }
-    let keymap = if new.style.labels != s.settings.style.labels {
-        satchel.config.keymap_for(s.user_keys, satchel.commands.KeyPlatform.current(), new.style.labels)
-    } else { s.keymap.clone() }
-    let all = satchel.config.Config { settings: move new, keymap, user_keys: s.user_keys.clone(), errors: [] }
-    app.tell_others(s.win, .Settings(all.clone()))
-    s.apply_settings(mut app, all, false)
+    let force_preset = p is .Mode && !changes.is_empty()
+    if (p is .Mode && !changes.is_empty()) || p.in_mode() { s.style_set = true }
+    if new == s.settings && !force_preset { return }
+    if new != s.settings {
+        let keymap = if new.style.labels != s.settings.style.labels {
+            satchel.config.keymap_for(s.user_keys, satchel.commands.KeyPlatform.current(), new.style.labels)
+        } else { s.keymap.clone() }
+        let all = satchel.config.Config { settings: move new, keymap, user_keys: s.user_keys.clone(), errors: [] }
+        app.tell_others(s.win, .Settings(all.clone()))
+        s.apply_settings(mut app, all, false)
+    }
     for change in changes { app.settings_saver.save(change) }
 }

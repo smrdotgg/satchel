@@ -9,7 +9,7 @@
 /// - **No polling:** expanded nodes refresh only on explicit Reload (`⌘R`), Show Hidden toggle, or
 ///   after a Satchel file operation changes a folder on disk.
 /// - **UI never freezes:** directory reads run on the desk with a `Stop` flag checked between
-///   entries, and children per node are capped at [`MAX_CHILDREN`].
+///   entries and before each sort compaction, and memory/sorting are bounded to [`MAX_CHILDREN`].
 namespace satchel.tree
 
 /// Maximum subdirectories kept and shown per expanded node.
@@ -19,6 +19,17 @@ pub const MAX_DEPTH: u64 = 16
 /// Number of worker lanes per window reserved for tree reads.
 pub const LANES: u64 = 4
 
+/// Identifies an expanded folder within a specific top-level tree root branch.
+///
+/// On macOS and Linux `/` and mounted volumes (`/Volumes/USB`, `/media/...`) are sibling roots, so
+/// scoping by `(root, path)` keeps collapsing or pruning one root branch isolated from sibling
+/// roots.
+@derive(Eq, Show)
+pub struct NodeKey {
+    pub root: std.path.OsPath
+    pub path: std.path.OsPath
+}
+
 /// One subdirectory under an expanded tree node.
 @derive(Eq, Show)
 pub struct Child {
@@ -26,22 +37,52 @@ pub struct Child {
     pub path: std.path.OsPath
 }
 
+/// Result of reading a folder's immediate subdirectories on a worker.
+@derive(Eq, Show)
+pub struct ReadDirs {
+    pub children: Vec<Child>
+    /// How many additional subdirectories exist beyond the cap.
+    pub more: u64 = 0
+    /// On-disk identity of the listed folder (links followed), for `changed_on_disk` matching.
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
+}
+
 /// An expanded folder's live state. Collapsed folders are removed from [`Tree.nodes`].
 @derive(Eq, Show)
 pub struct NodeState {
+    pub root: std.path.OsPath
     pub path: std.path.OsPath
     pub loading: bool = false
     pub children: Vec<Child> = []
     /// How many additional subdirectories exist beyond [`MAX_CHILDREN`].
     pub more: u64 = 0
     pub error: Option<str> = .None
+    /// The folder's identity (links followed) from its last listing.
+    pub dir_id: Option<satchel.noclobber.DirId> = .None
     /// The worker request number this node waits for.
     pub req: u64 = 0
 }
 
-/// Expanded folders in the sidebar tree. Nothing is cached for collapsed folders.
+/// Whether `n` corresponds to the folder at `(path, dir_id)`: matches either by on-disk identity
+/// (following symlinks/junctions) or by platform-aware path equality.
+pub fn NodeState.matches_folder(n: NodeState, path: std.path.OsPath, dir_id: Option<satchel.noclobber.DirId>) -> bool {
+    if n.dir_id is .Some(a) && dir_id is .Some(b) && a == b { return true }
+    path_eq(n.path, path)
+}
+
+/// Expanded folders in the sidebar tree, kept strictly sorted by `(root, path)` for O(log E)
+/// lookup and O(1) descendant checks. Nothing is cached for collapsed folders.
 pub struct Tree {
     pub nodes: Vec<NodeState> = []
+}
+
+/// A top-level root displayed in the sidebar tree.
+@derive(Eq, Show)
+pub struct TreeRoot {
+    pub name: str
+    pub path: std.path.OsPath
+    pub eject: bool
+    pub vol_ix: Option<u64>
 }
 
 /// A flattened visible row for the sidebar view.
@@ -57,42 +98,271 @@ pub enum RowKind {
 
 @derive(Eq, Show)
 pub struct FlatRow {
+    pub root: std.path.OsPath
     pub depth: u64
     pub expanded: bool
     pub expandable: bool
     pub kind: RowKind
 }
 
+/// The visible rows intersecting a sidebar viewport, plus spacer heights above and below.
+pub struct TreeSlice {
+    pub rows: Vec<FlatRow> = []
+    pub above: f32 = 0.0
+    pub below: f32 = 0.0
+    pub total_h: f32 = 0.0
+}
+
+// ---- Platform-aware path comparison and deterministic row hashing ------------------------------
+
+priv const NO_PREFIX: std.path.WinPrefix = std.path.WinPrefix { kind: .Relative, prefix_end: 0, root_end: 0, drive: 0, has_root: false }
+
+priv fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn prefix_of(flavor: std.path.PathFlavor, p: [u8]) -> std.path.WinPrefix {
+    if flavor is .Windows { return std.path.parse_win_prefix(p) }
+    if p.len() > 0 && p[0] == '/' { std.path.WinPrefix { root_end: 1, has_root: true, ..NO_PREFIX } } else { NO_PREFIX }
+}
+
+priv fn is_path_sep(flavor: std.path.PathFlavor, literal: bool, b: u8) -> bool {
+    if literal { b == '\\' } else { std.path.is_sep_in(flavor, b) }
+}
+
+priv fn next_part(flavor: std.path.PathFlavor, p: [u8], prefix: std.path.WinPrefix, literal: bool, mut pos: u64, mut seen: bool) -> Option<(u64, u64)> {
+    while pos < p.len() {
+        while pos < p.len() && is_path_sep(flavor, literal, p[pos]) { pos += 1 }
+        if pos >= p.len() { return .None }
+        let start = pos
+        while pos < p.len() && !is_path_sep(flavor, literal, p[pos]) { pos += 1 }
+        let end = pos
+        let here = end - start == 1 && p[start] == '.' && !literal && !(!seen && !prefix.has_root && start == 0)
+        if !here {
+            seen = true
+            return .Some((start, end))
+        }
+    }
+    .None
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn cmp_part(flavor: std.path.PathFlavor, a: [u8], b: [u8]) -> std.Ordering {
+    if flavor is .Posix { return cmp_bytes(a, b) }
+    if std.bytes.is_ascii(a) && std.bytes.is_ascii(b) {
+        let n = std.num.min(a.len(), b.len())
+        for i in 0..n {
+            let (ca, cb) = (ascii_lower(a[i]), ascii_lower(b[i]))
+            if ca != cb { return ca.cmp(cb) }
+        }
+        return a.len().cmp(b.len())
+    }
+    satchel.fs.lower(satchel.fs.lossy_of(a)).cmp(satchel.fs.lower(satchel.fs.lossy_of(b)))
+}
+
+priv fn cmp_win_prefix_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ca = if a[i] == '/' { '\\' } else { ascii_lower(a[i]) }
+        let cb = if b[i] == '/' { '\\' } else { ascii_lower(b[i]) }
+        if ca != cb { return ca.cmp(cb) }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn cmp_prefix(flavor: std.path.PathFlavor, a: [u8], x: std.path.WinPrefix, b: [u8], y: std.path.WinPrefix) -> std.Ordering {
+    if x.has_root != y.has_root { return if x.has_root { .Greater } else { .Less } }
+    if flavor is .Posix { return .Equal }
+    let dc = ascii_lower(x.drive).cmp(ascii_lower(y.drive))
+    if !(dc is .Equal) { return dc }
+    if x.drive != 0 {
+        let (vx, vy) = (std.path.win_kind_is_verbatim(x.kind), std.path.win_kind_is_verbatim(y.kind))
+        return if vx == vy { .Equal } else if vx { .Greater } else { .Less }
+    }
+    cmp_win_prefix_bytes(a[..x.prefix_end], b[..y.prefix_end])
+}
+
+/// Component-wise strict total order on paths under `flavor`: case-insensitive and `/` == `\` on
+/// Windows, byte-exact on POSIX. Because components compare left to right and shorter prefixes sort
+/// first, all strict descendants of a path form a contiguous range right after it.
+pub fn path_cmp_in(flavor: std.path.PathFlavor, a: std.path.OsPath, b: std.path.OsPath) -> std.Ordering {
+    let (ab, bb) = (a.view_of(), b.view_of())
+    let (px, py) = (prefix_of(flavor, ab), prefix_of(flavor, bb))
+    let pc = cmp_prefix(flavor, ab, px, bb, py)
+    if !(pc is .Equal) { return pc }
+    let (la, lb) = (std.path.win_kind_seps_literal(px.kind), std.path.win_kind_seps_literal(py.kind))
+    let (pa, pb) = (px.root_end, py.root_end)
+    let (sa, sb) = (false, false)
+    loop {
+        match (next_part(flavor, ab, px, la, mut pa, mut sa), next_part(flavor, bb, py, lb, mut pb, mut sb)) {
+            (.Some((a0, a1)), .Some((b0, b1))) => {
+                let c = cmp_part(flavor, ab[a0..a1], bb[b0..b1])
+                if !(c is .Equal) { return c }
+            }
+            (.None, .None) => return .Equal
+            (.None, .Some(_)) => return .Less
+            (.Some(_), .None) => return .Greater
+        }
+    }
+}
+
+/// Platform-parameterized path equality under `flavor`.
+pub fn path_eq_in(flavor: std.path.PathFlavor, a: std.path.OsPath, b: std.path.OsPath) -> bool {
+    path_cmp_in(flavor, a, b) is .Equal
+}
+
+/// Whether `p` is `base` or lies inside `base` under `flavor` (case-insensitive and `/` == `\` on
+/// Windows, whole-component matching on all platforms).
+pub fn path_under_in(flavor: std.path.PathFlavor, p: std.path.OsPath, base: std.path.OsPath) -> bool {
+    let (ab, bb) = (p.view_of(), base.view_of())
+    if bb.len() == 0 { return true }
+    let (px, py) = (prefix_of(flavor, ab), prefix_of(flavor, bb))
+    if !(cmp_prefix(flavor, ab, px, bb, py) is .Equal) { return false }
+    let (la, lb) = (std.path.win_kind_seps_literal(px.kind), std.path.win_kind_seps_literal(py.kind))
+    let (pa, pb) = (px.root_end, py.root_end)
+    let (sa, sb) = (false, false)
+    while next_part(flavor, bb, py, lb, mut pb, mut sb) is .Some((b0, b1)) {
+        let .Some((a0, a1)) = next_part(flavor, ab, px, la, mut pa, mut sa) else { return false }
+        if !(cmp_part(flavor, ab[a0..a1], bb[b0..b1]) is .Equal) { return false }
+    }
+    true
+}
+
+pub fn path_cmp(a: std.path.OsPath, b: std.path.OsPath) -> std.Ordering { path_cmp_in(std.path.host_flavor(), a, b) }
+pub fn path_eq(a: std.path.OsPath, b: std.path.OsPath) -> bool { path_eq_in(std.path.host_flavor(), a, b) }
+pub fn path_under(p: std.path.OsPath, base: std.path.OsPath) -> bool { path_under_in(std.path.host_flavor(), p, base) }
+
+priv fn key_cmp(r1: std.path.OsPath, p1: std.path.OsPath, r2: std.path.OsPath, p2: std.path.OsPath) -> std.Ordering {
+    let rc = path_cmp(r1, r2)
+    if !(rc is .Equal) { rc } else { path_cmp(p1, p2) }
+}
+
+@overflow(wrap)
+priv fn fnv_byte(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+
+priv fn fnv_path(h0: u64, flavor: std.path.PathFlavor, p: std.path.OsPath) -> u64 {
+    let h = h0
+    let raw = p.view_of()
+    let px = prefix_of(flavor, raw)
+    h = fnv_byte(h, if px.has_root { 1 } else { 0 })
+    if flavor is .Windows {
+        h = fnv_byte(h, ascii_lower(px.drive))
+        if px.drive != 0 {
+            h = fnv_byte(h, if std.path.win_kind_is_verbatim(px.kind) { 1 } else { 0 })
+        } else {
+            for b in raw[..px.prefix_end] {
+                h = fnv_byte(h, if b == '/' { '\\' } else { ascii_lower(b) })
+            }
+        }
+    }
+    let lit = std.path.win_kind_seps_literal(px.kind)
+    let pos = px.root_end
+    let seen = false
+    while next_part(flavor, raw, px, lit, mut pos, mut seen) is .Some((s, e)) {
+        h = fnv_byte(h, 0x1f)
+        let part = raw[s..e]
+        if flavor is .Posix {
+            for b in part { h = fnv_byte(h, b) }
+        } else if std.bytes.is_ascii(part) {
+            for b in part { h = fnv_byte(h, ascii_lower(b)) }
+        } else {
+            let low = satchel.fs.lower(satchel.fs.lossy_of(part))
+            let lb: [u8] = low
+            for b in lb { h = fnv_byte(h, b) }
+        }
+    }
+    h
+}
+
+/// Deterministic 64-bit FNV-1a key for a tree row, independent of its flattened index.
+pub fn row_key_in(flavor: std.path.PathFlavor, root: std.path.OsPath, path: std.path.OsPath, kind_tag: u8) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    h = fnv_path(h, flavor, root)
+    h = fnv_byte(h, 0)
+    h = fnv_path(h, flavor, path)
+    h = fnv_byte(h, 0)
+    fnv_byte(h, kind_tag)
+}
+
+/// Deterministic non-positional UI key for `row` derived from `(root, path, row_kind)`.
+pub fn FlatRow.key(row: FlatRow) -> u64 {
+    let f = std.path.host_flavor()
+    match row.kind {
+        .Root { path, .. } => row_key_in(f, row.root, path, 1)
+        .Folder { path, .. } => row_key_in(f, row.root, path, 2)
+        .Loading { parent } => row_key_in(f, row.root, parent, 3)
+        .Empty { parent } => row_key_in(f, row.root, parent, 4)
+        .More { parent, .. } => row_key_in(f, row.root, parent, 5)
+        .Error { parent, .. } => row_key_in(f, row.root, parent, 6)
+    }
+}
+
+// ---- Tree state --------------------------------------------------------------------------------
+
 pub fn Tree.new() -> Tree { Tree {} }
 
 /// Drops all expanded nodes immediately (e.g. when switching Sidebar back to Places).
 pub fn Tree.clear(mut t: Tree) { t.nodes.clear() }
 
-/// Whether `path` is currently expanded.
-pub fn Tree.is_expanded(t: Tree, path: std.path.OsPath) -> bool { t.find(path) is .Some(_) }
-
-/// Index of `path` in `t.nodes`, if expanded.
-pub fn Tree.find(t: Tree, path: std.path.OsPath) -> Option<u64> { t.nodes.find_index { n => n.path == path } }
-
-/// Marks `path` as expanded and waiting for request `req` (or marks an already-expanded node as
-/// reloading under `req`).
-pub fn Tree.expand(mut t: Tree, path: std.path.OsPath, req: u64) {
-    if t.find(path) is .Some(i) {
-        t.nodes[i].loading = true
-        t.nodes[i].error = .None
-        t.nodes[i].req = req
-        return
+/// Binary search for `(root, path)` in `t.nodes`. Returns `(found, index_or_insert_pos)`.
+priv fn Tree.search(t: Tree, root: std.path.OsPath, path: std.path.OsPath) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi: u64 = t.nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match key_cmp(t.nodes[mid].root, t.nodes[mid].path, root, path) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return (true, mid)
+        }
     }
-    t.nodes.push(NodeState { path: path.clone(), loading: true, children: [], more: 0, error: .None, req })
+    (false, lo)
 }
 
-/// Collapses `path` and drops it along with every expanded descendant under `path`. Returns the
+/// Whether `(root, path)` is currently expanded.
+pub fn Tree.is_expanded(t: Tree, root: std.path.OsPath, path: std.path.OsPath) -> bool { t.find(root, path) is .Some(_) }
+
+/// Index of `(root, path)` in `t.nodes`, if expanded (O(log E)).
+pub fn Tree.find(t: Tree, root: std.path.OsPath, path: std.path.OsPath) -> Option<u64> {
+    let (found, idx) = t.search(root, path)
+    if found { .Some(idx) } else { .None }
+}
+
+/// O(1) check for whether `t.nodes[idx]` has any expanded strict descendant in the same root.
+/// Valid because `t.nodes` is sorted component-wise by `(root, path)`.
+priv fn Tree.has_strict_descendant(t: Tree, idx: u64) -> bool {
+    if idx + 1 >= t.nodes.len() { return false }
+    let parent = t.nodes[idx]
+    let next = t.nodes[idx + 1]
+    path_eq(next.root, parent.root) && path_under(next.path, parent.path)
+}
+
+/// Marks `(root, path)` as expanded and waiting for request `req` (or marks an already-expanded
+/// node as reloading under `req`).
+pub fn Tree.expand(mut t: Tree, root: std.path.OsPath, path: std.path.OsPath, req: u64) {
+    let (found, idx) = t.search(root, path)
+    if found {
+        t.nodes[idx].loading = true
+        t.nodes[idx].error = .None
+        t.nodes[idx].req = req
+        return
+    }
+    let _ = try t.nodes.insert(idx, NodeState { root: root.clone(), path: path.clone(), loading: true, children: [], more: 0, error: .None, dir_id: .None, req })
+}
+
+/// Collapses `(root, path)` and drops it along with every expanded descendant in the SAME `root`
+/// branch. Sibling roots (e.g. `/Volumes/USB` when collapsing `/`) are untouched. Returns the
 /// request IDs of all dropped nodes so the caller can cancel in-flight lanes.
-pub fn Tree.collapse(mut t: Tree, path: std.path.OsPath) -> Vec<u64> {
+pub fn Tree.collapse(mut t: Tree, root: std.path.OsPath, path: std.path.OsPath) -> Vec<u64> {
     let dropped: Vec<u64> = []
     let kept: Vec<NodeState> = []
     for n in move std.mem.take(mut t.nodes) {
-        if satchel.fs.is_under(n.path, path) {
+        if path_eq(n.root, root) && path_under(n.path, path) {
             if n.req != 0 { dropped.push(n.req) }
         } else {
             kept.push(move n)
@@ -102,148 +372,574 @@ pub fn Tree.collapse(mut t: Tree, path: std.path.OsPath) -> Vec<u64> {
     dropped
 }
 
-/// Lands a worker answer for `path` if `path` is still expanded and waiting for `req`. Returns
-/// true when the tree state changed.
-pub fn Tree.land(mut t: Tree, req: u64, path: std.path.OsPath, move result: Result<(Vec<Child>, u64), str>) -> bool {
-    let .Some(i) = t.find(path) else { return false }
-    if t.nodes[i].req != req { return false }
+/// Drops every expanded node whose `root` OR `path` lies on `vol_path` (both the dedicated volume
+/// root branch and any subtree navigated into that mount point through `/`). Returns all dropped
+/// request IDs for cancellation.
+pub fn Tree.drop_under(mut t: Tree, vol_path: std.path.OsPath) -> Vec<u64> {
+    let dropped: Vec<u64> = []
+    let kept: Vec<NodeState> = []
+    for n in move std.mem.take(mut t.nodes) {
+        if path_under(n.root, vol_path) || path_under(n.path, vol_path) {
+            if n.req != 0 { dropped.push(n.req) }
+        } else {
+            kept.push(move n)
+        }
+    }
+    t.nodes = move kept
+    dropped
+}
+
+/// Lands a worker answer for `(root, path)` if it is still expanded and waiting for `req`.
+/// Reconciles reachable descendants on EVERY landing (success, overflow `more > 0`, and error):
+/// - On `.Ok`: drops any expanded descendant in `root` under `path` not reachable through the
+///   parent's current visible `children`.
+/// - On `.Err`: clears `children`/`more`/`dir_id` and drops all expanded descendants in `root`
+///   under `path`.
+/// Returns `(landed, discarded_reqs)`.
+pub fn Tree.land(
+    mut t: Tree,
+    req: u64,
+    root: std.path.OsPath,
+    path: std.path.OsPath,
+    move result: Result<ReadDirs, str>,
+) -> (bool, Vec<u64>) {
+    let .Some(i) = t.find(root, path) else { return (false, []) }
+    if t.nodes[i].req != req { return (false, []) }
     t.nodes[i].loading = false
+    let discarded: Vec<u64> = []
     match move result {
-        .Ok((children, more)) => {
-            t.nodes[i].children = move children
-            t.nodes[i].more = more
+        .Ok(read) => {
+            t.nodes[i].children = move read.children
+            t.nodes[i].more = read.more
+            t.nodes[i].dir_id = read.dir_id
             t.nodes[i].error = .None
-            // When the full list of children fits without overflow, drop any expanded descendants
-            // whose direct child folder no longer exists under `path`.
-            if more == 0 {
+            if t.has_strict_descendant(i) {
                 let kids = t.nodes[i].children.clone()
-                t.nodes.retain { n =>
-                    if n.path == path || !satchel.fs.is_under(n.path, path) { return true }
-                    kids.any { c => satchel.fs.is_under(n.path, c.path) }
+                let kept: Vec<NodeState> = []
+                for n in move std.mem.take(mut t.nodes) {
+                    let is_desc = path_eq(n.root, root) && !path_eq(n.path, path) && path_under(n.path, path)
+                    if !is_desc || kids.any({ c => path_under(n.path, c.path) }) {
+                        kept.push(move n)
+                    } else if n.req != 0 {
+                        discarded.push(n.req)
+                    }
                 }
+                t.nodes = move kept
             }
         }
         .Err(say) => {
             t.nodes[i].children.clear()
             t.nodes[i].more = 0
+            t.nodes[i].dir_id = .None
             t.nodes[i].error = .Some(move say)
+            if t.has_strict_descendant(i) {
+                let kept: Vec<NodeState> = []
+                for n in move std.mem.take(mut t.nodes) {
+                    let is_desc = path_eq(n.root, root) && !path_eq(n.path, path) && path_under(n.path, path)
+                    if !is_desc {
+                        kept.push(move n)
+                    } else if n.req != 0 {
+                        discarded.push(n.req)
+                    }
+                }
+                t.nodes = move kept
+            }
         }
     }
-    true
+    (true, discarded)
 }
 
-/// The top-level tree roots on the current platform: `(name, path, eject, vol_ix)`.
-pub fn Tree.roots(volumes: Vec<satchel.volumes.Volume>) -> Vec<(str, std.path.OsPath, bool, Option<u64>)> {
-    roots_for(satchel.commands.KeyPlatform.current(), volumes)
+// ---- Roots, viewport slicing, direct Y hit-lookup, and range flattening ------------------------
+
+/// The top-level tree roots on the current platform.
+pub fn Tree.roots(volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>) -> Vec<TreeRoot> {
+    roots_for(satchel.commands.KeyPlatform.current(), volumes, boot_name)
 }
 
 /// Pure platform-parameterized root list, so all three platforms are tested everywhere.
-pub fn roots_for(target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>) -> Vec<(str, std.path.OsPath, bool, Option<u64>)> {
-    let out: Vec<(str, std.path.OsPath, bool, Option<u64>)> = []
+pub fn roots_for(target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>) -> Vec<TreeRoot> {
+    let out: Vec<TreeRoot> = []
     match target {
         .Windows => {
             for i in 0..volumes.len() {
                 let v = volumes[i]
-                out.push((v.name.clone(), v.path.clone(), v.eject, .Some(i)))
+                out.push(TreeRoot { name: v.name.clone(), path: v.path.clone(), eject: v.eject, vol_ix: .Some(i) })
             }
         }
         .Mac => {
-            out.push(("Macintosh HD", std.path.OsPath.from_str("/"), false, .None))
+            let label = if boot_name is .Some(n) && !n.is_empty() { n.clone() } else { "Macintosh HD" }
+            out.push(TreeRoot { name: label, path: std.path.OsPath.from_str("/"), eject: false, vol_ix: .None })
             for i in 0..volumes.len() {
                 let v = volumes[i]
                 if v.path.eq_bytes("/") { continue }
-                out.push((v.name.clone(), v.path.clone(), v.eject, .Some(i)))
+                out.push(TreeRoot { name: v.name.clone(), path: v.path.clone(), eject: v.eject, vol_ix: .Some(i) })
             }
         }
         .Linux => {
-            out.push(("File System", std.path.OsPath.from_str("/"), false, .None))
+            out.push(TreeRoot { name: "File System", path: std.path.OsPath.from_str("/"), eject: false, vol_ix: .None })
             for i in 0..volumes.len() {
                 let v = volumes[i]
                 if v.path.eq_bytes("/") { continue }
-                out.push((v.name.clone(), v.path.clone(), v.eject, .Some(i)))
+                out.push(TreeRoot { name: v.name.clone(), path: v.path.clone(), eject: v.eject, vol_ix: .Some(i) })
             }
         }
     }
     out
 }
 
-/// Flattens the visible tree rows for the current platform's roots and `volumes`.
-pub fn Tree.flatten(t: Tree, volumes: Vec<satchel.volumes.Volume>) -> Vec<FlatRow> {
-    t.flatten_roots(Tree.roots(volumes))
+/// Flattens all visible tree rows for the current platform's roots and `volumes`.
+pub fn Tree.flatten(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>) -> Vec<FlatRow> {
+    t.flatten_range(volumes, boot_name, 0, std.u64.MAX).0
 }
 
-/// Flattens the visible tree rows starting from explicit `roots`.
-pub fn Tree.flatten_roots(t: Tree, roots: Vec<(str, std.path.OsPath, bool, Option<u64>)>) -> Vec<FlatRow> {
+/// Flattens visible tree rows intersecting `[start, end)`, avoiding cloning offscreen rows.
+/// Returns `(rows_in_range, total_row_count)`.
+pub fn Tree.flatten_range(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, start: u64, end: u64) -> (Vec<FlatRow>, u64) {
+    t.flatten_roots_range(Tree.roots(volumes, boot_name), start, end)
+}
+
+/// Flattens all visible tree rows starting from explicit `roots`.
+pub fn Tree.flatten_roots(t: Tree, roots: Vec<TreeRoot>) -> Vec<FlatRow> {
+    t.flatten_roots_range(roots, 0, std.u64.MAX).0
+}
+
+/// Flattens visible tree rows intersecting `[start, end)` from explicit `roots`, avoiding cloning
+/// offscreen rows. Returns `(rows_in_range, total_row_count)`.
+pub fn Tree.flatten_roots_range(t: Tree, roots: Vec<TreeRoot>, start: u64, end: u64) -> (Vec<FlatRow>, u64) {
     let out: Vec<FlatRow> = []
-    for (name, path, eject, vol_ix) in roots {
-        if t.find(path) is .Some(ni) {
-            let node = t.nodes[ni]
-            let expandable = node.loading || !node.children.is_empty() || node.error is .Some(_)
-            out.push(FlatRow { depth: 0, expanded: true, expandable, kind: .Root { name: name.clone(), path: path.clone(), eject, vol_ix } })
-            flatten_children(t, node, 1, mut out)
+    let idx: u64 = 0
+    for r in roots {
+        if t.find(r.path, r.path) is .Some(ni) {
+            if idx >= start && idx < end {
+                let node = t.nodes[ni]
+                let expandable = node.loading || !node.children.is_empty() || node.error is .Some(_)
+                out.push(FlatRow {
+                    root: r.path.clone(), depth: 0, expanded: true, expandable
+                    kind: .Root { name: r.name.clone(), path: r.path.clone(), eject: r.eject, vol_ix: r.vol_ix }
+                })
+            }
+            idx += 1
+            flatten_children_range(t, ni, 1, start, end, mut idx, mut out)
         } else {
-            out.push(FlatRow { depth: 0, expanded: false, expandable: true, kind: .Root { name: name.clone(), path: path.clone(), eject, vol_ix } })
+            if idx >= start && idx < end {
+                out.push(FlatRow {
+                    root: r.path.clone(), depth: 0, expanded: false, expandable: true
+                    kind: .Root { name: r.name.clone(), path: r.path.clone(), eject: r.eject, vol_ix: r.vol_ix }
+                })
+            }
+            idx += 1
+        }
+    }
+    (out, idx)
+}
+
+priv fn flatten_children_range(t: Tree, ni: u64, depth: u64, start: u64, end: u64, mut idx: u64, mut out: Vec<FlatRow>) {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() {
+        if idx >= start && idx < end {
+            out.push(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .Loading { parent: node.path.clone() } })
+        }
+        idx += 1
+        return
+    }
+    if node.error is .Some(say) {
+        if idx >= start && idx < end {
+            out.push(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .Error { parent: node.path.clone(), say: say.clone() } })
+        }
+        idx += 1
+        return
+    }
+    let n = node.children.len()
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if idx + n > start && idx < end {
+            let lo = if start > idx { start - idx } else { 0 }
+            let hi = std.num.min(n, end - idx)
+            for k in lo..hi {
+                let child = node.children[k]
+                out.push(FlatRow {
+                    root: node.root.clone(), depth, expanded: false, expandable: depth < MAX_DEPTH
+                    kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                })
+            }
+        }
+        idx += n
+    } else {
+        for child in node.children {
+            if t.find(node.root, child.path) is .Some(ci) {
+                if idx >= start && idx < end {
+                    let cn = t.nodes[ci]
+                    let expandable = cn.loading || !cn.children.is_empty() || cn.error is .Some(_)
+                    out.push(FlatRow {
+                        root: node.root.clone(), depth, expanded: true, expandable
+                        kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                    })
+                }
+                idx += 1
+                flatten_children_range(t, ci, depth + 1, start, end, mut idx, mut out)
+            } else {
+                if idx >= start && idx < end {
+                    out.push(FlatRow {
+                        root: node.root.clone(), depth, expanded: false, expandable: true
+                        kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                    })
+                }
+                idx += 1
+            }
+        }
+    }
+    if node.more > 0 {
+        if idx >= start && idx < end {
+            out.push(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .More { parent: node.path.clone(), count: node.more } })
+        }
+        idx += 1
+    }
+}
+
+/// Computes the exact slice of visible tree rows intersecting the sidebar viewport without cloning
+/// offscreen rows.
+pub fn Tree.slice(
+    t: Tree,
+    volumes: Vec<satchel.volumes.Volume>,
+    boot_name: Option<str>,
+    over: f32,
+    at: f32,
+    room: f32,
+    step: f32,
+    folder_h: f32,
+    note_h: f32,
+    gap: f32,
+) -> TreeSlice {
+    t.slice_roots(Tree.roots(volumes, boot_name), over, at, room, step, folder_h, note_h, gap)
+}
+
+pub fn Tree.slice_roots(
+    t: Tree,
+    roots: Vec<TreeRoot>,
+    over: f32,
+    at: f32,
+    room: f32,
+    step: f32,
+    folder_h: f32,
+    note_h: f32,
+    gap: f32,
+) -> TreeSlice {
+    let (fs, ns) = (folder_h + gap, note_h + gap)
+    let all = measure_roots(t, roots, fs, ns)
+    let clamped = std.f32.clamp(at, 0.0, std.f32.max(over + all - room, 0.0))
+    let (from, to) = (clamped - step - over, clamped + room + 2.0 * step - over)
+    let out = TreeSlice { rows: [], above: 0.0, below: 0.0, total_h: all }
+    let y: f32 = 0.0
+    let done = false
+    for r in roots {
+        if done { break }
+        let next = y + fs
+        if next <= from {
+            out.above = next
+        } else if y >= to {
+            out.below = all - y
+            done = true
+            break
+        } else {
+            let (expanded, expandable) = match t.find(r.path, r.path) {
+                .Some(ni) => {
+                    let node = t.nodes[ni]
+                    (true, node.loading || !node.children.is_empty() || node.error is .Some(_))
+                }
+                .None => (false, true)
+            }
+            out.rows.push(FlatRow {
+                root: r.path.clone(), depth: 0, expanded, expandable
+                kind: .Root { name: r.name.clone(), path: r.path.clone(), eject: r.eject, vol_ix: r.vol_ix }
+            })
+        }
+        y = next
+        if t.find(r.path, r.path) is .Some(ni) {
+            slice_children(t, ni, 1, from, to, all, fs, ns, mut y, mut done, mut out)
         }
     }
     out
 }
 
-priv fn flatten_children(t: Tree, node: NodeState, depth: u64, mut out: Vec<FlatRow>) {
+priv fn measure_roots(t: Tree, roots: Vec<TreeRoot>, fs: f32, ns: f32) -> f32 {
+    let total: f32 = 0.0
+    for r in roots {
+        total += fs
+        if t.find(r.path, r.path) is .Some(ni) { total += measure_children(t, ni, 1, fs, ns) }
+    }
+    total
+}
+
+priv fn measure_children(t: Tree, ni: u64, depth: u64, fs: f32, ns: f32) -> f32 {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return ns }
+    if node.error is .Some(_) { return ns }
+    let total: f32 = 0.0
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        total += node.children.len().to_f32() * fs
+    } else {
+        for child in node.children {
+            total += fs
+            if t.find(node.root, child.path) is .Some(ci) { total += measure_children(t, ci, depth + 1, fs, ns) }
+        }
+    }
+    if node.more > 0 { total += ns }
+    total
+}
+
+priv fn slice_children(
+    t: Tree, ni: u64, depth: u64, from: f32, to: f32, all: f32, fs: f32, ns: f32, mut y: f32, mut done: bool, mut out: TreeSlice,
+) {
+    if done { return }
+    let node = t.nodes[ni]
     if node.loading && node.children.is_empty() {
-        out.push(FlatRow { depth, expanded: false, expandable: false, kind: .Loading { parent: node.path.clone() } })
+        let next = y + ns
+        if next <= from { out.above = next }
+        else if y >= to { out.below = all - y; done = true; return }
+        else { out.rows.push(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .Loading { parent: node.path.clone() } }) }
+        y = next
         return
     }
     if node.error is .Some(say) {
-        out.push(FlatRow { depth, expanded: false, expandable: false, kind: .Error { parent: node.path.clone(), say: say.clone() } })
+        let next = y + ns
+        if next <= from { out.above = next }
+        else if y >= to { out.below = all - y; done = true; return }
+        else { out.rows.push(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .Error { parent: node.path.clone(), say: say.clone() } }) }
+        y = next
         return
     }
-    for child in node.children {
-        if depth < MAX_DEPTH && t.find(child.path) is .Some(ci) {
-            let cn = t.nodes[ci]
-            let expandable = cn.loading || !cn.children.is_empty() || cn.error is .Some(_)
-            out.push(FlatRow { depth, expanded: true, expandable, kind: .Folder { name: child.name.clone(), path: child.path.clone() } })
-            flatten_children(t, cn, depth + 1, mut out)
+    let n = node.children.len()
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        let block_h = n.to_f32() * fs
+        if y + block_h <= from {
+            y += block_h
+            out.above = y
+        } else if y >= to {
+            out.below = all - y
+            done = true
+            return
         } else {
-            out.push(FlatRow { depth, expanded: false, expandable: depth < MAX_DEPTH, kind: .Folder { name: child.name.clone(), path: child.path.clone() } })
+            let start_k: u64 = if from > y + fs {
+                std.num.min(std.f32.floor((from - y) / fs).to_u64().saturating_sub(1), n)
+            } else { 0 }
+            if start_k > 0 {
+                y += start_k.to_f32() * fs
+                out.above = y
+            }
+            for k in start_k..n {
+                let next = y + fs
+                if next <= from {
+                    out.above = next
+                } else if y >= to {
+                    out.below = all - y
+                    done = true
+                    return
+                } else {
+                    let child = node.children[k]
+                    out.rows.push(FlatRow {
+                        root: node.root.clone(), depth, expanded: false, expandable: depth < MAX_DEPTH
+                        kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                    })
+                }
+                y = next
+            }
+        }
+    } else {
+        for child in node.children {
+            if done { return }
+            let next = y + fs
+            let ci_opt = t.find(node.root, child.path)
+            if next <= from {
+                out.above = next
+            } else if y >= to {
+                out.below = all - y
+                done = true
+                return
+            } else {
+                let (expanded, expandable) = match ci_opt {
+                    .Some(ci) => {
+                        let cn = t.nodes[ci]
+                        (true, cn.loading || !cn.children.is_empty() || cn.error is .Some(_))
+                    }
+                    .None => (false, true)
+                }
+                out.rows.push(FlatRow {
+                    root: node.root.clone(), depth, expanded, expandable
+                    kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                })
+            }
+            y = next
+            if ci_opt is .Some(ci) {
+                slice_children(t, ci, depth + 1, from, to, all, fs, ns, mut y, mut done, mut out)
+            }
+        }
+    }
+    if !done && node.more > 0 {
+        let next = y + ns
+        if next <= from { out.above = next }
+        else if y >= to { out.below = all - y; done = true; return }
+        else { out.rows.push(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .More { parent: node.path.clone(), count: node.more } }) }
+        y = next
+    }
+}
+
+/// Finds the single visible row at vertical offset `target_y` (relative to the start of the tree)
+/// without flattening or cloning any other row. Used by tooltips on pointer hover.
+pub fn Tree.row_at_y(
+    t: Tree,
+    volumes: Vec<satchel.volumes.Volume>,
+    boot_name: Option<str>,
+    target_y: f32,
+    folder_h: f32,
+    note_h: f32,
+    gap: f32,
+) -> Option<FlatRow> {
+    t.row_at_y_roots(Tree.roots(volumes, boot_name), target_y, folder_h, note_h, gap)
+}
+
+pub fn Tree.row_at_y_roots(t: Tree, roots: Vec<TreeRoot>, target_y: f32, folder_h: f32, note_h: f32, gap: f32) -> Option<FlatRow> {
+    if target_y < 0.0 { return .None }
+    let (fs, ns) = (folder_h + gap, note_h + gap)
+    let y: f32 = 0.0
+    for r in roots {
+        if target_y < y + fs {
+            let (expanded, expandable) = match t.find(r.path, r.path) {
+                .Some(ni) => {
+                    let node = t.nodes[ni]
+                    (true, node.loading || !node.children.is_empty() || node.error is .Some(_))
+                }
+                .None => (false, true)
+            }
+            return .Some(FlatRow {
+                root: r.path.clone(), depth: 0, expanded, expandable
+                kind: .Root { name: r.name.clone(), path: r.path.clone(), eject: r.eject, vol_ix: r.vol_ix }
+            })
+        }
+        y += fs
+        if t.find(r.path, r.path) is .Some(ni) {
+            if find_child_at_y(t, ni, 1, target_y, fs, ns, mut y) is .Some(found) { return .Some(move found) }
+        }
+    }
+    .None
+}
+
+priv fn find_child_at_y(t: Tree, ni: u64, depth: u64, target_y: f32, fs: f32, ns: f32, mut y: f32) -> Option<FlatRow> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() {
+        if target_y < y + ns {
+            return .Some(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .Loading { parent: node.path.clone() } })
+        }
+        y += ns
+        return .None
+    }
+    if node.error is .Some(say) {
+        if target_y < y + ns {
+            return .Some(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .Error { parent: node.path.clone(), say: say.clone() } })
+        }
+        y += ns
+        return .None
+    }
+    let n = node.children.len()
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        let block_h = n.to_f32() * fs
+        if target_y < y + block_h {
+            let k = std.num.min(std.f32.floor((target_y - y) / fs).to_u64(), n - 1)
+            let child = node.children[k]
+            return .Some(FlatRow {
+                root: node.root.clone(), depth, expanded: false, expandable: depth < MAX_DEPTH
+                kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+            })
+        }
+        y += block_h
+    } else {
+        for child in node.children {
+            let ci_opt = t.find(node.root, child.path)
+            if target_y < y + fs {
+                let (expanded, expandable) = match ci_opt {
+                    .Some(ci) => {
+                        let cn = t.nodes[ci]
+                        (true, cn.loading || !cn.children.is_empty() || cn.error is .Some(_))
+                    }
+                    .None => (false, true)
+                }
+                return .Some(FlatRow {
+                    root: node.root.clone(), depth, expanded, expandable
+                    kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                })
+            }
+            y += fs
+            if ci_opt is .Some(ci) {
+                if find_child_at_y(t, ci, depth + 1, target_y, fs, ns, mut y) is .Some(found) { return .Some(move found) }
+            }
         }
     }
     if node.more > 0 {
-        out.push(FlatRow { depth, expanded: false, expandable: false, kind: .More { parent: node.path.clone(), count: node.more } })
+        if target_y < y + ns {
+            return .Some(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .More { parent: node.path.clone(), count: node.more } })
+        }
+        y += ns
     }
+    .None
 }
 
-/// Reads immediate subdirectories of `path`, skipping files (and hidden folders unless `show_hidden`),
-/// sorting alphabetically case-insensitively (natural order), and capping at [`MAX_CHILDREN`].
-/// Honors `stop` between every directory entry. Call only on a worker thread.
-pub fn read_dirs(path: std.path.OsPath, show_hidden: bool, stop: satchel.Stop) -> Result<(Vec<Child>, u64), str> needs { satchel.Os } {
+// ---- Bounded worker-side directory listing -----------------------------------------------------
+
+priv fn cmp_dir(a_low: str, a_name: str, b_low: str, b_name: str) -> std.Ordering {
+    let c = satchel.fs.natural(a_low, b_low)
+    if c is .Equal { a_name.cmp(b_name) } else { c }
+}
+
+priv fn sort_dir_buf(mut dirs: Vec<(str, str, std.path.OsPath)>) {
+    dirs.sort_by { a, b => cmp_dir(a.0, a.1, b.0, b.1) }
+}
+
+/// Reads immediate subdirectories of `path`, skipping files (and hidden folders unless
+/// `show_hidden`), keeping the naturally-smallest [`MAX_CHILDREN`] directories in bounded
+/// O(`MAX_CHILDREN`) memory, and capturing the folder's [`satchel.noclobber.DirId`]. Honors `stop`
+/// between every entry and before every compaction sort. Call only on a worker thread.
+pub fn read_dirs(path: std.path.OsPath, show_hidden: bool, stop: satchel.Stop) -> Result<ReadDirs, str> needs { satchel.Os } {
     read_dirs_capped(path, show_hidden, stop, MAX_CHILDREN)
 }
 
-/// [`read_dirs`] with an explicit child cap, for testing overflow behavior without creating 500+
-/// folders on disk.
-pub fn read_dirs_capped(path: std.path.OsPath, show_hidden: bool, stop: satchel.Stop, limit: u64) -> Result<(Vec<Child>, u64), str> needs { satchel.Os } {
+/// [`read_dirs`] with an explicit child cap, for testing bounded compaction and overflow behavior
+/// without creating 500+ folders on disk.
+pub fn read_dirs_capped(path: std.path.OsPath, show_hidden: bool, stop: satchel.Stop, limit: u64) -> Result<ReadDirs, str> needs { satchel.Os } {
+    let cap: u64 = if limit == 0 { 0 } else if limit > std.u64.MAX / 2 { limit } else { limit * 2 }
     let dirs: Vec<(str, str, std.path.OsPath)> = []
+    let total: u64 = 0
+    let compacted = false
     let stopped = false
     let err: Option<str> = try {
         satchel.fs.each(path, { move e =>
             if stop.now() { stopped = true; return false }
             if !e.is_dir { return true }
             if !show_hidden && e.hidden { return true }
+            total += 1
+            if limit == 0 { return true }
+            if compacted && cmp_dir(e.lower, e.name, dirs[limit - 1].0, dirs[limit - 1].1) is .Greater {
+                return true
+            }
             dirs.push((e.lower, e.name, path.join_path(e.os)))
+            if dirs.len() >= cap {
+                if stop.now() { stopped = true; return false }
+                sort_dir_buf(mut dirs)
+                dirs.truncate(limit)
+                compacted = true
+            }
             true
         })?
         .None
     } catch { e => .Some(e.say) }
     if stopped || stop.now() { return .Err("stopped") }
     if move err is .Some(say) { return .Err(move say) }
-    dirs.sort_by { a, b =>
-        let c = satchel.fs.natural(a.0, b.0)
-        if c is .Equal { a.1.cmp(b.1) } else { c }
+    if dirs.len() > 1 {
+        if stop.now() { return .Err("stopped") }
+        sort_dir_buf(mut dirs)
     }
-    let total = dirs.len()
+    if dirs.len() > limit { dirs.truncate(limit) }
+    if stop.now() { return .Err("stopped") }
+    let dir_id = satchel.noclobber.dir_id(path)
     let more: u64 = if total > limit { total - limit } else { 0 }
-    let keep = std.num.min(total, limit)
-    let out: Vec<Child> = Vec.with_capacity(keep)
-    for i in 0..keep { out.push(Child { name: dirs[i].1.clone(), path: dirs[i].2.clone() }) }
-    .Ok((move out, more))
+    let out: Vec<Child> = Vec.with_capacity(dirs.len())
+    for d in dirs { out.push(Child { name: d.1.clone(), path: d.2.clone() }) }
+    .Ok(ReadDirs { children: move out, more, dir_id })
 }

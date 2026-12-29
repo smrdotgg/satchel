@@ -11,7 +11,7 @@ pub enum SideMsg {
     /// A right press on the Trash, at a point of the window.
     TrashMenu { x: f32, y: f32 }
     /// Toggle expand/collapse of a folder in the sidebar file tree.
-    TreeToggle(std.path.OsPath)
+    TreeToggle { root: std.path.OsPath, path: std.path.OsPath }
     /// Navigate the active pane to a folder in the sidebar file tree.
     TreeGo(std.path.OsPath)
     /// A right press on a folder in the sidebar file tree.
@@ -25,7 +25,7 @@ priv const FOOT_H: f32 = 28.0
 const EJECT_W: f32 = 18.0
 /// The room at each side of the places, and between two of them.
 const PLACES_PAD: f32 = 8.0
-priv const PLACES_GAP: f32 = 1.0
+const PLACES_GAP: f32 = 1.0
 
 fn sidebar_strip_h(macos: bool) -> f32 { if macos { BAR_H } else { STRIP_H } }
 
@@ -46,14 +46,13 @@ pub fn sidebar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.
     let drives = s.panes[s.active].f.is_drives()
     side_pick(mut v, "drives", l.labels().drives_title(), drives, l, .Side(.Drives))
     if l.sidebar_tree() {
-        let rows = s.tree.flatten(s.volumes)
         let names = advances(mut v, l, BODY)
         // Over the tree: both headings, the favorites, the Trash and the drives.
         let over = 2.0 * (heading_h(l) + PLACES_GAP) + (s.places.len() + (if s.trash_place is .Some(_) { 2 } else { 1 })).to_f32() * (PLACE_ROW.h + PLACES_GAP)
         let room = std.f32.max(s.size[1] - sidebar_strip_h(std.os.target() is .MacOs) - 2.0 * FOOT_H - 1.0, 0.0)
-        let on = tree_span(rows, over, s.side_at, room)
+        let on = s.tree.slice(s.volumes, s.boot_name, over, s.side_at, room, SIDE_STEP, PLACE_ROW.h, TREE_NOTE_H, PLACES_GAP)
         if on.above > 0.0 { v.spacer("tree-above", .Fill, .Fixed(on.above - PLACES_GAP)) }
-        for i in on.first..on.end { tree_row(mut v, s, i, rows[i], names, l) }
+        for row in on.rows { tree_row(mut v, s, row, names, l) }
         if on.below > 0.0 { v.spacer("tree-below", .Fill, .Fixed(on.below - PLACES_GAP)) }
     } else {
         for i in s.places.len()..satchel.sidebar.place_count(s.places, s.volumes) { place_row(mut v, s, home, i, l) }
@@ -164,34 +163,8 @@ priv const CHEVRON_W: f32 = 16.0
 priv const CHEVRON_H: f32 = 24.0
 const TREE_ICON: f32 = 14.0
 
-/// The rows of the tree that are built, `first..end`, and how tall those before and after them are.
-@derive(Copy, Eq, Show)
-struct TreeSpan { first: u64, end: u64, above: f32, below: f32 }
-
 /// How far the sidebar scrolls before other rows of its tree are built: about ten of them.
 priv const SIDE_STEP: f32 = 270.0
-
-/// Which of `rows` are built, with `over` points of the sidebar above them, scrolled down by `at` and `room` points
-/// tall: those in sight and a step more each way. A tree can have thousands.
-fn tree_span(rows: Vec<satchel.tree.FlatRow>, over: f32, at: f32, room: f32) -> TreeSpan {
-    let all: f32 = 0.0
-    for r in rows { all += tree_row_h(r) + PLACES_GAP }
-    // Folders closed since it was scrolled leave less to scroll.
-    let at = std.f32.clamp(at, 0.0, std.f32.max(over + all - room, 0.0))
-    let (from, to) = (at - SIDE_STEP - over, at + room + 2.0 * SIDE_STEP - over)
-    let span = TreeSpan { first: rows.len(), end: rows.len(), above: 0.0, below: 0.0 }
-    let y: f32 = 0.0
-    for i in 0..rows.len() {
-        let next = y + tree_row_h(rows[i]) + PLACES_GAP
-        if next <= from { span.above = next }
-        else if y >= to { span.end = i; span.below = all - y; break }
-        else if span.first == rows.len() { span.first = i }
-        y = next
-    }
-    span
-}
-
-priv fn tree_row_h(r: satchel.tree.FlatRow) -> f32 { if r.kind is .Root { .. } | .Folder { .. } { PLACE_ROW.h } else { TREE_NOTE_H } }
 
 /// Takes in how far the sidebar is scrolled in `scene`. True when other rows of its tree are to be built for it.
 pub fn follow_sidebar(mut s: satchel.app.State, scene: ui.Scene<satchel.app.Msg>) -> bool {
@@ -215,33 +188,35 @@ fn tree_text_x(depth: u64) -> f32 { TREE_X + tree_indent(depth) + CHEVRON_W + 1.
 
 /// A row of the file tree: a drive or a folder, or what there is to say instead of the folders in one.
 /// `names` measures the names ([`advances`] of [`BODY`]).
-priv fn tree_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, i: u64, row: satchel.tree.FlatRow, names: Advances, l: Look) {
+priv fn tree_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, row: satchel.tree.FlatRow, names: Advances, l: Look) {
+    let key = row.key()
     match row.kind {
-        .Root { name, path, eject, vol_ix } => tree_folder(mut v, s, i, row, name, path, true, if vol_ix is .Some(k) { .Some(s.places.len() + k) } else { .None }, eject, names, l)
-        .Folder { name, path } => tree_folder(mut v, s, i, row, name, path, false, .None, false, names, l)
-        .Loading { .. } => tree_note(mut v, i, row.depth, "Loading…", l)
-        .Empty { .. } => tree_note(mut v, i, row.depth, "Empty", l)
-        .Error { say, .. } => tree_note(mut v, i, row.depth, plain_reason(say), l)
-        .More { parent, count } => tree_more(mut v, i, row.depth, parent, count, l)
+        .Root { name, path, eject, vol_ix } => tree_folder(mut v, s, key, row, name, path, true, if vol_ix is .Some(k) { .Some(s.places.len() + k) } else { .None }, eject, names, l)
+        .Folder { name, path } => tree_folder(mut v, s, key, row, name, path, false, .None, false, names, l)
+        .Loading { .. } => tree_note(mut v, key, row.depth, "Loading…", l)
+        .Empty { .. } => tree_note(mut v, key, row.depth, "Empty", l)
+        .Error { say, .. } => tree_note(mut v, key, row.depth, plain_reason(say), l)
+        .More { parent, count } => tree_more(mut v, key, row.depth, parent, count, l)
     }
 }
 
-/// The part of the sidebar's list that row `i` of the file tree is: a volume's is the place it is.
-fn tree_part(places: ui.Id, s: satchel.app.State, i: u64, row: satchel.tree.FlatRow) -> ui.Id {
-    if row.kind is .Root { vol_ix: .Some(k), .. } { places.child("place").index(s.places.len() + k) } else { places.child("tree").index(i) }
+/// The part of the sidebar's list that `row` of the file tree is: a volume's is the place it is,
+/// and every other tree row uses its deterministic non-positional [`satchel.tree.FlatRow.key`].
+fn tree_part(places: ui.Id, s: satchel.app.State, row: satchel.tree.FlatRow) -> ui.Id {
+    if row.kind is .Root { vol_ix: .Some(k), .. } { places.child("place").index(s.places.len() + k) } else { places.child("tree").index(row.key()) }
 }
 
 /// A folder of the tree, `root`: a drive. A press on its chevron opens or closes it here; one anywhere else on the
 /// row goes there. `place`: which place it is, when it's a volume, whose menu it then has.
 priv fn tree_folder(
-    mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, i: u64, row: satchel.tree.FlatRow, name: str, path: std.path.OsPath, root: bool, place: Option<u64>, eject: bool, names: Advances, l: Look,
+    mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, key: u64, row: satchel.tree.FlatRow, name: str, path: std.path.OsPath, root: bool, place: Option<u64>, eject: bool, names: Advances, l: Look,
 ) {
     let how = PickRow { radius: l.control_radius(), ..PLACE_ROW }
     let here = path == s.panes[s.active].f.cwd
     let c = place_shade(here, false, l)
     let box = match place {
         .Some(k) => v.open_stack_at("place", k, ui.Box { w: .Fill, h: .Fixed(how.h) })
-        .None => v.open_stack_at("tree", i, ui.Box { w: .Fill, h: .Fixed(how.h) })
+        .None => v.open_stack_at("tree", key, ui.Box { w: .Fill, h: .Fixed(how.h) })
     }
     let left = tree_text_x(row.depth)
     let right = how.x + if eject { EJECT_W + 4.0 } else { 0.0 }
@@ -259,7 +234,7 @@ priv fn tree_folder(
         // Its own press, over the row's: opening a folder here never goes to it.
         let at = v.open_row("chev", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } })
         let s = v.style(hovers(ui.Style { radius: l.control_radius(), color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }, on, CLEAR))
-        let toggle: satchel.app.Msg = .Side(.TreeToggle(path.clone()))
+        let toggle: satchel.app.Msg = .Side(.TreeToggle { root: row.root.clone(), path: path.clone() })
         v.button_box("toggle", if row.expanded { "Collapse $name" } else { "Expand $name" }, .Fixed(CHEVRON_W), .Fixed(CHEVRON_H), s, toggle.clone())
         on_down_over(mut v, l, toggle, { x, y => tree_menu_at(place, path, x, y) })
         v.end(move at)
@@ -304,8 +279,8 @@ priv fn cut_short(mut v: ui.View<satchel.app.Msg>, cut: bool) { if cut { v.space
 fn plain_reason(say: str) -> str { match (try say.find(" (os error ")).ok() { .Some(at) => say[0..at].clone(), .None => say.clone() } }
 
 /// What's said in place of the folders in one, under its name. It has the row's whole end, so that the common ones fit.
-priv fn tree_note(mut v: ui.View<satchel.app.Msg>, i: u64, depth: u64, text: str, l: Look) {
-    let box = v.open_stack_at("tree", i, ui.Box { w: .Fill, h: .Fixed(TREE_NOTE_H) })
+priv fn tree_note(mut v: ui.View<satchel.app.Msg>, key: u64, depth: u64, text: str, l: Look) {
+    let box = v.open_stack_at("tree", key, ui.Box { w: .Fill, h: .Fixed(TREE_NOTE_H) })
     let left = note_x(depth)
     let s = v.style(still(ui.Style { font: l.font(SMALL, .Left), color: .Some(l.flat(l.t.text_secondary)), pad: ui.Insets { left, right: 0.0, ..raised(l.lift_in(SMALL, TREE_NOTE_H)) }, ..ui.Style {} }))
     v.text_box("note", text, .Fill, .Fill, s)
@@ -318,14 +293,14 @@ priv fn tree_note(mut v: ui.View<satchel.app.Msg>, i: u64, depth: u64, text: str
     v.end(move box)
 }
 
-priv const TREE_NOTE_H: f32 = 22.0
+const TREE_NOTE_H: f32 = 22.0
 
 /// Where a note `depth` down starts: under the name of the folder it's about.
 fn note_x(depth: u64) -> f32 { tree_text_x(if depth > 0 { depth - 1 } else { 0 }) }
 
 /// There are `count` more folders in `parent` than the tree shows: a press goes there, where they all are.
-priv fn tree_more(mut v: ui.View<satchel.app.Msg>, i: u64, depth: u64, parent: std.path.OsPath, count: u64, l: Look) {
-    let box = v.open_stack_at("tree", i, ui.Box { w: .Fill, h: .Fixed(TREE_NOTE_H) })
+priv fn tree_more(mut v: ui.View<satchel.app.Msg>, key: u64, depth: u64, parent: std.path.OsPath, count: u64, l: Look) {
+    let box = v.open_stack_at("tree", key, ui.Box { w: .Fill, h: .Fixed(TREE_NOTE_H) })
     let base = ui.Style { radius: l.control_radius(), font: l.font(SMALL, .Left), color: .Some(l.t.text_secondary), pad: ui.Insets { left: note_x(depth), right: 0.0, ..raised(l.lift_in(SMALL, TREE_NOTE_H)) }, ..ui.Style {} }
     let s = v.style(hovers(base, l, CLEAR))
     let go: satchel.app.Msg = .Side(.TreeGo(parent.clone()))
