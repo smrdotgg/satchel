@@ -157,13 +157,46 @@ test "what's said of a control the pointer rests on" {
 
 test "the sidebar leaves room at the top for macOS window buttons" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
-        let g = sized([], 980.0, 620.0)?
+        let g = sized(["one.txt", "two.txt"], 520.0, 320.0)?
         let want = sidebar_strip_h(std.os.target() is .MacOs)
         let strip = g.rect(g.part("sidebar/all/strip"))
         let places = g.rect(g.part("sidebar/all/places"))
         let fav = g.rect(g.part("sidebar/all/places/favorites"))
         assert strip.y == 0.0 && strip.h == want
         assert places.y == want && fav.y >= want
+
+        // A scrolled-out missing favorite must not trigger its tooltip inside the reserved top strip.
+        let list: Vec<(str, std.path.OsPath)> = [("Gone", g.rig.path("gone"))]
+        for i in 0..12 { list.push(("Dir $i", g.rig.home.clone())) }
+        g.rig.s.places = move list
+        g.show()
+        let first = g.place(0)
+        g.click(first.0, first.1)
+        g.settle()
+        let home = g.rig.home.clone()
+        assert tip_at(g.w, g.rig.s, home, first.0, first.1) is .Some(_)
+        g.to(80.0, places.y + 40.0)
+        g.wheel(0.0, 40.0, PLAIN)
+        let gone_row = g.rect(g.part("sidebar/all/places").child("place").index(0))
+        let probe_y = std.f32.max(gone_row.y + 2.0, 1.0)
+        assert holds(gone_row, 40.0, probe_y) && probe_y < places.y
+        assert tip_at(g.w, g.rig.s, home, 40.0, probe_y) is .None
+
+        // Context menus in a short window stay below the macOS top band whenever they enter the sidebar.
+        let floor = menu_top_min(std.os.target() is .MacOs)
+        let lower = g.place(6)
+        g.click_with(20.0, lower.1, OTHER)
+        assert g.rig.s.menu is .Some(_)
+        let side_menu = g.rect(ui.key("window").child("menu").child("card"))
+        assert side_menu.x < SIDEBAR_W && side_menu.y >= floor
+        g.key("escape")
+        assert g.rig.s.menu is .None
+        // A tall file menu that flips left into the sidebar stays below the top band too.
+        let row = g.row(0, 130.0)
+        g.click_with(row.0, row.1, OTHER)
+        assert g.rig.s.menu is .Some(_)
+        let file_menu = g.rect(ui.key("window").child("menu").child("card"))
+        assert file_menu.x < SIDEBAR_W && file_menu.y >= floor
         g.close()
     }
 }
