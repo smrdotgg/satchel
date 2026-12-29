@@ -48,8 +48,8 @@ priv const ICONS_ONLY: str = "Icon sizes are for the icon view (As Icons)"
 
 /// Whether `cmd` is one of these.
 fn boxed(cmd: satchel.commands.Cmd) -> bool {
-    cmd is .Palette | .Jump | .ClearJump | .SelectPattern | .InvertSelection | .SelectKind | .Settings | .CheckUpdates
-        | .TogglePreview | .ClosePreview | .Info | .LargerIcons | .SmallerIcons | .ResetColumns | .SidebarAdd | .SidebarRemove
+    cmd is .Palette | .Jump | .ClearJump | .SelectPattern | .InvertSelection | .SelectKind | .Settings | .Shortcuts | .CheckUpdates
+        | .TogglePreview | .ClosePreview | .Info | .LargerIcons | .SmallerIcons | .ZoomIn | .ZoomOut | .ZoomReset | .ResetColumns | .SidebarAdd | .SidebarRemove
         || satchel.listcols.Field.of_cmd(cmd) is .Some(_)
 }
 
@@ -58,7 +58,10 @@ fn State.box_unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
     let f = s.panes[s.active].f
     let drives = f.is_drives()
     match cmd {
-        .Palette | .Settings | .CheckUpdates | .ClearJump => .None
+        .Palette | .Settings | .Shortcuts | .CheckUpdates | .ClearJump => .None
+        .ZoomIn => no(s.settings.scale.step(1) is .None, "Already at maximum zoom")
+        .ZoomOut => no(s.settings.scale.step(-1) is .None, "Already at minimum zoom")
+        .ZoomReset => no(s.settings.scale.is_default(), "Already at 100%")
         .Jump => no(!app.history.enabled, "Jump is turned off in the settings (jump.enabled)")
         .ClosePreview => no(s.preview is .None, "The preview isn't open")
         .SidebarAdd => if drives { no(f.selected_drive() is .None, "Select a drive first") } else { no(f.updating(), UPDATING) }
@@ -92,12 +95,16 @@ fn State.run_boxed(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs 
         .InvertSelection => { s.note = .Some(satchel.select.invert_note(s.panes[ix].f.invert_selection())); s.reveal() }
         .SelectKind => { if s.panes[ix].f.select_kind() is .Some(said) { s.note = .Some(said) }; s.reveal() }
         .Settings => s.open_prefs(app)
+        .Shortcuts => s.open_shortcuts(app)
         .CheckUpdates => s.open_updates(mut app)
         .TogglePreview => s.toggle_preview(app)
         .ClosePreview => s.close_preview(app)
         .Info => s.toggle_info(mut app)
         .LargerIcons => s.step_icons(1)
         .SmallerIcons => s.step_icons(-1)
+        .ZoomIn => if s.settings.scale.step(1) is .Some(next) { s.set_scale(mut app, next) }
+        .ZoomOut => if s.settings.scale.step(-1) is .Some(next) { s.set_scale(mut app, next) }
+        .ZoomReset => s.set_scale(mut app, satchel.scale.Scale.default())
         .ResetColumns => s.reset_columns(mut app)
         .SidebarAdd => s.add_to_sidebar(mut app)
         .SidebarRemove => if s.favorite_here() is .Some(i) { s.remove_favorite(mut app, i) }

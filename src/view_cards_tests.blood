@@ -166,14 +166,19 @@ test "what a field says once its card has closed is nothing" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = cards("satchel-cards-late")?
         defer d.close()
-        for (cmd, field) in [(satchel.commands.Cmd.Palette, CardField.Palette), (.Jump, .Jump), (.SelectPattern, .Pattern)] {
+        for (cmd, field) in [(satchel.commands.Cmd.Palette, CardField.Palette), (.Jump, .Jump), (.SelectPattern, .Pattern), (.Shortcuts, .Shortcuts)] {
             d.run(cmd)
             d.key("escape")
             d.rig.on(.Box(.Typed { field, change: satchel.app.says("late") }))
             d.show()
             assert !d.rig.s.card_open()
             d.run(cmd)
-            let empty = match field { .Palette => d.rig.s.palette is .Some(p) && p.edit.value == "", .Jump => d.rig.s.jump is .Some(j) && j.edit.value == "", .Pattern => d.rig.s.pick is .Some(p) && p.edit.value == "" }
+            let empty = match field {
+                .Palette => d.rig.s.palette is .Some(p) && p.edit.value == ""
+                .Jump => d.rig.s.jump is .Some(j) && j.edit.value == ""
+                .Pattern => d.rig.s.pick is .Some(p) && p.edit.value == ""
+                .Shortcuts => d.rig.s.prefs is .Some(b) && b.tab is .Shortcuts && b.shortcuts.edit.value == ""
+            }
             assert empty
             d.key("escape")
         }
@@ -435,7 +440,7 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
         let d = cards("satchel-cards-settings")?
         defer d.close()
         d.run(.Settings)
-        assert d.rig.s.prefs == .Some(0) && d.says(SETTINGS) == "dialog, Settings"
+        assert d.rig.s.prefs is .Some(b) && b.tab is .General && b.at == 0 && d.says(SETTINGS) == "dialog, Settings"
         let rows = "$SETTINGS/settings-rows"
         assert d.says("$rows/pref-click_on_press/press").starts_with("Click on mouse down, switch") && d.says("$rows/pref-click_on_press/press").ends_with("checked")
         assert d.focused("$rows/pref-click_on_press/press")
@@ -482,6 +487,20 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
         assert d.rig.s.prefs is .None && d.rig.s.panes[0].f.view is .List
         d.run(.Settings)
         d.click(d.mid("$SETTINGS/settings-buttons/settings-done"))
+        assert d.rig.s.prefs is .None
+    }
+}
+
+test "the Shortcuts tab renders, filters, records and handles conflicts cleanly" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-shortcuts")?
+        defer d.close()
+        d.run(.Shortcuts)
+        assert d.rig.s.prefs is .Some(b) && b.tab is .Shortcuts
+        assert d.focused("$SETTINGS/shortcuts-bar/shortcuts-field")
+        assert d.idle()
+        d.type("zoom reset")
+        d.key("escape")
         assert d.rig.s.prefs is .None
     }
 }

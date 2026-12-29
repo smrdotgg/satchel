@@ -35,12 +35,24 @@ test "view settings" {
     assert bad.errors == [
         "line 2: default should be \"list\", \"icons\", \"columns\" or \"tiles\"",
         "line 3: icon_size should be \"small\", \"medium\" or \"large\"",
-        "line 4: unknown setting 'zoom' under 'view' (settings are theme, mode, default, icon_size)",
+        "line 4: unknown setting 'zoom' under 'view' (settings are theme, mode, default, icon_size, scale)",
         "line 5: theme should be \"leather\" or \"blue\"",
         "line 6: mode should be \"macos\" or \"windows\"",
     ]
     // A bad value changes nothing.
     assert bad.settings.view_default is .List && bad.settings.theme is .Leather && bad.settings.mode == satchel.mode.DEFAULT
+
+    // view.scale: whole percent 75..=160, null keeps default 100, invalid reports clear error.
+    assert json("{\"view\": {\"scale\": 75}}").settings.scale == satchel.scale.Scale { pct: 75 }
+    assert json("{\"view\": {\"scale\": 125}}").settings.scale == satchel.scale.Scale { pct: 125 }
+    assert json("{\"view\": {\"scale\": 160}}").settings.scale == satchel.scale.Scale { pct: 160 }
+    let sc_null = json("{\"view\": {\"scale\": null}}")
+    assert sc_null.errors == [] && sc_null.settings.scale == satchel.scale.Scale.default()
+    for bad_val in ["74", "161", "0", "-100", "125.5", "\"100%\"", "true"] {
+        let r = json("{\"view\": {\"scale\": $bad_val}}")
+        assert r.settings.scale == satchel.scale.Scale.default()
+        assert r.errors == ["line 1: scale should be a whole number from 75 to 160 (percent)"]
+    }
 }
 
 test "parses settings and keys" {
@@ -239,6 +251,12 @@ test "an edit changes only its own setting" {
     assert edit(.Some("{}"), .Some(old.clone()), [])? == Edited { text: "{}", took_over: false }
     let over = edit(.None, .Some(old), [])?
     assert over.took_over && json(over.text).settings == Settings { show_hidden: true }
+    // Removing a key through Change { remove: true } drops only that key and keeps comments.
+    let keyed = "{\n  // mine\n  \"keys\": {\n    \"file.copy\": [\"f8\"],\n    \"file.cut\": [\"f9\"]\n  }\n}\n"
+    let rem = edit(.Some(keyed), .None, [Change { section: "keys", name: "file.copy", value: "", remove: true }])?
+    assert rem.text.contains("// mine") && !rem.text.contains("file.copy") && rem.text.contains("file.cut")
+    let parsed_rem = json(rem.text)
+    assert parsed_rem.errors == [] && keys_of(parsed_rem, .Copy) == ["cmd+c"] && keys_of(parsed_rem, .Cut) == ["f9"]
     // One with too many mistakes to read is left behind.
     assert edit(.None, .Some("a line of words\n".repeat(20)), [])? == edit(.None, .None, [])?
 }

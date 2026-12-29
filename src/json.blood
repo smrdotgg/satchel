@@ -216,6 +216,135 @@ pub fn set(text: str, section: str, name: str, value: str) -> str fails { Proble
     }
 }
 
+/// `text` with setting `name` of section `section` removed, keeping comments, order, spacing and
+/// everything else intact. A missing section or setting leaves `text` unchanged.
+pub fn remove(text: str, section: str, name: str) -> str fails { Problem } {
+    let cur = text.clone()
+    loop {
+        let (got, problems) = move read(cur)
+        if problems.get_view(0) is .Some(p) { fail Problem { at: p.at, say: p.say.clone() } }
+        let .Some(root) = move got else { fail Problem { at: 0, say: "it's empty" } }
+        if root.as_table() is .None { fail Problem { at: root.at, say: "it should be { … }" } }
+        let .Some(t) = root.get(section) else { return cur }
+        let .Some(fields) = t.as_table() else { fail Problem { at: t.at, say: "\"$section\" should be { … }" } }
+        let .Some(i) = fields.find_index({ f => f.name == name }) else { return cur }
+        cur = remove_field(cur, t, fields[i])
+    }
+}
+
+priv fn remove_field(text: str, table: Node, f: Field) -> str {
+    let (start, end) = (f.at, f.value.end)
+    let after = skip_ws_comments(text, end)
+    let has_after_comma = after < text.len() && text.byte(after) == ','
+    if has_after_comma {
+        // Only field in the table (with trailing comma) and no comments inside: collapse to {}.
+        if skip_ws(text, table.at + 1) == start && skip_ws(text, end) == after && skip_ws(text, after + 1) == table.end - 1 {
+            return "${text[..table.at]}{}${text[table.end..]}"
+        }
+        // Comment between value and comma: preserve the comment and drop the field and comma separately.
+        if skip_ws(text, end) != after {
+            return "${text[..start]}${text[end..after]}${text[after + 1..]}"
+        }
+        let line_start = after_newline(text, start)
+        if only_horiz(text, line_start, start) {
+            if eol_after_horiz(text, after + 1) is .Some(line_end) {
+                return "${text[..line_start]}${text[line_end..]}"
+            }
+        }
+        let cut_end = skip_horiz(text, after + 1)
+        return "${text[..start]}${text[cut_end..]}"
+    }
+    // No comma after `f`: it is the last field in `table`.
+    if skip_ws(text, table.at + 1) == start && skip_ws(text, end) == table.end - 1 {
+        return "${text[..table.at]}{}${text[table.end..]}"
+    }
+    let line_start = after_newline(text, start)
+    let own_line = only_horiz(text, line_start, start)
+    match prev_comma_in_table(text, table.at + 1, start) {
+        .None => {
+            if own_line {
+                if eol_after_horiz(text, end) is .Some(line_end) {
+                    return "${text[..line_start]}${text[line_end..]}"
+                }
+            }
+            "${text[..start]}${text[end..]}"
+        }
+        .Some(cpos) => {
+            if own_line {
+                if eol_after_horiz(text, end) is .Some(line_end) {
+                    return "${text[..cpos]}${text[cpos + 1..line_start]}${text[line_end..]}"
+                }
+                if line_start > 0 {
+                    let nl = if line_start >= 2 && text.byte(line_start - 2) == '\r' { line_start - 2 } else { line_start - 1 }
+                    if cpos + 1 <= nl {
+                        return "${text[..cpos]}${text[cpos + 1..nl]}${text[end..]}"
+                    }
+                }
+            }
+            if only_horiz(text, cpos + 1, start) {
+                return "${text[..cpos]}${text[end..]}"
+            }
+            "${text[..cpos]}${text[cpos + 1..start]}${text[end..]}"
+        }
+    }
+}
+
+priv fn skip_ws(text: str, from: u64) -> u64 { text.skip_bytes(from, { c => c == ' ' || c == '\t' || c == '\r' || c == '\n' }) }
+
+priv fn skip_horiz(text: str, from: u64) -> u64 { text.skip_bytes(from, { c => c == ' ' || c == '\t' }) }
+
+priv fn only_horiz(text: str, from: u64, to: u64) -> bool { skip_horiz(text, from) >= to }
+
+/// If `from` is followed only by horizontal whitespace and a line break, returns the byte after it.
+priv fn eol_after_horiz(text: str, from: u64) -> Option<u64> {
+    let i = skip_horiz(text, from)
+    if i < text.len() && text.byte(i) == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' { return .Some(i + 2) }
+    if i < text.len() && text.byte(i) == '\n' { return .Some(i + 1) }
+    .None
+}
+
+priv fn skip_ws_comments(text: str, from: u64) -> u64 {
+    let r = Reader { i: from }
+    r.space(text)
+    r.i
+}
+
+/// The last top-level `,` in `text[from..to]`, skipping strings, comments and nested `{}`/`[]`.
+priv fn prev_comma_in_table(text: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    let depth: u64 = 0
+    let last: Option<u64> = .None
+    while i < to {
+        let c = text.byte(i)
+        if c == '"' {
+            i += 1
+            while i < to {
+                let s = text.byte(i)
+                if s == '\\' { i += 2 } else if s == '"' { i += 1; break } else { i += 1 }
+            }
+        } else if text.matches_at(i, "//") {
+            i = text.find_from("\n", i) ?? to
+        } else if text.matches_at(i, "/*") {
+            match (try text.find_from("*/", i + 2)).ok() {
+                .Some(n) => i = n + 2
+                .None => break
+            }
+        } else if c == '{' || c == '[' {
+            depth += 1
+            i += 1
+        } else if c == '}' || c == ']' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if c == ',' && depth == 0 {
+            last = .Some(i)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    last
+}
+
 /// `text` with `name` added at the end of `table`, indented as its last item is (`indent` when it
 /// has none on a line of its own).
 priv fn add(text: str, table: Node, name: str, value: str, indent: str) -> str {

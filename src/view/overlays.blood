@@ -14,7 +14,10 @@ pub fn overlays(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, app: satc
     else if s.batch is .Some(b) { batch_view(mut v, b, busy_says(s, app), s.card_scroll("batch-list"), w, l) }
     else if s.open_with is .Some(o) { open_with_view(mut v, o, s.card_scroll("open-with-list"), w, l) }
     else if s.updates is .Some(u) { update_view(mut v, u, w, l) }
-    else if s.prefs is .Some(at) { settings_view(mut v, s.settings, at, w, l) }
+    else if s.prefs is .Some(b) {
+        let rows = if b.tab is .Shortcuts { s.shortcut_rows(app) } else { [] }
+        settings_view(mut v, b, s.settings, rows, s.keymap, !s.user_keys.is_empty(), s.card_scroll(satchel.app.SHORTCUTS_LIST), w, l)
+    }
 }
 
 /// Why Batch Rename can't start now, if something else is still going.
@@ -50,9 +53,9 @@ priv fn acted_on(s: satchel.app.State) -> Option<(str, Vec<str>)> {
         let key = match u.enter() { .Install => "update-install", .OpenPage(_) => "update-releases", .Restart(_) => "update-restart", .Close => "update-close", .CheckAgain => "update-recheck", .Nothing => return .None }
         return .Some(("updates", ["room", "card", "inner", "update-buttons", key]))
     }
-    if s.prefs is .Some(at) {
-        if at >= satchel.settings.Pref.ALL.len() { return .None }
-        let p = satchel.settings.Pref.ALL[at]
+    if s.prefs is .Some(b) {
+        if !(b.tab is .General) || b.at >= satchel.settings.Pref.ALL.len() { return .None }
+        let p = satchel.settings.Pref.ALL[b.at]
         let row = pref_key(p)
         let way: Vec<str> = ["room", "card", "settings-rows", row.clone()]
         match p.get(s.settings) {

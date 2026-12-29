@@ -12,17 +12,28 @@ namespace satchel.settings
 
 /// A setting on the page.
 @derive(Copy, Eq, Show)
-pub enum Pref { ClickOnPress, ShowHidden, FoldersFirst, Theme, Mode, View, IconSize, Jump, CrossDevices, Prereleases }
+pub enum Pref { ClickOnPress, ShowHidden, FoldersFirst, Theme, Mode, View, IconSize, Scale, Jump, CrossDevices, Prereleases }
 
 /// What a setting is set to: a switch, or which of its choices.
 @derive(Copy, Eq, Show)
 pub enum Value { On(bool), Choice(u64) }
 
+/// The open Settings card: which tab is shown, the selected row on General, and the Shortcuts editor.
+pub struct SettingsBox {
+    pub tab: satchel.shortcuts.SettingsTab = .General
+    pub at: u64 = 0
+    pub shortcuts: satchel.shortcuts.ShortcutsBox = satchel.shortcuts.ShortcutsBox.new()
+}
+
+pub fn SettingsBox.general() -> SettingsBox { SettingsBox {} }
+
+pub fn SettingsBox.shortcuts() -> SettingsBox { SettingsBox { tab: .Shortcuts, ..SettingsBox {} } }
+
 priv const VIEWS: [satchel.grid.ViewMode; 4] = [.List, .Icons, .Columns, .Tiles]
 priv const SIZES: [satchel.grid.IconSize; 3] = [.Small, .Medium, .Large]
 
 /// The page's settings, top to bottom.
-pub const Pref.ALL: [Pref; 10] = [.ClickOnPress, .ShowHidden, .FoldersFirst, .Theme, .Mode, .View, .IconSize, .Jump, .CrossDevices, .Prereleases]
+pub const Pref.ALL: [Pref; 11] = [.ClickOnPress, .ShowHidden, .FoldersFirst, .Theme, .Mode, .View, .IconSize, .Scale, .Jump, .CrossDevices, .Prereleases]
 
 /// Its section and name in the settings file.
 pub fn Pref.id(p: Pref) -> (str, str) {
@@ -34,6 +45,7 @@ pub fn Pref.id(p: Pref) -> (str, str) {
         .Mode => ("view", "mode")
         .View => ("view", "default")
         .IconSize => ("view", "icon_size")
+        .Scale => ("view", "scale")
         .Jump => ("jump", "enabled")
         .CrossDevices => ("search", "cross_devices")
         .Prereleases => ("updates", "include_prereleases")
@@ -49,6 +61,7 @@ pub fn Pref.title(p: Pref) -> str {
         .Mode => "Mode"
         .View => "New tabs open as"
         .IconSize => "Icon size"
+        .Scale => "Zoom"
         .Jump => "Remember visited folders for Jump"
         .CrossDevices => "Search other disks mounted in a folder"
         .Prereleases => "Include pre-releases in updates"
@@ -67,6 +80,7 @@ pub fn Pref.choices(p: Pref) -> Vec<str> {
         .Mode => [m.title() for m in satchel.mode.Mode.ALL]
         .View => ["List", "Icons", "Columns", "Tiles"]
         .IconSize => ["Small", "Medium", "Large"]
+        .Scale => ["${v}%" for v in satchel.scale.STEPS]
         _ => []
     }
 }
@@ -80,6 +94,7 @@ pub fn Pref.get(p: Pref, s: satchel.config.Settings) -> Value {
         .Mode => .Choice(for i in 0..satchel.mode.Mode.ALL.len() { if satchel.mode.Mode.ALL[i] == s.mode { break i } } else { 0 })
         .View => .Choice(for i in 0..VIEWS.len() { if VIEWS[i] == s.view_default { break i } } else { 0 })
         .IconSize => .Choice(for i in 0..SIZES.len() { if SIZES[i] == s.icon_size { break i } } else { 0 })
+        .Scale => .Choice(s.scale.nearest_step_index())
         .Jump => .On(s.jump_enabled)
         .CrossDevices => .On(s.search_cross_devices)
         .Prereleases => .On(s.updates_include_prereleases)
@@ -110,6 +125,11 @@ pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<sat
                 s.icon_size = SIZES[i]
                 satchel.json.quote(s.icon_size.id())
             }
+            .Scale => {
+                if i >= satchel.scale.STEPS.len() { return .None }
+                s.scale = satchel.scale.Scale { pct: satchel.scale.STEPS[i] }
+                "${s.scale.pct}"
+            }
             _ => return .None
         }
         .On(on) => {
@@ -120,7 +140,7 @@ pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<sat
                 .Jump => s.jump_enabled = on
                 .CrossDevices => s.search_cross_devices = on
                 .Prereleases => s.updates_include_prereleases = on
-                .Theme | .Mode | .View | .IconSize => return .None
+                .Theme | .Mode | .View | .IconSize | .Scale => return .None
             }
             if on { "true" } else { "false" }
         }

@@ -1,0 +1,259 @@
+/// First-class keyboard shortcuts editor: pure state, row filtering, conflict detection,
+/// rebinding/unbinding/resetting, and JSON persistence changes.
+namespace satchel.shortcuts
+
+/// The two tabs on the Settings card.
+@derive(Copy, Eq, Show)
+pub enum SettingsTab { General, Shortcuts }
+
+/// What the Keyboard Shortcuts tab is doing right now.
+@derive(Eq, Show)
+pub enum Mode {
+    Browse
+    Recording { cmd: satchel.commands.Cmd, add: bool }
+    Conflict {
+        cmd: satchel.commands.Cmd
+        add: bool
+        chord: satchel.commands.Chord
+        taken_by: Vec<satchel.commands.Cmd>
+    }
+}
+
+/// One row shown in the Keyboard Shortcuts list.
+@derive(Eq, Show)
+pub struct Row {
+    pub cmd: satchel.commands.Cmd
+    pub title: str
+    pub group: satchel.commands.Group
+    pub chords: Vec<satchel.commands.Chord>
+    pub defaults: Vec<satchel.commands.Chord>
+    pub custom: bool
+}
+
+/// The Shortcuts tab's state, held inside [`satchel.settings.SettingsBox`].
+pub struct ShortcutsBox {
+    pub edit: ui.TextField = ui.TextField {}
+    pub only_custom: bool = false
+    pub sel: u64 = 0
+    pub mode: Mode = .Browse
+    pub status: Option<str> = .None
+}
+
+pub fn ShortcutsBox.new() -> ShortcutsBox { ShortcutsBox {} }
+
+/// Whether the Shortcuts tab is capturing a key chord or confirming a conflict.
+pub fn ShortcutsBox.recording(b: ShortcutsBox) -> bool { b.mode is .Recording { .. } | .Conflict { .. } }
+
+/// The result of a shortcut edit: the updated custom bindings, rebuilt keymap, JSON file changes,
+/// and a short status note.
+@derive(Eq, Show)
+pub struct Applied {
+    pub user_keys: Vec<satchel.config.UserKey>
+    pub keymap: satchel.commands.Keymap
+    pub changes: Vec<satchel.config.Change>
+    pub note: str
+}
+
+/// Formats `chords` as a JSON array of chord specs (e.g. `["cmd+c", "cmd+shift+c"]` or `[]`).
+pub fn chords_json(chords: Vec<satchel.commands.Chord>) -> str {
+    if chords.is_empty() { return "[]" }
+    let parts = [satchel.json.quote(satchel.commands.chord_spec(c)) for c in chords]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// The rows to display, grouped in [`satchel.commands.Group.ALL`] order (preserving command order
+/// within each group), filtered by `only_custom` and `query`.
+pub fn rows(
+    query: str,
+    only_custom: bool,
+    keymap: satchel.commands.Keymap,
+    user_keys: Vec<satchel.config.UserKey>,
+    platform: satchel.commands.KeyPlatform,
+    mode: satchel.mode.Mode,
+    title: (satchel.commands.Cmd) -> str,
+) -> Vec<Row> {
+    let q = satchel.casing.lower(satchel.words.trim(query))
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
+    let out: Vec<Row> = []
+    for g in satchel.commands.Group.ALL {
+        let gtitle = g.title()
+        for cmd in satchel.commands.Cmd.ALL {
+            if cmd.group() != g { continue }
+            let chords = keymap.chords(cmd)
+            let defaults = default_km.chords(cmd)
+            let has_user = user_keys.any { u => u.cmd == cmd }
+            let differs = !same_chord_list(chords, defaults, platform)
+            if only_custom && !has_user && !differs { continue }
+            let name = title(cmd)
+            if !q.is_empty() && !matches_query(q, name, gtitle, cmd, chords, platform) { continue }
+            out.push(Row { cmd, title: move name, group: g, chords, defaults, custom: has_user })
+        }
+    }
+    out
+}
+
+priv fn matches_query(
+    q: str,
+    title: str,
+    group_title: str,
+    cmd: satchel.commands.Cmd,
+    chords: Vec<satchel.commands.Chord>,
+    platform: satchel.commands.KeyPlatform,
+) -> bool {
+    if satchel.casing.lower(title).contains(q) { return true }
+    if satchel.casing.lower(group_title).contains(q) { return true }
+    if satchel.casing.lower(cmd.id()).contains(q) { return true }
+    for c in chords {
+        if satchel.casing.lower(c.label_on(platform)).contains(q) { return true }
+        if satchel.casing.lower(c.label()).contains(q) { return true }
+        if satchel.casing.lower(satchel.commands.chord_spec(c)).contains(q) { return true }
+    }
+    false
+}
+
+/// Every other command currently bound to a chord equivalent to `chord` on `platform`.
+pub fn conflicts(
+    keymap: satchel.commands.Keymap,
+    cmd: satchel.commands.Cmd,
+    chord: satchel.commands.Chord,
+    platform: satchel.commands.KeyPlatform,
+) -> Vec<satchel.commands.Cmd> {
+    let out: Vec<satchel.commands.Cmd> = []
+    for other in satchel.commands.Cmd.ALL {
+        if other == cmd { continue }
+        if keymap.chords(other).any({ c => c.same_keys(chord, platform) }) { out.push(other) }
+    }
+    out
+}
+
+/// Binds `cmd` to `chord` (replacing its chords unless `add` is true), clearing `chord` from any
+/// conflicting custom bindings in `taken_by`.
+pub fn assign(
+    user_keys: Vec<satchel.config.UserKey>,
+    cmd: satchel.commands.Cmd,
+    add: bool,
+    chord: satchel.commands.Chord,
+    taken_by: Vec<satchel.commands.Cmd>,
+    platform: satchel.commands.KeyPlatform,
+    mode: satchel.mode.Mode,
+) -> Applied {
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
+    let cur_km = satchel.config.keymap_for(user_keys, platform, mode)
+    let next: Vec<satchel.commands.Chord> = if add {
+        let v = cur_km.chords(cmd)
+        if !v.any({ c => c.same_keys(chord, platform) }) { v.push(chord) }
+        v
+    } else {
+        [chord]
+    }
+    let keys = user_keys.clone()
+    let changes: Vec<satchel.config.Change> = []
+    for other in taken_by {
+        if other == cmd { continue }
+        if keys.find_index({ u => u.cmd == other }) is .Some(idx) {
+            let stripped: Vec<satchel.commands.Chord> = []
+            for c in keys[idx].chords { if !c.same_keys(chord, platform) { stripped.push(c) } }
+            set_user_key(mut keys, other, move stripped, default_km.chords(other), platform, mut changes)
+        }
+    }
+    set_user_key(mut keys, cmd, move next, default_km.chords(cmd), platform, mut changes)
+    let keymap = satchel.config.keymap_for(keys, platform, mode)
+    Applied { user_keys: move keys, keymap, changes, note: "Bound ${cmd.title()} to ${chord.label_on(platform)}" }
+}
+
+/// Removes chord `idx` from `cmd`'s active bindings.
+pub fn remove_chord(
+    user_keys: Vec<satchel.config.UserKey>,
+    keymap: satchel.commands.Keymap,
+    cmd: satchel.commands.Cmd,
+    idx: u64,
+    platform: satchel.commands.KeyPlatform,
+    mode: satchel.mode.Mode,
+) -> Applied {
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
+    let next = keymap.chords(cmd)
+    if idx < next.len() { let _ = next.try_remove(idx) }
+    let empty = next.is_empty()
+    let keys = user_keys.clone()
+    let changes: Vec<satchel.config.Change> = []
+    set_user_key(mut keys, cmd, move next, default_km.chords(cmd), platform, mut changes)
+    let next_km = satchel.config.keymap_for(keys, platform, mode)
+    let note = if empty { "Unbound ${cmd.title()}" } else { "Updated shortcut for ${cmd.title()}" }
+    Applied { user_keys: move keys, keymap: next_km, changes, note }
+}
+
+/// Unbinds all shortcuts for `cmd` (writes `[]`, or removes from `keys` if its default is empty).
+pub fn unbind(
+    user_keys: Vec<satchel.config.UserKey>,
+    cmd: satchel.commands.Cmd,
+    platform: satchel.commands.KeyPlatform,
+    mode: satchel.mode.Mode,
+) -> Applied {
+    let default_km = satchel.commands.Keymap.defaults_for(platform, mode)
+    let keys = user_keys.clone()
+    let changes: Vec<satchel.config.Change> = []
+    set_user_key(mut keys, cmd, [], default_km.chords(cmd), platform, mut changes)
+    let keymap = satchel.config.keymap_for(keys, platform, mode)
+    Applied { user_keys: move keys, keymap, changes, note: "Unbound ${cmd.title()}" }
+}
+
+/// Resets `cmd` back to its default shortcut(s) by removing its override from `user_keys`.
+pub fn reset_cmd(
+    user_keys: Vec<satchel.config.UserKey>,
+    cmd: satchel.commands.Cmd,
+    platform: satchel.commands.KeyPlatform,
+    mode: satchel.mode.Mode,
+) -> Applied {
+    let keys = user_keys.clone()
+    let changes: Vec<satchel.config.Change> = []
+    if keys.find_index({ u => u.cmd == cmd }) is .Some(i) {
+        let _ = keys.try_remove(i)
+        changes.push(satchel.config.Change { section: "keys", name: cmd.id(), value: "", remove: true })
+    }
+    let keymap = satchel.config.keymap_for(keys, platform, mode)
+    Applied { user_keys: move keys, keymap, changes, note: "Reset ${cmd.title()} to default" }
+}
+
+/// Resets every custom shortcut override to defaults.
+pub fn reset_all(
+    user_keys: Vec<satchel.config.UserKey>,
+    platform: satchel.commands.KeyPlatform,
+    mode: satchel.mode.Mode,
+) -> Applied {
+    let changes = [satchel.config.Change { section: "keys", name: u.cmd.id(), value: "", remove: true } for u in user_keys]
+    let keymap = satchel.config.keymap_for([], platform, mode)
+    Applied { user_keys: [], keymap, changes, note: "Reset all keyboard shortcuts to defaults" }
+}
+
+priv fn same_chord_list(a: Vec<satchel.commands.Chord>, b: Vec<satchel.commands.Chord>, platform: satchel.commands.KeyPlatform) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same_keys(b[i], platform) { return false } }
+    true
+}
+
+/// Updates `cmd` in `keys` and appends the corresponding config change. Removes `cmd` from `keys`
+/// whenever `chords` matches `defaults`.
+priv fn set_user_key(
+    mut keys: Vec<satchel.config.UserKey>,
+    cmd: satchel.commands.Cmd,
+    move chords: Vec<satchel.commands.Chord>,
+    defaults: Vec<satchel.commands.Chord>,
+    platform: satchel.commands.KeyPlatform,
+    mut changes: Vec<satchel.config.Change>,
+) {
+    let existing = keys.find_index({ u => u.cmd == cmd })
+    if same_chord_list(chords, defaults, platform) {
+        if existing is .Some(i) {
+            let _ = keys.try_remove(i)
+            changes.push(satchel.config.Change { section: "keys", name: cmd.id(), value: "", remove: true })
+        }
+        return
+    }
+    let val = chords_json(chords)
+    if existing is .Some(i) {
+        keys[i].chords = move chords
+    } else {
+        keys.push(satchel.config.UserKey { cmd, chords: move chords })
+    }
+    changes.push(satchel.config.Change { section: "keys", name: cmd.id(), value: move val, remove: false })
+}

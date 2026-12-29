@@ -1,30 +1,133 @@
-/// The Settings page: a row per setting, with a switch or its choices on the right.
+/// The Settings page: General preferences and the Keyboard Shortcuts editor.
 namespace satchel.view
 
-priv const SETTINGS_W: f32 = 480.0
+priv const SETTINGS_W: f32 = 560.0
 
-/// `at` is the row the keys act on.
-pub fn settings_view(mut v: ui.View<satchel.app.Msg>, s: satchel.config.Settings, at: u64, win: f32, l: Look) {
+/// Draws the Settings card for `b` (General or Keyboard Shortcuts tab).
+pub fn settings_view(
+    mut v: ui.View<satchel.app.Msg>,
+    b: satchel.settings.SettingsBox,
+    s: satchel.config.Settings,
+    rows: Vec<satchel.shortcuts.Row>,
+    keymap: satchel.commands.Keymap,
+    has_custom: bool,
+    at_scroll: f64,
+    win: f32,
+    l: Look,
+) {
     // The page hears the button go down even with clicks set to act on the release, so the switch
     // that sets that is one control before and after its own click.
     let c = open_card(mut v, "settings", "Settings", SETTINGS_W, Look { press: true, ..l })
     let l = c.look
     let w = card_w(SETTINGS_W, win) - 16.0
-    let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: pad(16.0, 0.0) })
+    let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: pad(16.0, 0.0) })
     line(mut v, "title", "Settings", TITLE, l.t.text, l)
+    choices(mut v, "settings-tabs", "Settings tabs", l, { mut v, move l =>
+        choice(mut v, "tab-general", "General", b.tab is .General, 10.0, l, .Box(.SettingsTab(.General)))
+        choice(mut v, "tab-shortcuts", "Shortcuts", b.tab is .Shortcuts, 10.0, l, .Box(.SettingsTab(.Shortcuts)))
+    })
     v.end(move head)
     hr(mut v, "head-line", l)
-    let rows = v.open_col("settings-rows", ui.Box { w: .Fill, h: .Hug, pad: pad(8.0, 8.0) })
-    let prefs = satchel.settings.Pref.ALL
-    for i in 0..prefs.len() { pref_row(mut v, prefs[i], prefs[i].get(s), i == at, w, l) }
-    v.end(move rows)
+    match b.tab {
+        .General => general_tab(mut v, s, b.at, w, l)
+        .Shortcuts => shortcuts_tab(mut v, b.shortcuts, rows, keymap, at_scroll, w, l)
+    }
     hr(mut v, "foot-line", l)
     let foot = v.open_row("settings-buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(16.0, 12.0) })
     button(mut v, "settings-file", "Open ${satchel.config.FILE}", Button {}, l, .Box(.OpenSettings))
+    if b.tab is .Shortcuts {
+        button(mut v, "shortcuts-reset-all", "Reset All", Button { enabled: has_custom }, l, .Box(.ShortcutResetAll))
+    }
     gap(mut v, "gap")
     button(mut v, "settings-done", "Done", Button { tone: .Primary }, l, .Box(.Close(.Settings)))
     v.end(move foot)
     close_card(mut v, move c, .Box(.Close(.Settings)))
+}
+
+priv fn general_tab(mut v: ui.View<satchel.app.Msg>, s: satchel.config.Settings, at: u64, w: f32, l: Look) {
+    let rows = v.open_col("settings-rows", ui.Box { w: .Fill, h: .Hug, pad: pad(8.0, 8.0) })
+    let prefs = satchel.settings.Pref.ALL
+    for i in 0..prefs.len() { pref_row(mut v, prefs[i], prefs[i].get(s), i == at, w, l) }
+    v.end(move rows)
+}
+
+priv fn shortcuts_tab(
+    mut v: ui.View<satchel.app.Msg>,
+    sb: satchel.shortcuts.ShortcutsBox,
+    rows: Vec<satchel.shortcuts.Row>,
+    keymap: satchel.commands.Keymap,
+    at_scroll: f64,
+    w: f32,
+    l: Look,
+) {
+    let bar = v.open_row("shortcuts-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(12.0, 8.0) })
+    field(mut v, satchel.app.SHORTCUTS_FIELD, "Filter shortcuts", "Filter commands or keys", sb.edit, Field {}, l, { move c => .Box(.Typed { field: .Shortcuts, change: move c }) })
+    card_keys(mut v, { key, mods =>
+        let list = !mods.cmd && !mods.ctrl && !mods.opt && key is .Up | .Down | .PageUp | .PageDown | .Enter | .Escape
+        list || keymap.pressed(key, mods) is .Some(.Settings) | .Some(.Shortcuts)
+    })
+    checkbox(mut v, "shortcuts-custom", "Custom", sb.only_custom, l, .Box(.ShortcutToggleCustom))
+    v.end(move bar)
+    hr(mut v, "shortcuts-line", l)
+    match sb.mode {
+        .Recording { cmd, add } => {
+            let banner = v.open_row("shortcuts-recording", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(12.0, 8.0) })
+            let verb = if add { "Add shortcut for" } else { "Press keys for" }
+            line(mut v, "prompt", "$verb ${cmd.title()} (Esc to cancel)", BODY, l.t.text, l)
+            button(mut v, "cancel", "Cancel", Button {}, l, .Box(.ShortcutCancel))
+            v.end(move banner)
+            hr(mut v, "shortcuts-banner-line", l)
+        }
+        .Conflict { cmd, chord, taken_by, .. } => {
+            let banner = v.open_row("shortcuts-conflict", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(12.0, 8.0) })
+            let names = std.text.join([c.title() for c in taken_by], ", ")
+            line(mut v, "prompt", "${chord.label()} is used by $names. Assign to ${cmd.title()}?", BODY, l.t.text, l)
+            button(mut v, "replace", "Replace", Button { tone: .Primary }, l, .Box(.ShortcutConfirm))
+            button(mut v, "cancel", "Cancel", Button {}, l, .Box(.ShortcutCancel))
+            v.end(move banner)
+            hr(mut v, "shortcuts-banner-line", l)
+        }
+        .Browse => ()
+    }
+    if rows.is_empty() {
+        card_says(mut v, satchel.app.SHORTCUTS_LIST, "No matching shortcuts", w + 16.0, l)
+    } else {
+        let sel = std.num.min(sb.sel, rows.len() - 1)
+        let g = open_rows(mut v, satchel.app.SHORTCUTS_LIST, "Keyboard Shortcuts", palette_rows(rows.len(), at_scroll), 6.0)
+        for i in g.first..g.end {
+            let r = rows[i]
+            let keys = std.text.join([ch.label() for ch in r.chords], ", ")
+            let label = if r.custom { "${r.title} *" } else { r.title.clone() }
+            told_row(
+                mut v,
+                "sc-${r.cmd.id()}",
+                label,
+                keys.clone(),
+                keys,
+                i == sel,
+                PALETTE_ROW,
+                palette_shade(i == sel, true, l),
+                l,
+                .Box(.ShortcutSelect(i)),
+                { dy => g.turned(dy) },
+            )
+        }
+        close_rows(mut v, move g)
+        let cur = rows[sel]
+        hr(mut v, "shortcuts-actions-line", l)
+        let acts = v.open_row("shortcuts-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: pad(12.0, 8.0) })
+        button(mut v, "sc-record", "Record", Button {}, l, .Box(.ShortcutStart { cmd: cur.cmd, add: false }))
+        button(mut v, "sc-add", "Add", Button {}, l, .Box(.ShortcutStart { cmd: cur.cmd, add: true }))
+        button(mut v, "sc-unbind", "Unbind", Button { enabled: !cur.chords.is_empty() }, l, .Box(.ShortcutUnbind(cur.cmd)))
+        button(mut v, "sc-reset", "Reset", Button { enabled: cur.custom }, l, .Box(.ShortcutReset(cur.cmd)))
+        v.end(move acts)
+    }
+    if sb.status is .Some(msg) {
+        hr(mut v, "shortcuts-status-line", l)
+        let st = v.open_col("shortcuts-status", ui.Box { w: .Fill, h: .Hug, pad: pad(12.0, 6.0) })
+        line(mut v, "msg", msg, SMALL, l.t.text_secondary, l)
+        v.end(move st)
+    }
 }
 
 /// What a setting's row, or the control on it, is keyed by.
@@ -32,11 +135,12 @@ fn pref_key(p: satchel.settings.Pref) -> str { "pref-${p.id().1}" }
 
 priv fn pref_row(mut v: ui.View<satchel.app.Msg>, p: satchel.settings.Pref, now: satchel.settings.Value, at: bool, w: f32, l: Look) {
     let (key, detail) = (pref_key(p), p.detail() ?? "")
+    let pad_x = if p is .Scale { 5.0 } else { 10.0 }
     match now {
         .On(on) => switch_row(mut v, key, p.title(), detail, on, at, w, l, .Box(.Set(p, .On(!on))))
         .Choice(k) => choice_row(mut v, key, p.title(), detail, at, w, l, { mut v, move l =>
             let names = p.choices()
-            for i in 0..names.len() { choice(mut v, "$key-$i", names[i], i == k, 10.0, l, .Box(.Set(p, .Choice(i)))) }
+            for i in 0..names.len() { choice(mut v, "$key-$i", names[i], i == k, pad_x, l, .Box(.Set(p, .Choice(i)))) }
         })
     }
 }

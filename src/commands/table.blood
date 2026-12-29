@@ -5,7 +5,7 @@ namespace satchel.commands
 @derive(Copy, Eq, Show, Hash, std.Draw)
 pub enum Cmd {
     Open, Into, Parent, Back, Forward, GoTo, Jump, Search, ClearJump, Reload, Reveal, ShowOriginal,
-    GoTrash, GoDrives, OpenWith, Info, Palette, Settings, OpenSettings, ReloadSettings,
+    GoTrash, GoDrives, OpenWith, Info, Palette, Settings, Shortcuts, OpenSettings, ReloadSettings,
     CheckUpdates, MakeDefault, RestoreDefault, Clear,
     Copy, Cut, Paste, PasteMove, CopyToOther, MoveToOther, CopyPath, Duplicate, MakeLink, Rename,
     BatchRename, NewFolder, NewFile, Compress, Extract, Trash, Delete, PutBack, EmptyTrash, Undo,
@@ -14,6 +14,7 @@ pub enum Cmd {
     ExtendFirst, ExtendLast, SelectAll, SelectPattern, InvertSelection, SelectKind,
     Hidden, SortName, SortKind, SortSize, SortModified, SortCreated, SortReverse, FoldersFirst,
     TogglePreview, ClosePreview, AsList, AsIcons, AsColumns, AsTiles, LargerIcons, SmallerIcons,
+    ZoomIn, ZoomOut, ZoomReset,
     ColumnKind, ColumnExtension, ColumnSize, ColumnModified, ColumnCreated, ColumnPermissions,
     ResetColumns, ColumnOptions,
     NewWindow, OpenInNewWindow, NewTab, CloseTab, NextTab, PrevTab, ReopenTab, MoveTabLeft,
@@ -23,10 +24,10 @@ pub enum Cmd {
 }
 
 /// Every command, in the order the palette lists them.
-pub const Cmd.ALL: [Cmd; 110] = [
+pub const Cmd.ALL: [Cmd; 114] = [
     .Open, .Into, .Parent, .Back, .Forward, .GoTo, .Jump, .Search, .ClearJump, .Reload, .Reveal,
-    .ShowOriginal, .GoTrash, .GoDrives, .OpenWith, .Info, .Palette, .Settings, .OpenSettings,
-    .ReloadSettings, .CheckUpdates, .MakeDefault, .RestoreDefault, .Clear,
+    .ShowOriginal, .GoTrash, .GoDrives, .OpenWith, .Info, .Palette, .Settings, .Shortcuts,
+    .OpenSettings, .ReloadSettings, .CheckUpdates, .MakeDefault, .RestoreDefault, .Clear,
     .Copy, .Cut, .Paste, .PasteMove, .CopyToOther, .MoveToOther, .CopyPath, .Duplicate, .MakeLink,
     .Rename, .BatchRename, .NewFolder, .NewFile, .Compress, .Extract, .Trash, .Delete, .PutBack,
     .EmptyTrash, .Undo, .Redo, .Cancel,
@@ -35,13 +36,44 @@ pub const Cmd.ALL: [Cmd; 110] = [
     .SelectKind,
     .Hidden, .SortName, .SortKind, .SortSize, .SortModified, .SortCreated, .SortReverse,
     .FoldersFirst, .TogglePreview, .ClosePreview, .AsList, .AsIcons, .AsColumns, .AsTiles,
-    .LargerIcons, .SmallerIcons, .ColumnKind, .ColumnExtension, .ColumnSize, .ColumnModified,
-    .ColumnCreated, .ColumnPermissions, .ResetColumns, .ColumnOptions,
+    .LargerIcons, .SmallerIcons, .ZoomIn, .ZoomOut, .ZoomReset, .ColumnKind, .ColumnExtension,
+    .ColumnSize, .ColumnModified, .ColumnCreated, .ColumnPermissions, .ResetColumns, .ColumnOptions,
     .NewWindow, .OpenInNewWindow, .NewTab, .CloseTab, .NextTab, .PrevTab, .ReopenTab, .MoveTabLeft,
     .MoveTabRight, .MoveTabOther, .Split, .OtherPane,
     .SidebarAdd, .SidebarRemove, .Eject,
     .Place1, .Place2, .Place3, .Place4, .Place5, .Place6, .Place7, .Place8, .Place9,
 ]
+
+/// Command categories shown in the Keyboard Shortcuts editor.
+@derive(Copy, Eq, Show)
+pub enum Group { Navigation, Files, Selection, View, Windows, Sidebar, App }
+
+pub const Group.ALL: [Group; 7] = [.Navigation, .Files, .Selection, .View, .Windows, .Sidebar, .App]
+
+pub fn Group.title(g: Group) -> str {
+    match g {
+        .Navigation => "Navigation"
+        .Files => "Files"
+        .Selection => "Selection"
+        .View => "View"
+        .Windows => "Windows & Tabs"
+        .Sidebar => "Sidebar & Places"
+        .App => "App"
+    }
+}
+
+/// Which category `c` belongs to.
+pub fn Cmd.group(c: Cmd) -> Group {
+    match c {
+        .Open | .Into | .Parent | .Back | .Forward | .GoTo | .Jump | .Search | .ClearJump | .Reload | .Reveal | .ShowOriginal | .GoTrash | .GoDrives => .Navigation
+        .OpenWith | .Info | .Copy | .Cut | .Paste | .PasteMove | .CopyToOther | .MoveToOther | .CopyPath | .Duplicate | .MakeLink | .Rename | .BatchRename | .NewFolder | .NewFile | .Compress | .Extract | .Trash | .Delete | .PutBack | .EmptyTrash | .Undo | .Redo | .Cancel => .Files
+        .Up | .Down | .PageUp | .PageDown | .First | .Last | .ExtendUp | .ExtendDown | .ExtendPageUp | .ExtendPageDown | .ExtendFirst | .ExtendLast | .SelectAll | .SelectPattern | .InvertSelection | .SelectKind => .Selection
+        .Hidden | .SortName | .SortKind | .SortSize | .SortModified | .SortCreated | .SortReverse | .FoldersFirst | .TogglePreview | .ClosePreview | .AsList | .AsIcons | .AsColumns | .AsTiles | .LargerIcons | .SmallerIcons | .ZoomIn | .ZoomOut | .ZoomReset | .ColumnKind | .ColumnExtension | .ColumnSize | .ColumnModified | .ColumnCreated | .ColumnPermissions | .ResetColumns | .ColumnOptions => .View
+        .NewWindow | .OpenInNewWindow | .NewTab | .CloseTab | .NextTab | .PrevTab | .ReopenTab | .MoveTabLeft | .MoveTabRight | .MoveTabOther | .Split | .OtherPane => .Windows
+        .SidebarAdd | .SidebarRemove | .Eject | .Place1 | .Place2 | .Place3 | .Place4 | .Place5 | .Place6 | .Place7 | .Place8 | .Place9 => .Sidebar
+        .Palette | .Settings | .Shortcuts | .OpenSettings | .ReloadSettings | .CheckUpdates | .MakeDefault | .RestoreDefault | .Clear => .App
+    }
+}
 
 /// What the table says of a command: its id, its title, and its default keys separated by spaces.
 /// `mac:` before a key makes it macOS's only, `pc:` Windows' and Linux's only, `win:` Windows' only,
@@ -64,13 +96,14 @@ priv fn row_of(c: Cmd) -> Row {
         .ClearJump => row("nav.clear_jump_history", "Clear Jump History…", "")
         .Reload => row("nav.reload", "Reload", "cmd+r")
         .Reveal => row("nav.reveal", REVEAL.clone(), "cmd+enter")
-        .ShowOriginal => row("nav.show_original", "Show Original", "")
-        .GoTrash => row("nav.trash", GO_TRASH.clone(), "")
-        .GoDrives => row("nav.drives", GO_DRIVES.clone(), "")
+        .ShowOriginal => row("nav.show_original", "Show Original", "cmd+shift+l")
+        .GoTrash => row("nav.trash", GO_TRASH.clone(), "cmd+shift+backspace")
+        .GoDrives => row("nav.drives", GO_DRIVES.clone(), "cmd+shift+d")
         .OpenWith => row("file.open_with", "Open With…", "")
         .Info => row("file.info", "Get Info", "cmd+i winmode:alt+enter")
         .Palette => row("app.palette", "Command Palette", "cmd+k cmd+shift+p")
         .Settings => row("app.settings", "Settings…", "cmd+comma")
+        .Shortcuts => row("app.shortcuts", "Keyboard Shortcuts…", "cmd+/")
         .OpenSettings => row("app.settings_file", "Open Settings File", "")
         .ReloadSettings => row("app.reload_settings", "Reload Settings", "")
         .CheckUpdates => row("app.check_updates", "Check for Updates…", "")
@@ -88,7 +121,7 @@ priv fn row_of(c: Cmd) -> Row {
         .Duplicate => row("file.duplicate", "Duplicate", "cmd+d")
         .MakeLink => row("file.make_link", "Make Symbolic Link", "")
         .Rename => row("file.rename", "Rename…", "f2 cmd+shift+r")
-        .BatchRename => row("file.batch_rename", "Batch Rename…", "")
+        .BatchRename => row("file.batch_rename", "Batch Rename…", "cmd+alt+r")
         .NewFolder => row("file.new_folder", "New Folder", "cmd+shift+n")
         .NewFile => row("file.new_file", "New File", "cmd+alt+n")
         .Compress => row("file.compress", "Compress", "")
@@ -132,8 +165,11 @@ priv fn row_of(c: Cmd) -> Row {
         .AsIcons => row("view.as_icons", "As Icons", "cmd+alt+2")
         .AsColumns => row("view.as_columns", "As Columns", "cmd+alt+3")
         .AsTiles => row("view.as_tiles", "As Tiles", "cmd+alt+4")
-        .LargerIcons => row("view.larger_icons", "Larger Icons", "cmd+plus cmd+equal")
-        .SmallerIcons => row("view.smaller_icons", "Smaller Icons", "cmd+minus")
+        .LargerIcons => row("view.larger_icons", "Larger Icons", "cmd+alt+plus cmd+alt+equal")
+        .SmallerIcons => row("view.smaller_icons", "Smaller Icons", "cmd+alt+minus")
+        .ZoomIn => row("view.zoom_in", "Zoom In", "cmd+plus cmd+equal")
+        .ZoomOut => row("view.zoom_out", "Zoom Out", "cmd+minus")
+        .ZoomReset => row("view.zoom_reset", "Actual Size", "cmd+0")
         .ColumnKind => row("view.column_kind", "Show or Hide the Kind Column", "")
         .ColumnExtension => row("view.column_extension", "Show or Hide the Extension Column", "")
         .ColumnSize => row("view.column_size", "Show or Hide the Size Column", "")
@@ -144,7 +180,7 @@ priv fn row_of(c: Cmd) -> Row {
         .ColumnOptions => row("view.column_options", "Column Options…", "")
 
         .NewWindow => row("window.new", "New Window", "cmd+n")
-        .OpenInNewWindow => row("window.open_folder", "Open in New Window", "")
+        .OpenInNewWindow => row("window.open_folder", "Open in New Window", "cmd+shift+o")
         .NewTab => row("tab.new", "New Tab", "cmd+t")
         .CloseTab => row("tab.close", "Close Tab", "cmd+w")
         .NextTab => row("tab.next", "Next Tab", "ctrl+tab cmd+shift+]")
@@ -156,7 +192,7 @@ priv fn row_of(c: Cmd) -> Row {
         .Split => row("pane.split", "Split View (Toggle)", "cmd+backslash")
         .OtherPane => row("pane.switch", "Switch to Other Pane", "tab")
 
-        .SidebarAdd => row("sidebar.add", "Add to Sidebar", "")
+        .SidebarAdd => row("sidebar.add", "Add to Sidebar", "cmd+shift+b")
         .SidebarRemove => row("sidebar.remove", "Remove from Sidebar", "")
         .Eject => row("volume.eject", "Eject", "cmd+e")
 

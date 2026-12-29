@@ -291,3 +291,142 @@ test "the Settings page changes every window and the file" {
         assert rig.s.prefs is .None
     }
 }
+
+test "zoom commands step scale, broadcast to other windows, persist and work in Drives" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-zoom")?
+        defer rig.close()
+        rig.fill(["d/", "d/a"])?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        rig.run(.NewWindow)
+        rig.settle()
+        assert rig.s.settings.scale == satchel.scale.Scale.default()
+        assert rig.s.unavailable(rig.app, .ZoomReset) == .Some("Already at 100%")
+
+        rig.can(.ZoomIn)
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 110 }
+        assert rig.s.note == .Some("Zoom 110%")
+        assert rig.s.scale_set && rig.more[0].settings.scale == satchel.scale.Scale { pct: 110 }
+        rig.settle()
+        let text = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        assert satchel.config.Config.parse(text, satchel.commands.KeyPlatform.current(), rig.home).settings.scale == satchel.scale.Scale { pct: 110 }
+
+        // Step to maximum and check unavailable.
+        while rig.s.unavailable(rig.app, .ZoomIn) is .None { rig.can(.ZoomIn) }
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 160 }
+        assert rig.s.unavailable(rig.app, .ZoomIn) == .Some("Already at maximum zoom")
+
+        // Reset to 100%.
+        rig.can(.ZoomReset)
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 100 }
+        assert rig.s.unavailable(rig.app, .ZoomReset) == .Some("Already at 100%")
+
+        // Step to minimum in Drives view (zoom works everywhere, including Drives).
+        rig.can(.GoDrives)
+        rig.settle()
+        assert rig.s.panes[0].f.is_drives()
+        while rig.s.unavailable(rig.app, .ZoomOut) is .None { rig.can(.ZoomOut) }
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 75 }
+        assert rig.s.unavailable(rig.app, .ZoomOut) == .Some("Already at minimum zoom")
+
+        // Late startup settings do not clobber a scale set by the user.
+        rig.start_by_hand()
+        rig.can(.ZoomIn)
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 110 }
+        let late = satchel.config.Settings { scale: satchel.scale.Scale { pct: 150 } }
+        let _ = rig.s.land_boot(mut rig.app, starting(rig.path("d"), late))
+        assert rig.s.settings.scale == satchel.scale.Scale { pct: 110 }
+    }
+}
+
+test "shortcuts editor records, handles conflicts, unbinds, resets and persists" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-shortcuts")?
+        defer rig.close()
+        rig.fill(["d/", "d/a"])?
+        rig.start(rig.path("d"), 5000)
+        rig.settle()
+        rig.run(.NewWindow)
+        rig.settle()
+
+        // Open Shortcuts tab directly.
+        rig.fx.clear()
+        rig.can(.Shortcuts)
+        assert rig.s.prefs is .Some(b) && b.tab is .Shortcuts && !rig.s.recording_shortcut()
+        assert rig.fx.any({ f => f is .Focus(k) && k == SHORTCUTS_FIELD })
+
+        // Filter for Open Settings File (has no default shortcut).
+        say(mut rig, .Shortcuts, "app.settings_file")
+        let rows = rig.s.shortcut_rows(rig.app)
+        assert rows.len() == 1 && rows[0].cmd == .OpenSettings
+
+        // Press Enter to start recording, then Esc to cancel.
+        rig.fx.clear()
+        assert rig.key("enter")
+        assert rig.s.recording_shortcut()
+        assert rig.fx.any({ f => f is .Blur })
+        assert rig.key("escape")
+        assert !rig.s.recording_shortcut()
+
+        // Record F9 (non-conflicting): applies immediately across windows and persists.
+        assert rig.key("enter")
+        assert rig.key("f9")
+        assert !rig.s.recording_shortcut()
+        let f9 = satchel.commands.parse_chord("f9")?
+        assert rig.s.keymap.chords(.OpenSettings) == [f9]
+        assert rig.more[0].keymap.chords(.OpenSettings) == [f9]
+        rig.settle()
+        let t1 = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        let c1 = satchel.config.Config.parse(t1, satchel.commands.KeyPlatform.current(), rig.home)
+        assert c1.errors == [] && c1.keymap.chords(.OpenSettings) == [f9]
+
+        // Shift+Enter adds a second chord (F10).
+        assert rig.key("shift+enter")
+        assert rig.key("f10")
+        let f10 = satchel.commands.parse_chord("f10")?
+        assert rig.s.keymap.chords(.OpenSettings) == [f9, f10]
+
+        // Remove first chord via BoxMsg.
+        rig.on(.Box(.ShortcutRemove { cmd: .OpenSettings, idx: 0 }))
+        assert rig.s.keymap.chords(.OpenSettings) == [f10]
+
+        // Conflict: try binding OpenSettings to cmd+c (Copy's default) -> enters Conflict, Enter confirms!
+        assert rig.key("enter")
+        assert rig.key("mod+c")
+        assert rig.s.recording_shortcut()
+        assert rig.s.prefs is .Some(b) && b.shortcuts.mode is .Conflict { taken_by, .. } && taken_by == [.Copy]
+        // Cancel first, verify nothing changed.
+        assert rig.key("escape")
+        assert rig.s.keymap.chords(.Copy).len() == 1 && rig.s.keymap.chords(.OpenSettings) == [f10]
+        // Now trigger conflict again and confirm with Enter.
+        assert rig.key("enter")
+        assert rig.key("mod+c")
+        assert rig.key("enter")
+        assert !rig.s.recording_shortcut()
+        let cmd_c = satchel.commands.parse_chord("cmd+c")?
+        assert rig.s.keymap.chords(.OpenSettings) == [cmd_c] && rig.s.keymap.chords(.Copy) == []
+
+        // Toggle Custom only filter: shows OpenSettings and Copy.
+        say(mut rig, .Shortcuts, "")
+        rig.on(.Box(.ShortcutToggleCustom))
+        let custom = rig.s.shortcut_rows(rig.app)
+        assert custom.any({ r => r.cmd == .OpenSettings }) && custom.any({ r => r.cmd == .Copy })
+
+        // Unbind Reload and Reset All.
+        rig.on(.Box(.ShortcutUnbind(.Reload)))
+        assert rig.s.keymap.chords(.Reload) == []
+        rig.on(.Box(.ShortcutReset(.OpenSettings)))
+        assert rig.s.keymap.chords(.OpenSettings) == [] && rig.s.keymap.chords(.Copy) == [cmd_c]
+        rig.on(.Box(.ShortcutResetAll))
+        assert rig.s.user_keys.is_empty() && rig.s.keymap.chords(.Reload).len() == 1
+        rig.settle()
+        let t2 = satchel.fs.read_to_string(rig.path(".config/satchel/settings.json"))?
+        let c2 = satchel.config.Config.parse(t2, satchel.commands.KeyPlatform.current(), rig.home)
+        assert c2.errors == [] && c2.user_keys.is_empty()
+
+        // Closing Shortcuts via its shortcut chord closes Settings.
+        assert rig.key("mod+/")
+        assert rig.s.prefs is .None
+    }
+}

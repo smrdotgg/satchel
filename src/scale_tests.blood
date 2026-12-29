@@ -1,0 +1,60 @@
+namespace satchel.scale
+
+test "scale bounds, conversions and labels" {
+    assert Scale.default() == Scale { pct: 100 }
+    assert Scale.default().is_default()
+    assert Scale.default().milli() == 1000
+    assert Scale.default().factor() == 1.0
+    assert Scale.default().label() == "100%"
+
+    assert Scale.from_pct(74) is .None
+    assert Scale.from_pct(75) == .Some(Scale { pct: 75 })
+    assert Scale.from_pct(100) == .Some(Scale { pct: 100 })
+    assert Scale.from_pct(125) == .Some(Scale { pct: 125 })
+    assert Scale.from_pct(160) == .Some(Scale { pct: 160 })
+    assert Scale.from_pct(161) is .None
+
+    let s = Scale { pct: 125 }
+    assert !s.is_default() && s.milli() == 1250 && s.factor() == 1.25 && s.label() == "125%"
+}
+
+test "stepping climbs and descends through every stop and intermediate value" {
+    let cur = Scale { pct: MIN_PCT }
+    let up: Vec<u64> = [cur.pct]
+    while cur.step(1) is .Some(next) {
+        up.push(next.pct)
+        cur = next
+    }
+    assert up == [75u64, 85, 90, 100, 110, 125, 140, 150, 160]
+    assert cur.step(1) is .None
+
+    let down: Vec<u64> = [cur.pct]
+    while cur.step(-1) is .Some(prev) {
+        down.push(prev.pct)
+        cur = prev
+    }
+    assert down == [160u64, 150, 140, 125, 110, 100, 90, 85, 75]
+    assert cur.step(-1) is .None
+    assert cur.step(0) is .None
+
+    // Hand-edited values between stops step cleanly to the next stop in either direction.
+    assert (Scale { pct: 76 }).step(1) == .Some(Scale { pct: 85 })
+    assert (Scale { pct: 76 }).step(-1) == .Some(Scale { pct: 75 })
+    assert (Scale { pct: 105 }).step(1) == .Some(Scale { pct: 110 })
+    assert (Scale { pct: 105 }).step(-1) == .Some(Scale { pct: 100 })
+    assert (Scale { pct: 159 }).step(1) == .Some(Scale { pct: 160 })
+    assert (Scale { pct: 159 }).step(-1) == .Some(Scale { pct: 150 })
+}
+
+test "nearest_step_index finds the closest preset stop" {
+    for i in 0..STEPS.len() {
+        assert (Scale { pct: STEPS[i] }).nearest_step_index() == i
+    }
+    assert (Scale { pct: 79 }).nearest_step_index() == 0
+    assert (Scale { pct: 80 }).nearest_step_index() == 0
+    assert (Scale { pct: 81 }).nearest_step_index() == 1
+    assert (Scale { pct: 104 }).nearest_step_index() == 3
+    assert (Scale { pct: 106 }).nearest_step_index() == 4
+    assert (Scale { pct: 133 }).nearest_step_index() == 6
+    assert (Scale { pct: 156 }).nearest_step_index() == 8
+}

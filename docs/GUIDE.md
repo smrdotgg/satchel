@@ -1073,13 +1073,14 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Clear Jump History… |  |  | `nav.clear_jump_history` |
 | Reload | ⌘R | Ctrl+R | `nav.reload` |
 | Show in Finder / Explorer / file manager | ⌘↩ | Ctrl+Enter | `nav.reveal` |
-| Show Original |  |  | `nav.show_original` |
-| Go to the Trash / Recycle Bin |  |  | `nav.trash` |
-| Go to Drives / This PC |  |  | `nav.drives` |
+| Show Original | ⇧⌘L | Ctrl+Shift+L | `nav.show_original` |
+| Go to the Trash / Recycle Bin | ⇧⌘⌫ | Ctrl+Shift+Backspace | `nav.trash` |
+| Go to Drives / This PC | ⇧⌘D | Ctrl+Shift+D | `nav.drives` |
 | Open With… |  |  | `file.open_with` |
 | Get Info / Properties | ⌘I | Ctrl+I, Alt+Enter | `file.info` |
 | Command Palette | ⌘K, ⇧⌘P | Ctrl+K, Ctrl+Shift+P | `app.palette` |
 | Settings… | ⌘, | Ctrl+, | `app.settings` |
+| Keyboard Shortcuts… | ⌘/ | Ctrl+/ | `app.shortcuts` |
 | Open Settings File |  |  | `app.settings_file` |
 | Reload Settings |  |  | `app.reload_settings` |
 | Check for Updates… |  |  | `app.check_updates` |
@@ -1096,7 +1097,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Duplicate | ⌘D | Ctrl+D | `file.duplicate` |
 | Make Symbolic Link |  |  | `file.make_link` |
 | Rename… | F2, ⇧⌘R | F2, Ctrl+Shift+R | `file.rename` |
-| Batch Rename… |  |  | `file.batch_rename` |
+| Batch Rename… | ⌥⌘R | Ctrl+Alt+R | `file.batch_rename` |
 | New Folder | ⇧⌘N | Ctrl+Shift+N | `file.new_folder` |
 | New File | ⌥⌘N | Ctrl+Alt+N | `file.new_file` |
 | Compress |  |  | `file.compress` |
@@ -1138,8 +1139,11 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | As Icons | ⌥⌘2 | Ctrl+Alt+2 | `view.as_icons` |
 | As Columns | ⌥⌘3 | Ctrl+Alt+3 | `view.as_columns` |
 | As Tiles | ⌥⌘4 | Ctrl+Alt+4 | `view.as_tiles` |
-| Larger Icons | ⌘+, ⌘= | Ctrl++, Ctrl+= | `view.larger_icons` |
-| Smaller Icons | ⌘- | Ctrl+- | `view.smaller_icons` |
+| Larger Icons | ⌥⌘+, ⌥⌘= | Ctrl+Alt++, Ctrl+Alt+= | `view.larger_icons` |
+| Smaller Icons | ⌥⌘- | Ctrl+Alt+- | `view.smaller_icons` |
+| Zoom In | ⌘+, ⌘= | Ctrl++, Ctrl+= | `view.zoom_in` |
+| Zoom Out | ⌘- | Ctrl+- | `view.zoom_out` |
+| Actual Size | ⌘0 | Ctrl+0 | `view.zoom_reset` |
 | Show or Hide the Kind Column |  |  | `view.column_kind` |
 | Show or Hide the Extension Column |  |  | `view.column_extension` |
 | Show or Hide the Size Column |  |  | `view.column_size` |
@@ -1149,7 +1153,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Reset Columns |  |  | `view.reset_columns` |
 | Column Options… |  |  | `view.column_options` |
 | New Window | ⌘N | Ctrl+N | `window.new` |
-| Open in New Window |  |  | `window.open_folder` |
+| Open in New Window | ⇧⌘O | Ctrl+Shift+O | `window.open_folder` |
 | New Tab | ⌘T | Ctrl+T | `tab.new` |
 | Close Tab | ⌘W | Ctrl+W | `tab.close` |
 | Next Tab | ⌃⇥, ⇧⌘] | Ctrl+Tab, Ctrl+Shift+] | `tab.next` |
@@ -1160,7 +1164,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Move Tab to Other Pane | ⇧⌘\ | Ctrl+Shift+\ | `tab.move_to_other_pane` |
 | Split View (Toggle) | ⌘\ | Ctrl+\ | `pane.split` |
 | Switch to Other Pane | ⇥ | Tab | `pane.switch` |
-| Add to Sidebar |  |  | `sidebar.add` |
+| Add to Sidebar | ⇧⌘B | Ctrl+Shift+B | `sidebar.add` |
 | Remove from Sidebar |  |  | `sidebar.remove` |
 | Eject | ⌘E | Ctrl+E | `volume.eject` |
 | Go to sidebar place 1…9 | ⌘1 … ⌘9 | Ctrl+1 … Ctrl+9 | `place.1` … `place.9` |
