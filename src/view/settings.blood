@@ -1,25 +1,47 @@
 /// The Settings page: General preferences and the Keyboard Shortcuts editor.
 namespace satchel.view
 
-priv const SETTINGS_W: f32 = 560.0
+/// The card's width on each tab.
+priv const GENERAL_W: f32 = 500.0
+priv const SHORTCUTS_W: f32 = 640.0
 
-/// Draws the Settings card for `b` (General or Keyboard Shortcuts tab).
+/// The Shortcuts list: how tall a row is, and how many show before it scrolls.
+pub const SHORTCUTS_ROW_H: f32 = 32.0
+pub const SHORTCUTS_ROWS: u64 = 10
+/// The height of the bar over the list, whatever is in it, so the rows never move under the pointer.
+priv const SHORTCUTS_BAR_H: f32 = 44.0
+/// What the window's height goes to besides the rows: the room over the card, the card's head, bars, lines and
+/// buttons, and a little under it.
+priv const SHORTCUTS_REST: f32 = 282.0
+
+/// How `n` shortcuts lie, scrolled down by `at`, in a window `win_h` points tall: fewer show in a short window
+/// (a zoomed one is), so that the buttons under them stay in it.
+pub fn shortcuts_rows(n: u64, at: f64, win_h: f32) -> CardRows {
+    let most = std.num.clamp((std.f32.max(win_h - SHORTCUTS_REST, 0.0) / SHORTCUTS_ROW_H).to_u64(), 2, SHORTCUTS_ROWS)
+    CardRows { n, h: SHORTCUTS_ROW_H, most, room: 4.0, at: 0.0 }.to(at)
+}
+
+/// Draws the Settings card for `b` (General or Keyboard Shortcuts tab) in a window of `size`. `custom`: how many
+/// commands the settings file binds, and `modified` how many have other shortcuts than they come with.
 pub fn settings_view(
     mut v: ui.View<satchel.app.Msg>,
     b: satchel.settings.SettingsBox,
     s: satchel.config.Settings,
     rows: Vec<satchel.shortcuts.Row>,
     keymap: satchel.commands.Keymap,
-    has_custom: bool,
+    custom: u64,
+    modified: u64,
     at_scroll: f64,
-    win: f32,
+    size: [f32; 2],
     l: Look,
 ) {
+    let wide = if b.tab is .Shortcuts { SHORTCUTS_W } else { GENERAL_W }
+    let w = card_w(wide, size[0])
     // The page hears the button go down even with clicks set to act on the release, so the switch
     // that sets that is one control before and after its own click.
-    let c = open_card(mut v, "settings", "Settings", SETTINGS_W, Look { press: true, ..l })
-    let l = c.look
-    let w = card_w(SETTINGS_W, win) - 16.0
+    let c = open_card(mut v, "settings", "Settings", wide, Look { press: true, ..l })
+    // In the middle of a window an odd number of points wide, the card starts at half a point.
+    let l = c.look.from((size[0] - w) / 2.0, 0.0)
     let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 12.0, align: .Center, pad: pad(16.0, 0.0) })
     line(mut v, "title", "Settings", TITLE, l.t.text, l)
     choices(mut v, "settings-tabs", "Settings tabs", l, { mut v, move l =>
@@ -29,118 +51,263 @@ pub fn settings_view(
     v.end(move head)
     hr(mut v, "head-line", l)
     match b.tab {
-        .General => general_tab(mut v, s, b.at, w, l)
-        .Shortcuts => shortcuts_tab(mut v, b.shortcuts, rows, keymap, at_scroll, w, l)
+        .General => general_tab(mut v, s, b.at, w - 2.0 * CARD_EDGE - 16.0, l)
+        .Shortcuts => shortcuts_tab(mut v, b.shortcuts, rows, keymap, modified, at_scroll, w - 2.0 * CARD_EDGE, size[1], l)
     }
     hr(mut v, "foot-line", l)
-    let foot = v.open_row("settings-buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(16.0, 12.0) })
-    button(mut v, "settings-file", "Open ${satchel.config.FILE}", Button {}, l, .Box(.OpenSettings))
-    if b.tab is .Shortcuts {
-        button(mut v, "shortcuts-reset-all", "Reset All", Button { enabled: has_custom }, l, .Box(.ShortcutResetAll))
-    }
+    let foot = v.open_row("settings-buttons", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 8.0, align: .Center, pad: pad(side_room(w), 0.0) })
+    let plain = plain_button(w)
+    button(mut v, "settings-file", "Open ${satchel.config.FILE}", plain, l, .Box(.OpenSettings))
+    if b.tab is .Shortcuts { button(mut v, "shortcuts-reset-all", "Reset All", Button { enabled: custom > 0, ..plain }, l, .Box(.ShortcutResetAll)) }
     gap(mut v, "gap")
-    button(mut v, "settings-done", "Done", Button { tone: .Primary }, l, .Box(.Close(.Settings)))
+    button(mut v, "settings-done", "Done", Button { tone: .Primary, ..plain }, l, .Box(.Close(.Settings)))
     v.end(move foot)
     close_card(mut v, move c, .Box(.Close(.Settings)))
 }
 
+/// A card's own edge, which its insides lie within.
+priv const CARD_EDGE: f32 = 1.0
+
+/// The room at each side of what's in a card `w` points wide, and a button on it: less in a very narrow one, where
+/// a row of buttons would run past its edge.
+priv fn side_room(w: f32) -> f32 { if w < 350.0 { 8.0 } else { 16.0 } }
+priv fn plain_button(w: f32) -> Button { Button { x: if w < 350.0 { 7.0 } else { 14.0 }, ..Button {} } }
+
 priv fn general_tab(mut v: ui.View<satchel.app.Msg>, s: satchel.config.Settings, at: u64, w: f32, l: Look) {
     let rows = v.open_col("settings-rows", ui.Box { w: .Fill, h: .Hug, pad: pad(8.0, 8.0) })
     let prefs = satchel.settings.Pref.ALL
-    for i in 0..prefs.len() { pref_row(mut v, prefs[i], prefs[i].get(s), i == at, w, l) }
+    for i in 0..prefs.len() { pref_row(mut v, prefs[i], prefs[i].get(s), s.scale, i == at, w, l) }
     v.end(move rows)
 }
 
+/// The Shortcuts tab, in a card `w` points wide inside: the filter, or what's being recorded; the commands with
+/// their shortcuts; and what can be done to the selected one's.
 priv fn shortcuts_tab(
     mut v: ui.View<satchel.app.Msg>,
     sb: satchel.shortcuts.ShortcutsBox,
     rows: Vec<satchel.shortcuts.Row>,
     keymap: satchel.commands.Keymap,
+    modified: u64,
     at_scroll: f64,
     w: f32,
+    win_h: f32,
     l: Look,
 ) {
-    let bar = v.open_row("shortcuts-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(12.0, 8.0) })
-    field(mut v, satchel.app.SHORTCUTS_FIELD, "Filter shortcuts", "Filter commands or keys", sb.edit, Field {}, l, { move c => .Box(.Typed { field: .Shortcuts, change: move c }) })
-    card_keys(mut v, { key, mods =>
-        let list = !mods.cmd && !mods.ctrl && !mods.opt && key is .Up | .Down | .PageUp | .PageDown | .Enter | .Escape
-        list || keymap.pressed(key, mods) is .Some(.Settings) | .Some(.Shortcuts)
-    })
-    checkbox(mut v, "shortcuts-custom", "Custom", sb.only_custom, l, .Box(.ShortcutToggleCustom))
-    v.end(move bar)
-    hr(mut v, "shortcuts-line", l)
+    let waits: Option<satchel.commands.Cmd> = .None
     match sb.mode {
+        .Browse => filter_bar(mut v, sb, keymap, modified, w, l)
         .Recording { cmd, add } => {
-            let banner = v.open_row("shortcuts-recording", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(12.0, 8.0) })
-            let verb = if add { "Add shortcut for" } else { "Press keys for" }
-            line(mut v, "prompt", "$verb ${cmd.title()} (Esc to cancel)", BODY, l.t.text, l)
-            button(mut v, "cancel", "Cancel", Button {}, l, .Box(.ShortcutCancel))
-            v.end(move banner)
-            hr(mut v, "shortcuts-banner-line", l)
+            waits = .Some(cmd)
+            let (g, l) = open_banner(mut v, "shortcuts-recording", shortcuts_news(sb), w, l)
+            line(mut v, "prompt", if add { "Add shortcut for “${cmd.title()}”" } else { "Press keys for “${cmd.title()}”" }, BODY, l.t.text, l)
+            word(mut v, "hint", "Esc cancels", SMALL, l.t.text_secondary, l)
+            button(mut v, "cancel", "Cancel", plain_button(w), l, .Box(.ShortcutCancel))
+            v.end(move g)
         }
-        .Conflict { cmd, chord, taken_by, .. } => {
-            let banner = v.open_row("shortcuts-conflict", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: pad(12.0, 8.0) })
-            let names = std.text.join([c.title() for c in taken_by], ", ")
-            line(mut v, "prompt", "${chord.label()} is used by $names. Assign to ${cmd.title()}?", BODY, l.t.text, l)
-            button(mut v, "replace", "Replace", Button { tone: .Primary }, l, .Box(.ShortcutConfirm))
-            button(mut v, "cancel", "Cancel", Button {}, l, .Box(.ShortcutCancel))
-            v.end(move banner)
-            hr(mut v, "shortcuts-banner-line", l)
+        .Conflict { chord, taken_by, .. } => {
+            let (g, l) = open_banner(mut v, "shortcuts-conflict", shortcuts_news(sb), w, l)
+            key_badge(mut v, "keys", chord.label(), l)
+            line(mut v, "prompt", "is used by ${titles_of(taken_by)}", BODY, l.t.text, l)
+            button(mut v, "replace", "Replace", Button { tone: .Primary, ..plain_button(w) }, l, .Box(.ShortcutConfirm))
+            button(mut v, "cancel", "Cancel", plain_button(w), l, .Box(.ShortcutCancel))
+            v.end(move g)
         }
-        .Browse => ()
     }
+    hr(mut v, "shortcuts-line", l)
     if rows.is_empty() {
-        card_says(mut v, satchel.app.SHORTCUTS_LIST, "No matching shortcuts", w + 16.0, l)
-    } else {
-        let sel = std.num.min(sb.sel, rows.len() - 1)
-        let g = open_rows(mut v, satchel.app.SHORTCUTS_LIST, "Keyboard Shortcuts", palette_rows(rows.len(), at_scroll), 6.0)
-        for i in g.first..g.end {
-            let r = rows[i]
-            let keys = std.text.join([ch.label() for ch in r.chords], ", ")
-            let label = if r.custom { "${r.title} *" } else { r.title.clone() }
-            told_row(
-                mut v,
-                "sc-${r.cmd.id()}",
-                label,
-                keys.clone(),
-                keys,
-                i == sel,
-                PALETTE_ROW,
-                palette_shade(i == sel, true, l),
-                l,
-                .Box(.ShortcutSelect(i)),
-                { dy => g.turned(dy) },
-            )
+        let none = if sb.only_custom && satchel.words.trim(sb.edit.value).is_empty() { "No modified shortcuts" } else { "No matching shortcuts" }
+        card_says(mut v, satchel.app.SHORTCUTS_LIST, none, w, l)
+        if sb.status is .Some(says) {
+            hr(mut v, "shortcuts-status-line", l)
+            let g = v.open_row("shortcuts-status", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, pad: pad(16.0, 0.0) })
+            line(mut v, "says", says, SMALL, l.t.text_secondary, l)
+            v.end(move g)
         }
-        close_rows(mut v, move g)
-        let cur = rows[sel]
-        hr(mut v, "shortcuts-actions-line", l)
-        let acts = v.open_row("shortcuts-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: pad(12.0, 8.0) })
-        button(mut v, "sc-record", "Record", Button {}, l, .Box(.ShortcutStart { cmd: cur.cmd, add: false }))
-        button(mut v, "sc-add", "Add", Button {}, l, .Box(.ShortcutStart { cmd: cur.cmd, add: true }))
-        button(mut v, "sc-unbind", "Unbind", Button { enabled: !cur.chords.is_empty() }, l, .Box(.ShortcutUnbind(cur.cmd)))
-        button(mut v, "sc-reset", "Reset", Button { enabled: cur.custom }, l, .Box(.ShortcutReset(cur.cmd)))
-        v.end(move acts)
+        return
     }
-    if sb.status is .Some(msg) {
-        hr(mut v, "shortcuts-status-line", l)
-        let st = v.open_col("shortcuts-status", ui.Box { w: .Fill, h: .Hug, pad: pad(12.0, 6.0) })
-        line(mut v, "msg", msg, SMALL, l.t.text_secondary, l)
-        v.end(move st)
+    let sel = std.num.min(sb.sel, rows.len() - 1)
+    let g = open_rows(mut v, satchel.app.SHORTCUTS_LIST, "Keyboard Shortcuts", shortcuts_rows(rows.len(), at_scroll, win_h), 6.0)
+    for i in g.first..g.end { shortcut_row(mut v, i, rows[i], i == sel, waits == .Some(rows[i].cmd), w - 12.0, l, { dy => g.turned(dy) }) }
+    close_rows(mut v, move g)
+    hr(mut v, "shortcuts-actions-line", l)
+    shortcut_actions(mut v, rows[sel], sb.status, w, l)
+}
+
+/// The field the list is filtered by, and the chip for the modified ones alone.
+priv fn filter_bar(mut v: ui.View<satchel.app.Msg>, sb: satchel.shortcuts.ShortcutsBox, keymap: satchel.commands.Keymap, modified: u64, w: f32, l: Look) {
+    let bar = v.open_row("shortcuts-bar", ui.Box { w: .Fill, h: .Fixed(SHORTCUTS_BAR_H), gap: 8.0, align: .Center, pad: pad(side_room(w), 0.0) })
+    field(mut v, satchel.app.SHORTCUTS_FIELD, "Search shortcuts", "Search commands or shortcuts", sb.edit, Field {}, l, { move c => .Box(.Typed { field: .Shortcuts, change: move c }) })
+    card_keys(mut v, { key, mods => list_key(key, mods) || keymap.pressed(key, mods) is .Some(.Settings) | .Some(.Shortcuts) })
+    let name = if modified > 0 { "Modified ($modified)" } else { "Modified" }
+    let chip_wide = chip_w(mut v, l, name)
+    chip(mut v, "shortcuts-custom", name, name, sb.only_custom, chip_wide, l, .Box(.ShortcutToggleCustom))
+    v.end(move bar)
+}
+
+/// Opens the bar that takes the filter's place while a shortcut is waited for: tinted, with the accent colour at
+/// its start. `says` is all of it in words. Gives the look of what's on it too.
+priv fn open_banner(mut v: ui.View<satchel.app.Msg>, key: str, says: str, w: f32, l: Look) -> (ui.Group, Look) {
+    let tint = l.accent.with_alpha(if l.dark { 0.18 } else { 0.10 })
+    let s = v.style(filled(ui.Style {}, l, tint))
+    let g = v.open_row(key, ui.Box { w: .Fill, h: .Fixed(SHORTCUTS_BAR_H), gap: 8.0, align: .Center, pad: pad(side_room(w), 0.0), style: s })
+    v.describe(0, says)
+    let l = l.over(tint)
+    shape(mut v, l, 0.0, 0.0, 3.0, SHORTCUTS_BAR_H, 0.0, l.accent)
+    (move g, l)
+}
+
+/// What the tab waits for, or what was just done there, in words.
+fn shortcuts_news(sb: satchel.shortcuts.ShortcutsBox) -> str {
+    match sb.mode {
+        .Recording { cmd, add } => "${if add { "Add shortcut" } else { "Press keys" }} for “${cmd.title()}”, Esc cancels"
+        .Conflict { chord, taken_by, .. } => "${chord.label()} is used by ${titles_of(taken_by)}"
+        .Browse => match sb.status { .Some(says) => says.clone(), .None => "" }
     }
+}
+
+priv fn titles_of(cmds: Vec<satchel.commands.Cmd>) -> str { std.text.join(["“${c.title()}”" for c in cmds], ", ") }
+
+/// A command's shortcuts in words, and that they aren't the ones it comes with.
+fn shortcut_says(r: satchel.shortcuts.Row) -> str {
+    let keys = if r.chords.is_empty() { "not set" } else { std.text.join([ch.label() for ch in r.chords], ", ") }
+    if r.custom { "$keys, modified" } else { keys }
+}
+
+/// Where a command's name starts: after the dot of one that's modified.
+priv const SHORTCUT_X: f32 = 22.0
+
+/// A command on row `i`, `w` points wide: a dot when its shortcuts are the user's own, its name and its group, and
+/// its shortcuts as keys at the right edge. `waits`: the next keys pressed are to be one.
+priv fn shortcut_row(mut v: ui.View<satchel.app.Msg>, i: u64, r: satchel.shortcuts.Row, on: bool, waits: bool, w: f32, l: Look, wheel: |f32| -> Option<satchel.app.Msg>) {
+    let c = row_shade(Mark { selected: on, focused: true }, l)
+    let lit = on && !l.win()
+    let box = v.open_stack("sc-${r.cmd.id()}", ui.Box { w: .Fill, h: .Fixed(SHORTCUTS_ROW_H) })
+    let base = ui.Style { radius: l.row_radius(), color: .Some(CLEAR), font: l.font(SMALL, .Center), border_w: c.edge_w, border: .Some(c.edge), ..ui.Style {} }
+    let s = v.style(if on { filled(base, l, c.fill) } else { hovers(base, l, c.fill) })
+    let msg: satchel.app.Msg = .Box(.ShortcutSelect(i))
+    v.button_box("press", r.title, .Fill, .Fill, s, msg.clone())
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(on, "${r.group.title()}, ${shortcut_says(r)}"))
+    on_down_or(mut v, l, msg, wheel)
+    let marks = open_marks(mut v)
+    let l = l.over(c.fill)
+    if on && l.win() { shape(mut v, l, 2.0, (SHORTCUTS_ROW_H - 16.0) / 2.0, 3.0, 16.0, 1.5, l.accent) }
+    if r.custom { shape(mut v, l, 10.0, (SHORTCUTS_ROW_H - 6.0) / 2.0, 6.0, 6.0, 3.0, if lit { l.sel_text } else { l.accent_text }) }
+    let title_w = std.f32.ceil(v.measure_text(r.title, l.font(BODY, .Left)))
+    let end = row_keys(mut v, r, waits, lit, w - 8.0, std.f32.max(w - 8.0 - SHORTCUT_X - title_w - 12.0, w * 0.4), c.dim, l)
+    let room = std.f32.max(end - 12.0 - SHORTCUT_X, 0.0)
+    print(mut v, l, r.title, row_text(SHORTCUT_X, std.f32.min(title_w + 1.0, room), l, BODY, c.ink))
+    let group_w = std.f32.ceil(v.measure_text(r.group.title(), l.font(SMALL, .Left)))
+    if title_w + 8.0 + group_w <= room { print(mut v, l, r.group.title(), row_text(SHORTCUT_X + title_w + 8.0, group_w + 1.0, l, SMALL, c.dim)) }
+    v.end(move marks)
+    v.end(move box)
+}
+
+/// Draws a row's keys, the last one's right edge at `right`, in `room` points: those there's no room for are
+/// counted. Gives where they start.
+priv fn row_keys(mut v: ui.View<satchel.app.Msg>, r: satchel.shortcuts.Row, waits: bool, lit: bool, right: f32, room: f32, dim: ui.Color, l: Look) -> f32 {
+    let y = (SHORTCUTS_ROW_H - KEY_H) / 2.0
+    if waits {
+        let w = key_w(mut v, l, "Press keys…")
+        key_mark(mut v, l, "Press keys…", right - w, y, w, key_wanted(lit, l))
+        return right - w
+    }
+    if r.chords.is_empty() {
+        let w = std.f32.ceil(v.measure_text("Not set", l.font(SMALL, .Left)))
+        print(mut v, l, "Not set", row_text(right - w, w + 1.0, l, SMALL, dim))
+        return right - w
+    }
+    let labels = [ch.label() for ch in r.chords]
+    let widths = [key_w(mut v, l, s) for s in labels]
+    let n = keys_in(widths, KEY_GAP, room, MORE_W)
+    let x = right
+    if n < labels.len() {
+        x -= MORE_W
+        print(mut v, l, "+${labels.len() - n}", row_text(x + KEY_GAP, MORE_W - KEY_GAP + 1.0, l, SMALL, dim))
+    }
+    for k in 0..n {
+        let i = n - 1 - k
+        x -= widths[i]
+        key_mark(mut v, l, labels[i], x, y, widths[i], key_shade(lit, l))
+        if i > 0 { x -= KEY_GAP }
+    }
+    x
+}
+
+/// The gap between keys, and the room "+2" takes after them.
+priv const KEY_GAP: f32 = 5.0
+priv const MORE_W: f32 = 24.0
+
+/// How many of the keys `widths` wide, `gap` apart, fit in `room`, with `more` kept for a count when that isn't all.
+/// The first is always one.
+fn keys_in(widths: Vec<f32>, gap: f32, room: f32, more: f32) -> u64 {
+    let all: f32 = 0.0
+    for i in 0..widths.len() { all += widths[i] + (if i > 0 { gap } else { 0.0 }) }
+    if all <= room { return widths.len() }
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        used += widths[i] + (if i > 0 { gap } else { 0.0 })
+        if used + more > room { return std.num.max(i, 1) }
+    }
+    widths.len()
+}
+
+/// Under the list: the selected command's shortcuts, each a button that takes it away, over what was just done and
+/// the buttons that change them. Always as tall, so nothing moves as the selection does.
+priv fn shortcut_actions(mut v: ui.View<satchel.app.Msg>, r: satchel.shortcuts.Row, status: Option<str>, w: f32, l: Look) {
+    let g = v.open_col("shortcuts-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: pad(side_room(w), 8.0) })
+    let plain = plain_button(w)
+    let keys = v.open_row("sc-keys", ui.Box { w: .Fill, h: .Fixed(KEY_BUTTON_H), gap: 6.0, align: .Center })
+    v.describe(0, "Shortcuts for ${r.title}")
+    if r.chords.is_empty() { line(mut v, "none", "No shortcut assigned", BODY, l.t.text_secondary, l) }
+    else {
+        let labels = [ch.label() for ch in r.chords]
+        let widths = [key_button_w(mut v, l, s) for s in labels]
+        let n = keys_in(widths, 6.0, w - 2.0 * side_room(w), MORE_W)
+        for i in 0..n { key_button(mut v, "sc-remove-$i", labels[i], "Remove ${labels[i]}", widths[i], l, .Box(.ShortcutRemove { cmd: r.cmd, idx: i })) }
+        if n < labels.len() { word(mut v, "more", "+${labels.len() - n}", SMALL, l.t.text_secondary, l) }
+    }
+    v.end(move keys)
+    let acts = v.open_row("sc-acts", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center })
+    line(mut v, "status", status ?? "", SMALL, l.t.text_secondary, l)
+    button(mut v, "sc-record", "Record", plain, l, .Box(.ShortcutStart { cmd: r.cmd, add: false }))
+    button(mut v, "sc-add", "+ Add", plain, l, .Box(.ShortcutStart { cmd: r.cmd, add: true }))
+    button(mut v, "sc-unbind", "Clear", Button { enabled: !r.chords.is_empty(), ..plain }, l, .Box(.ShortcutUnbind(r.cmd)))
+    button(mut v, "sc-reset", "Reset", Button { enabled: r.custom, ..plain }, l, .Box(.ShortcutReset(r.cmd)))
+    v.end(move acts)
+    v.end(move g)
+}
+
+priv fn zoom_to(s: satchel.scale.Scale) -> satchel.app.Msg { .Box(.Set(.Scale, .Choice(s.nearest_step_index()))) }
+
+/// Zoom: − and + around how much it is now, which a hand-edited file can put between two steps, and the way back to
+/// 100% when it's anything else.
+priv fn zoom_row(mut v: ui.View<satchel.app.Msg>, key: str, title: str, detail: str, scale: satchel.scale.Scale, at: bool, w: f32, l: Look) {
+    let (row, l) = open_setting(mut v, key, title, detail, at, w, l)
+    if !scale.is_default() { button(mut v, "$key-reset", "Reset", Button { h: 26.0 }, l, zoom_to(satchel.scale.Scale.default())) }
+    let s = v.style(filled(ui.Style { radius: l.button_radius(), ..ui.Style {} }, l, l.t.control_off))
+    let g = v.open_row("stepper", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: pad(2.0, 2.0), style: s })
+    v.describe(0, title)
+    let l = l.over(l.t.control_off)
+    let (out, up) = (scale.step(-1), scale.step(1))
+    step_button(mut v, "$key-out", false, "Zoom out", out is .Some(_), l, zoom_to(out ?? scale))
+    let s = v.style(still(ui.Style { font: l.font(NUM, .Center), color: .Some(l.flat(l.t.text)), pad: l.sit(NUM), ..ui.Style {} }))
+    v.text_box("$key-now", scale.label(), .Fixed(46.0), .Fixed(NUM.line()), s)
+    step_button(mut v, "$key-in", true, "Zoom in", up is .Some(_), l, zoom_to(up ?? scale))
+    v.end(move g)
+    v.end(move row)
 }
 
 /// What a setting's row, or the control on it, is keyed by.
 fn pref_key(p: satchel.settings.Pref) -> str { "pref-${p.id().1}" }
 
-priv fn pref_row(mut v: ui.View<satchel.app.Msg>, p: satchel.settings.Pref, now: satchel.settings.Value, at: bool, w: f32, l: Look) {
+priv fn pref_row(mut v: ui.View<satchel.app.Msg>, p: satchel.settings.Pref, now: satchel.settings.Value, scale: satchel.scale.Scale, at: bool, w: f32, l: Look) {
     let (key, detail) = (pref_key(p), p.detail() ?? "")
-    let pad_x = if p is .Scale { 5.0 } else { 10.0 }
+    if p is .Scale { zoom_row(mut v, key, p.title(), detail, scale, at, w, l); return }
     match now {
         .On(on) => switch_row(mut v, key, p.title(), detail, on, at, w, l, .Box(.Set(p, .On(!on))))
         .Choice(k) => choice_row(mut v, key, p.title(), detail, at, w, l, { mut v, move l =>
             let names = p.choices()
-            for i in 0..names.len() { choice(mut v, "$key-$i", names[i], i == k, pad_x, l, .Box(.Set(p, .Choice(i)))) }
+            for i in 0..names.len() { choice(mut v, "$key-$i", names[i], i == k, 10.0, l, .Box(.Set(p, .Choice(i)))) }
         })
     }
 }

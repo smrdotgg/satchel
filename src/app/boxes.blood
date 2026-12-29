@@ -365,7 +365,6 @@ priv fn State.shortcuts_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.
             if taken.is_empty() {
                 let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, [], platform, s.settings.mode)
                 s.apply_shortcuts(mut app, move applied)
-                s.fx.push(.Focus(SHORTCUTS_FIELD))
             } else if std.mem.take(mut s.prefs) is .Some(took) {
                 let b = move took
                 b.shortcuts.mode = .Conflict { cmd, add, chord, taken_by: move taken }
@@ -451,7 +450,6 @@ priv fn State.shortcut_confirm(mut s: State, mut app: App) needs { satchel.Os } 
     let .Conflict { cmd, add, chord, taken_by } = b.shortcuts.mode.clone() else { return }
     let applied = satchel.shortcuts.assign(s.user_keys, cmd, add, chord, taken_by, satchel.commands.KeyPlatform.current(), s.settings.mode)
     s.apply_shortcuts(mut app, move applied)
-    s.fx.push(.Focus(SHORTCUTS_FIELD))
 }
 
 priv fn State.shortcut_remove(mut s: State, mut app: App, cmd: satchel.commands.Cmd, idx: u64) needs { satchel.Os } {
@@ -500,9 +498,13 @@ priv fn State.shortcut_select(mut s: State, app: App, i: u64) {
         s.prefs = .Some(move b)
         return
     }
-    b.shortcuts.sel = if rows.is_empty() { 0 } else { std.num.min(i, rows.len() - 1) }
+    let to = if rows.is_empty() { 0 } else { std.num.min(i, rows.len() - 1) }
+    // A click on the row that's selected already, so a double-click too, is Record.
+    let again = !rows.is_empty() && b.shortcuts.sel == to && b.shortcuts.mode is .Browse
+    b.shortcuts.sel = to
     b.shortcuts.mode = .Browse
     s.prefs = .Some(move b)
+    if again { s.shortcut_start(rows[to].cmd, false) }
 }
 
 priv fn State.apply_shortcuts(mut s: State, mut app: App, move applied: satchel.shortcuts.Applied) needs { satchel.Os } {
@@ -520,6 +522,8 @@ priv fn State.apply_shortcuts(mut s: State, mut app: App, move applied: satchel.
         b.shortcuts.mode = .Browse
         b.shortcuts.status = .Some(applied.note.clone())
         s.prefs = .Some(move b)
+        // The button that was pressed may be gone, or dimmed.
+        s.fx.push(.Focus(SHORTCUTS_FIELD))
     }
 }
 

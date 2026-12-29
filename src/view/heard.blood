@@ -78,7 +78,7 @@ priv fn Heard.of_card(mut h: Heard, s: satchel.app.State, app: satchel.app.App, 
     }
     h.palette = .None
     let row = card_row(s)
-    if row != h.row && row is .Some(r) { if row_says(s, r.0) is .Some(text) { out.push(Said { text: move text }) } }
+    if row != h.row && row is .Some(r) { if row_says(s, app, r.0) is .Some(text) { out.push(Said { text: move text }) } }
     h.row = move row
 }
 
@@ -117,6 +117,7 @@ priv fn card_status(s: satchel.app.State, app: satchel.app.App) -> str {
     if s.batch is .Some(b) { return batch_says(b) }
     if s.open_with is .Some(o) { return match o.apps { .None => "Looking for apps…", .Some(.Err(why)) => why.clone(), .Some(.Ok(_)) => "" } }
     if s.updates is .Some(u) { return update_news(u.phase) }
+    if s.prefs is .Some(b) && b.tab is .Shortcuts { return shortcuts_news(b.shortcuts) }
     ""
 }
 
@@ -125,16 +126,21 @@ priv fn card_status(s: satchel.app.State, app: satchel.app.App) -> str {
 priv fn card_row(s: satchel.app.State) -> Option<(u64, str)> {
     if s.asking is .Some(_) || s.menu is .Some(_) { return .None }
     if s.jump is .Some(j) { return if j.hits.is_empty() { .None } else { .Some((j.sel(), j.edit.value.clone())) } }
+    if s.prefs is .Some(b) { return if b.tab is .Shortcuts { .Some((b.shortcuts.sel, b.shortcuts.edit.value.clone())) } else { .None } }
     if s.completion() is .Some(c) && c.at is .Some(i) { return .Some((i, s.panes[s.active].f.filter.clone())) }
     .None
 }
 
 /// A row in words, with its place among the others.
-priv fn row_says(s: satchel.app.State, i: u64) -> Option<str> {
+priv fn row_says(s: satchel.app.State, app: satchel.app.App, i: u64) -> Option<str> {
     if s.jump is .Some(j) {
         if i >= j.hits.len() { return .None }
         let to = if j.path_mode() && i == 0 { "Go to ${j.hits[i].shown}" } else { j.hits[i].shown.clone() }
         return .Some(placed_in(to, i, j.hits.len()))
+    }
+    if s.prefs is .Some(_) {
+        let rows = s.shortcut_rows(app)
+        return .Some(if i < rows.len() { placed_in("${rows[i].title}, ${shortcut_says(rows[i])}", i, rows.len()) } else { "No matching shortcuts" })
     }
     let c = s.completion()?
     if i < c.cands.len() { .Some(placed_in(c.cands[i], i, c.cands.len())) } else { .None }

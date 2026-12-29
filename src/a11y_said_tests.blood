@@ -49,6 +49,40 @@ test "a palette says what it is and the command its arrows are on, and typing sa
     }
 }
 
+test "the Shortcuts tab says the command its arrows are on, what it waits for and what was done" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-shortcuts")?
+        defer d.close()
+        let _ = news(mut d)
+        d.run(.Shortcuts)
+        let told = news(mut d)
+        assert told.starts_with("Settings, dialog / Open, ") && told.contains(", 1 of ")
+        d.key("down")
+        assert news(mut d).contains(", 2 of ") && d.w.focused() == d.control("shortcuts-field")
+        d.type("settings_file")
+        assert news(mut d) == "Open Settings File, not set, 1 of 1"
+        d.key("enter")
+        assert news(mut d) == "Press keys for “Open Settings File”, Esc cancels"
+        d.key("mod+c")
+        let told = news(mut d)
+        assert told.ends_with(" is used by “Copy”")
+        assert d.w.a11y.speak(d.w.focused()) == "Replace, button"
+        d.key("escape")
+        d.key("enter")
+        let _ = news(mut d)
+        d.key("f9")
+        assert news(mut d) == "Bound Open Settings File to F9"
+        d.type("zzz")
+        assert news(mut d) == "No matching shortcuts"
+        // On the other tab the keys are on a control of the row's, zoom's too, beside a sidebar with a "Settings" of its own.
+        d.key("escape")
+        d.run(.Settings)
+        assert d.w.a11y.speak(d.w.focused()).starts_with("Click on mouse down, switch")
+        for _ in 0..7 { d.key("down") }
+        assert d.w.a11y.speak(d.w.focused()) == "Zoom in, button"
+    }
+}
+
 test "a question is said at once, all of it, and what became of it when the reader is idle" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = talking("satchel-said-confirm")?

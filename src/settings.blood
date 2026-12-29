@@ -3,8 +3,8 @@
 ///
 /// A change applies at once, in every window, and is written to `settings.json` off the window's
 /// thread ([`satchel.config.save`]), that one setting only: the file stays yours to edit, comment and
-/// keep with your dotfiles. What isn't here (sort order, sidebar places, folders Jump leaves out,
-/// keys) is in the file, which "Open settings.json" opens.
+/// keep with your dotfiles. The page's other tab has the shortcuts (`shortcuts.blood`). What isn't here
+/// (sort order, sidebar places, folders Jump leaves out) is in the file, which "Open settings.json" opens.
 ///
 /// Keys: ↑ ↓ (and Tab) move, Space or Enter flips a switch or takes the next choice, ← → step through
 /// choices, Esc closes.
@@ -153,8 +153,15 @@ pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<sat
 pub fn Pref.next(p: Pref, s: satchel.config.Settings) -> Value {
     match p.get(s) {
         .On(on) => .On(!on)
-        .Choice(i) => .Choice((i + 1) % p.choices().len())
+        .Choice(i) => if p is .Scale { .Choice(if s.scale.step(1) is .Some(to) { to.nearest_step_index() } else { 0 }) } else { .Choice((i + 1) % p.choices().len()) }
     }
+}
+
+/// The choice beside choice `i`, the one it has: before it (`by` < 0) or after it, or `i` at an end. A zoom
+/// written by hand lies between two choices, and goes to the nearest on that side.
+priv fn Pref.beside(p: Pref, s: satchel.config.Settings, i: u64, by: i32) -> u64 {
+    if p is .Scale { return if s.scale.step(by) is .Some(to) { to.nearest_step_index() } else { i } }
+    if by < 0 { if i == 0 { 0 } else { i - 1 } } else { std.num.min(i + 1, p.choices().len() - 1) }
 }
 
 /// What a key does to the page.
@@ -180,8 +187,8 @@ pub fn act(at: u64, key: ui.KeyIn, mods: ui.Mods, keymap: satchel.commands.Keyma
         .Up => .Move(if at == 0 { 0 } else { at - 1 })
         .Down => .Move(std.num.min(at + 1, n - 1))
         // Off is on the left.
-        .Left => .Set(p, match p.get(s) { .On(_) => .On(false), .Choice(i) => .Choice(if i == 0 { 0 } else { i - 1 }) })
-        .Right => .Set(p, match p.get(s) { .On(_) => .On(true), .Choice(i) => .Choice(std.num.min(i + 1, p.choices().len() - 1)) })
+        .Left => .Set(p, match p.get(s) { .On(_) => .On(false), .Choice(i) => .Choice(p.beside(s, i, -1)) })
+        .Right => .Set(p, match p.get(s) { .On(_) => .On(true), .Choice(i) => .Choice(p.beside(s, i, 1)) })
         .Enter | .Space => .Set(p, p.next(s))
         _ => .Nothing
     }

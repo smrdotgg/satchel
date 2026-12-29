@@ -1230,7 +1230,14 @@ increased contrast or a larger text size, so those settings don't change Satchel
 
 **The Settings page** (⌘, or Ctrl+,, "Settings" at the foot of the sidebar, or the palette) has the
 everyday ones. A change applies at once, in every window, and is saved. ↑ ↓ move, Space or Enter
-changes, ← → step through choices, Esc closes.
+changes, ← → step through choices, Esc closes. **Zoom** has − and +, and Reset when it isn't 100%.
+
+**Its Shortcuts tab** (⌘/ or Ctrl+/) lists every command with its keys; a dot marks those you changed.
+Type to search by command, group or keys, and "Modified" shows only what's different from the defaults.
+Enter, Record or a double-click takes the next keys you press as the command's shortcut, ⇧Enter or
+"+ Add" adds them to those it has, and Esc cancels. If another command has those keys, Satchel says
+which and asks before it takes them. Under the list, a click on one of the selected command's keys
+removes it, Clear removes them all, and Reset brings its defaults back.
 
 **The theme** is the colours and nothing else: **Leather** (brown leather, brass and paper, as the icon;
 the default) or **Blue** (cool greys). Each has light and dark colours, and which of the two shows is
