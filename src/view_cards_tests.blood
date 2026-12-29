@@ -441,7 +441,7 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
         defer d.close()
         d.run(.Settings)
         assert d.rig.s.prefs is .Some(b) && b.tab is .General && b.at == 0 && d.says(SETTINGS) == "dialog, Settings"
-        let rows = "$SETTINGS/settings-rows"
+        let rows = "$SETTINGS/settings-general/rows"
         assert d.says("$rows/pref-click_on_press/press").starts_with("Click on mouse down, switch") && d.says("$rows/pref-click_on_press/press").ends_with("checked")
         assert d.focused("$rows/pref-click_on_press/press")
         assert d.idle()
@@ -491,7 +491,7 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
     }
 }
 
-priv const ROWS: str = "settings/room/card/settings-rows"
+priv const ROWS: str = "settings/room/card/settings-general/rows"
 
 /// The row of a command on the Shortcuts tab.
 priv fn sc_row(c: satchel.commands.Cmd) -> str { "$SETTINGS/${satchel.app.SHORTCUTS_LIST}/rows/sc-${c.id()}/press" }
@@ -652,7 +652,7 @@ test "every state of the Shortcuts tab lies inside its card, in each theme and m
         defer d.close()
         for theme in satchel.theme.Theme.ALL { for mode in satchel.mode.Mode.ALL {
             // As it opens, zoomed to 160%, and as narrow as a window zoomed so far goes.
-            for size in [STAGE, [612.0, 387.0], [325.0, 387.0]] {
+            for size in [STAGE, [612.0, 387.0], [325.0, 387.0], [520.0, 320.0], [416.0, 256.0], [325.0, 200.0]] {
                 d.resize(size)
                 d.rig.s.settings.theme = theme
                 d.rig.s.settings.mode = mode
@@ -665,6 +665,10 @@ test "every state of the Shortcuts tab lies inside its card, in each theme and m
                     assert card.x >= 0.0 && card.right() <= size[0] && card.bottom() <= size[1]
                     let inside: Vec<str> = ["settings-done", "shortcuts-reset-all", "sc-reset", "sc-record", "tab-shortcuts"]
                     if key is "" { inside.push("shortcuts-custom"); inside.push("sc-remove-0") }
+                    // At least the selected row is in sight, all of it.
+                    let list = d.rect("$SETTINGS/shortcuts-list")
+                    let at = d.rect(sc_row(if key is "" { .Open } else { .Into }))
+                    assert list.h >= SHORTCUTS_ROW_H && at.y >= list.y && at.bottom() <= list.bottom()
                     if key is "enter" | "mod+c" { inside.push("cancel") }
                     for k in inside {
                         let r = d.place(k)
@@ -675,6 +679,14 @@ test "every state of the Shortcuts tab lies inside its card, in each theme and m
                 }
                 d.key("escape")
                 d.rig.on(.Box(.ShortcutResetAll))
+                d.show()
+                let (card, asks) = (d.rect(SETTINGS), d.rect("$SETTINGS/shortcuts-reset-confirm"))
+                assert card.bottom() <= size[1] && d.place("settings-done").bottom() <= card.bottom()
+                for k in ["prompt", "confirm-reset", "cancel"] {
+                    let r = d.place(k)
+                    assert r.x >= asks.x && r.right() <= asks.right() && r.y >= asks.y && r.bottom() <= asks.bottom()
+                }
+                assert d.place("confirm-reset").right() <= d.place("cancel").x && d.idle()
                 d.rig.on(.Box(.ShortcutConfirm))
                 d.key("escape")
                 assert d.rig.s.prefs is .None
@@ -688,8 +700,187 @@ test "as many keys as fit are drawn, the first always, with room for a count of 
     assert keys_in([30.0, 40.0], 5.0, 74.0, 20.0) == 1
     assert keys_in([30.0, 40.0, 10.0], 5.0, 89.0, 10.0) == 2
     assert keys_in([90.0, 40.0], 5.0, 50.0, 20.0) == 1 && keys_in([], 5.0, 50.0, 20.0) == 0
-    // Fewer rows in a short window, never more than fit, and at least two.
-    assert shortcuts_rows(50, 0.0, 620.0).most == SHORTCUTS_ROWS && shortcuts_rows(50, 0.0, 387.0).most == 3 && shortcuts_rows(50, 0.0, 100.0).most == 2
+    // Fewer rows in a short window, never more than fit: one in the smallest there is.
+    assert shortcuts_rows(50, 0.0, 620.0).most == SHORTCUTS_ROWS && shortcuts_rows(50, 0.0, 387.0).most == 3
+    assert shortcuts_rows(50, 0.0, 200.0).most == 1 && shortcuts_rows(50, 0.0, 100.0).most == 0
+    // On more lines when one is too short, and counted only when there's no line left.
+    assert key_lines([30.0, 40.0], 5.0, 75.0, 3, 20.0) == [(0, 2)]
+    assert key_lines([30.0, 40.0, 50.0], 5.0, 75.0, 3, 20.0) == [(0, 2), (2, 3)]
+    assert key_lines([30.0, 40.0, 50.0], 5.0, 75.0, 1, 20.0) == [(0, 1)]
+    assert key_lines([90.0, 90.0], 5.0, 75.0, 3, 20.0) == [(0, 1), (1, 2)] && key_lines([], 5.0, 75.0, 3, 20.0).is_empty()
+}
+
+test "General scrolls between a head and a foot that stay in the window, by the keys and by the wheel" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-general-scroll")?
+        defer d.close()
+        let (list, last) = ("$SETTINGS/settings-general", "$ROWS/${pref_key(.Prereleases)}/press")
+        let prefs = satchel.settings.Pref.ALL
+        // At 100% it's all there. Then at 125% and 160%, and the smallest window, at 100% and at 160%.
+        d.run(.Settings)
+        assert general_rows(0.0, STAGE[1]).end() == 0.0 && d.rect(last).bottom() <= d.rect(list).bottom()
+        d.key("escape")
+        for size in [[784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [325.0, 200.0]] { for press in [true, false] {
+            d.resize(size)
+            d.rig.s.settings.click_on_press = press
+            d.run(.Settings)
+            let (card, room) = (d.rect(SETTINGS), d.rect(list))
+            let (done, tab) = (d.place("settings-done"), d.place("tab-shortcuts"))
+            assert card.y >= 0.0 && card.bottom() <= size[1] && done.bottom() <= card.bottom() && done.y >= room.bottom()
+            assert tab.y >= card.y && tab.bottom() <= room.y && d.rect(last).y >= room.bottom()
+            // Each row the arrows go to is all in sight, and has the focus.
+            for i in 1..prefs.len() {
+                d.key("down")
+                let r = d.rect("$ROWS/${pref_key(prefs[i])}")
+                assert r.y >= room.y && r.bottom() <= room.bottom()
+                assert card_control(d.w, d.rig.s) == .Some(d.w.focused())
+            }
+            assert d.focused(last) && d.rig.s.card_scroll(satchel.app.GENERAL_LIST) == general_rows(0.0, size[1]).end()
+            // Tab goes round to the top.
+            d.key("tab")
+            assert d.rig.s.card_scroll(satchel.app.GENERAL_LIST) == 0.0 && d.focused("$ROWS/pref-click_on_press/press")
+            // The wheel counts over anything on the rows: a switch, a choice, a title, the stepper's buttons, one that's
+            // dimmed too.
+            d.rig.s.settings.scale = satchel.scale.Scale { pct: satchel.scale.MAX_PCT }
+            for key in ["pref-show_hidden/press", "pref-theme/choices/pref-theme-1", "pref-mode/words", "pref-scale/stepper/pref-scale-out/press", "pref-scale/stepper/pref-scale-in/press", "pref-scale/pref-scale-reset"] {
+                d.rig.s.scroll_card(satchel.app.GENERAL_LIST, 0.0)
+                let i = prefs.find_index({ p => key.starts_with("${pref_key(p)}/") }) ?? 99
+                let _ = d.rig.s.reveal_card(satchel.app.GENERAL_LIST, i)
+                d.show()
+                let was = d.rig.s.card_scroll(satchel.app.GENERAL_LIST)
+                d.glide(d.mid("$ROWS/$key"))
+                d.wheel(0.0, 9.0, false, true)
+                d.show()
+                assert d.rig.s.card_scroll(satchel.app.GENERAL_LIST) == was + 9.0
+            }
+            d.rig.s.settings.scale = satchel.scale.Scale.default()
+            d.show()
+            d.glide(middle_of(room))
+            for _ in 0..60 { d.wheel(0.0, 20.0, false, true) }
+            d.show()
+            let r = d.rect(last)
+            assert r.y >= room.y && r.bottom() <= room.bottom()
+            // A key acts on a row that's out of sight, which comes back to be seen.
+            let hidden = d.rig.s.settings.click_on_press
+            assert d.rect("$ROWS/pref-click_on_press").bottom() <= room.y
+            d.key("space")
+            assert d.rig.s.settings.click_on_press != hidden && d.rect("$ROWS/pref-click_on_press").y >= room.y
+            // What's scrolled up lies under the head, and takes nothing meant for it.
+            for _ in 0..60 { d.wheel(0.0, 20.0, false, true) }
+            d.show()
+            d.click(middle_of(d.place("tab-shortcuts")))
+            assert d.rig.s.prefs is .Some(b) && b.tab is .Shortcuts && d.rig.s.card_scroll(satchel.app.GENERAL_LIST) == 0.0
+            d.click(middle_of(d.place("tab-general")))
+            assert d.rect("$ROWS/pref-click_on_press").y >= room.y && d.idle()
+            for _ in 0..60 { d.wheel(0.0, 20.0, false, true) }
+            d.show()
+            d.click(middle_of(d.place("settings-done")))
+            assert d.rig.s.prefs is .None && d.rig.s.card_scroll(satchel.app.GENERAL_LIST) == 0.0
+            d.run(.Settings)
+            assert d.rect("$ROWS/pref-click_on_press").y >= room.y
+            d.key("escape")
+        } }
+    }
+}
+
+test "zooming in from Settings keeps the row it was done on in sight" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-zoomed-row")?
+        defer d.close()
+        d.run(.Settings)
+        d.click(d.mid("$ROWS/pref-scale/stepper/pref-scale-in/press"))
+        for size in [[612.0f32, 387.0f32], [325.0, 200.0]] {
+            d.resize(size)
+            // As the window does when it has another zoom.
+            d.rig.s.reveal_pref()
+            d.show()
+            let (list, row) = (d.rect("$SETTINGS/settings-general"), d.rect("$ROWS/pref-scale"))
+            assert row.y >= list.y && row.bottom() <= list.bottom()
+        }
+    }
+}
+
+test "Reset All asks in full, and only letting go of its red button does it" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-reset-all")?
+        defer d.close()
+        let asks = "$SETTINGS/shortcuts-reset-confirm"
+        for size in [STAGE, [325.0, 200.0]] { for press in [true, false] {
+            d.resize(size)
+            d.rig.s.settings.click_on_press = press
+            d.run(.Shortcuts)
+            d.rig.on(.Box(.ShortcutUnbind(.Into)))
+            d.show()
+            d.click(middle_of(d.place("shortcuts-reset-all")))
+            assert d.says(asks) == "group, Reset 1 custom shortcut to default? This can't be undone."
+            assert d.hears("confirm-reset") == "Reset All, button" && d.hears("shortcuts-field") == ""
+            // Neither Enter nor Space nor a letter does it, and Esc and Cancel leave everything as it is.
+            for key in ["enter", "space", "r", "escape"] { d.key(key); assert d.rig.s.user_keys.len() == 1 && d.rig.s.recording_shortcut() != (key is "escape") }
+            d.rig.on(.Box(.ShortcutUnbind(.Copy)))
+            d.show()
+            d.click(middle_of(d.place("shortcuts-reset-all")))
+            let says = "Reset all 2 custom shortcuts to defaults? This can't be undone."
+            assert d.says(asks) == "group, $says"
+            // All of it is written out: on one line, or on as many as it takes.
+            let written = d.hears("prompt").replace(", text", "")
+            for k in 0..4 { let t = d.says("$asks/prompt/line-$k"); if t.len > 0 { written.push(t.replace(", text", " ")) } }
+            assert written.replace("group", "").replace(" ", "") == says.replace(" ", "")
+            d.click(middle_of(d.place("cancel")))
+            assert d.rig.s.user_keys.len() == 2 && !d.rig.s.recording_shortcut() && d.says(asks) == ""
+            d.click(middle_of(d.place("shortcuts-reset-all")))
+            let at = middle_of(d.place("confirm-reset"))
+            // Let go of somewhere else, it does nothing.
+            d.down(at)
+            assert d.rig.s.user_keys.len() == 2
+            d.up((at.0, size[1] - 2.0))
+            assert d.rig.s.user_keys.len() == 2 && d.rig.s.recording_shortcut()
+            d.click(at)
+            assert d.rig.s.user_keys.is_empty() && !d.rig.s.recording_shortcut() && d.idle()
+            d.key("escape")
+        } }
+    }
+}
+
+test "every key of the selected command can be taken away, on as many lines as they need" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-pills")?
+        defer d.close()
+        for size in [STAGE, [416.0, 387.0], [325.0, 387.0], [325.0, 320.0], [325.0, 256.0]] {
+            d.resize(size)
+            d.run(.Shortcuts)
+            for _ in 0..12 { d.key("down") }
+            let cmd = d.rig.s.shortcut_rows(d.rig.app)[12].cmd
+            d.rig.on(.Box(.ShortcutUnbind(cmd)))
+            for keys in ["mod+shift+f9", "mod+shift+f10", "mod+shift+f11", "mod+shift+f12"] { d.rig.on(.Box(.ShortcutStart { cmd, add: true })); d.show(); d.key(keys) }
+            assert d.rig.s.keymap.chords(cmd).len() == 4
+            let (card, list, at) = (d.rect(SETTINGS), d.rect("$SETTINGS/shortcuts-list"), d.rect(sc_row(cmd)))
+            assert card.bottom() <= size[1] && d.place("settings-done").bottom() <= card.bottom()
+            assert at.y >= list.y && at.bottom() <= list.bottom()
+            for i in 0..4 { let r = d.place("sc-remove-$i"); assert r.x >= card.x && r.right() <= card.right() && r.bottom() <= d.place("sc-acts").y }
+            for left in [3u64, 2, 1, 0] {
+                d.click(middle_of(d.place("sc-remove-$left")))
+                assert d.rig.s.keymap.chords(cmd).len() == left
+            }
+            assert d.idle()
+            d.rig.on(.Box(.ShortcutReset(cmd)))
+            d.key("escape")
+        }
+    }
+}
+
+test "the Shortcuts tab opens again at the command it was left on" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-tab-back")?
+        defer d.close()
+        d.run(.Shortcuts)
+        for _ in 0..30 { d.key("down") }
+        let cmd = d.rig.s.shortcut_rows(d.rig.app)[30].cmd
+        d.click(d.mid("$SETTINGS/head/settings-tabs/tab-general"))
+        assert d.rig.s.card_scroll(satchel.app.SHORTCUTS_LIST) == 0.0
+        d.click(d.mid("$SETTINGS/head/settings-tabs/tab-shortcuts"))
+        let (list, at) = (d.rect("$SETTINGS/shortcuts-list"), d.rect(sc_row(cmd)))
+        assert at.y >= list.y && at.bottom() <= list.bottom() && d.says(sc_row(cmd)).contains("selected") && d.focused("$SETTINGS/shortcuts-bar/shortcuts-field")
+    }
 }
 
 test "the go-to field's completions are read with the one in the field, and leave the window in reach" {

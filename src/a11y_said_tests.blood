@@ -83,6 +83,47 @@ test "the Shortcuts tab says the command its arrows are on, what it waits for an
     }
 }
 
+test "the Shortcuts tab says the first command whenever it's another one, and what Reset All asks" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = talking("satchel-said-shortcuts-first")?
+        defer d.close()
+        d.run(.Shortcuts)
+        let _ = news(mut d)
+        d.type("zoom in")
+        let told = news(mut d)
+        assert told.starts_with("Zoom In, ") && told.ends_with(", 1 of 1") && d.rig.s.prefs is .Some(b) && b.shortcuts.sel == 0
+        // More typed that finds the same one says nothing.
+        d.key("backspace")
+        d.key("backspace")
+        assert news(mut d) == ""
+        // The same row of another list: "Modified", with nothing typed before or after.
+        d.key("mod+a")
+        d.key("backspace")
+        assert news(mut d).starts_with("Open, ")
+        d.rig.on(.Box(.ShortcutToggleCustom))
+        d.show()
+        assert news(mut d) == "No modified shortcuts"
+        d.rig.on(.Box(.ShortcutToggleCustom))
+        d.rig.on(.Box(.ShortcutUnbind(.Copy)))
+        d.show()
+        let _ = news(mut d)
+        d.rig.on(.Box(.ShortcutToggleCustom))
+        d.show()
+        assert news(mut d) == "Copy, not set, modified, 1 of 1"
+        d.click(middle_of(d.place("shortcuts-reset-all")))
+        assert news(mut d) == "Reset 1 custom shortcut to default? This can't be undone."
+        d.key("escape")
+        assert news(mut d) == ""
+        d.rig.on(.Box(.ShortcutUnbind(.Paste)))
+        d.show()
+        let _ = news(mut d)
+        d.click(middle_of(d.place("shortcuts-reset-all")))
+        assert news(mut d) == "Reset all 2 custom shortcuts to defaults? This can't be undone."
+        d.click(middle_of(d.place("confirm-reset")))
+        assert news(mut d).starts_with("Reset all")
+    }
+}
+
 test "a question is said at once, all of it, and what became of it when the reader is idle" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = talking("satchel-said-confirm")?

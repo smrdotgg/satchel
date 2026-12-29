@@ -29,6 +29,10 @@ _The project was called Arbor until 14 November 2026._
     expanded cross-platform defaults, conflict detection unified with runtime chord matching
     (`Chord.overlaps`) with an inline Replace/Cancel banner (revalidated on confirm), and a two-step
     "can't be undone" confirmation banner for **Reset All** (Esc cancels; Enter does not confirm).
+  - **Settings in a short window (`src/view/settings.blood`, `spacing`):** General scrolls between its head and
+    foot. Under 346 points of height (not only under 280) the card is drawn tighter, as fewer than two shortcuts
+    would show otherwise; one still does at 520×320 and 160%. There, a command's keys that don't fit on one line
+    are counted ("+2") rather than wrapped, since a second line would take the list's only row. Undo: `SHORT`.
   - Undo: revert `feature/shortcuts-and-scaling`, or adjust individual defaults in `src/scale.blood`
     and `src/commands/table.blood`.
 

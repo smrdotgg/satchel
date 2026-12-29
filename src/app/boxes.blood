@@ -14,7 +14,11 @@ pub const PICK_FIELD: str = "pick-field"
 pub const SHORTCUTS_FIELD: str = "shortcuts-field"
 pub const PALETTE_LIST: str = "palette-list"
 pub const JUMP_LIST: str = "jump-list"
+pub const GENERAL_LIST: str = "settings-general"
 pub const SHORTCUTS_LIST: str = "shortcuts-list"
+
+/// The list on a tab of Settings.
+pub fn prefs_list(tab: satchel.shortcuts.SettingsTab) -> str { if tab is .General { GENERAL_LIST } else { SHORTCUTS_LIST } }
 
 /// Closes whatever is open over the panes: only one card is open at a time.
 pub fn State.close_overlays(mut s: State, app: App) {
@@ -304,7 +308,10 @@ priv fn State.switch_settings_tab(mut s: State, tab: satchel.shortcuts.SettingsT
     }
     b.tab = tab
     b.shortcuts.mode = .Browse
+    let row = if tab is .General { b.at } else { b.shortcuts.sel }
     s.prefs = .Some(move b)
+    // The other tab's list took its place, so it's at its top.
+    s.fx.push(.Reveal { list: prefs_list(tab), row })
     if tab is .Shortcuts { s.fx.push(.Focus(SHORTCUTS_FIELD)) } else { s.fx.push(.Blur) }
 }
 
@@ -324,8 +331,10 @@ priv fn State.prefs_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods
                     let b = move took
                     b.at = to
                     s.prefs = .Some(move b)
+                    s.fx.push(.Reveal { list: GENERAL_LIST, row: to })
                 }
-                .Set(p, v) => s.set_pref(mut app, p, v)
+                // It may have been scrolled out of sight by the wheel.
+                .Set(p, v) => { s.set_pref(mut app, p, v); s.fx.push(.Reveal { list: GENERAL_LIST, row: at }) }
             }
         }
         .Shortcuts => s.shortcuts_key(mut app, key, mods)
