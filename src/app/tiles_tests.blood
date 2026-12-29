@@ -352,9 +352,13 @@ test "reloading one split pane preserves disk-image icons still shown in the oth
             assert shared_pic is .Some(_) && left_pic is .Some(_) && right_pic is .Some(_) && rig.s.pictures.len() == 3
 
             // Start reloading pane 0 while holding workers so pane 0 has a pending read.
+            // Call `reload` directly rather than `.Reload` so live OS volume free-space changes
+            // on CI runners don't trigger `take_volumes` to overwrite pane 1's synthetic drives.
             rig.s.active = 0
             rig.app.desk.hold(true)
-            rig.run(.Reload)
+            rig.s.reload(mut rig.app)
+            let _ = rig.s.sync_tiles(mut rig.app)
+            rig.carry()
             assert rig.s.panes[0].f.pending is .Some(_) && rig.s.panes[1].f.pending is .None
             // Pane 0's exclusive icon drops immediately while pending, but pane 1's icons stay intact.
             assert rig.s.drive_icon_pic(std.path.OsPath.from_str("/Volumes/icon-left")) is .None
