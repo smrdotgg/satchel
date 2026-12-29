@@ -1067,7 +1067,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Go to Parent Folder | ←, ⌫, ⌘↑, ⌥↑ | ←, Backspace, Ctrl+↑, Alt+↑ | `nav.parent` |
 | Go Back | ⌘[, ⌥← | Ctrl+[, Alt+← | `nav.back` |
 | Go Forward | ⌘], ⌥→ | Ctrl+], Alt+→ | `nav.forward` |
-| Go to Path… | ⌘L | Ctrl+L | `nav.goto` |
+| Go to Path… | ⌘L | Ctrl+L, Alt+D, F4 | `nav.goto` |
 | Jump to Folder… | ⌘J | Ctrl+J | `nav.jump` |
 | Search in This Folder… | ⌘F | Ctrl+F | `nav.search` |
 | Clear Jump History… |  |  | `nav.clear_jump_history` |
@@ -1077,7 +1077,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Go to the Trash / Recycle Bin |  |  | `nav.trash` |
 | Go to Drives / This PC |  |  | `nav.drives` |
 | Open With… |  |  | `file.open_with` |
-| Get Info | ⌘I | Ctrl+I | `file.info` |
+| Get Info / Properties | ⌘I | Ctrl+I, Alt+Enter | `file.info` |
 | Command Palette | ⌘K, ⇧⌘P | Ctrl+K, Ctrl+Shift+P | `app.palette` |
 | Settings… | ⌘, | Ctrl+, | `app.settings` |
 | Open Settings File |  |  | `app.settings_file` |
@@ -1232,6 +1232,12 @@ changes, ← → step through choices, Esc closes.
 the default) or **Blue** (cool greys). Each has light and dark colours, and which of the two shows is
 your system's setting. All of them are in `src/view/themes.blood`.
 
+**The mode** chooses the layout, chrome and conventions: **macOS** (Finder-inspired; default on macOS)
+or **Windows** (Explorer-inspired; default on Windows and Linux). Windows mode starts in This PC, places
+tabs at the top of the pane above a framed address bar, puts the view switcher at the right of the
+status bar, uses Windows 11-style left accent markers without row striping, and adds Explorer labels
+and keys (`Properties`, `Alt+Enter`, `Alt+D`, `F4`). Switch anytime in Settings → Mode or `view.mode`.
+
 **Everything is in one JSON file**, `settings.json`, keybindings included, so you can keep it with
 your dotfiles. The page's "Open settings.json" (or "Open Settings File" in the palette) opens it,
 and makes it first if it isn't there, with every setting at its default. Nothing watches the file:
@@ -1263,6 +1269,7 @@ to fix.
   },
   "view": {
     "theme": "leather",         // the colours: "leather" or "blue"
+    "mode": null,               // "macos" or "windows"; null: macOS on macOS, Windows on Windows and Linux
     "default": "list",          // how new tabs show their folder: "list", "icons", "columns" or "tiles"
     "icon_size": "medium"       // the icon view's icons to start with: "small", "medium" or "large"
   },

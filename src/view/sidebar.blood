@@ -27,12 +27,12 @@ pub fn sidebar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.
     v.spacer("strip", .Fill, .Fixed(STRIP_H))
     let list = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 10.0 } })
     v.describe(0, "Places")
-    heading(mut v, "favorites", "Favorites", l)
+    heading(mut v, "favorites", l.mode.favorites_heading(), l)
     for i in 0..s.places.len() { place_row(mut v, s, home, i, l) }
     if s.trash_place is .Some(p) { trash(mut v, p == s.panes[s.active].f.cwd, l) }
-    heading(mut v, "locations", "Locations", l)
+    heading(mut v, "locations", l.mode.locations_heading(), l)
     let drives = s.panes[s.active].f.is_drives()
-    pick_row(mut v, "drives", satchel.drives.TITLE, "", drives, PLACE_ROW, place_shade(drives, false, l), l, .Side(.Drives))
+    side_pick(mut v, "drives", l.mode.drives_title(), drives, l, .Side(.Drives))
     for i in s.places.len()..satchel.sidebar.place_count(s.places, s.volumes) { place_row(mut v, s, home, i, l) }
     v.end(move list)
     let keys = s.keymap.label(.Settings)
@@ -74,7 +74,7 @@ priv fn place_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: s
     let here = path == s.panes[s.active].f.cwd
     let hint = if place_cmd(i) is .Some(cmd) { s.keymap.label(cmd) } else { "" }
     let eject = !fav && s.volumes[i - s.places.len()].eject
-    let how = PLACE_ROW
+    let how = PickRow { radius: l.control_radius(), ..PLACE_ROW }
     let hint_w = if hint.len > 0 { std.f32.ceil(v.measure_text(hint, l.font(how.hint, .Left))) } else { 0.0 }
     let right = how.x + (if hint_w > 0.0 { hint_w + 6.0 } else { 0.0 }) + (if eject { EJECT_W + 6.0 } else { 0.0 })
     let row = v.open_stack_at("place", i, ui.Box { w: .Fill, h: .Fixed(how.h) })
@@ -85,10 +85,14 @@ priv fn place_row(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: s
     v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, says))
     let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Place { i })
     on_touch(mut v, held, { t => .Side(.Place { i, t }) })
-    if hint_w > 0.0 {
+    if hint_w > 0.0 || (l.win() && here) {
         let marks = open_marks(mut v)
-        let back = how.x + if eject { EJECT_W + 6.0 } else { 0.0 }
-        print(mut v, l.over(c.fill), hint, ui.PaintText { at: ui.Rect.new(0.0 - back, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
+        let on = l.over(c.fill)
+        if l.win() && here { mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 }) }
+        if hint_w > 0.0 {
+            let back = how.x + if eject { EJECT_W + 6.0 } else { 0.0 }
+            print(mut v, on, hint, ui.PaintText { at: ui.Rect.new(0.0 - back, 0.0, hint_w + 1.0, how.hint.line()), color: c.dim, font: l.font(how.hint, .Right), pin_x: .End, pin_y: .Center })
+        }
         v.end(move marks)
     }
     if eject {
@@ -105,10 +109,30 @@ priv fn place_cmd(i: u64) -> Option<satchel.commands.Cmd> {
     .None
 }
 
+/// A standalone sidebar row (Drives / This PC, Trash) with the Windows-mode left accent pill when active.
+priv fn side_pick(mut v: ui.View<satchel.app.Msg>, key: str, name: str, here: bool, l: Look, move msg: satchel.app.Msg) {
+    let how = PickRow { radius: l.control_radius(), ..PLACE_ROW }
+    let c = place_shade(here, false, l)
+    let box = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(how.h) })
+    let base = ui.Style { radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: pad(how.x, 0.0), ..ui.Style {} }
+    let s = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
+    let again = msg.clone()
+    v.button_box("press", name, .Fill, .Fill, s, move msg)
+    v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, ""))
+    on_down(mut v, l, again)
+    if l.win() && here {
+        let marks = open_marks(mut v)
+        let on = l.over(c.fill)
+        mark(mut v, on, ui.PaintRect { at: ui.Rect.new(1.0, (how.h - 14.0) / 2.0, 3.0, 14.0), fill: on.accent_text, radius: 1.5 })
+        v.end(move marks)
+    }
+    v.end(move box)
+}
+
 /// The Trash: under the favorites and not one of them, so it has no shortcut and stays where it is.
 priv fn trash(mut v: ui.View<satchel.app.Msg>, here: bool, l: Look) {
     let g = v.open_stack("trash", ui.Box { w: .Fill, h: .Hug })
-    pick_row(mut v, "row", satchel.trash.BIN, "", here, PLACE_ROW, place_shade(here, false, l), l, .Side(.Trash))
+    side_pick(mut v, "row", satchel.trash.BIN, here, l, .Side(.Trash))
     v.end(move g)
     v.on_input({ move e => match touched(e, false) {
         .Some(.Down { x, y, button: .Right, .. }) => .Send(.Side(.TrashMenu { x, y }))

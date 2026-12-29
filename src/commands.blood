@@ -39,17 +39,23 @@ pub fn Cmd.permanent(c: Cmd) -> bool { c is .ClearJump | .Delete | .EmptyTrash }
 /// (undone by their counterpart, which the dialog names).
 pub fn Cmd.asks(c: Cmd) -> bool { c.permanent() || c is .MakeDefault | .RestoreDefault }
 
-/// The keys it has on `platform` when the settings file doesn't bind it, in settings syntax. Most
-/// keys are the same everywhere; a few follow each platform's convention (Delete Permanently is ⌥⌘⌫
-/// on macOS, as in Finder, and Shift+Delete elsewhere, as in Explorer).
-pub fn Cmd.default_keys_on(c: Cmd, platform: KeyPlatform) -> Vec<str> {
+/// The keys it has on `platform` in `mode` when the settings file doesn't bind it, in settings
+/// syntax. Most keys are the same everywhere; a few follow each platform's or mode's convention
+/// (Delete Permanently is ⌥⌘⌫ on macOS and Shift+Delete elsewhere; Properties is also Alt+Enter
+/// and Go to Path is also Alt+D / F4 in Windows mode).
+pub fn Cmd.default_keys_for(c: Cmd, platform: KeyPlatform, mode: satchel.mode.Mode) -> Vec<str> {
     let keys = row_of(c).keys
     let out: Vec<str> = []
     if keys.is_empty() { return out }
     let mac = platform is .Mac
     for k in keys.split(" ") {
         let (here, skip): (bool, u64) =
-            if k.starts_with("mac:") { (mac, 4) } else if k.starts_with("pc:") { (!mac, 3) } else if k.starts_with("win:") { (platform is .Windows, 4) } else { (true, 0) }
+            if k.starts_with("mac:") { (mac, 4) }
+            else if k.starts_with("pc:") { (!mac, 3) }
+            else if k.starts_with("win:") { (platform is .Windows, 4) }
+            else if k.starts_with("winmode:") { (mode is .Windows, 8) }
+            else if k.starts_with("macmode:") { (mode is .MacOs, 8) }
+            else { (true, 0) }
         if !here { continue }
         let key: view str = k[skip..]
         out.push(key.to_owned())
@@ -57,8 +63,13 @@ pub fn Cmd.default_keys_on(c: Cmd, platform: KeyPlatform) -> Vec<str> {
     out
 }
 
-/// [`Cmd.default_keys_on`] this platform.
-pub fn Cmd.default_keys(c: Cmd) -> Vec<str> { c.default_keys_on(KeyPlatform.current()) }
+/// [`Cmd.default_keys_for`] `platform` in its default UI mode (macOS on Mac, Windows elsewhere).
+pub fn Cmd.default_keys_on(c: Cmd, platform: KeyPlatform) -> Vec<str> {
+    c.default_keys_for(platform, if platform is .Mac { .MacOs } else { .Windows })
+}
+
+/// [`Cmd.default_keys_for`] this platform and its default UI mode.
+pub fn Cmd.default_keys(c: Cmd) -> Vec<str> { c.default_keys_for(KeyPlatform.current(), satchel.mode.DEFAULT) }
 
 /// For `place.N`, the sidebar place's index (N − 1).
 pub fn Cmd.place(c: Cmd) -> Option<u64> {
@@ -110,17 +121,20 @@ pub struct Bind { pub chord: Chord, pub cmd: Cmd }
 @derive(Eq, Show)
 pub struct Keymap { priv binds: Vec<Bind> }
 
-/// The default keys.
-pub fn Keymap.defaults() -> Keymap {
+/// The default keys for `platform` and UI `mode`.
+pub fn Keymap.defaults_for(platform: KeyPlatform, mode: satchel.mode.Mode) -> Keymap {
     let binds: Vec<Bind> = []
     for cmd in Cmd.ALL {
-        for k in cmd.default_keys() {
+        for k in cmd.default_keys_for(platform, mode) {
             // A test parses every default.
             if (try parse_chord(k)) is .Ok(chord) { binds.push(Bind { chord, cmd }) }
         }
     }
     Keymap { binds }
 }
+
+/// The default keys for this platform and its default UI mode.
+pub fn Keymap.defaults() -> Keymap { Keymap.defaults_for(KeyPlatform.current(), satchel.mode.DEFAULT) }
 
 pub fn Keymap.from_binds(move binds: Vec<Bind>) -> Keymap { Keymap { binds } }
 

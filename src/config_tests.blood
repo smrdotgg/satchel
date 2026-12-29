@@ -29,15 +29,18 @@ test "view settings" {
     assert toml("[view]\ndefault = \"columns\"\n").settings.view_default is .Columns
     assert toml("[view]\ndefault = \"tiles\"\n").settings.view_default is .Tiles
     assert d.settings.theme is .Leather && toml("[view]\ntheme = \"blue\"\n").settings.theme is .Blue
-    let bad = toml("[view]\ndefault = \"gallery\"\nicon_size = 3\nzoom = 1\ntheme = \"Mauve\"\n")
+    assert d.settings.mode == satchel.mode.DEFAULT
+    assert toml("[view]\nmode = \"macos\"\n").settings.mode is .MacOs && toml("[view]\nmode = \"windows\"\n").settings.mode is .Windows
+    let bad = toml("[view]\ndefault = \"gallery\"\nicon_size = 3\nzoom = 1\ntheme = \"Mauve\"\nmode = \"beos\"\n")
     assert bad.errors == [
         "line 2: default should be \"list\", \"icons\", \"columns\" or \"tiles\"",
         "line 3: icon_size should be \"small\", \"medium\" or \"large\"",
-        "line 4: unknown setting 'zoom' under 'view' (settings are theme, default, icon_size)",
+        "line 4: unknown setting 'zoom' under 'view' (settings are theme, mode, default, icon_size)",
         "line 5: theme should be \"leather\" or \"blue\"",
+        "line 6: mode should be \"macos\" or \"windows\"",
     ]
     // A bad value changes nothing.
-    assert bad.settings.view_default is .List && bad.settings.theme is .Leather
+    assert bad.settings.view_default is .List && bad.settings.theme is .Leather && bad.settings.mode == satchel.mode.DEFAULT
 }
 
 test "parses settings and keys" {
@@ -153,7 +156,7 @@ test "json sets everything" {
               // Comments are fine.
               "general": {"show_hidden": true, "sort": "size", "folders_first": false, "start_folder": "drives", "places": ["/tmp"]},
               "mouse": {"click_on_press": false},
-              "view": {"theme": "blue", "default": "tiles", "icon_size": "small"},
+              "view": {"theme": "blue", "mode": "macos", "default": "tiles", "icon_size": "small"},
               "jump": {"enabled": false, "exclude": ["/tmp/**"]},
               "search": {"cross_devices": true},
               "select": {"case_sensitive": true},
@@ -172,6 +175,7 @@ test "json sets everything" {
         case_sensitive: .Some(true)
         search_cross_devices: true
         theme: .Blue
+        mode: .MacOs
         view_default: .Tiles
         icon_size: .Small
         updates_include_prereleases: false

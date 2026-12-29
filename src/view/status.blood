@@ -7,6 +7,8 @@ fn status_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.p
     let f = s.panes[s.active].f
     let bar = v.open_row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), gap: 10.0, align: .Center, pad: pad(12.0, 0.0) })
     let left = Left { room: std.f32.max(w - 24.0, 0.0) }
+    let switch = l.win() && !f.is_drives()
+    if switch { left.room -= 4.0 * 22.0 + 3.0 * 2.0 + 10.0 }
     // What's at the right end keeps its room, and what's at the left is cut to what's left of it.
     let ends = right_side(s, f, home, job is .Some(_) || s.note is .Some(_))
     for (_, text, t, _) in ends { left.room -= std.f32.ceil(v.measure_text(text, l.font(t, .Left))) + 10.0 }
@@ -38,6 +40,15 @@ fn status_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.p
     for (key, text, t, dim) in ends {
         let s = v.style(ui.Style { pad: raised(l.lift_in(t, STATUS_H)), ..inked(l, t, l.t.text_secondary.with_alpha(dim)) })
         v.text_box(key, text, .Hug, .Fixed(t.line()), s)
+    }
+    if switch {
+        let g = v.open_row("view-mode", ui.Box { w: .Hug, h: .Hug, gap: 2.0 })
+        v.describe(0, "View")
+        for m in [satchel.grid.ViewMode.List, .Icons, .Columns, .Tiles] {
+            let cmd: satchel.commands.Cmd = match m { .List => .AsList, .Icons => .AsIcons, .Columns => .AsColumns, .Tiles => .AsTiles }
+            view_button_at(mut v, m.id(), m, cmd.title(), f.view == m, 22.0, l, .Pane(.Run { pane: f.id, cmd }))
+        }
+        v.end(move g)
     }
     v.end(move bar)
 }

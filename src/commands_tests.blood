@@ -23,6 +23,7 @@ priv fn shared_title(c: Cmd) -> str {
         .Reveal => "Show in Finder / Explorer / file manager"
         .GoTrash => "Go to the Trash / Recycle Bin"
         .GoDrives => "Go to Drives / This PC"
+        .Info => "Get Info / Properties"
         .EmptyTrash => "Empty the Trash / Recycle Bin…"
         .ColumnPermissions => "Show or Hide the Permissions (Windows: Attributes) Column"
         _ => c.title()
@@ -63,17 +64,27 @@ test "every command is in the list" {
 test "default keys parse and never conflict" {
     let wrong: Vec<str> = []
     for platform in PLATFORMS {
-        let all: Vec<Bind> = []
-        for cmd in Cmd.ALL {
-            for k in cmd.default_keys_on(platform) {
-                let c = chord(k)?
-                if chord(chord_spec(c))? != c { wrong.push("$k reads back as something else") }
-                for b in all { if b.chord.same_keys(c, platform) { wrong.push("$k is bound to both ${b.cmd.id()} and ${cmd.id()}") } }
-                all.push(Bind { chord: c, cmd })
+        for mode in satchel.mode.Mode.ALL {
+            let all: Vec<Bind> = []
+            for cmd in Cmd.ALL {
+                for k in cmd.default_keys_for(platform, mode) {
+                    let c = chord(k)?
+                    if chord(chord_spec(c))? != c { wrong.push("$k reads back as something else") }
+                    for b in all { if b.chord.same_keys(c, platform) { wrong.push("$k is bound to both ${b.cmd.id()} and ${cmd.id()}") } }
+                    all.push(Bind { chord: c, cmd })
+                }
             }
         }
     }
     assert wrong == []
+    // Windows mode adds Explorer shortcuts for Properties and the address bar; macOS mode leaves them off.
+    let win_km = Keymap.defaults_for(.Linux, .Windows)
+    let mac_km = Keymap.defaults_for(.Linux, .MacOs)
+    assert pressed(win_km, .Enter, ui.Mods { opt: true }, .Linux) == .Some(.Info)
+    assert pressed(win_km, .F(4), ui.Mods {}, .Linux) == .Some(.GoTo)
+    assert pressed(win_km, .Char('d'), ui.Mods { opt: true }, .Linux) == .Some(.GoTo)
+    assert pressed(mac_km, .Enter, ui.Mods { opt: true }, .Linux) is .None
+    assert pressed(mac_km, .F(4), ui.Mods {}, .Linux) is .None
 }
 
 test "cmd means the primary modifier" {

@@ -11,6 +11,53 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-29 · macOS and Windows UI modes (`ui-modes`; Review).** The owner approved updating
+  `NORTHSTAR.md` from "one identical app" to "one engine, two modes" and asked for a running log of
+  mode defaults and judgment calls so any of them can be revisited:
+  - **Default mode per OS (`src/mode.blood`, `view.mode`):** `macOS` on Apple devices, `Windows` on
+    Windows and Linux. A fresh `settings.json` writes `"mode": null` so dotfiles shared between a
+    Mac and a Windows/Linux machine keep each OS's natural default until explicitly overridden in
+    Settings → Mode (live-applied in all open windows).
+  - **Start folder & Up at root (`src/app/boot.blood`, `src/app/nav.blood`, `src/app/dispatch.blood`):**
+    Windows mode opens **This PC** (`drives`) when no CLI folder or `start_folder` is configured, and
+    Up / Backspace from a filesystem root (`C:\`, `/`) navigates to This PC. macOS mode opens the
+    current folder (or Home from `/`) and stops at `/` with "Already at the top" (on real Windows OS,
+    Up from `C:\` still reaches Drives even in macOS mode so users aren't trapped on one drive).
+  - **Tab bar position (`src/view/placed.blood`, `src/view/root.blood`, `src/view/pane.blood`):**
+    Windows mode places tabs at the **top of the pane above the address bar** (Explorer-style, with a
+    framed active tab); macOS mode keeps tabs **below the path bar** (Finder-style). Tab dragging and
+    tooltips follow `PaneAt.tabs` and `PaneAt.bar` in both modes.
+  - **Address bar & view switcher (`src/view/pane.blood`, `src/view/status.blood`):** Windows mode
+    draws breadcrumbs inside a **framed address box** whose empty space opens Go to Path on click, and
+    moves the 4 view-mode buttons to the **bottom-right of the status bar** (Explorer-style). macOS
+    mode keeps the flat breadcrumb bar with the view switcher on its top right (Finder-style).
+  - **List rows & sidebar chrome (`src/view/rows.blood`, `src/view/sidebar.blood`, `src/view/look.blood`):**
+    Windows mode removes alternating zebra row striping, uses crisper corner radii across chrome
+    (cards 6, menus 5, buttons 4, controls/rows 3, drive cards 4, usage bars 2 vs macOS 10/7/6/5/4/8/3),
+    and uses a Windows 11 Explorer-style selection (soft accent-tinted fill + accent border + 3 px
+    vertical left accent pill, keeping foreground text at normal high-contrast ink) plus the same 3 px
+    left accent pill on the active sidebar row. macOS mode keeps zebra stripes and solid accent pills.
+  - **Mode terminology (`src/mode.blood`, `src/app/titles.blood`, `src/view/panels.blood`):** Windows
+    mode uses **Quick access** / **Devices** / **This PC** / **Properties**; macOS mode uses
+    **Favorites** / **Locations** / **Drives** / **Get Info**. OS-factual labels stay tied to the real
+    OS: **Show in Finder / Explorer / File Manager**, **Trash / Recycle Bin**, and **Permissions /
+    Attributes**.
+  - **Mode shortcuts (`src/commands/table.blood`, `src/commands.blood`):** Windows mode adds
+    **`Alt+Enter`** for Properties (alongside `Ctrl+I` / `⌘I`) and **`Alt+D`** + **`F4`** for Go to
+    Path (alongside `Ctrl+L` / `⌘L`). Switching Mode in Settings rebuilds the keymap live while
+    preserving custom `"keys"` entries (`src/config/sections.blood`).
+  - **Kept identical across both modes (explicitly not split):**
+    - **`Enter` opens** in both modes (not Finder's Enter-to-rename; `F2` / `⇧⌘R` stays Rename).
+    - **`F5` / `F6` stay Copy / Move to Other Pane** (not hijacked for Explorer's `F5` Reload;
+      `Ctrl+R` / `⌘R` stays Reload).
+    - **Folders First defaults `true`** in both modes (toggleable in Settings or header menu; easy to
+      default `false` in macOS mode if preferred).
+    - **Primary modifier (`⌘` vs `Ctrl`) and permanent delete (`⌥⌘⌫` vs `Shift+Delete`)** stay tied to
+      the host OS keyboard (`KeyPlatform`), not the UI mode, so a Mac user trying Windows mode still
+      presses `⌘C`.
+  - Undo: revert the `ui-modes` branch, or override any individual default in `src/mode.blood`,
+    `src/commands/table.blood`, or `src/view/`.
+
 - **2026-12-28 · Themes, and Leather is the default (Review).** The owner asked for themes that are only
   colours, with a brown, old corporate America look as the default. The judgment calls:
   - **Two themes:** Leather, new, and Blue, which is exactly the colours Satchel had. Everyone gets Leather

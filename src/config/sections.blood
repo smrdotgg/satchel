@@ -48,10 +48,11 @@ priv fn from_node(root: satchel.json.Node, move lines: Lines, move errors: Vec<s
             r.wrong(f, "unknown section '${f.name}' (sections are ${listed(SECTIONS)})")
         }
     }
-    let keymap = build_keymap(keys, platform, mut r.errors)
+    let user_keys = [UserKey { cmd: b.cmd, chords: b.chords.clone() } for b in keys]
+    let keymap = build_keymap(keys, platform, r.set.mode, mut r.errors)
     // Syntax errors are found first; list everything in file order.
     r.errors.sort_by { a, b => line_said(a).cmp(line_said(b)) }
-    Config { settings: move r.set, keymap, errors: move r.errors }
+    Config { settings: move r.set, keymap, user_keys, errors: move r.errors }
 }
 
 priv fn has(names: [str], name: str) -> bool {
@@ -183,6 +184,13 @@ priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {
                     r.bad(f, "\"leather\" or \"blue\"")
                 }
             }
+            "mode" => {
+                if f.value.as_str() is .Some(s) && satchel.mode.Mode.named(s) is .Some(m) {
+                    r.set.mode = m
+                } else {
+                    r.bad(f, "\"macos\" or \"windows\"")
+                }
+            }
             "default" => {
                 if f.value.as_str() is .Some(s) && satchel.grid.ViewMode.named(s) is .Some(v) {
                     r.set.view_default = v
@@ -197,7 +205,7 @@ priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {
                     r.bad(f, "\"small\", \"medium\" or \"large\"")
                 }
             }
-            _ => r.wrong(f, "unknown setting '${f.name}' under 'view' (settings are theme, default, icon_size)")
+            _ => r.wrong(f, "unknown setting '${f.name}' under 'view' (settings are theme, mode, default, icon_size)")
         }
     }
 }
@@ -239,10 +247,17 @@ priv fn Reading.keys(mut r: Reading, t: Vec<satchel.json.Field>) -> Vec<Bound> {
 @derive(Copy)
 priv struct Held { chord: satchel.commands.Chord, cmd: satchel.commands.Cmd, line: u64 }
 
+/// Rebuilds the keymap for `mode` while preserving any custom `user_keys` from the settings file.
+pub fn keymap_for(user_keys: Vec<UserKey>, platform: satchel.commands.KeyPlatform, mode: satchel.mode.Mode) -> satchel.commands.Keymap {
+    let user = [Bound { cmd: u.cmd, chords: u.chords.clone(), line: 0 } for u in user_keys]
+    let ignored: Vec<str> = []
+    build_keymap(user, platform, mode, mut ignored)
+}
+
 /// Defaults, then the file's bindings in order; each replaces its command's defaults, and a chord
 /// bound again goes to the later binding (see `config.blood`).
-priv fn build_keymap(user: Vec<Bound>, platform: satchel.commands.KeyPlatform, mut errors: Vec<str>) -> satchel.commands.Keymap {
-    let defaults = satchel.commands.Keymap.defaults()
+priv fn build_keymap(user: Vec<Bound>, platform: satchel.commands.KeyPlatform, mode: satchel.mode.Mode, mut errors: Vec<str>) -> satchel.commands.Keymap {
+    let defaults = satchel.commands.Keymap.defaults_for(platform, mode)
     let binds: Vec<Held> = []
     for cmd in satchel.commands.Cmd.ALL {
         let theirs = for u in user { if u.cmd == cmd { break true } } else { false }

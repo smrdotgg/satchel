@@ -1,0 +1,34 @@
+/// Tests for macOS and Windows UI modes: defaults, terminology, chrome contrast, and live switching.
+namespace satchel.mode
+
+test "mode names, platform defaults, and labels" {
+    assert Mode.named("macos") == .Some(.MacOs) && Mode.named("mac") == .Some(.MacOs)
+    assert Mode.named("windows") == .Some(.Windows) && Mode.named("win") == .Some(.Windows)
+    assert Mode.named("linux") is .None && Mode.named("") is .None
+    assert Mode.MacOs.id() == "macos" && Mode.MacOs.title() == "macOS"
+    assert Mode.Windows.id() == "windows" && Mode.Windows.title() == "Windows"
+    assert DEFAULT == if std.os.target() is .MacOs { .MacOs } else { .Windows }
+
+    assert Mode.MacOs.drives_title() == "Drives" && Mode.Windows.drives_title() == "This PC"
+    assert Mode.MacOs.info_title() == "Get Info" && Mode.Windows.info_title() == "Properties"
+    assert Mode.MacOs.close_info_title() == "Close Get Info" && Mode.Windows.close_info_title() == "Close Properties"
+    assert Mode.MacOs.favorites_heading() == "Favorites" && Mode.Windows.favorites_heading() == "Quick access"
+    assert Mode.MacOs.locations_heading() == "Locations" && Mode.Windows.locations_heading() == "Devices"
+}
+
+test "switching mode in settings updates keymap while preserving custom keys" {
+    let home = std.path.OsPath.from_str("/home/t")
+    let c = satchel.config.Config.parse("{\"view\": {\"mode\": \"macos\"}, \"keys\": {\"file.copy\": [\"f9\"]}}", .Linux, home)
+    assert c.errors == [] && c.settings.mode is .MacOs
+    assert c.keymap.find { k => k.matches_on(.F(9), ui.Mods {}, .Linux) } == .Some(.Copy)
+    assert c.keymap.find { k => k.matches_on(.Enter, ui.Mods { opt: true }, .Linux) } is .None
+
+    let win_km = satchel.config.keymap_for(c.user_keys, .Linux, .Windows)
+    assert win_km.find { k => k.matches_on(.F(9), ui.Mods {}, .Linux) } == .Some(.Copy)
+    assert win_km.find { k => k.matches_on(.Enter, ui.Mods { opt: true }, .Linux) } == .Some(.Info)
+    assert win_km.find { k => k.matches_on(.F(4), ui.Mods {}, .Linux) } == .Some(.GoTo)
+
+    let mac_km = satchel.config.keymap_for(c.user_keys, .Linux, .MacOs)
+    assert mac_km.find { k => k.matches_on(.F(9), ui.Mods {}, .Linux) } == .Some(.Copy)
+    assert mac_km.find { k => k.matches_on(.Enter, ui.Mods { opt: true }, .Linux) } is .None
+}
