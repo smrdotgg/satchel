@@ -102,6 +102,18 @@ test "Linux mounts include root, user mounts and extra partitions" {
     assert [d.path.to_str_lossy() for d in from_linux_mounts("", "smr")] == ["/"]
 }
 
+test "a disk image says how big it is, never how full" {
+    let d = Drive { name: "Helium", lower: "helium", path: os("/Volumes/Helium"), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true }
+    // Until its size is read, and when it can't be.
+    assert d.image_text() == "Disk image" && d.image_says() == "Disk image, read-only"
+    d.space_known = true
+    assert d.image_text() == "Disk image"
+    d.space = .Some(satchel.fs.DiskSpace { total: 367_000_000, free: 0 })
+    assert d.image_text() == "367 MB · Read-only" && d.image_says() == "Disk image, 367 MB, read-only"
+    d.readonly = false
+    assert d.image_text() == "367 MB" && d.image_says() == "Disk image, 367 MB"
+}
+
 test "macOS puts the startup disk first and preserves disk image metadata" {
     let drives = from_mac_volumes(.Some("Macintosh HD"), [
         satchel.volumes.Volume { name: "Backup", path: os("/Volumes/Backup"), eject: true },

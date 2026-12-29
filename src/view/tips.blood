@@ -41,12 +41,15 @@ pub fn tip_at(scene: ui.Scene<satchel.app.Msg>, s: satchel.app.State, home: std.
         for j in from..to { if on_part(scene, bar.child("tab-$j"), x, y) is .Some(of) { return .Some(Tip { says: satchel.fs.pretty_in(p.tab_path(j), home), of }) } }
         return .None
     }
-    if p.f.is_drives() && p.f.drives is .Some(d) {
-        let (cols, _) = drive_cols(at.body.w)
+    // Only in the body: a card scrolled out of it is still somewhere.
+    if p.f.is_drives() && p.f.drives is .Some(d) && holds(at.body, x, y) {
         let cards = pane.child("body").child(p.f.list_key()).child("cards")
         for i in 0..d.visible.len() {
-            let eject = cards.index(i / cols).index(i).child("out").child("eject")
-            if on_part(scene, eject, x, y) is .Some(of) { return .Some(Tip { says: eject_says(d.items[d.visible[i]].name), of }) }
+            let drive = d.items[d.visible[i]]
+            let card = card_id(cards, d, i, at.body.w)
+            if on_part(scene, card.child("out").child("eject"), x, y) is .Some(of) { return .Some(Tip { says: eject_says(drive.name), of }) }
+            // A chip has no room to say where it's mounted.
+            if drive.is_disk_image() && on_part(scene, card, x, y) is .Some(of) { return .Some(Tip { says: satchel.fs.lossy(drive.path), of }) }
         }
     }
     .None
