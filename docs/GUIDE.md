@@ -396,8 +396,8 @@ icons. A press
 on a name or icon, or anywhere on a row that's already selected, still acts on the item (a drag
 drags files). ⇧ adds what the rectangle touches to the selection; ⌘ (Ctrl) toggles it; Esc puts
 the selection back. Dragged above or below the list it scrolls, a step for each pointer move
-(holding still doesn't scroll: Satchel runs no timers). A click in empty space below the rows
-clears a multiple selection.
+(holding still doesn't scroll: Satchel runs no timers). A click in empty space below the rows (or
+in a grid's gutter) deselects everything.
 
 ### List columns, Folders First and the status bar
 

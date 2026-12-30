@@ -155,17 +155,21 @@ test "the columns of a covered pane hold nothing, and are read again as it shows
 
 test "a rectangle starts in another column's empty space" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
-        let d = columns("satchel-a11y-cols-band", 220.0)?
-        defer d.close()
-        let r = right_column(d)
-        let from = (r.right() - 20.0, r.y + 150.0)
-        d.down(from)
-        assert d.rig.at() == d.rig.path("d/Docs")
-        d.glide((from.0 - 10.0, from.1 - 40.0))
-        d.glide((from.0 - 30.0, r.y + 10.0))
-        assert d.rig.s.band is .Some(_) && d.picked() == " Work readme.txt"
-        d.up((from.0 - 30.0, r.y + 10.0))
-        assert d.rig.s.band is .None && d.picked() == " Work readme.txt"
+        for on_press in [true, false] {
+            let d = columns("satchel-a11y-cols-band-$on_press", 220.0)?
+            defer d.close()
+            d.rig.s.settings.click_on_press = on_press
+            d.show()
+            let r = right_column(d)
+            let from = (r.right() - 20.0, r.y + 150.0)
+            d.down(from)
+            assert d.rig.at() == d.rig.path("d/Docs")
+            d.glide((from.0 - 10.0, from.1 - 40.0))
+            d.glide((from.0 - 30.0, r.y + 10.0))
+            assert d.rig.s.band is .Some(_) && d.picked() == " Work readme.txt"
+            d.up((from.0 - 30.0, r.y + 10.0))
+            assert d.rig.s.band is .None && d.picked() == " Work readme.txt"
+        }
     }
 }
 
@@ -371,6 +375,66 @@ test "the columns are idle after everything that's done in them" {
         }
         d.wheel(0.0, 200.0, false, false)
         d.settle()
+        assert d.idle()
+    }
+}
+
+test "clicking empty space in active or inactive column deselects and clears right column or preview" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for on_press in [true, false] {
+            let d = columns("satchel-a11y-cols-empty-$on_press", 160.0)?
+            defer d.close()
+            d.rig.s.settings.click_on_press = on_press
+            d.show()
+            // Active column is `d` with `Docs` selected, so right column shows `d/Docs`.
+            assert d.rig.at() == d.rig.path("d") && d.picked() == " Docs"
+            assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(_)
+            let r = active_column(d)
+            d.click((r.x + 40.0, r.bottom() - 20.0))
+            d.settle()
+            assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+            assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .None && !c.preview
+            // Navigate into `d/Docs/Work` where `notes.md` shows file preview; empty-space click clears preview.
+            d.click(d.on_row("Docs").0)
+            d.settle()
+            d.go("right")
+            d.go("right")
+            assert d.rig.at() == d.rig.path("d/Docs/Work") && d.picked() == " notes.md"
+            assert d.rig.s.panes[0].f.cols is .Some(c) && c.preview
+            let r = active_column(d)
+            d.click((r.x + 40.0, r.bottom() - 20.0))
+            d.settle()
+            assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+            assert d.rig.s.panes[0].f.cols is .Some(c) && !c.preview && c.right is .None
+            // Click empty space in an inactive left column (`d/Docs`): activates it, deselects it, clears right column.
+            let docs_col = d.place(if d.rig.s.panes[0].f.cols is .Some(c) { c.left[1].key() } else { "" })
+            d.click((docs_col.x + 40.0, docs_col.bottom() - 20.0))
+            d.settle()
+            assert d.rig.at() == d.rig.path("d/Docs") && d.picked() == "" && d.rig.s.panes[0].f.selection.none
+            assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .None && !c.preview
+            // Select `Work` in `d/Docs` so `d/Docs/Work` appears as inactive right column; click its empty space.
+            d.click(d.on_row("Work").0)
+            d.settle()
+            assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(_)
+            let r = right_column(d)
+            d.click((r.x + 40.0, r.bottom() - 20.0))
+            d.settle()
+            assert d.rig.at() == d.rig.path("d/Docs/Work") && d.picked() == "" && d.rig.s.panes[0].f.selection.none
+            assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .None && !c.preview
+            assert d.idle()
+        }
+        // Clicking empty space in an unread (still-loading) inactive column stays deselected once its listing lands.
+        let d = nested("satchel-a11y-cols-empty-unread")?
+        defer d.close()
+        d.rig.app.desk.hold(true)
+        d.rig.run(.AsColumns)
+        d.show()
+        assert d.rig.s.panes[0].f.cols is .Some(c) && c.right is .Some(r) && !r.listed()
+        let r = right_column(d)
+        d.click((r.x + 40.0, r.bottom() - 20.0))
+        d.rig.app.desk.hold(false)
+        d.settle()
+        assert d.rig.at() == d.rig.path("d/Docs") && d.picked() == "" && d.rig.s.panes[0].f.selection.none
         assert d.idle()
     }
 }
