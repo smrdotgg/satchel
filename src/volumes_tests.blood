@@ -204,18 +204,35 @@ test "a mount point that isn't UTF-8 is listed exactly" {
     assert raw[1].name == "a\u{a0}b"
 }
 
-test "macOS skips the boot alias and leftover folders" {
+test "macOS skips the boot alias, nobrowse and leftover folders, and keeps kind and readonly" {
     let e: Vec<VolumesEntry> = [
         VolumesEntry { name: "Macintosh HD", root_link: true, mounted: false },
         VolumesEntry { name: "USB", root_link: false, mounted: true },
+        VolumesEntry { name: "Recovery", root_link: false, mounted: true, nobrowse: true },
         VolumesEntry { name: "old", root_link: false, mounted: false },
         VolumesEntry { name: ".timemachine", root_link: false, mounted: true },
         VolumesEntry { name: "com.apple.TimeMachine.localsnapshots", root_link: false, mounted: true },
-        VolumesEntry { name: "archive", root_link: false, mounted: true },
+        VolumesEntry { name: "archive", root_link: false, mounted: true, kind: .DiskImage, readonly: true },
     ]
     let v = from_volumes_dir(e, os("/Volumes"))
     assert [x.name.clone() for x in v] == ["archive", "USB"] && v.all({ x => x.eject })
     assert v[0].path == os("/Volumes").join_str("archive") && v[1].path == os("/Volumes").join_str("USB")
+    assert v[0].kind == .DiskImage && v[0].is_disk_image() && v[0].readonly
+    assert v[1].kind == .Drive && !v[1].is_disk_image() && !v[1].readonly
+}
+
+test "disk image classification matches DiskArbitration model and rejects generic virtual devices" {
+    assert is_disk_image_model("Disk Image", "")
+    assert is_disk_image_model("Disk Image   ", "USB")
+    assert is_disk_image_model("Apple Disk Image", "Virtual Interface")
+    assert is_disk_image_model("Disk Image", "Virtual Interface")
+    assert is_disk_image_model("", "Disk Image")
+    assert !is_disk_image_model("RAM Disk", "Virtual Interface")
+    assert !is_disk_image_model("", "Virtual Interface")
+    assert !is_disk_image_model("  ", " Virtual Interface ")
+    assert !is_disk_image_model("Apple SSD AP1024Q", "Apple Fabric")
+    assert !is_disk_image_model("Extreme SSD", "USB")
+    assert !is_disk_image_model("", "")
 }
 
 test "Windows drives with types and labels" {

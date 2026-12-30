@@ -1,0 +1,307 @@
+/// The Drives view and the sidebar with disk images mounted: a section and a group of their own, laid out as the
+/// keys step through them, and nothing of either without one.
+namespace satchel.view
+
+/// The image at `one` has an app's icon to show, and no other has.
+priv layer OneIcon: satchel.thumb.VolumeIcons {
+    fn instead(path: std.path.OsPath, _max_px: u32, _stop: satchel.Stop) -> Option<satchel.thumb.Thumb> {
+        if !path.to_str_lossy().ends_with("one") { return .Some(.Nothing) }
+        .Some(.Image(satchel.thumb.Rgba { w: 4, h: 4, px: Vec.filled(64, 255u8) }))
+    }
+}
+
+priv fn mounted(g: Glass, name: str, image: bool, total: u64) -> satchel.drives.Drive {
+    satchel.drives.Drive {
+        name: name.clone(), lower: name.lower(), path: g.rig.path(name.lower()), kind: if image { .Removable } else { .Fixed }, eject: name != "Disk"
+        volume_kind: if image { .DiskImage } else { .Drive }, readonly: name == "One"
+        space: if total > 0 { .Some(satchel.fs.DiskSpace { total, free: 0 }) } else { .None }, space_known: total > 0
+    }
+}
+
+/// A window `w` points wide on the drives: two, both full, and the disk images `images`, listed between them.
+priv fn on_drives(images: [str], w: f32) -> Glass needs { ui.WindowHost, satchel.Os, satchel.thumb.VolumeIcons } fails { satchel.fs.IoError, std.sys.IoError } {
+    let rig = satchel.app.Rig.new("satchel-images")?
+    errdefer rig.close()
+    rig.fill(["disk/", "stick/", "one/", "one/in it", "two/"])?
+    rig.s.go_drives(mut rig.app)
+    rig.settle()
+    rig.s.places = [("Home", rig.home.clone())]
+    let g = glass_of(move rig, w, 620.0)
+    let all: Vec<satchel.drives.Drive> = [mounted(g, "Disk", false, 500_000_000_000)]
+    for n in images { all.push(mounted(g, n, true, if n == "One" { 367_000_000 } else if n == "Two" { 39_000_000 } else { 0 })) }
+    all.push(mounted(g, "Stick", false, 8_000_000_000))
+    g.rig.s.volumes = [d.to_volume() for d in all if d.name != "Disk"]
+    g.rig.s.panes[0].f.drives = .Some(satchel.drives.Drives.new(move all))
+    g.show()
+    g
+}
+
+priv const FIVE: [str; 5] = ["One", "Two", "Three", "Four", "Five"]
+
+/// Every text painted straight onto a part, in order.
+priv fn painted(g: Glass) -> Vec<str> {
+    let decl = g.w.slab.v.decl
+    [std.text.from_utf8_lossy(decl.bytes[t.byte_off.to_u64()..(t.byte_off + t.byte_len).to_u64()]) for t in decl.paint_texts]
+}
+
+priv fn shelf(g: Glass) -> ui.Id { g.of_pane(0, "body").child(g.rig.s.panes[0].f.list_key()).child("cards") }
+priv fn sel(g: Glass) -> u64 { if g.rig.s.panes[0].f.drives is .Some(d) && !d.none { d.sel } else { std.u64.MAX } }
+priv fn pic_at(g: Glass, i: u64) -> Option<ui.Rect> { g.w.rect_of(g.card(i).child("icon").child("picture")) }
+
+test "disk images have a section of their own, with no usage bar" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on_drives(FIVE, 980.0)?
+        let (first, second) = (g.rect(shelf(g).child("heading")), g.rect(shelf(g).child("images-heading")))
+        // The drives first, however they were listed.
+        for i in 0..2 {
+            let r = g.rect(g.card(i))
+            assert r.y >= first.bottom() && r.bottom() < second.y && r.h == 84.0
+            assert g.w.rect_of(g.card(i).child("marks").child("bar").child("used")) is .Some(_)
+        }
+        for i in 2..7 {
+            let r = g.rect(g.card(i))
+            assert r.y >= second.bottom() && r.h == 52.0
+            assert g.w.rect_of(g.card(i).child("marks").child("bar")) is .None
+            assert g.w.rect_of(g.card(i).child("out").child("eject")) is .Some(e) && e.right() < r.right() && e.y > r.y && e.bottom() < r.bottom()
+        }
+        let texts = painted(g)
+        for want in ["One", "367 MB · Read-only", "39 MB", "Disk image"] { assert texts.contains(want) }
+        // How full they are is said of the two drives alone: the images are full, too.
+        let full = [x.clone() for x in texts if x == "100%"]
+        assert full.len() == 2
+        assert g.idle()
+        g.close()
+    }
+}
+
+test "without a disk image there's no more to see than before, and without a drive only them" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on_drives([], 980.0)?
+        assert g.w.rect_of(shelf(g).child("heading")) is .Some(_)
+        for key in ["images-heading", "between"] { assert g.w.rect_of(shelf(g).child(key)) is .None }
+        assert g.w.rect_of(g.part("sidebar/all/places/images")) is .None
+        g.close()
+        let g = on_drives(FIVE, 980.0)?
+        // A filter only the images match.
+        g.rig.type("t")
+        g.rig.type("w")
+        g.show()
+        assert g.rig.s.panes[0].f.drives is .Some(d) && d.drive_count() == 0 && d.image_count() == 1
+        assert g.w.rect_of(shelf(g).child("heading")) is .None && g.w.rect_of(shelf(g).child("between")) is .None
+        assert g.rect(g.card(0)).y > g.rect(shelf(g).child("images-heading")).y
+        g.close()
+    }
+}
+
+test "the arrows step along the chips as they're drawn, at any width" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for w in [520.0f32, 700.0, 980.0, 1300.0] {
+            let g = on_drives(FIVE, w)?
+            let cols = image_cols(g.pane(0).body.w).0
+            assert g.rig.s.panes[0].f.image_cols == cols
+            for i in 2..7 {
+                let (r, head) = (g.rect(g.card(i)), g.rect(g.card(2 + (i - 2) / cols * cols)))
+                // In its row, and inside the pane.
+                assert r.y == head.y && r.right() <= std.f32.max(g.pane(0).body.right() - 16.0, r.w)
+                if i + cols < 7 {
+                    g.click(r.x + 60.0, r.y + 20.0)
+                    assert sel(g) == i
+                    g.key("down")
+                    let below = g.rect(g.card(sel(g)))
+                    assert sel(g) == i + cols && below.x == r.x && below.y == r.bottom() + 10.0
+                    g.key("up")
+                    assert sel(g) == i
+                }
+            }
+            g.close()
+        }
+    }
+}
+
+test "an image's own icon takes the place of the drawn disc, in every look" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        provide { OneIcon } {
+            let g = on_drives(["One", "Two"], 980.0)?
+            // Before it's there, both are discs.
+            assert g.w.slab.v.decl.images.is_empty()
+            let discs = g.w.slab.v.decl.paints.len()
+            g.rig.settle()
+            g.rig.take_pictures()
+            g.show()
+            assert g.w.slab.v.decl.images.len() == 1 && pic_at(g, 3) is .None
+            let r = g.rect(g.card(2))
+            assert pic_at(g, 2) == .Some(ui.Rect.new(r.x + 10.0, r.y + 10.0, 32.0, 32.0))
+            // The disc is three shapes.
+            assert g.w.slab.v.decl.paints.len() == discs - 3
+            let texts = painted(g)
+            assert texts.contains("One") && texts.contains("Two")
+            g.click(r.x + 60.0, r.y + 20.0)
+            assert sel(g) == 2
+            for theme in satchel.theme.Theme.ALL {
+                for dark in [true, false] {
+                    g.rig.s.settings.theme = theme
+                    g.rig.s.dark = dark
+                    let shapes: Vec<u64> = []
+                    for mode in [satchel.mode.Mode.MacOs, .Windows] {
+                        g.rig.s.settings.mode = mode
+                        g.show()
+                        assert pic_at(g, 2) is .Some(_) && sel(g) == 2
+                        let l = look(theme, dark, true, g.rig.s.faces).in_mode(mode)
+                        let (fill, _, edge) = chip_shade(true, true, l)
+                        // Soft, never the accent itself, so that the text on it is the look's own.
+                        assert fill.a < 0.3 && fill.with_alpha(1.0) == l.accent && edge.with_alpha(1.0) == l.accent
+                        assert (edge.a == 1.0) == (mode is .MacOs)
+                        let on = g.w.slab.v.decl.paints.len()
+                        g.choose(.None)
+                        shapes.push(on - g.w.slab.v.decl.paints.len())
+                        g.choose(.Some(2))
+                    }
+                    // Windows mode marks it at its left edge as well.
+                    assert shapes == [0u64, 1]
+                }
+            }
+            g.close()
+        }
+    }
+}
+
+/// Selects card or chip `i`, or none.
+priv fn Glass.choose(mut g: Glass, i: Option<u64>) needs { ui.WindowHost, satchel.Os } {
+    let .Some(took) = std.mem.take(mut g.rig.s.panes[0].f.drives) else { return }
+    let d = move took
+    match i { .Some(i) => d.select(i), .None => d.deselect() }
+    g.rig.s.panes[0].f.drives = .Some(move d)
+    g.show()
+}
+
+test "a chip is clicked, opened, ejected and has a menu, and says where it's mounted" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let g = on_drives(FIVE, 980.0)?
+            g.rig.s.settings.click_on_press = press
+            g.show()
+            let (home, one, two) = (g.rig.home.clone(), g.rig.path("one"), g.rig.path("two"))
+            let r = g.rect(g.card(2))
+            let at = (r.x + 60.0, r.y + 20.0)
+            assert tip_at(g.w, g.rig.s, home, at.0, at.1) == .Some(Tip { says: satchel.fs.lossy(one), of: r })
+            let eject = g.card(3).child("out").child("eject")
+            let on = g.mid(eject)
+            assert tip_at(g.w, g.rig.s, home, on.0, on.1) == .Some(Tip { says: "Eject “Two”", of: g.rect(eject) })
+            // A drive's card says it all, but for its ⏏; and there's nothing to say between them.
+            let card = g.mid(g.card(0))
+            assert tip_at(g.w, g.rig.s, home, card.0, card.1) is .None && tip_at(g.w, g.rig.s, home, r.x - 5.0, at.1) is .None
+            g.click_with(at.0, at.1, OTHER)
+            assert g.rig.s.menu is .Some(_) && g.rig.s.menu_drive is .Some(m) && m.path == one && sel(g) == 2
+            g.key("escape")
+            // The other button on the ⏏ is the chip's too.
+            g.click_with(on.0, on.1, OTHER)
+            assert g.rig.s.menu_drive is .Some(m) && m.path == two
+            g.key("escape")
+            g.click(on.0, on.1)
+            assert g.rig.s.ejecting == .Some("Two")
+            g.close()
+            let g = on_drives(FIVE, 980.0)?
+            g.rig.s.settings.click_on_press = press
+            g.show()
+            g.click(at.0, at.1)
+            assert sel(g) == 2
+            g.now += 100
+            g.down(PLAIN)
+            g.up(PLAIN)
+            g.settle()
+            assert g.rig.at() == g.rig.path("one") && g.rig.names() == " in it"
+            g.close()
+        }
+    }
+}
+
+/// Every disk image has an app icon to show, for testing viewport-scoped loading on scroll.
+priv layer EveryIcon: satchel.thumb.VolumeIcons {
+    fn instead(_path: std.path.OsPath, _max_px: u32, _stop: satchel.Stop) -> Option<satchel.thumb.Thumb> {
+        .Some(.Image(satchel.thumb.Rgba { w: 4, h: 4, px: Vec.filled(64, 255u8) }))
+    }
+}
+
+test "a chip scrolled out of the pane says nothing over what's there instead" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let many: Vec<str> = ["Image $i" for i in 0..14]
+        let g = on_drives(many, 520.0)?
+        let body = g.pane(0).body
+        g.to(body.x + 100.0, body.y + 200.0)
+        g.wheel(0.0, 280.0, PLAIN)
+        let r = g.rect(g.card(2))
+        let home = g.rig.home.clone()
+        assert r.y < body.y && g.rect(g.card(15)).bottom() > body.bottom()
+        // Under the path bar and the status bar, but not on screen; what is on screen still says.
+        for y in [body.y - 4.0, body.bottom() + 6.0] { assert tip_at(g.w, g.rig.s, home, r.x + 60.0, y) is .None }
+        let seen = g.rect(g.card(5))
+        assert holds(body, seen.x + 60.0, seen.y + 20.0) && tip_at(g.w, g.rig.s, home, seen.x + 60.0, seen.y + 20.0) is .Some(_)
+        g.close()
+    }
+}
+
+test "wheel scrolling Drives drops offscreen chip icons and loads newly visible ones" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        provide { EveryIcon } {
+            let many: Vec<str> = ["Image $i" for i in 0..24]
+            let g = on_drives(many, 520.0)?
+            g.rig.settle()
+            let (top_shown, top_waiting) = g.rig.s.thumbs.drive_counts()
+            assert top_waiting == 0 && top_shown > 0 && top_shown < 24 && g.rig.s.pictures.len() == top_shown
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 0")) is .Some(_)
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 23")) is .None
+            let body = g.pane(0).body
+            g.to(body.x + 100.0, body.y + 200.0)
+            g.wheel(0.0, 1200.0, PLAIN)
+            g.rig.settle()
+            assert g.rig.s.panes[0].f.scroll > 0.0
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 0")) is .None
+            assert g.rig.s.drive_icon_pic(g.rig.path("image 23")) is .Some(_)
+            g.close()
+        }
+    }
+}
+
+test "the sidebar has the disk images in a group of their own" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on_drives(["One", "Two"], 980.0)?
+        // Home, then the stick, then the two that were listed before it.
+        let head = g.rect(g.part("sidebar/all/places/images"))
+        let rows = [g.rect(g.part("sidebar/all/places").child("place").index(i)) for i in 0..4]
+        assert rows[0].y < g.rect(g.part("sidebar/all/places/drives")).y && rows[1].bottom() <= head.y && head.bottom() <= rows[2].y && rows[2].y < rows[3].y
+        let home = g.rig.home.clone()
+        for (i, name) in [(1u64, "Stick"), (2, "One"), (3, "Two")] {
+            let at = g.mid(g.part("sidebar/all/places").child("place").index(i).child("out").child("eject"))
+            assert tip_at(g.w, g.rig.s, home, at.0, at.1) is .Some(t) && t.says == "Eject “$name”"
+            g.click_with(at.0, at.1, OTHER)
+            assert g.rig.s.menu_volume is .Some((k, v)) && k == i && v.name == name
+            g.key("escape")
+            g.rig.s.volumes = [mounted(g, n, n != "Stick", 0).to_volume() for n in ["One", "Two", "Stick"]]
+            g.show()
+        }
+        let at = g.mid(g.part("sidebar/all/places").child("place").index(3).child("out").child("eject"))
+        g.click(at.0, at.1)
+        assert g.rig.s.ejecting == .Some("Two")
+        let at = g.place(2)
+        g.click(at.0 - 30.0, at.1)
+        g.settle()
+        assert g.rig.at() == g.rig.path("one")
+        g.close()
+    }
+}
+
+test "the status bar counts drives and disk images apart" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on_drives(FIVE, 980.0)?
+        assert g.rig.s.panes[0].f.drives is .Some(d) && drives_says(d) == "2 drives · 5 disk images"
+        g.rig.type("two")
+        assert g.rig.s.panes[0].f.drives is .Some(d) && drives_says(d) == "0 of 2 drives · 1 of 5 disk images"
+        g.close()
+        let g = on_drives(["One"], 980.0)?
+        assert g.rig.s.panes[0].f.drives is .Some(d) && drives_says(d) == "2 drives · 1 disk image"
+        g.close()
+        let g = on_drives([], 980.0)?
+        assert g.rig.s.panes[0].f.drives is .Some(d) && drives_says(d) == "2 drives"
+        g.close()
+    }
+}

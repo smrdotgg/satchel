@@ -17,6 +17,10 @@
 /// folder first.
 namespace satchel.volumes
 
+/// What kind of mounted volume this is: a normal drive/share or a mounted disk image (`.dmg`).
+@derive(Copy, Eq, Show)
+pub enum VolumeKind { Drive, DiskImage }
+
 /// One mounted volume.
 @derive(Eq, Show)
 pub struct Volume {
@@ -30,6 +34,22 @@ pub struct Volume {
     /// with the list for those that can be ejected. Eject checks it again right before acting, so a
     /// refresh or a swapped disk never redirects it to another volume.
     pub id: Option<str> = .None
+    /// Whether this volume is a regular drive/share or a mounted disk image.
+    pub kind: VolumeKind = .Drive
+    /// Whether the volume is mounted read-only (e.g. `MNT_RDONLY` on macOS).
+    pub readonly: bool = false
+}
+
+/// True when `v` is a mounted disk image (e.g. a macOS `.dmg`).
+pub fn Volume.is_disk_image(v: Volume) -> bool { v.kind is .DiskImage }
+
+/// True when DiskArbitration's `DADeviceModel` (or `DADeviceProtocol`) explicitly identifies a
+/// mounted disk image. `"Virtual Interface"` alone is NOT matched because macOS also uses it for
+/// RAM disks and other virtual block devices.
+pub fn is_disk_image_model(model: str, protocol: str) -> bool {
+    let m = model.trim().lower()
+    if m.contains("disk image") { return true }
+    protocol.trim().lower() == "disk image"
 }
 
 /// The volumes mounted now, for the user named `user` ([`user_name`]). Touches the disk: call on a
@@ -187,16 +207,24 @@ pub fn find_program(prog: str, path_var: Option<std.path.OsPath>) -> Option<std.
 
 // ---- macOS ---------------------------------------------------------------------------------
 
-/// One entry of `/Volumes`: its name, whether it's a link to `/` (the boot volume's alias), and
-/// whether something is mounted there (its device differs from `/Volumes`'s).
-pub struct VolumesEntry { pub name: str, pub root_link: bool, pub mounted: bool }
+/// One entry of `/Volumes`: its name, whether it's a link to `/` (the boot volume's alias),
+/// whether something is mounted there (its device differs from `/Volumes`'s), its kind, read-only
+/// flag, and whether it carries `MNT_NOBROWSE` (hidden system mounts such as `/Volumes/Recovery`).
+pub struct VolumesEntry {
+    pub name: str
+    pub root_link: bool
+    pub mounted: bool
+    pub kind: VolumeKind = .Drive
+    pub readonly: bool = false
+    pub nobrowse: bool = false
+}
 
-/// The volumes among `/Volumes`' entries: mounted ones, not the boot volume's alias, not hidden
-/// (`.timemachine`) or the system's own (`com.apple.…`). All can be ejected (an internal disk's
-/// other volumes refuse, and say so).
+/// The volumes among `/Volumes`' entries: mounted ones, not the boot volume's alias, not
+/// `MNT_NOBROWSE` (e.g. Recovery), not hidden (`.timemachine`) or the system's own (`com.apple.…`).
+/// All can be ejected (an internal disk's other volumes refuse, and say so).
 pub fn from_volumes_dir(entries: Vec<VolumesEntry>, dir: std.path.OsPath) -> Vec<Volume> {
-    let v = [Volume { name: e.name.clone(), path: dir.join_str(e.name), eject: true }
-        for e in entries if !e.root_link && e.mounted && !e.name.starts_with(".") && !e.name.starts_with("com.apple.")]
+    let v = [Volume { name: e.name.clone(), path: dir.join_str(e.name), eject: true, kind: e.kind, readonly: e.readonly }
+        for e in entries if !e.root_link && e.mounted && !e.nobrowse && !e.name.starts_with(".") && !e.name.starts_with("com.apple.")]
     v.sort_by_key { v => v.name.lower() }
     v
 }

@@ -542,15 +542,20 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   a click in empty space deselects, typing filters drives by name, and ⌘R (or
   plugging/unplugging a drive) refreshes the list and each drive's space on background threads
   without blocking the UI. Below it are the mounted
-  volumes: on macOS what's mounted in `/Volumes` (not the boot volume's alias, or a
-  folder left there with nothing mounted); on Linux the mounts under `/media/$USER`,
-  `/run/media/$USER`, `/media` and `/mnt` from `/proc/self/mounts` (not the kernel's own file
+  volumes: on macOS what's mounted in `/Volumes` (not the boot volume's alias, a volume macOS marks
+  as not for browsing, such as `Recovery`, or a folder left there with nothing mounted); on Linux
+  the mounts under `/media/$USER`, `/run/media/$USER`, `/media` and `/mnt` from `/proc/self/mounts` (not the kernel's own file
   systems); on Windows the drive letters, with each drive's label (not asked of network drives,
   which can take seconds when disconnected). They're read on a worker once the first frame is
   up, and again only when asked: opening a sidebar item's menu, ⌘R, after an eject, and when
   the OS says a volume came or went, where it can without polling (macOS's mount
   notifications; Windows' `WM_DEVICECHANGE`, through a hidden window of Satchel's own). Linux
   has no such notification short of watching, so there it's a right-click or ⌘R.
+- **Disk images** (`.dmg`, on macOS): the mounted ones are kept apart from the drives, under a
+  heading of their own in the sidebar and in Drives. There each is a low chip with the app's icon
+  (or a drawn disc), its name, its size and "Read-only", but no usage bar: an image is made as big
+  as what's in it. Resting on a chip shows where it's mounted. The icons are read on a worker, only
+  for the images on screen, and dropped on leaving. With none mounted there's no such heading.
 - **Eject** (⏏ beside the volume, its menu, or ⌘E for the volume the active pane is on): a pane
   showing the volume goes to the home folder first, and searches that could walk into it stop;
   then it runs on a worker and says how it went: "Ejected “USB”", or "“USB” is in use by

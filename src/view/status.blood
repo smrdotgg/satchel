@@ -90,12 +90,25 @@ priv fn right_side(s: satchel.app.State, f: satchel.folder.Folder, home: std.pat
     let picked = if f.picked_size() is .Some(p) { "${picked_text(p)} · " } else { "" }
     if f.search is .Some(q) { out.push(("counts", "$picked${q.status(satchel.fs.pretty_in(f.cwd, home), f.entries.len())}", NUM, 1.0)); return out }
     if f.is_drives() {
-        if f.drives is .Some(d) { out.push(("counts", drives_text(d.visible.len(), d.items.len()), NUM, 1.0)) }
+        if f.drives is .Some(d) { out.push(("counts", drives_says(d), NUM, 1.0)) }
         return out
     }
     let free = if f.free() is .Some(n) && !busy { " · ${satchel.fs.fmt_size(n)} free" } else { "" }
     out.push(("counts", "$picked${items_text(f)}$free", NUM, 1.0))
     out
+}
+
+/// "2 drives · 6 disk images"; the images only when there are any.
+fn drives_says(d: satchel.drives.Drives) -> str {
+    let images: u64 = 0
+    for x in d.items { if x.is_disk_image() { images += 1 } }
+    let says = drives_text(d.drive_count(), d.items.len() - images)
+    if images == 0 { return says }
+    let shown = d.image_count()
+    says.push(" · ")
+    if shown < images { says.push("$shown of ") }
+    says.push("$images disk image${if images == 1 { "" } else { "s" }}")
+    says
 }
 
 priv fn drives_text(shown: u64, all: u64) -> str {

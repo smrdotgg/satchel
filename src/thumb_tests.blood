@@ -237,6 +237,78 @@ test "the Windows shell gives thumbnails" {
     }
 }
 
+priv fn vol_dir(name: str) -> VolumeEntry { VolumeEntry { name: name.clone(), is_dir: true } }
+priv fn vol_file(name: str) -> VolumeEntry { VolumeEntry { name: name.clone(), is_file: true } }
+priv fn vol_link(name: str) -> VolumeEntry { VolumeEntry { name: name.clone(), is_symlink: true } }
+
+test "volume_icon_target picks single non-hidden app dir, else regular .VolumeIcon.icns, else none" {
+    let root = std.path.OsPath.from_str("/Volumes/Firefox")
+    // Exactly one non-hidden .app directory wins over .VolumeIcon.icns.
+    assert volume_icon_target(root, [vol_file(".VolumeIcon.icns"), vol_file(".DS_Store"), vol_link("Applications"), vol_dir("Firefox.app")]) == .Some(root.join_str("Firefox.app"))
+    // Case-insensitive .APP match, ignoring dot-prefixed and UF_HIDDEN .app dirs.
+    assert volume_icon_target(root, [vol_dir(".hidden.app"), VolumeEntry { name: "Flagged.app", is_dir: true, hidden: true }, vol_dir("MyTool.APP")]) == .Some(root.join_str("MyTool.APP"))
+    // Regular file Fake.app and symlink Link.app are ignored as .app candidates.
+    assert volume_icon_target(root, [vol_file("Fake.app"), vol_link("Link.app"), vol_dir("Real.app")]) == .Some(root.join_str("Real.app"))
+    assert volume_icon_target(root, [vol_file("Fake.app"), vol_link("Link.app")]) is .None
+    // Directory or symlink .VolumeIcon.icns is rejected (must be a regular file).
+    assert volume_icon_target(root, [vol_dir(".VolumeIcon.icns"), vol_file("README.txt")]) is .None
+    assert volume_icon_target(root, [vol_link(".VolumeIcon.icns"), vol_file("README.txt")]) is .None
+    assert volume_icon_target(root, [vol_dir(".VolumeIcon.icns"), vol_dir("One.app"), vol_dir("Two.app")]) is .None
+    // Multiple valid .app bundles fall back to regular-file .VolumeIcon.icns on the volume root.
+    assert volume_icon_target(root, [vol_file(".VolumeIcon.icns"), vol_dir("One.app"), vol_dir("Two.app")]) == .Some(root.clone())
+    // Multiple .app bundles with no .VolumeIcon.icns return none (drawn disc icon).
+    assert volume_icon_target(root, [vol_dir("One.app"), vol_dir("Two.app")]) is .None
+    // No .app bundles: regular-file .VolumeIcon.icns targets the volume root itself.
+    assert volume_icon_target(root, [vol_file(".VolumeIcon.icns"), vol_file("README.txt")]) == .Some(root.clone())
+    // Plain folder with neither returns none.
+    assert volume_icon_target(root, [vol_file("README.txt"), vol_dir("Applications")]) is .None
+}
+
+test "scan_volume_icon_target streams real entries, validates metadata, and respects stop" {
+    if std.os.target() is .Windows { return }
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-vol-scan")?
+        defer d.close_quiet()
+        let root = std.path.OsPath.from_str(d.path())
+        let live = satchel.Stop.new()
+        defer live.release()
+        // Regular file Fake.app + symlink Alias.app + directory .VolumeIcon.icns -> none.
+        std.sys.Fs.write(d.join("Fake.app")?, [])?
+        std.sys.Fs.make_dir_all(d.join(".VolumeIcon.icns")?)?
+        std.sys.Fs.make_dir_all(d.join(".hidden.app")?)?
+        std.sys.Fs.symlink(d.join(".hidden.app")?, d.join("Alias.app")?)?
+        assert scan_volume_icon_target(root, live) is .None
+        // Adding one real .app directory selects it despite Fake.app and Alias.app.
+        std.sys.Fs.make_dir_all(d.join("Real.app")?)?
+        assert scan_volume_icon_target(root, live) == .Some(root.join_str("Real.app"))
+        // Stop cancellation returns none immediately.
+        let stopped = satchel.Stop.new()
+        defer stopped.release()
+        stopped.set()
+        assert scan_volume_icon_target(root, stopped) is .None
+        // Adding a second .app dir and replacing .VolumeIcon.icns with a regular file falls back to root.
+        std.sys.Fs.make_dir_all(d.join("Second.app")?)?
+        std.sys.Fs.remove(d.join(".VolumeIcon.icns")?)?
+        assert scan_volume_icon_target(root, live) is .None
+        std.sys.Fs.write(d.join(".VolumeIcon.icns")?, [1u8, 2, 3])?
+        assert scan_volume_icon_target(root, live) == .Some(root.clone())
+    }
+}
+
+test "volume_icon returns none when stopped or on non-macOS" {
+    provide { satchel.Live, std.Unsafe } {
+        let stop = satchel.Stop.new()
+        defer stop.release()
+        stop.set()
+        assert volume_icon(std.path.OsPath.from_str("/Volumes/Any"), 64, stop) is .None
+        if !(std.os.target() is .MacOs) {
+            let live = satchel.Stop.new()
+            defer live.release()
+            assert volume_icon(std.path.OsPath.from_str("/Volumes/Any"), 64, live) is .None
+        }
+    }
+}
+
 /// How long the OS takes for a generated PDF, a broken one and every file in `SATCHEL_THUMB_DIR`
 /// (videos, real PDFs): on Windows from the cache alone and in full, twice each. In full can't be
 /// cancelled there, so this is the work that would go on after a cancel. Run by hand, by the "OS

@@ -1,9 +1,10 @@
 /// The Drives view ("This PC" on Windows): a card for each drive, with its icon, its name, how full it is
-/// (red once nearly full), and the space left.
+/// (red once nearly full), and the space left. Mounted disk images have a section of their own under them, a
+/// low chip each: the app's icon, its name and its size.
 namespace satchel.view
 
 pub enum DriveMsg {
-    /// The pointer on card `i` of the ones shown.
+    /// The pointer on card or chip `i` of the ones shown.
     Card { pane: u64, i: u64, t: Touch }
     /// Beside the cards.
     Room { pane: u64, t: Touch }
@@ -16,6 +17,12 @@ priv const CARD_GAP: f32 = 10.0
 priv const CARD_MIN_W: f32 = 256.0
 priv const CARD_MAX_W: f32 = 340.0
 priv const CARD_H: f32 = 84.0
+/// Room for "999 MB · Read-only" beside the icon and the ⏏.
+priv const CHIP_MIN_W: f32 = 212.0
+priv const CHIP_MAX_W: f32 = 280.0
+priv const CHIP_H: f32 = 52.0
+/// Where a chip's text starts, the same way.
+priv const CHIP_X: f32 = 10.0 + satchel.app.DRIVE_ICON_PT + 10.0
 /// Where a card's text starts: past its padding, its icon and the gap after it.
 priv const INFO_X: f32 = 12.0 + DRIVE_ICON + 12.0
 
@@ -28,6 +35,15 @@ pub fn drive_cols(width: f32) -> (u64, f32) {
     (cols, std.f32.clamp(each, CARD_MIN_W, CARD_MAX_W))
 }
 
+/// How many compact disk-image chips go in a row `width` points wide, and how wide each is.
+pub fn image_cols(width: f32) -> (u64, f32) {
+    let w = if width > 0.0 && width < 100_000.0 { width } else { 800.0 }
+    let room = std.f32.max(w - 2.0 * DRIVES_PAD, CHIP_MIN_W)
+    let cols = std.num.max(std.f32.floor((room + CARD_GAP) / (CHIP_MIN_W + CARD_GAP)).to_u64(), 1)
+    let each = std.f32.floor((room - CARD_GAP * (cols - 1).to_f32()) / cols.to_f32())
+    (cols, std.f32.clamp(each, CHIP_MIN_W, CHIP_MAX_W))
+}
+
 /// `f`'s drives in `body`. It scrolls when they don't all fit.
 fn drives_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel.folder.Folder, body: ui.Rect, focused: bool, l: Look) {
     let id = f.id
@@ -38,17 +54,30 @@ fn drives_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel
         let says = if f.is_loading() { "" } else if f.drives is .Some(d) && !d.items.is_empty() { "No matching drives" } else { "No drives found" }
         empty_note(mut v, says, BODY, l)
     } else if f.drives is .Some(d) {
-        let (cols, w) = drive_cols(body.w)
+        let disks = d.drive_count()
         let all = v.open_scroll("cards", ui.Box { w: .Fill, h: .Fill, gap: CARD_GAP, pad: pad(DRIVES_PAD, DRIVES_PAD) })
-        let head = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 + l.sit(SMALL).bottom }, ..inked(l, SMALL, l.t.text_secondary) })
-        v.text_box("heading", "Devices and drives ($shown)", .Fill, .Fixed(l.px(SMALL.line() + 2.0)), head)
-        for r in 0..(shown + cols - 1) / cols {
-            let row = v.open_row_ix(r, ui.Box { w: .Fill, h: .Fixed(CARD_H), gap: CARD_GAP })
-            for i in r * cols..std.num.min((r + 1) * cols, shown) {
-                let drive = d.items[d.visible[i]]
-                drive_card(mut v, s, id, i, drive, !d.none && d.sel == i, focused, w, l)
+        if disks > 0 {
+            let (cols, w) = drive_cols(body.w)
+            section(mut v, "heading", "Devices and drives ($disks)", l)
+            for r in 0..(disks + cols - 1) / cols {
+                let row = v.open_row_ix(r, ui.Box { w: .Fill, h: .Fixed(CARD_H), gap: CARD_GAP })
+                for i in r * cols..std.num.min((r + 1) * cols, disks) {
+                    drive_card(mut v, s, id, i, d.items[d.visible[i]], !d.none && d.sel == i, focused, w, l)
+                }
+                v.end(move row)
             }
-            v.end(move row)
+        }
+        if shown > disks {
+            let (cols, w) = image_cols(body.w)
+            if disks > 0 { v.spacer("between", .Fill, .Fixed(4.0)) }
+            section(mut v, "images-heading", "Disk images (${shown - disks})", l)
+            for r in 0..(shown - disks + cols - 1) / cols {
+                let row = v.open_row_at("images", r, ui.Box { w: .Fill, h: .Fixed(CHIP_H), gap: CARD_GAP })
+                for i in disks + r * cols..std.num.min(disks + (r + 1) * cols, shown) {
+                    image_chip(mut v, s, id, i, d.items[d.visible[i]], !d.none && d.sel == i, focused, w, l)
+                }
+                v.end(move row)
+            }
         }
         v.end(move all)
     }
@@ -57,18 +86,107 @@ fn drives_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satchel
     on_touch(mut v, held, { t => .Drives(.Room { pane: id, t }) })
 }
 
-priv fn drive_card(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, id: u64, i: u64, d: satchel.drives.Drive, selected: bool, focused: bool, w: f32, l: Look) {
-    let (fill, edge_w, edge) = if selected && focused { (l.accent.with_alpha(if l.dark { 0.16 } else { 0.10 }), 1.5f32, l.accent) }
-        else if selected { (l.t.control_off, 1.5f32, l.t.separator) }
-        else { (l.t.card, 1.0f32, l.t.card_border) }
-    let base = ui.Style { radius: l.drive_radius(), border_w: l.edge(edge_w), border: .Some(l.flat(edge)), ..ui.Style {} }
+/// Element id of the Drives view's scroll container in pane `f`.
+pub fn drives_scroll_id(f: satchel.folder.Folder) -> ui.Id {
+    ui.key("window").child("parts").child("main").child("panes")
+        .child("pane").index(f.id).child("parts").child("body")
+        .child(f.list_key()).child("cards")
+}
+
+/// The range `(start, end)` of indices into `d.visible` (within `d.drive_count()..d.visible.len()`)
+/// whose disk-image chips intersect a Drives viewport `body_w` × `body_h` scrolled to `scroll_y` at `scale`.
+pub fn visible_drive_images(d: satchel.drives.Drives, body_w: f32, body_h: f32, scroll_y: f32, scale: f32) -> (u64, u64) {
+    let shown = d.visible.len()
+    let disks = d.drive_count()
+    if shown <= disks || body_h <= 0.0 { return (disks, disks) }
+    let sc = std.f32.max(scale, 1.0)
+    let head_h = std.f32.round((SMALL.line() + 2.0) * sc) / sc
+    let y = DRIVES_PAD
+    if disks > 0 {
+        let d_cols = drive_cols(body_w).0
+        let d_rows = (disks + d_cols - 1) / d_cols
+        y += head_h + CARD_GAP
+        y += d_rows.to_f32() * (CARD_H + CARD_GAP)
+        y += 4.0 + CARD_GAP
+    }
+    y += head_h + CARD_GAP
+    let images_top = y
+    let images = shown - disks
+    let i_cols = image_cols(body_w).0
+    let i_rows = (images + i_cols - 1) / i_cols
+    let content_h = images_top + i_rows.to_f32() * CHIP_H + (i_rows - 1).to_f32() * CARD_GAP + DRIVES_PAD
+    let max_scroll = std.f32.max(content_h - body_h, 0.0)
+    let sy = std.f32.clamp(scroll_y, 0.0, max_scroll)
+    let view_end = sy + body_h
+    let first: Option<u64> = .None
+    let last_end: u64 = 0
+    for r in 0..i_rows {
+        let row_top = images_top + r.to_f32() * (CHIP_H + CARD_GAP)
+        let row_bottom = row_top + CHIP_H
+        if row_bottom > sy && row_top < view_end {
+            if first is .None { first = .Some(r) }
+            last_end = r + 1
+        }
+    }
+    let .Some(first_r) = first else { return (disks, disks) }
+    let start = disks + first_r * i_cols
+    let end = std.num.min(disks + last_end * i_cols, shown)
+    (start, end)
+}
+
+/// The part of card or chip `i` of `d`, in the scrolled `cards` of a pane whose body is `width` points wide.
+fn card_id(cards: ui.Id, d: satchel.drives.Drives, i: u64, width: f32) -> ui.Id {
+    let disks = d.drive_count()
+    if i < disks { cards.index(i / drive_cols(width).0).index(i) } else { cards.child("images").index((i - disks) / image_cols(width).0).index(i) }
+}
+
+priv fn section(mut v: ui.View<satchel.app.Msg>, key: str, text: str, l: Look) {
+    let head = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 + l.sit(SMALL).bottom }, ..inked(l, SMALL, l.t.text_secondary) })
+    v.text_box(key, text, .Fill, .Fixed(l.px(SMALL.line() + 2.0)), head)
+}
+
+/// What a card has behind it, how wide its edge is, and the edge's colour.
+fn card_shade(selected: bool, focused: bool, l: Look) -> (ui.Color, f32, ui.Color) {
+    if selected && focused { (l.accent.with_alpha(if l.dark { 0.16 } else { 0.10 }), 1.5, l.accent) }
+    else if selected { (l.t.control_off, 1.5, l.t.separator) }
+    else { (l.t.card, 1.0, l.t.card_border) }
+}
+
+/// The same of a chip: in Windows mode a selected one is as a selected row of a list is.
+fn chip_shade(selected: bool, focused: bool, l: Look) -> (ui.Color, f32, ui.Color) {
+    if !l.win() || !selected { return card_shade(selected, focused, l) }
+    let c = row_shade(Mark { selected, focused }, l)
+    (c.fill, 1.0, if focused { c.edge } else { l.t.separator })
+}
+
+/// Opens the box of card or chip `i`, `w` by `h`, in its colours. What's drawn on it is drawn in the look this
+/// gives.
+priv fn open_drive(mut v: ui.View<satchel.app.Msg>, i: u64, c: (ui.Color, f32, ui.Color), selected: bool, says: str, w: f32, h: f32, l: Look) -> (ui.Group, Look) {
+    let (fill, edge_w, edge) = c
+    let base = ui.Style { radius: l.drive_radius(), border_w: l.edge(edge_w), border: .Some(edge), ..ui.Style {} }
     let look = v.style(if selected { filled(base, l, fill) } else { hovers(base, l, fill) })
-    let card = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(CARD_H), style: look })
-    let (space, sub) = (d.space_text(), d.subtitle() ?? "")
+    let card = v.open_stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), style: look })
     let l = l.over(fill)
-    let says = drive_says(d.name, space, sub)
     v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }), says)
     worded(mut v, selected, says, l)
+    (move card, l)
+}
+
+/// Closes it, its ⏏ (when it has one) `top` points from its top, and hears the pointer on it.
+priv fn close_drive(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, id: u64, i: u64, d: satchel.drives.Drive, move card: ui.Group, top: f32, l: Look) {
+    if d.eject {
+        let at = v.open_col("out", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top, right: 12.0, bottom: 0.0 } })
+        glyph_over(mut v, "eject", "⏏", "Eject “${d.name}”", Glyph { w: EJECT_W, h: EJECT_W, t: SMALL, color: l.t.text_secondary, radius: 4.0 }, l, .Drives(.Eject { pane: id, i }), { x, y => .Drives(.Card { pane: id, i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } }) })
+        v.end(move at)
+    }
+    v.end(move card)
+    let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Drive { pane: id, i })
+    on_touch(mut v, held, { t => .Drives(.Card { pane: id, i, t }) })
+}
+
+priv fn drive_card(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, id: u64, i: u64, d: satchel.drives.Drive, selected: bool, focused: bool, w: f32, l: Look) {
+    let (space, sub) = (d.space_text(), d.subtitle() ?? "")
+    let (card, l) = open_drive(mut v, i, card_shade(selected, focused, l), selected, drive_says(d.name, space, sub), w, CARD_H, l)
     let (used, low) = (d.used_fraction(), d.is_low_space())
     let marks = open_marks(mut v)
     paint_drive_icon(mut v, d.kind, low, 12.0, (CARD_H - DRIVE_ICON) / 2.0, l)
@@ -96,14 +214,34 @@ priv fn drive_card(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, id: u6
     usage_bar(mut v, "used", used, low, room, l)
     v.end(move at)
     v.end(move marks)
-    if d.eject {
-        let at = v.open_col("out", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: y + (top - EJECT_W) / 2.0, right: 12.0, bottom: 0.0 } })
-        glyph_over(mut v, "eject", "⏏", "Eject “${d.name}”", Glyph { w: EJECT_W, h: EJECT_W, t: SMALL, color: l.t.text_secondary, radius: 4.0 }, l, .Drives(.Eject { pane: id, i }), { x, y => .Drives(.Card { pane: id, i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } }) })
-        v.end(move at)
+    close_drive(mut v, s, id, i, d, move card, y + (top - EJECT_W) / 2.0, l)
+}
+
+/// A mounted disk image, low enough that a dozen of them don't push the drives away.
+priv fn image_chip(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, id: u64, i: u64, d: satchel.drives.Drive, selected: bool, focused: bool, w: f32, l: Look) {
+    let says = drive_says(d.name, d.image_says(), satchel.fs.lossy(d.path))
+    let (card, l) = open_drive(mut v, i, chip_shade(selected, focused, l), selected, says, w, CHIP_H, l)
+    let z = satchel.app.DRIVE_ICON_PT
+    let top = (CHIP_H - z) / 2.0
+    let icon = s.drive_icon(d.path)
+    let marks = open_marks(mut v)
+    if l.win() && selected {
+        shape(mut v, l, 3.0, (CHIP_H - 24.0) / 2.0, 3.0, 24.0, 1.5, if focused { l.accent } else { l.t.text_secondary.with_alpha(0.55) })
     }
-    v.end(move card)
-    let held = s.held is .Some(h) && h.on == (satchel.app.Grip.Drive { pane: id, i })
-    on_touch(mut v, held, { t => .Drives(.Card { pane: id, i, t }) })
+    if icon is .None { paint_image_icon(mut v, 10.0, top, z, l) }
+    let room = w - CHIP_X - 12.0 - if d.eject { EJECT_W + 6.0 } else { 0.0 }
+    let y = (CHIP_H - (CRUMB.line() + 2.0 + NUM.line())) / 2.0
+    print(mut v, l, d.name, ui.PaintText { at: ui.Rect.new(CHIP_X, y, room, CRUMB.line()), color: l.t.text, font: l.font(CRUMB, .Left) })
+    print(mut v, l, d.image_text(), ui.PaintText { at: ui.Rect.new(CHIP_X, y + CRUMB.line() + 2.0, room, NUM.line()), color: l.t.text_secondary, font: l.font(NUM, .Left) })
+    v.end(move marks)
+    if icon is .Some(pic) {
+        let at = v.open_col("icon", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 10.0, top, right: 0.0, bottom: 0.0 } })
+        v.image_styled("picture", ui.Size { w: z, h: z }, pic, v.style(still(ui.Style {})))
+        v.end(move at)
+        v.decorative()
+    }
+    // The glyph lies high in its own box ([`glyph`]): lowered, it's level with the two lines beside it.
+    close_drive(mut v, s, id, i, d, move card, (CHIP_H - EJECT_W) / 2.0 + 2.0, l)
 }
 
 /// What a reader hears of a drive.
