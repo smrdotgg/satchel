@@ -165,7 +165,23 @@ priv fn side_pick(mut v: ui.View<satchel.app.Msg>, key: str, name: str, here: bo
 priv const TREE_X: f32 = 2.0
 priv const CHEVRON_W: f32 = 16.0
 priv const CHEVRON_H: f32 = 24.0
-const TREE_ICON: f32 = 14.0
+const TREE_ICON: f32 = ROW_ICON
+
+/// The ring round the row of the tree that the keys are on.
+const TREE_RING: f32 = 2.0
+
+/// A row of the tree: `here`, the folder on screen, is filled, and the one the keys are on is `focused`: tinted
+/// with the accent (more when it's both) inside a ring.
+fn tree_shade(here: bool, focused: bool, l: Look) -> PickShade {
+    let c = place_shade(here, false, l)
+    if !focused { return c }
+    PickShade { fill: l.accent.with_alpha(if here { 0.28 } else { 0.14 }), hovers: false, ..c }
+}
+
+/// `s` with that ring, when `focused`: in the accent as small marks have it, since Leather's own is faint on leather.
+priv fn ringed(s: ui.Style, focused: bool, l: Look) -> ui.Style {
+    if focused { ui.Style { border_w: TREE_RING, border: .Some(l.accent_text), ..s } } else { s }
+}
 
 /// How far the sidebar scrolls before other rows of its tree are built: about ten of them.
 priv const SIDE_STEP: f32 = 270.0
@@ -249,18 +265,14 @@ priv fn tree_folder(
     let here = path == s.panes[s.active].f.cwd
     let cursor = satchel.tree.TreeCursor.Node(satchel.tree.NodeKey { root: row.root.clone(), path: path.clone() })
     let focused = s.tree_focused() && s.tree_focus is .Some(fc) && satchel.tree.TreeCursor.eq(fc, cursor)
-    let c = place_shade(here, false, l)
-    if focused && !here { c.fill = l.accent.with_alpha(0.14); c.hovers = false }
+    let c = tree_shade(here, focused, l)
     let box = match place {
         .Some(k) => v.open_stack_at("place", k, ui.Box { w: .Fill, h: .Fixed(how.h) })
         .None => v.open_stack_at("tree", key, ui.Box { w: .Fill, h: .Fixed(how.h) })
     }
     let left = tree_text_x(row.depth)
     let right = how.x + if eject { EJECT_W + 4.0 } else { 0.0 }
-    let base = ui.Style {
-        radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: ui.Insets { left, top: 0.0, right, bottom: 0.0 }
-        border_w: if focused { 1.5 } else { 0.0 }, border: if focused { .Some(l.accent) } else { .None }, ..ui.Style {}
-    }
+    let base = ringed(ui.Style { radius: how.radius, font: l.font(how.t, .Left), color: .Some(c.ink), pad: ui.Insets { left, top: 0.0, right, bottom: 0.0 }, ..ui.Style {} }, focused, l)
     let look = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
     let go: satchel.app.Msg = .Side(.TreeGo { cursor, path: path.clone() })
     v.button_box("press", name, .Fill, .Fill, look, go.clone())
@@ -280,8 +292,9 @@ priv fn tree_folder(
         v.end(move at)
     }
     let marks = open_marks(mut v)
-    guides(mut v, row.depth, how.h, on)
-    if here && l.win_rows() { here_mark(mut v, how.h, on) }
+    guides(mut v, row.depth, how.h, focused, on)
+    // The ring is where the mark would be.
+    if here && !focused && l.win_rows() { here_mark(mut v, how.h, on) }
     if row.expandable {
         let mark = if row.expanded { "▾" } else { "▸" }
         print(mut v, on, mark, ui.PaintText { at: ui.Rect.new(x, (how.h - BODY.line()) / 2.0, CHEVRON_W, BODY.line()), color: ink, font: l.font(BODY, .Center) })
@@ -307,9 +320,11 @@ priv fn tree_menu_at(place: Option<u64>, path: std.path.OsPath, x: f32, y: f32) 
 }
 
 /// A faint line down from the chevron of each folder that a row `depth` down is in. It reaches over the gap to the
-/// next row, so that it's one line.
-priv fn guides(mut v: ui.View<satchel.app.Msg>, depth: u64, h: f32, l: Look) {
-    for k in 0..depth { shape(mut v, l, TREE_X + tree_indent(k) + CHEVRON_W / 2.0 - 0.5, 0.0, 1.0, h + PLACES_GAP, 0.0, l.t.text_secondary.with_alpha(0.22)) }
+/// next row, so that it's one line; on the row that's `focused` it stays inside the ring.
+priv fn guides(mut v: ui.View<satchel.app.Msg>, depth: u64, h: f32, focused: bool, l: Look) {
+    let top: f32 = if focused { TREE_RING } else { 0.0 }
+    let tall = if focused { h - 2.0 * TREE_RING } else { h + PLACES_GAP }
+    for k in 0..depth { shape(mut v, l, TREE_X + tree_indent(k) + CHEVRON_W / 2.0 - 0.5, top, 1.0, tall, 0.0, l.t.text_secondary.with_alpha(0.22)) }
 }
 
 /// Says to [`tip_at`] that the row being drawn has more to say than there's room for.
@@ -325,7 +340,7 @@ priv fn tree_note(mut v: ui.View<satchel.app.Msg>, key: u64, depth: u64, text: s
     let s = v.style(still(ui.Style { font: l.font(SMALL, .Left), color: .Some(l.flat(l.t.text_secondary)), pad: ui.Insets { left, right: 0.0, ..raised(l.lift_in(SMALL, TREE_NOTE_H)) }, ..ui.Style {} }))
     v.text_box("note", text, .Fill, .Fill, s)
     let marks = open_marks(mut v)
-    guides(mut v, depth, TREE_NOTE_H, l)
+    guides(mut v, depth, TREE_NOTE_H, false, l)
     let room = SIDEBAR_W - 2.0 * PLACES_PAD - left
     let wide = v.measure_text(text, l.font(SMALL, .Left))
     cut_short(mut v, wide > room + 0.5)
@@ -343,18 +358,18 @@ priv fn tree_more(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, key: u6
     let cursor = satchel.tree.TreeCursor.More(satchel.tree.NodeKey { root: row.root.clone(), path: parent.clone() })
     let focused = s.tree_focused() && s.tree_focus is .Some(fc) && satchel.tree.TreeCursor.eq(fc, cursor)
     let box = v.open_stack_at("tree", key, ui.Box { w: .Fill, h: .Fixed(TREE_NOTE_H) })
-    let base = ui.Style {
+    let c = tree_shade(false, focused, l)
+    let base = ringed(ui.Style {
         radius: l.control_radius(), font: l.font(SMALL, .Left), color: .Some(if focused { l.t.text } else { l.t.text_secondary })
-        pad: ui.Insets { left: note_x(row.depth), right: 0.0, ..raised(l.lift_in(SMALL, TREE_NOTE_H)) }
-        border_w: if focused { 1.5 } else { 0.0 }, border: if focused { .Some(l.accent) } else { .None }, ..ui.Style {}
-    }
-    let st = v.style(if focused { filled(base, l, l.accent.with_alpha(0.14)) } else { hovers(base, l, CLEAR) })
+        pad: ui.Insets { left: note_x(row.depth), right: 0.0, ..raised(l.lift_in(SMALL, TREE_NOTE_H)) }, ..ui.Style {}
+    }, focused, l)
+    let st = v.style(if c.hovers { hovers(base, l, c.fill) } else { filled(base, l, c.fill) })
     let go: satchel.app.Msg = .Side(.TreeGo { cursor, path: parent.clone() })
     v.button_box("press", "+$count more…", .Fill, .Fill, st, go.clone())
     v.describe(0, "Open ${satchel.folder.tab_label(parent)}")
     on_down_over(mut v, l, go, { x, y => tree_menu_at(.None, parent, x, y) })
     let marks = open_marks(mut v)
-    guides(mut v, row.depth, TREE_NOTE_H, l)
+    guides(mut v, row.depth, TREE_NOTE_H, focused, l.over(c.fill))
     v.end(move marks)
     v.end(move box)
 }

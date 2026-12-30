@@ -568,3 +568,85 @@ test "the drives are clicked, opened, and let go of beside them" {
         }
     }
 }
+
+/// The part called `key` in the active pane's list, wherever it is.
+priv fn called(g: Glass, key: str) -> ui.Id {
+    let decl = g.w.slab.v.decl
+    for i in 0..g.w.node_count() { if decl.parent[i] != ui.NO_NODE && decl.id[decl.parent[i].to_u64()].child(key) == decl.id[i] { return decl.id[i] } }
+    assert key == "drawn"
+    ui.Id.none()
+}
+
+test "Windows' rows show a folder's icon where macOS' show ▸, and what's pressed and typed lies where the name does" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for view in [satchel.commands.Cmd.AsList, .AsColumns] {
+            // How far along a file's name still has hold of the file, by the row style.
+            let holds: Vec<f32> = []
+            for rows in [satchel.mode.RowChrome.MacOs, .Windows] {
+                let g = on(["one/", "one/in it", ".two/", "a file", "b file"], true)?
+                g.rig.s.settings.style.rows = rows
+                g.rig.run(.Hidden)
+                g.rig.run(view)
+                g.settle()
+                assert g.rig.names() == " .two one a file b file"
+                g.rig.pick("a file")
+                g.show()
+                let win = rows is .Windows
+                let l = look(g.rig.s.settings.theme, g.rig.s.dark, true, g.rig.s.faces).in_style(g.rig.s.settings.style)
+                let px: f32 = if view is .AsColumns { COL_PX } else { 12.0 }
+                let f = g.rig.s.panes[0].f
+                let body = g.of_pane(0, "body")
+                let list = if view is .AsColumns { body.child("columns").child("strip").child("slot").index(f.col_uid ?? 0) } else { body }.child(f.list_key()).child("rows")
+                let decl = g.w.slab.v.decl
+                for i in 0..3 {
+                    let folder = i < 2
+                    let .Some(ix) = decl.find(list.index(i)) else { assert false; return }
+                    let tri = false
+                    for t in decl.paint_texts {
+                        let text = std.text.from_utf8_lossy(decl.bytes[t.byte_off.to_u64()..(t.byte_off + t.byte_len).to_u64()])
+                        if t.node != ix { continue }
+                        if text == "▸" { tri = true; assert t.x == px }
+                        if text == f.entries[f.visible.at(i)].name { assert t.x == px + l.mark_w() }
+                    }
+                    assert tri == (folder && !win)
+                    // The icon is a tab over a body, in the middle of the row, fainter on a hidden folder.
+                    let want = kind_color(l.theme, .Folder)
+                    let shapes = [p.mark for p in decl.paints if p.node == ix]
+                    if !folder || !win { assert !shapes.any({ p => p.fill == want }); continue }
+                    assert shapes.len() == 2 && shapes[1].fill == l.flat(if i == 0 { want.with_alpha(0.55) } else { want })
+                    let (tab, all) = (shapes[0].at, shapes[1].at)
+                    assert tab.x == all.x && tab.y < all.y && all.x >= px && all.right() <= px + ROW_ICON && px + l.mark_w() - all.right() >= 5.0
+                    assert (tab.y + all.bottom() - ROW_H).abs() <= 1.0
+                }
+                // A press on the name has hold of the file; one after it begins a rectangle.
+                g.rig.pick("b file")
+                g.settle()
+                // The mark has hold of it too.
+                let x = px + 1.0
+                loop {
+                    let at = g.row(2, x)
+                    g.now += 2000
+                    g.to(at.0, at.1)
+                    g.down(PLAIN)
+                    let band = g.rig.s.band is .Some(_)
+                    g.up(PLAIN)
+                    g.rig.pick("b file")
+                    g.settle()
+                    if band || x > 200.0 { break }
+                    x += 1.0
+                }
+                assert x > px + l.mark_w() && x < 200.0
+                holds.push(x)
+                // The field a name turns into begins where the name does, and ends where its room does.
+                g.rig.run(.Rename)
+                g.show()
+                let (row, field) = (g.rect(list.index(3)), g.rect(called(g, RENAME)))
+                assert field.x == row.x + px + l.mark_w() && field.y > row.y && field.bottom() < row.bottom()
+                let end = if view is .AsColumns { row.right() - px } else { row.right() - g.rig.app.cols.fit(row.w, false).fixed() + px }
+                assert (field.right() - end).abs() < 0.01
+                g.close()
+            }
+            assert holds[1] - holds[0] == WIN_MARK_W - MARK_W
+        }
+    }
+}

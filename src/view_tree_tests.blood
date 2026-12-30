@@ -350,7 +350,65 @@ test "the tree can be read in every theme: the folder on screen, the notes, and 
         let f = kind_color(t, .Folder)
         for here in [l, on] { assert (f.r - here.on.r).abs() + (f.g - here.on.g).abs() + (f.b - here.on.b).abs() > 0.4 }
         assert on.on != l.on && contrast(l.accent_text, on.on) >= 1.6
+        // The row the keys are on: its ring stands out from the sidebar and from what's in it, which can still be read.
+        let (keys, both) = (l.over(tree_shade(false, true, l).fill), l.over(tree_shade(true, true, l).fill))
+        assert contrast(l.accent_text, l.on) >= 2.5
+        for at in [keys, both] {
+            assert contrast(l.accent_text, at.on) >= 1.9 && contrast(l.t.text, at.on) >= 6.0
+            assert (f.r - at.on.r).abs() + (f.g - at.on.g).abs() + (f.b - at.on.b).abs() > 0.3
+        }
+        // Each of the three looks like itself alone.
+        assert contrast(l.t.text_secondary, keys.on) >= 3.0 && keys.on != l.on && both.on != keys.on && both.on != on.on
+        assert tree_shade(true, false, l).fill == place_shade(true, false, l).fill && tree_shade(false, false, l).hovers
     } } }
+}
+
+/// The style that `id` has in `g.w`'s current frame.
+priv fn style_on(g: Glass, id: ui.Id) -> ui.Style {
+    let decl = g.w.slab.v.decl
+    let .Some(ix) = decl.find(id) else { assert "the part" == "drawn"; return ui.Style {} }
+    decl.styles[decl.style[ix.to_u64()].to_u64()]
+}
+
+priv fn of_root(root: std.path.OsPath, path: std.path.OsPath) -> satchel.tree.NodeKey { satchel.tree.NodeKey { root: root.clone(), path: path.clone() } }
+
+test "the ring is on the row the keys are on alone, and the folder on screen keeps its fill, and with Windows' rows its mark" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for rows in [satchel.mode.RowChrome.Windows, .MacOs] {
+            let g = tree_of(["alpha/", "beta/"], true)?
+            g.rig.s.settings.style.rows = rows
+            let stick = g.rig.path("stick")
+            grow(mut g, stick, 3)
+            g.rig.go(stick)
+            g.show()
+            let l = look(g.rig.s.settings.theme, g.rig.s.dark, true, g.rig.s.faces).in_style(g.rig.s.settings.style).side()
+            let folder = stick.join_str("folder 1")
+            // The folder on screen, another one, and the count of the rest.
+            let ids = [node_of(g, stick, false), node_of(g, folder, false), node_of(g, stick, true)]
+            let at: [satchel.tree.TreeCursor; 3] = [.Node(of_root(stick, stick)), .Node(of_root(stick, folder)), .More(of_root(stick, stick))]
+            for on in 0..4 {
+                g.rig.s.tree_focus = if on < 3 { .Some(at[on].clone()) } else { .None }
+                g.show()
+                for i in 0..3 {
+                    let st = style_on(g, ids[i].child("press"))
+                    let shade = tree_shade(i == 0, i == on, l)
+                    assert st.bg == .Some(l.flat(shade.fill)) && (st.border_w > 0.0) == (i == on)
+                    if i == on { assert st.border_w == TREE_RING && st.border == .Some(l.accent_text) && st.hover_bg == st.bg }
+                }
+                // The mark at the left edge gives way to the ring.
+                let marked = first_paint_of(g, ids[0].child("marks")) is .Some(p) && p.at.x < TREE_X && p.at.h == 14.0
+                assert marked == (rows is .Windows && on != 0)
+                // The lines down from the folders above stay inside the ring.
+                for i in 1..3 {
+                    let .Some(line) = first_paint_of(g, ids[i].child("marks")) else { assert false; return }
+                    let h = if i == 1 { PLACE_ROW.h } else { TREE_NOTE_H }
+                    assert if i == on { line.at.y == TREE_RING && line.at.bottom() == h - TREE_RING } else { line.at.y == 0.0 && line.at.bottom() == h + PLACES_GAP }
+                }
+            }
+            assert g.idle()
+            g.close()
+        }
+    }
 }
 
 /// First painted rect mark on `id` in `g.w`'s current frame.

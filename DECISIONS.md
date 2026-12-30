@@ -11,6 +11,17 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-30 · Folder icons on Windows' rows, and the ring in the sidebar's file tree (Review).**
+  - **Windows' rows show a folder's icon where the ▸ was (`file_row` in `src/view/rows.blood`),** in lists and
+    columns: the tree's own icon, 14 points, fainter for a hidden folder. macOS' rows keep the ▸. Files get no
+    icon, since none was asked for; their names stay in line with the folders'. Names start 4 points further in
+    (`WIN_MARK_W`), and what a press has hold of and the rename's field move with them. The setting is Rows &
+    chrome, not Mode, so a custom mix with Windows' rows has the icons too. Undo: the `win_rows` branch there.
+  - **The row the keys are on has a 2-point ring (`tree_shade` and `ringed` in `src/view/sidebar.blood`)** in the
+    colour of the sidebar's small marks, gold on leather: Leather's accent itself is brown on brown. The folder
+    on screen keeps its grey fill, and with Windows' rows its left mark. When it's the same row, the fill is a
+    stronger tint of the accent and the ring takes the mark's place.
+
 - **2026-12-29 · Presets over independent settings, and the sidebar's file tree (Review).**
   - **Mode is a preset (`src/mode.blood`):** macOS or Windows sets five settings together (sidebar, tab bar,
     address bar, rows & chrome, labels & shortcuts), and each can be changed alone. **Custom** is what Mode says

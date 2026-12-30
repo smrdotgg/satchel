@@ -266,8 +266,12 @@ pub struct Col { pub text: str, pub w: f32, pub end: bool = false, pub t: TextSt
 
 /// The gap between a row's cells.
 pub const COL_GAP: f32 = 12.0
-/// What a folder's ▸ and the gap after it take before every name.
+/// What a folder's mark and the gap after it take before every name: its ▸, or with Windows' rows its icon.
 pub const MARK_W: f32 = 16.0
+pub const WIN_MARK_W: f32 = 20.0
+pub fn Look.mark_w(l: Look) -> f32 { if l.win_rows() { WIN_MARK_W } else { MARK_W } }
+/// A folder's icon on a row, here and in the sidebar's tree.
+pub const ROW_ICON: f32 = 14.0
 
 /// A file in a list.
 pub struct FileRow {
@@ -286,19 +290,19 @@ pub struct FileRow {
 priv const LINK: str = "  ↗"
 
 /// How wide the name of `f` can be in a row `w` points wide with `cols` after it.
-pub fn FileRow.room(f: FileRow, w: f32, cols: [Col]) -> f32 {
-    let used = 2.0 * f.px + MARK_W
+pub fn FileRow.room(f: FileRow, w: f32, cols: [Col], l: Look) -> f32 {
+    let used = 2.0 * f.px + l.mark_w()
     for c in cols { used += c.w + COL_GAP }
     std.f32.max(w - used, 0.0)
 }
 
 /// How far from the row's left edge its name goes, in `room`: what a press acts on as the item in a row
 /// that isn't selected.
-pub fn FileRow.name_end(f: FileRow, room: f32, names: Advances) -> f32 {
-    f.px + MARK_W + std.f32.min(names.width(f.name) + (if f.link { names.width(LINK) } else { 0.0 }), room)
+pub fn FileRow.name_end(f: FileRow, room: f32, names: Advances, l: Look) -> f32 {
+    f.px + l.mark_w() + std.f32.min(names.width(f.name) + (if f.link { names.width(LINK) } else { 0.0 }), room)
 }
 
-/// Draws `f` as row `i`, `w` points wide: its ▸, its name cut in the middle to the room it has, and
+/// Draws `f` as row `i`, `w` points wide: its ▸ or its icon, its name cut in the middle to the room it has, and
 /// `cols` after it. `names` measures the name's text ([`advances`] of [`BODY`]). `says` is what a reader
 /// hears for all of it.
 pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says: str, w: f32, names: Advances, l: Look) {
@@ -315,15 +319,19 @@ pub fn file_row<Msg>(mut v: ui.View<Msg>, i: u64, f: FileRow, cols: [Col], says:
         mark(mut v, l, ui.PaintRect { at: ui.Rect.new(2.0, (ROW_H - 14.0) / 2.0, 3.0, 14.0), fill: bar, radius: 1.5 })
     }
     let mid = (ROW_H - BODY.line()) / 2.0
-    if f.folder {
-        print(mut v, l, "▸", ui.PaintText { at: ui.Rect.new(f.px, mid, MARK_W, BODY.line()), color: if lit && !l.win_rows() { c.ink } else { l.accent_text }, font: l.font(BODY, .Left) })
+    let faint = f.hidden && !f.mark.selected
+    if f.folder && l.win_rows() {
+        let color = kind_color(l.theme, .Folder)
+        paint_folder(mut v, f.px, (ROW_H - ROW_ICON) / 2.0, ROW_ICON, if faint { color.with_alpha(0.55) } else { color }, l)
+    } else if f.folder {
+        print(mut v, l, "▸", ui.PaintText { at: ui.Rect.new(f.px, mid, MARK_W, BODY.line()), color: if lit { c.ink } else { l.accent_text }, font: l.font(BODY, .Left) })
     }
     if !f.renaming {
-        let room = f.room(w, cols)
-        let tint = if f.hidden && !f.mark.selected { c.ink.with_alpha(0.55) } else { c.ink }
+        let room = f.room(w, cols, l)
+        let tint = if faint { c.ink.with_alpha(0.55) } else { c.ink }
         let name = if f.link { "${f.name}$LINK" } else { f.name }
         let name = names.fit_middle(name, room) ?? name
-        print(mut v, l, name, ui.PaintText { at: ui.Rect.new(f.px + MARK_W, mid, room + 1.0, BODY.line()), color: tint, font: l.font(BODY, .Left) })
+        print(mut v, l, name, ui.PaintText { at: ui.Rect.new(f.px + l.mark_w(), mid, room + 1.0, BODY.line()), color: tint, font: l.font(BODY, .Left) })
     }
     let x = w - f.px
     for k in 0..cols.len {

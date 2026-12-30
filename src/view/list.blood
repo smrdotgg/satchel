@@ -104,12 +104,12 @@ fn list_rows_view(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, f: satc
             if text != "—" { says.push(", "); says.push(text) }
             cols.push(Col { text: move text, w: cw, end: field.end_aligned() })
         }
-        // The ▸ of a folder is only seen.
+        // A folder's ▸ or icon is only seen.
         if e.is_dir && !kind { says.push(", Folder") }
         file_row(mut v, i, row, cols, says, w, names, l)
     }, { mut v =>
         if field is .Some(i) { rename_over(mut v, s, i, rows, fit, w, narrow, l) }
-    }, { ev => .Some(satchel.app.Msg.List(.Ev { pane: id, version, grab: grabs(f, ev, banding, w, fit, narrow, names), ev })) })
+    }, { ev => .Some(satchel.app.Msg.List(.Ev { pane: id, version, grab: grabs(f, ev, banding, w, fit, narrow, names, l), ev })) })
     if f.visible.is_empty() { empty_note(mut v, empty_says(f), if narrow { SMALL } else { BODY }, l) }
 }
 
@@ -143,7 +143,7 @@ pub fn where_is(e: satchel.fs.Entry) -> str {
 
 /// Whether the pointer is on what an item is dragged by: its name, or any of it once it's selected. The
 /// rest of an item that isn't starts a selection rectangle.
-priv fn grabs(f: satchel.folder.Folder, ev: ListEv, banding: bool, w: f32, fit: satchel.listcols.Fit, narrow: bool, names: Advances) -> bool {
+priv fn grabs(f: satchel.folder.Folder, ev: ListEv, banding: bool, w: f32, fit: satchel.listcols.Fit, narrow: bool, names: Advances, l: Look) -> bool {
     let .Down { at, .. } = ev else { return false }
     let .Some(i) = at.item else { return false }
     if f.is_selected(i) && !banding { return true }
@@ -154,7 +154,7 @@ priv fn grabs(f: satchel.folder.Folder, ev: ListEv, banding: bool, w: f32, fit: 
         if f.searching() { cols.push(Col { text: "", w: folder_w(fit, w) }) }
         for (_, cw) in fit.columns() { cols.push(Col { text: "", w: cw }) }
     }
-    at.x < row.name_end(row.room(w, cols), names)
+    at.x < row.name_end(row.room(w, cols, l), names, l)
 }
 
 /// The row whose name is being changed, while it's on screen.
@@ -170,8 +170,8 @@ priv fn rename_over(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, i: u6
     let .Some(r) = s.rename else { return }
     let px: f32 = if narrow { COL_PX } else { 12.0 }
     let used = if narrow { 2.0 * px } else { fit.fixed() + if fit.folder { folder_w(fit, w) } else { 0.0 } }
-    let (x, y) = (px + MARK_W, rows.top(i) + (ROW_H - RENAME_FIELD.h) / 2.0)
-    rename_field(mut v, r, x, y, std.f32.max(w - used - MARK_W, 40.0), RENAME_FIELD, l)
+    let (x, y) = (px + l.mark_w(), rows.top(i) + (ROW_H - RENAME_FIELD.h) / 2.0)
+    rename_field(mut v, r, x, y, std.f32.max(w - used - l.mark_w(), 40.0), RENAME_FIELD, l)
 }
 
 /// The key of the field an item's name turns into.
