@@ -30,6 +30,42 @@ pub struct NodeKey {
     pub path: std.path.OsPath
 }
 
+/// Identifies a focusable row in the sidebar file tree: either a folder/root row or the
+/// `+N more…` overflow row under `parent` in `root`.
+@derive(Eq, Show)
+pub enum TreeCursor {
+    Node(NodeKey)
+    More(NodeKey)
+}
+
+/// The `(root, path)` key carried by a [`TreeCursor`].
+pub fn TreeCursor.key(c: TreeCursor) -> NodeKey {
+    match c { .Node(k) | .More(k) => k.clone() }
+}
+
+/// Platform-aware cursor equality (`win`: case-insensitive and `/` == `\`, else POSIX byte-exact).
+pub fn TreeCursor.eq_in(a: TreeCursor, b: TreeCursor, win: bool) -> bool {
+    let flavor: std.path.PathFlavor = if win { .Windows } else { .Posix }
+    match (a, b) {
+        (.Node(x), .Node(y)) | (.More(x), .More(y)) => path_eq_in(flavor, x.root, y.root) && path_eq_in(flavor, x.path, y.path)
+        _ => false
+    }
+}
+
+/// Platform-aware cursor equality on the current host.
+pub fn TreeCursor.eq(a: TreeCursor, b: TreeCursor) -> bool {
+    TreeCursor.eq_in(a, b, std.path.host_flavor() is .Windows)
+}
+
+/// What pressing Right or Left does on the currently focused tree row.
+@derive(Eq, Show)
+pub enum TreeStep {
+    Focus(TreeCursor)
+    Expand(NodeKey)
+    Collapse(NodeKey)
+    None
+}
+
 /// One subdirectory under an expanded tree node.
 @derive(Eq, Show)
 pub struct Child {
@@ -299,6 +335,16 @@ pub fn FlatRow.key(row: FlatRow) -> u64 {
         .Empty { parent } => row_key_in(f, row.root, parent, 4)
         .More { parent, .. } => row_key_in(f, row.root, parent, 5)
         .Error { parent, .. } => row_key_in(f, row.root, parent, 6)
+    }
+}
+
+/// Interactive focus cursor for `r`, or `None` for non-interactive status rows (`.Loading`,
+/// `.Empty`, `.Error`).
+pub fn FlatRow.cursor(r: FlatRow) -> Option<TreeCursor> {
+    match r.kind {
+        .Root { path, .. } | .Folder { path, .. } => .Some(.Node(NodeKey { root: r.root.clone(), path: path.clone() }))
+        .More { parent, .. } => .Some(.More(NodeKey { root: r.root.clone(), path: parent.clone() }))
+        .Loading { .. } | .Empty { .. } | .Error { .. } => .None
     }
 }
 
@@ -881,6 +927,622 @@ priv fn find_child_at_y(t: Tree, ni: u64, depth: u64, target_y: f32, fs: f32, ns
         if target_y < y + ns {
             return .Some(FlatRow { root: node.root.clone(), depth, expanded: false, expandable: false, kind: .More { parent: node.path.clone(), count: node.more } })
         }
+        y += ns
+    }
+    .None
+}
+
+// ---- Keyboard cursor navigation, reconciliation, prefix jump, and bounds -----------------------
+
+/// Number of interactive rows (`Root`, `Folder`, `More`) visible under `roots`.
+priv fn count_interactive_roots(t: Tree, roots: Vec<TreeRoot>) -> u64 {
+    let total: u64 = 0
+    for r in roots {
+        total += 1
+        if t.find(r.path, r.path) is .Some(ni) { total += count_interactive_children(t, ni, 1) }
+    }
+    total
+}
+
+priv fn count_interactive_children(t: Tree, ni: u64, depth: u64) -> u64 {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return 0 }
+    if node.error is .Some(_) { return 0 }
+    let total: u64 = 0
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        total += node.children.len()
+    } else {
+        for child in node.children {
+            total += 1
+            if t.find(node.root, child.path) is .Some(ci) { total += count_interactive_children(t, ci, depth + 1) }
+        }
+    }
+    if node.more > 0 { total += 1 }
+    total
+}
+
+/// 0-based index of `cur` among visible interactive rows under `roots`.
+priv fn interactive_index_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor) -> Option<u64> {
+    let ck = cur.key()
+    let idx: u64 = 0
+    for r in roots {
+        if !path_eq(r.path, ck.root) {
+            idx += 1
+            if t.find(r.path, r.path) is .Some(ni) { idx += count_interactive_children(t, ni, 1) }
+            continue
+        }
+        if cur is .Node(k) && path_eq(r.path, k.path) { return .Some(idx) }
+        idx += 1
+        if t.find(r.path, r.path) is .Some(ni) {
+            if interactive_index_children(t, ni, 1, cur, mut idx) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+priv fn interactive_index_children(t: Tree, ni: u64, depth: u64, cur: TreeCursor, mut idx: u64) -> Option<u64> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    let n = node.children.len()
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if cur is .Node(k) && path_under(k.path, node.path) {
+            for i in 0..n {
+                if path_eq(node.children[i].path, k.path) { return .Some(idx + i) }
+            }
+        }
+        idx += n
+    } else {
+        let target = cur.key().path
+        for child in node.children {
+            if cur is .Node(k) && path_eq(child.path, k.path) { return .Some(idx) }
+            idx += 1
+            if t.find(node.root, child.path) is .Some(ci) {
+                if path_under(target, child.path) {
+                    if interactive_index_children(t, ci, depth + 1, cur, mut idx) is .Some(found) { return .Some(found) }
+                } else {
+                    idx += count_interactive_children(t, ci, depth + 1)
+                }
+            }
+        }
+    }
+    if node.more > 0 {
+        if cur is .More(k) && path_eq(node.path, k.path) { return .Some(idx) }
+        idx += 1
+    }
+    .None
+}
+
+/// Interactive row cursor at 0-based `target_idx` under `roots`.
+priv fn interactive_at_roots(t: Tree, roots: Vec<TreeRoot>, target_idx: u64) -> Option<TreeCursor> {
+    let idx: u64 = 0
+    for r in roots {
+        if idx == target_idx { return .Some(.Node(NodeKey { root: r.path.clone(), path: r.path.clone() })) }
+        idx += 1
+        if t.find(r.path, r.path) is .Some(ni) {
+            if interactive_at_children(t, ni, 1, target_idx, mut idx) is .Some(found) { return .Some(move found) }
+        }
+    }
+    .None
+}
+
+priv fn interactive_at_children(t: Tree, ni: u64, depth: u64, target_idx: u64, mut idx: u64) -> Option<TreeCursor> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    let n = node.children.len()
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if target_idx < idx + n {
+            let child = node.children[target_idx - idx]
+            return .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+        }
+        idx += n
+    } else {
+        for child in node.children {
+            if idx == target_idx {
+                return .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+            }
+            idx += 1
+            if t.find(node.root, child.path) is .Some(ci) {
+                if interactive_at_children(t, ci, depth + 1, target_idx, mut idx) is .Some(found) { return .Some(move found) }
+            }
+        }
+    }
+    if node.more > 0 {
+        if idx == target_idx { return .Some(.More(NodeKey { root: node.root.clone(), path: node.path.clone() })) }
+        idx += 1
+    }
+    .None
+}
+
+/// Finds the visible [`FlatRow`] for `cur` along with its parent [`NodeKey`] (when `depth > 0` or `.More`).
+priv fn find_cursor_row_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor) -> Option<(FlatRow, Option<NodeKey>)> {
+    let ck = cur.key()
+    for r in roots {
+        if !path_eq(r.path, ck.root) { continue }
+        let ni_opt = t.find(r.path, r.path)
+        if cur is .Node(k) && path_eq(r.path, k.path) {
+            let (expanded, expandable) = match ni_opt {
+                .Some(ni) => {
+                    let node = t.nodes[ni]
+                    (true, node.loading || !node.children.is_empty() || node.error is .Some(_))
+                }
+                .None => (false, true)
+            }
+            return .Some((FlatRow {
+                root: r.path.clone(), depth: 0, expanded, expandable
+                kind: .Root { name: r.name.clone(), path: r.path.clone(), eject: r.eject, vol_ix: r.vol_ix }
+            }, .None))
+        }
+        if ni_opt is .Some(ni) {
+            if find_cursor_in_children(t, ni, 1, cur) is .Some(found) { return .Some(move found) }
+        }
+    }
+    .None
+}
+
+priv fn find_cursor_in_children(t: Tree, ni: u64, depth: u64, cur: TreeCursor) -> Option<(FlatRow, Option<NodeKey>)> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    let parent_key = NodeKey { root: node.root.clone(), path: node.path.clone() }
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if cur is .Node(k) && path_under(k.path, node.path) {
+            for child in node.children {
+                if path_eq(child.path, k.path) {
+                    return .Some((FlatRow {
+                        root: node.root.clone(), depth, expanded: false, expandable: depth < MAX_DEPTH
+                        kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                    }, .Some(parent_key)))
+                }
+            }
+        }
+    } else {
+        let target = cur.key().path
+        for child in node.children {
+            let ci_opt = t.find(node.root, child.path)
+            if cur is .Node(k) && path_eq(child.path, k.path) {
+                let (expanded, expandable) = match ci_opt {
+                    .Some(ci) => {
+                        let cn = t.nodes[ci]
+                        (true, cn.loading || !cn.children.is_empty() || cn.error is .Some(_))
+                    }
+                    .None => (false, true)
+                }
+                return .Some((FlatRow {
+                    root: node.root.clone(), depth, expanded, expandable
+                    kind: .Folder { name: child.name.clone(), path: child.path.clone() }
+                }, .Some(parent_key)))
+            }
+            if path_under(target, child.path) {
+                if ci_opt is .Some(ci) {
+                    if find_cursor_in_children(t, ci, depth + 1, cur) is .Some(found) { return .Some(move found) }
+                }
+            }
+        }
+    }
+    if node.more > 0 && cur is .More(k) && path_eq(node.path, k.path) {
+        return .Some((FlatRow {
+            root: node.root.clone(), depth, expanded: false, expandable: false
+            kind: .More { parent: node.path.clone(), count: node.more }
+        }, .Some(parent_key)))
+    }
+    .None
+}
+
+/// Returns the visible [`FlatRow`] for `cur`, without flattening the tree.
+pub fn Tree.row_for_cursor(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> Option<FlatRow> {
+    t.row_for_cursor_roots(Tree.roots(volumes, boot_name), cur)
+}
+
+pub fn Tree.row_for_cursor_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> Option<FlatRow> {
+    t.row_for_cursor_roots(roots_for(target, volumes, boot_name), cur)
+}
+
+pub fn Tree.row_for_cursor_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor) -> Option<FlatRow> {
+    match find_cursor_row_roots(t, roots, cur) { .Some((row, _)) => .Some(move row), .None => .None }
+}
+
+/// Initial focus cursor when entering the sidebar tree: if `prefer_cwd` matches a currently visible
+/// `.Root`/`.Folder` row, focuses that row; otherwise focuses the first visible root.
+pub fn Tree.default_cursor(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, prefer_cwd: Option<std.path.OsPath>) -> Option<TreeCursor> {
+    t.default_cursor_roots(Tree.roots(volumes, boot_name), prefer_cwd)
+}
+
+pub fn Tree.default_cursor_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, prefer_cwd: Option<std.path.OsPath>) -> Option<TreeCursor> {
+    t.default_cursor_roots(roots_for(target, volumes, boot_name), prefer_cwd)
+}
+
+pub fn Tree.default_cursor_roots(t: Tree, roots: Vec<TreeRoot>, prefer_cwd: Option<std.path.OsPath>) -> Option<TreeCursor> {
+    if roots.is_empty() { return .None }
+    if prefer_cwd is .Some(cwd) {
+        if find_visible_path_roots(t, roots, cwd) is .Some(found) { return .Some(move found) }
+    }
+    .Some(.Node(NodeKey { root: roots[0].path.clone(), path: roots[0].path.clone() }))
+}
+
+priv fn find_visible_path_roots(t: Tree, roots: Vec<TreeRoot>, target: std.path.OsPath) -> Option<TreeCursor> {
+    for r in roots {
+        if path_eq(r.path, target) { return .Some(.Node(NodeKey { root: r.path.clone(), path: r.path.clone() })) }
+        if t.find(r.path, r.path) is .Some(ni) {
+            if find_visible_path_children(t, ni, 1, target) is .Some(found) { return .Some(move found) }
+        }
+    }
+    .None
+}
+
+priv fn find_visible_path_children(t: Tree, ni: u64, depth: u64, target: std.path.OsPath) -> Option<TreeCursor> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if path_under(target, node.path) {
+            for child in node.children {
+                if path_eq(child.path, target) {
+                    return .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+                }
+            }
+        }
+        return .None
+    }
+    for child in node.children {
+        if path_eq(child.path, target) {
+            return .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+        }
+        if t.find(node.root, child.path) is .Some(ci) {
+            if find_visible_path_children(t, ci, depth + 1, target) is .Some(found) { return .Some(move found) }
+        }
+    }
+    .None
+}
+
+/// Reconciles `cur` after a collapse, reload, delete, or unmount: keeps `cur` if still visible;
+/// else walks up to the deepest visible ancestor `.Node` within the same `root`; else falls back
+/// to the first visible interactive row (or `None` when there are no roots).
+pub fn Tree.reconcile_cursor(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> Option<TreeCursor> {
+    t.reconcile_cursor_roots(Tree.roots(volumes, boot_name), cur)
+}
+
+pub fn Tree.reconcile_cursor_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> Option<TreeCursor> {
+    t.reconcile_cursor_roots(roots_for(target, volumes, boot_name), cur)
+}
+
+pub fn Tree.reconcile_cursor_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor) -> Option<TreeCursor> {
+    if roots.is_empty() { return .None }
+    let ck = cur.key()
+    for r in roots {
+        if !path_eq(r.path, ck.root) { continue }
+        let root_cur = TreeCursor.Node(NodeKey { root: r.path.clone(), path: r.path.clone() })
+        if path_eq(r.path, ck.path) {
+            if cur is .Node(_) { return .Some(move root_cur) }
+            if t.find(r.path, r.path) is .Some(ni) {
+                let node = t.nodes[ni]
+                if !(node.loading && node.children.is_empty()) && node.error is .None && node.more > 0 {
+                    return .Some(.More(NodeKey { root: node.root.clone(), path: node.path.clone() }))
+                }
+            }
+            return .Some(move root_cur)
+        }
+        let best: Option<TreeCursor> = .Some(move root_cur)
+        if t.find(r.path, r.path) is .Some(ni) {
+            if reconcile_in_children(t, ni, 1, cur, mut best) is .Some(exact) { return .Some(move exact) }
+        }
+        return best
+    }
+    .Some(.Node(NodeKey { root: roots[0].path.clone(), path: roots[0].path.clone() }))
+}
+
+priv fn reconcile_in_children(t: Tree, ni: u64, depth: u64, cur: TreeCursor, mut best: Option<TreeCursor>) -> Option<TreeCursor> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    let target = cur.key().path
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if path_under(target, node.path) {
+            for child in node.children {
+                if path_eq(child.path, target) {
+                    let node_cur = TreeCursor.Node(NodeKey { root: node.root.clone(), path: child.path.clone() })
+                    if cur is .Node(_) { return .Some(move node_cur) }
+                    best = .Some(move node_cur)
+                    break
+                }
+                if path_under(target, child.path) {
+                    best = .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+                    break
+                }
+            }
+        }
+    } else {
+        for child in node.children {
+            if path_eq(child.path, target) {
+                let node_cur = TreeCursor.Node(NodeKey { root: node.root.clone(), path: child.path.clone() })
+                if cur is .Node(_) { return .Some(move node_cur) }
+                best = .Some(move node_cur)
+                if t.find(node.root, child.path) is .Some(ci) {
+                    let cn = t.nodes[ci]
+                    if !(cn.loading && cn.children.is_empty()) && cn.error is .None && cn.more > 0 {
+                        return .Some(.More(NodeKey { root: cn.root.clone(), path: cn.path.clone() }))
+                    }
+                }
+                return .None
+            }
+            if path_under(target, child.path) {
+                best = .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+                if t.find(node.root, child.path) is .Some(ci) {
+                    if reconcile_in_children(t, ci, depth + 1, cur, mut best) is .Some(exact) { return .Some(move exact) }
+                }
+                break
+            }
+        }
+    }
+    if node.more > 0 && cur is .More(k) && path_eq(node.path, k.path) {
+        return .Some(.More(NodeKey { root: node.root.clone(), path: node.path.clone() }))
+    }
+    .None
+}
+
+/// Steps `cur` by `delta` interactive rows (`Root`, `Folder`, `More`), skipping status rows and
+/// clamping to `[0, interactive_count - 1]`.
+pub fn Tree.step_cursor(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor, delta: i64) -> Option<TreeCursor> {
+    t.step_cursor_roots(Tree.roots(volumes, boot_name), cur, delta)
+}
+
+pub fn Tree.step_cursor_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor, delta: i64) -> Option<TreeCursor> {
+    t.step_cursor_roots(roots_for(target, volumes, boot_name), cur, delta)
+}
+
+pub fn Tree.step_cursor_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor, delta: i64) -> Option<TreeCursor> {
+    let total = count_interactive_roots(t, roots)
+    if total == 0 { return .None }
+    let start = match interactive_index_roots(t, roots, cur) {
+        .Some(i) => i
+        .None => match t.reconcile_cursor_roots(roots, cur) {
+            .Some(rc) => interactive_index_roots(t, roots, rc) ?? 0
+            .None => return .None
+        }
+    }
+    let next = std.num.clamp(start.to_i64() + delta, 0, total.to_i64() - 1).to_u64()
+    interactive_at_roots(t, roots, next)
+}
+
+/// First (`last == false`, Home) or last (`last == true`, End) interactive row cursor.
+pub fn Tree.edge_cursor(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, last: bool) -> Option<TreeCursor> {
+    t.edge_cursor_roots(Tree.roots(volumes, boot_name), last)
+}
+
+pub fn Tree.edge_cursor_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, last: bool) -> Option<TreeCursor> {
+    t.edge_cursor_roots(roots_for(target, volumes, boot_name), last)
+}
+
+pub fn Tree.edge_cursor_roots(t: Tree, roots: Vec<TreeRoot>, last: bool) -> Option<TreeCursor> {
+    if roots.is_empty() { return .None }
+    if !last { return .Some(.Node(NodeKey { root: roots[0].path.clone(), path: roots[0].path.clone() })) }
+    let total = count_interactive_roots(t, roots)
+    if total == 0 { return .None }
+    interactive_at_roots(t, roots, total - 1)
+}
+
+/// What pressing Right does on `cur`: expand if collapsed & expandable; move into first interactive
+/// child (`.Folder` or `.More`) if already expanded; else `.None`.
+pub fn Tree.right_action(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> TreeStep {
+    t.right_action_roots(Tree.roots(volumes, boot_name), cur)
+}
+
+pub fn Tree.right_action_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> TreeStep {
+    t.right_action_roots(roots_for(target, volumes, boot_name), cur)
+}
+
+pub fn Tree.right_action_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor) -> TreeStep {
+    let .Node(k) = cur else { return .None }
+    let .Some((row, _)) = find_cursor_row_roots(t, roots, .Node(k.clone())) else { return .None }
+    if !row.expanded {
+        if row.expandable {
+            return .Expand(NodeKey { root: row.root.clone(), path: k.path.clone() })
+        }
+        return .None
+    }
+    let .Some(ni) = t.find(row.root, k.path) else { return .None }
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    if !node.children.is_empty() {
+        return .Focus(.Node(NodeKey { root: node.root.clone(), path: node.children[0].path.clone() }))
+    }
+    if node.more > 0 {
+        return .Focus(.More(NodeKey { root: node.root.clone(), path: node.path.clone() }))
+    }
+    .None
+}
+
+/// What pressing Left does on `cur`: collapse if expanded & expandable; jump to parent `.Node` if
+/// collapsed/non-expandable with `depth > 0` or on a `.More` row; else `.None`.
+pub fn Tree.left_action(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> TreeStep {
+    t.left_action_roots(Tree.roots(volumes, boot_name), cur)
+}
+
+pub fn Tree.left_action_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor) -> TreeStep {
+    t.left_action_roots(roots_for(target, volumes, boot_name), cur)
+}
+
+pub fn Tree.left_action_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor) -> TreeStep {
+    let .Some((row, parent)) = find_cursor_row_roots(t, roots, cur.clone()) else { return .None }
+    match cur {
+        .Node(k) => {
+            if row.expanded && row.expandable {
+                return .Collapse(NodeKey { root: row.root.clone(), path: k.path.clone() })
+            }
+            if row.depth > 0 && parent is .Some(pk) { return .Focus(.Node(pk)) }
+            .None
+        }
+        .More(pk) => .Focus(.Node(NodeKey { root: row.root.clone(), path: pk.path.clone() }))
+    }
+}
+
+priv fn ascii_lower_u32(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn name_starts_with(name: str, ch: u32) -> bool {
+    let want = ascii_lower_u32(ch)
+    if want < 128 {
+        let bytes: [u8] = name
+        return !bytes.is_empty() && ascii_lower(bytes[0]).to_u32() == want
+    }
+    for first in name.chars() {
+        return first == ch || satchel.casing.lower(std.text.from_scalar(first)) == satchel.casing.lower(std.text.from_scalar(ch))
+    }
+    false
+}
+
+/// Explorer-style single-letter jump: starting after `cur` (wrapping around), finds the next
+/// visible `.Root`/`.Folder` whose display name starts with `ch` (ASCII case-insensitive).
+pub fn Tree.prefix_cursor(t: Tree, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor, ch: u32) -> Option<TreeCursor> {
+    t.prefix_cursor_roots(Tree.roots(volumes, boot_name), cur, ch)
+}
+
+pub fn Tree.prefix_cursor_for(t: Tree, target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>, cur: TreeCursor, ch: u32) -> Option<TreeCursor> {
+    t.prefix_cursor_roots(roots_for(target, volumes, boot_name), cur, ch)
+}
+
+pub fn Tree.prefix_cursor_roots(t: Tree, roots: Vec<TreeRoot>, cur: TreeCursor, ch: u32) -> Option<TreeCursor> {
+    let seen = false
+    let first: Option<TreeCursor> = .None
+    for r in roots {
+        let is_cur = cur is .Node(k) && path_eq(r.path, k.root) && path_eq(r.path, k.path)
+        if is_cur {
+            seen = true
+            if first is .None && name_starts_with(r.name, ch) {
+                first = .Some(.Node(NodeKey { root: r.path.clone(), path: r.path.clone() }))
+            }
+        } else if name_starts_with(r.name, ch) {
+            let hit = TreeCursor.Node(NodeKey { root: r.path.clone(), path: r.path.clone() })
+            if seen { return .Some(move hit) }
+            if first is .None { first = .Some(move hit) }
+        }
+        if t.find(r.path, r.path) is .Some(ni) {
+            if prefix_in_children(t, ni, 1, cur, ch, mut seen, mut first) is .Some(hit) { return .Some(move hit) }
+        }
+    }
+    first
+}
+
+priv fn prefix_in_children(
+    t: Tree, ni: u64, depth: u64, cur: TreeCursor, ch: u32, mut seen: bool, mut first: Option<TreeCursor>,
+) -> Option<TreeCursor> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { return .None }
+    if node.error is .Some(_) { return .None }
+    let leaf = depth >= MAX_DEPTH || !t.has_strict_descendant(ni)
+    let cur_in_root = path_eq(node.root, cur.key().root)
+    for child in node.children {
+        let is_cur = cur_in_root && cur is .Node(k) && path_eq(child.path, k.path)
+        if is_cur {
+            seen = true
+            if first is .None && name_starts_with(child.name, ch) {
+                first = .Some(.Node(NodeKey { root: node.root.clone(), path: child.path.clone() }))
+            }
+        } else if name_starts_with(child.name, ch) {
+            let hit = TreeCursor.Node(NodeKey { root: node.root.clone(), path: child.path.clone() })
+            if seen { return .Some(move hit) }
+            if first is .None { first = .Some(move hit) }
+        }
+        if !leaf && t.find(node.root, child.path) is .Some(ci) {
+            if prefix_in_children(t, ci, depth + 1, cur, ch, mut seen, mut first) is .Some(hit) { return .Some(move hit) }
+        }
+    }
+    if node.more > 0 && cur_in_root && cur is .More(k) && path_eq(node.path, k.path) {
+        seen = true
+    }
+    .None
+}
+
+/// Returns `(row_top, row_h, total_content_h)` for `cur` inside the sidebar scroll container
+/// (`places`), without cloning all rows, so the window can programmatically scroll `cur` into view.
+pub fn Tree.cursor_bounds(
+    t: Tree,
+    volumes: Vec<satchel.volumes.Volume>,
+    boot_name: Option<str>,
+    cur: TreeCursor,
+    over: f32,
+    row_h: f32,
+    note_h: f32,
+    gap: f32,
+) -> Option<(f32, f32, f32)> {
+    t.cursor_bounds_roots(Tree.roots(volumes, boot_name), cur, over, row_h, note_h, gap)
+}
+
+pub fn Tree.cursor_bounds_for(
+    t: Tree,
+    target: satchel.commands.KeyPlatform,
+    volumes: Vec<satchel.volumes.Volume>,
+    boot_name: Option<str>,
+    cur: TreeCursor,
+    over: f32,
+    row_h: f32,
+    note_h: f32,
+    gap: f32,
+) -> Option<(f32, f32, f32)> {
+    t.cursor_bounds_roots(roots_for(target, volumes, boot_name), cur, over, row_h, note_h, gap)
+}
+
+pub fn Tree.cursor_bounds_roots(
+    t: Tree,
+    roots: Vec<TreeRoot>,
+    cur: TreeCursor,
+    over: f32,
+    row_h: f32,
+    note_h: f32,
+    gap: f32,
+) -> Option<(f32, f32, f32)> {
+    let (fs, ns) = (row_h + gap, note_h + gap)
+    let total_h = over + measure_roots(t, roots, fs, ns)
+    let ck = cur.key()
+    let y: f32 = 0.0
+    for r in roots {
+        if !path_eq(r.path, ck.root) {
+            y += fs
+            if t.find(r.path, r.path) is .Some(ni) { y += measure_children(t, ni, 1, fs, ns) }
+            continue
+        }
+        if cur is .Node(k) && path_eq(r.path, k.path) { return .Some((over + y, row_h, total_h)) }
+        y += fs
+        if t.find(r.path, r.path) is .Some(ni) {
+            if cursor_y_children(t, ni, 1, cur, row_h, note_h, fs, ns, mut y) is .Some((found_y, h)) {
+                return .Some((over + found_y, h, total_h))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cursor_y_children(
+    t: Tree, ni: u64, depth: u64, cur: TreeCursor, row_h: f32, note_h: f32, fs: f32, ns: f32, mut y: f32,
+) -> Option<(f32, f32)> {
+    let node = t.nodes[ni]
+    if node.loading && node.children.is_empty() { y += ns; return .None }
+    if node.error is .Some(_) { y += ns; return .None }
+    let n = node.children.len()
+    if depth >= MAX_DEPTH || !t.has_strict_descendant(ni) {
+        if cur is .Node(k) && path_under(k.path, node.path) {
+            for i in 0..n {
+                if path_eq(node.children[i].path, k.path) { return .Some((y + i.to_f32() * fs, row_h)) }
+            }
+        }
+        y += n.to_f32() * fs
+    } else {
+        let target = cur.key().path
+        for child in node.children {
+            if cur is .Node(k) && path_eq(child.path, k.path) { return .Some((y, row_h)) }
+            y += fs
+            if t.find(node.root, child.path) is .Some(ci) {
+                if path_under(target, child.path) {
+                    if cursor_y_children(t, ci, depth + 1, cur, row_h, note_h, fs, ns, mut y) is .Some(found) { return .Some(found) }
+                } else {
+                    y += measure_children(t, ci, depth + 1, fs, ns)
+                }
+            }
+        }
+    }
+    if node.more > 0 {
+        if cur is .More(k) && path_eq(node.path, k.path) { return .Some((y, note_h)) }
         y += ns
     }
     .None

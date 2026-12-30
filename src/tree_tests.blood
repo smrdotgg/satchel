@@ -342,3 +342,218 @@ test "read_dirs lists only directories, honors show_hidden, sorts naturally, com
         assert read_dirs(root, false, halted) is .Err("stopped")
     }
 }
+
+test "TreeCursor equality, FlatRow.cursor, default_cursor, and edge_cursor" {
+    let r1 = raw("C:\\")
+    let r2 = raw("c:/")
+    let p1 = raw("C:\\Users\\Alice")
+    let p2 = raw("c:/users/alice/")
+    assert TreeCursor.eq_in(.Node(NodeKey { root: r1.clone(), path: p1.clone() }), .Node(NodeKey { root: r2.clone(), path: p2.clone() }), true)
+    assert !TreeCursor.eq_in(.Node(NodeKey { root: r1.clone(), path: p1.clone() }), .Node(NodeKey { root: r2.clone(), path: p2.clone() }), false)
+    assert TreeCursor.eq_in(.More(NodeKey { root: r1.clone(), path: p1.clone() }), .More(NodeKey { root: r2.clone(), path: p2.clone() }), true)
+    assert !TreeCursor.eq_in(.Node(NodeKey { root: r1.clone(), path: p1.clone() }), .More(NodeKey { root: r1.clone(), path: p1.clone() }), true)
+
+    let root = p("/r")
+    let alpha = p("/r/alpha")
+    let beta = p("/r/beta")
+    let other = p("/other")
+    assert FlatRow { root: root.clone(), depth: 0, expanded: false, expandable: true, kind: .Root { name: "R", path: root.clone(), eject: false, vol_ix: .None } }.cursor() == .Some(.Node(NodeKey { root: root.clone(), path: root.clone() }))
+    assert FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: true, kind: .Folder { name: "alpha", path: alpha.clone() } }.cursor() == .Some(.Node(NodeKey { root: root.clone(), path: alpha.clone() }))
+    assert FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: false, kind: .More { parent: root.clone(), count: 5 } }.cursor() == .Some(.More(NodeKey { root: root.clone(), path: root.clone() }))
+    assert FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: false, kind: .Loading { parent: root.clone() } }.cursor() is .None
+    assert FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: false, kind: .Empty { parent: root.clone() } }.cursor() is .None
+    assert FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: false, kind: .Error { parent: root.clone(), say: "Denied" } }.cursor() is .None
+
+    let t = Tree.new()
+    let roots: Vec<TreeRoot> = [
+        TreeRoot { name: "Root", path: root.clone(), eject: false, vol_ix: .None }
+        TreeRoot { name: "Other", path: other.clone(), eject: false, vol_ix: .Some(0) }
+    ]
+    assert t.default_cursor_roots([], .None) is .None
+    assert t.edge_cursor_roots([], false) is .None
+    assert t.edge_cursor_roots([], true) is .None
+
+    // Prefer cwd when visible, otherwise fall back to first root.
+    assert t.default_cursor_roots(roots, .Some(other.clone())) == .Some(.Node(NodeKey { root: other.clone(), path: other.clone() }))
+    assert t.default_cursor_roots(roots, .Some(alpha.clone())) == .Some(.Node(NodeKey { root: root.clone(), path: root.clone() }))
+
+    t.expand(root, root, 1)
+    assert t.land(1, root, root, ok([Child { name: "alpha", path: alpha.clone() }, Child { name: "beta", path: beta.clone() }], 4)) == (true, [])
+    assert t.default_cursor_roots(roots, .Some(beta.clone())) == .Some(.Node(NodeKey { root: root.clone(), path: beta.clone() }))
+    assert t.edge_cursor_roots(roots, false) == .Some(.Node(NodeKey { root: root.clone(), path: root.clone() }))
+    assert t.edge_cursor_roots(roots, true) == .Some(.Node(NodeKey { root: other.clone(), path: other.clone() }))
+
+    // When last root is expanded with overflow, End lands on its `.More` row.
+    t.expand(other, other, 2)
+    assert t.land(2, other, other, ok([], 7)) == (true, [])
+    assert t.edge_cursor_roots(roots, true) == .Some(.More(NodeKey { root: other.clone(), path: other.clone() }))
+}
+
+test "step_cursor skips status rows, includes More, clamps at ends, and handles right/left actions" {
+    let t = Tree.new()
+    let root = p("/r")
+    let a = p("/r/a")
+    let a_child = p("/r/a/sub")
+    let b_load = p("/r/b_load")
+    let c_err = p("/r/c_err")
+    let d_empty = p("/r/d_empty")
+    let e_more = p("/r/e_more")
+    let other = p("/other")
+    let roots: Vec<TreeRoot> = [
+        TreeRoot { name: "Root", path: root.clone(), eject: false, vol_ix: .None }
+        TreeRoot { name: "Other", path: other.clone(), eject: false, vol_ix: .Some(0) }
+    ]
+
+    // Collapsed root: Right expands; Left does nothing.
+    let c_root = TreeCursor.Node(NodeKey { root: root.clone(), path: root.clone() })
+    assert t.right_action_roots(roots, c_root.clone()) == .Expand(NodeKey { root: root.clone(), path: root.clone() })
+    assert t.left_action_roots(roots, c_root.clone()) is .None
+
+    // Loading root: Right does nothing (no interactive child); Left collapses.
+    t.expand(root, root, 1)
+    assert t.right_action_roots(roots, c_root.clone()) is .None
+    assert t.left_action_roots(roots, c_root.clone()) == .Collapse(NodeKey { root: root.clone(), path: root.clone() })
+
+    // Land root with 5 children + overflow.
+    assert t.land(1, root, root, ok([
+        Child { name: "a", path: a.clone() }
+        Child { name: "b_load", path: b_load.clone() }
+        Child { name: "c_err", path: c_err.clone() }
+        Child { name: "d_empty", path: d_empty.clone() }
+        Child { name: "e_more", path: e_more.clone() }
+    ], 3)) == (true, [])
+    // Expand each child into a distinct state: children, loading, error, empty, more-only.
+    t.expand(root, a, 2)
+    assert t.land(2, root, a, ok([Child { name: "sub", path: a_child.clone() }], 0)) == (true, [])
+    t.expand(root, b_load, 3) // stays loading
+    t.expand(root, c_err, 4)
+    assert t.land(4, root, c_err, .Err("Denied")) == (true, [])
+    t.expand(root, d_empty, 5)
+    assert t.land(5, root, d_empty, ok([], 0)) == (true, [])
+    t.expand(root, e_more, 6)
+    assert t.land(6, root, e_more, ok([], 9)) == (true, [])
+
+    // Expected interactive row order (skipping Loading under b_load and Error under c_err):
+    // 0: Root, 1: a, 2: a/sub, 3: b_load, 4: c_err, 5: d_empty, 6: e_more, 7: More(e_more), 8: More(root), 9: Other
+    let expected: Vec<TreeCursor> = [
+        .Node(NodeKey { root: root.clone(), path: root.clone() })
+        .Node(NodeKey { root: root.clone(), path: a.clone() })
+        .Node(NodeKey { root: root.clone(), path: a_child.clone() })
+        .Node(NodeKey { root: root.clone(), path: b_load.clone() })
+        .Node(NodeKey { root: root.clone(), path: c_err.clone() })
+        .Node(NodeKey { root: root.clone(), path: d_empty.clone() })
+        .Node(NodeKey { root: root.clone(), path: e_more.clone() })
+        .More(NodeKey { root: root.clone(), path: e_more.clone() })
+        .More(NodeKey { root: root.clone(), path: root.clone() })
+        .Node(NodeKey { root: other.clone(), path: other.clone() })
+    ]
+    // Stepping +1 walks the exact interactive sequence and clamps at the end.
+    let cur = expected[0].clone()
+    for i in 1..expected.len() {
+        cur = t.step_cursor_roots(roots, cur, 1) ?? expected[0].clone()
+        assert cur == expected[i]
+    }
+    assert t.step_cursor_roots(roots, cur.clone(), 1) == .Some(expected[expected.len() - 1].clone())
+    // PageUp / PageDown jump and clamp cleanly.
+    assert t.step_cursor_roots(roots, expected[0].clone(), 5) == .Some(expected[5].clone())
+    assert t.step_cursor_roots(roots, expected[5].clone(), -10) == .Some(expected[0].clone())
+    assert t.step_cursor_roots(roots, expected[2].clone(), 100) == .Some(expected[expected.len() - 1].clone())
+
+    // Right actions:
+    assert t.right_action_roots(roots, expected[0].clone()) == .Focus(expected[1].clone()) // expanded root -> first child `a`
+    assert t.right_action_roots(roots, expected[1].clone()) == .Focus(expected[2].clone()) // expanded `a` -> `a/sub`
+    assert t.right_action_roots(roots, expected[2].clone()) == .Expand(NodeKey { root: root.clone(), path: a_child.clone() }) // collapsed `a/sub` -> expand
+    assert t.right_action_roots(roots, expected[3].clone()) is .None // loading `b_load`
+    assert t.right_action_roots(roots, expected[4].clone()) is .None // error `c_err`
+    assert t.right_action_roots(roots, expected[5].clone()) is .None // empty `d_empty`
+    assert t.right_action_roots(roots, expected[6].clone()) == .Focus(expected[7].clone()) // `e_more` -> More(e_more)
+    assert t.right_action_roots(roots, expected[7].clone()) is .None // `.More` itself
+
+    // Left actions:
+    assert t.left_action_roots(roots, expected[1].clone()) == .Collapse(NodeKey { root: root.clone(), path: a.clone() }) // expanded `a` -> collapse
+    assert t.left_action_roots(roots, expected[2].clone()) == .Focus(expected[1].clone()) // collapsed `a/sub` -> parent `a`
+    assert t.left_action_roots(roots, expected[3].clone()) == .Collapse(NodeKey { root: root.clone(), path: b_load.clone() }) // loading `b_load` -> collapse
+    assert t.left_action_roots(roots, expected[4].clone()) == .Collapse(NodeKey { root: root.clone(), path: c_err.clone() }) // error `c_err` -> collapse
+    assert t.left_action_roots(roots, expected[5].clone()) == .Focus(expected[0].clone()) // empty non-expandable `d_empty` -> parent root
+    assert t.left_action_roots(roots, expected[7].clone()) == .Focus(expected[6].clone()) // More(e_more) -> e_more
+    assert t.left_action_roots(roots, expected[8].clone()) == .Focus(expected[0].clone()) // More(root) -> root
+    assert t.left_action_roots(roots, expected[9].clone()) is .None // collapsed root `Other`
+}
+
+test "prefix_cursor jumps case-insensitively with wrap-around and reconcile_cursor walks up on collapse, delete, or unmount" {
+    let t = Tree.new()
+    let root = p("/r")
+    let alpha = p("/r/Alpha")
+    let a_deep = p("/r/Alpha/apricot")
+    let beta = p("/r/beta")
+    let other = p("/other")
+    let roots: Vec<TreeRoot> = [
+        TreeRoot { name: "AlphaDrive", path: root.clone(), eject: false, vol_ix: .None }
+        TreeRoot { name: "Other", path: other.clone(), eject: false, vol_ix: .Some(0) }
+    ]
+    t.expand(root, root, 1)
+    assert t.land(1, root, root, ok([
+        Child { name: "Alpha", path: alpha.clone() }
+        Child { name: "beta", path: beta.clone() }
+    ], 5)) == (true, [])
+    t.expand(root, alpha, 2)
+    assert t.land(2, root, alpha, ok([Child { name: "apricot", path: a_deep.clone() }], 0)) == (true, [])
+
+    let c_root = TreeCursor.Node(NodeKey { root: root.clone(), path: root.clone() })
+    let c_alpha = TreeCursor.Node(NodeKey { root: root.clone(), path: alpha.clone() })
+    let c_deep = TreeCursor.Node(NodeKey { root: root.clone(), path: a_deep.clone() })
+    let c_beta = TreeCursor.Node(NodeKey { root: root.clone(), path: beta.clone() })
+    let c_more = TreeCursor.More(NodeKey { root: root.clone(), path: root.clone() })
+    let c_other = TreeCursor.Node(NodeKey { root: other.clone(), path: other.clone() })
+
+    // Single-letter jump cycles through AlphaDrive -> Alpha -> apricot -> wraps back to AlphaDrive!
+    assert t.prefix_cursor_roots(roots, c_root.clone(), 'a') == .Some(c_alpha.clone())
+    assert t.prefix_cursor_roots(roots, c_alpha.clone(), 'A') == .Some(c_deep.clone())
+    assert t.prefix_cursor_roots(roots, c_deep.clone(), 'a') == .Some(c_root.clone())
+    assert t.prefix_cursor_roots(roots, c_more.clone(), 'o') == .Some(c_other.clone())
+    assert t.prefix_cursor_roots(roots, c_more.clone(), 'b') == .Some(c_beta.clone())
+    assert t.prefix_cursor_roots(roots, c_root.clone(), 'z') is .None
+
+    // Reconcile: visible node & visible More stay put.
+    assert t.reconcile_cursor_roots(roots, c_deep.clone()) == .Some(c_deep.clone())
+    assert t.reconcile_cursor_roots(roots, c_more.clone()) == .Some(c_more.clone())
+
+    // Collapse `alpha`: focused `a_deep` walks up to collapsed `alpha`!
+    let _ = t.collapse(root, alpha)
+    assert t.reconcile_cursor_roots(roots, c_deep.clone()) == .Some(c_alpha.clone())
+
+    // Reload root with `alpha` deleted and `more == 0`: `a_deep` walks up to `root`, and `More(root)` walks to `root`.
+    t.expand(root, root, 3)
+    assert t.land(3, root, root, ok([Child { name: "beta", path: beta.clone() }], 0)) == (true, [])
+    assert t.reconcile_cursor_roots(roots, c_deep.clone()) == .Some(c_root.clone())
+    assert t.reconcile_cursor_roots(roots, c_more.clone()) == .Some(c_root.clone())
+
+    // Unmount `root`: falls back to surviving root `other`, and with no roots returns `.None`.
+    let only_other: Vec<TreeRoot> = [TreeRoot { name: "Other", path: other.clone(), eject: false, vol_ix: .Some(0) }]
+    assert t.reconcile_cursor_roots(only_other, c_beta.clone()) == .Some(c_other.clone())
+    assert t.reconcile_cursor_roots([], c_beta.clone()) is .None
+}
+
+test "cursor_bounds computes exact row_top, row_h, and total_content_h across status rows and large trees" {
+    let t = Tree.new()
+    let root = p("/r")
+    let a_load = p("/r/a_load")
+    let b = p("/r/b")
+    let roots: Vec<TreeRoot> = [TreeRoot { name: "R", path: root.clone(), eject: false, vol_ix: .None }]
+    t.expand(root, root, 1)
+    assert t.land(1, root, root, ok([
+        Child { name: "a_load", path: a_load.clone() }
+        Child { name: "b", path: b.clone() }
+    ], 4)) == (true, [])
+    t.expand(root, a_load, 2) // inserts a Loading row (note_h) between `a_load` and `b`
+
+    let (over, fh, nh, gap) = (120.0f32, 26.0f32, 22.0f32, 1.0f32)
+    let (fs, ns) = (fh + gap, nh + gap)
+    // Rows: Root (fs), a_load (fs), Loading (ns), b (fs), More (ns)
+    let want_total = over + 3.0 * fs + 2.0 * ns
+    assert t.cursor_bounds_roots(roots, .Node(NodeKey { root: root.clone(), path: root.clone() }), over, fh, nh, gap) == .Some((over, fh, want_total))
+    assert t.cursor_bounds_roots(roots, .Node(NodeKey { root: root.clone(), path: a_load.clone() }), over, fh, nh, gap) == .Some((over + fs, fh, want_total))
+    assert t.cursor_bounds_roots(roots, .Node(NodeKey { root: root.clone(), path: b.clone() }), over, fh, nh, gap) == .Some((over + 2.0 * fs + ns, fh, want_total))
+    assert t.cursor_bounds_roots(roots, .More(NodeKey { root: root.clone(), path: root.clone() }), over, fh, nh, gap) == .Some((over + 3.0 * fs + ns, nh, want_total))
+    assert t.cursor_bounds_roots(roots, .Node(NodeKey { root: root.clone(), path: p("/r/missing") }), over, fh, nh, gap) is .None
+}

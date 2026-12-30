@@ -4,14 +4,23 @@ namespace satchel.app
 
 fn State.on_cols(mut s: State, mut app: App, m: satchel.view.ColMsg) needs { satchel.Os } {
     match m {
-        .Ev { pane, uid, version, ev } => s.column_event(mut app, pane, uid, version, ev)
+        .Ev { pane, uid, version, ev } => {
+            if ev is .Down { .. } { s.tree_focus = .None }
+            s.column_event(mut app, pane, uid, version, ev)
+        }
         .Width { pane, slide } => {
-            if slide is .Start && !s.activate_id(pane) { return }
+            if slide is .Start {
+                s.tree_focus = .None
+                if !s.activate_id(pane) { return }
+            }
             s.on_size(mut app, .Divider { pull: pull_of(slide), dx: dx_of(slide) })
         }
-        .Back(pane) => if s.activate_id(pane) {
-            let ix = s.active
-            s.panes[ix].f.columns_back()
+        .Back(pane) => {
+            s.tree_focus = .None
+            if s.activate_id(pane) {
+                let ix = s.active
+                s.panes[ix].f.columns_back()
+            }
         }
     }
 }

@@ -95,6 +95,7 @@ pub fn State.tree_collapse(mut s: State, mut app: App, root: std.path.OsPath, pa
     s.tree_queue.retain { q => !(satchel.tree.path_eq(q.root, root) && satchel.tree.path_under(q.path, path)) }
     for r in dropped { s.cancel_tree_req(app, r) }
     s.pump_tree(mut app)
+    s.reconcile_tree_focus()
 }
 
 /// Drops every expanded tree node whose root or path is on `vol_path`, cancelling active worker
@@ -104,6 +105,7 @@ pub fn State.drop_tree_volume(mut s: State, mut app: App, vol_path: std.path.OsP
     s.tree_queue.retain { q => !(satchel.tree.path_under(q.root, vol_path) || satchel.tree.path_under(q.path, vol_path)) }
     for r in dropped { s.cancel_tree_req(app, r) }
     s.pump_tree(mut app)
+    s.reconcile_tree_focus()
 }
 
 /// Drops all tree state and cancels all pending tree reads (e.g. when turning off the sidebar tree
@@ -111,9 +113,23 @@ pub fn State.drop_tree_volume(mut s: State, mut app: App, vol_path: std.path.OsP
 pub fn State.clear_tree(mut s: State, app: App) {
     s.tree.clear()
     s.tree_queue.clear()
+    s.tree_focus = .None
+    s.tree_reveal = false
     for k in 0..s.lanes.tree.len() {
         app.cancel(s.lanes.tree[k])
         if k < s.tree_reqs.len() { s.tree_reqs[k] = 0 }
+    }
+}
+
+/// Reconciles `tree_focus` against the currently visible tree rows after a mutation.
+fn State.reconcile_tree_focus(mut s: State) {
+    if !(s.settings.style.sidebar is .Tree) {
+        s.tree_focus = .None
+        s.tree_reveal = false
+        return
+    }
+    if s.tree_focus is .Some(cur) {
+        s.tree_focus = s.tree.reconcile_cursor(s.volumes, s.boot_name, cur)
     }
 }
 
@@ -158,7 +174,10 @@ fn State.land_tree(
     }
     let (changed, discarded) = s.tree.land(req, root, path, move result)
     for r in discarded { s.cancel_tree_req(app, r) }
-    if changed { s.tree_queue.retain { q => s.tree.is_expanded(q.root, q.path) } }
+    if changed {
+        s.tree_queue.retain { q => s.tree.is_expanded(q.root, q.path) }
+        s.reconcile_tree_focus()
+    }
     s.pump_tree(mut app)
     changed
 }

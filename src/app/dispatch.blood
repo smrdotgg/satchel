@@ -27,6 +27,8 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
     if s.open_with is .Some(_) { s.open_with_key(mut app, key); return true }
     // A card over the panes has every key.
     if s.card_key(mut app, key, mods) { return true }
+    // While the sidebar file tree holds keyboard focus, plain keys navigate it; modifier shortcuts fall through.
+    if s.tree_focused() && s.tree_key(mut app, key, mods) { return true }
     let ix = s.active
     // In a search with the results focused, ⌫ edits the query (as typing does, below).
     if s.panes[ix].f.searching() && key is .Backspace && plain { s.type_in_search(mut app, ix, .None); return true }
@@ -57,6 +59,7 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
         s.run(mut app, cmd)
         return true
     }
+    if s.tree_focused() { return false }
     if s.panes[ix].f.searching() {
         if typed(key, mods) is .Some(text) { s.type_in_search(mut app, ix, .Some(text)); return true }
         return false
@@ -66,6 +69,110 @@ pub fn State.on_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) ->
     let .Some(text) = typed(key, mods) else { return false }
     s.type_filter(text)
     true
+}
+
+/// Keys while the sidebar file tree holds focus. Plain keys navigate, expand/collapse, open, or
+/// exit back to the active pane; modifier shortcuts fall through to the global keymap.
+priv fn State.tree_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { satchel.Os } {
+    if mods.cmd || mods.ctrl || mods.opt { return false }
+    let .Some(cur) = s.tree_focus.clone() else { return false }
+    match key {
+        .Escape | .Tab => {
+            s.tree_focus = .None
+            true
+        }
+        .Down => {
+            if s.tree.step_cursor(s.volumes, s.boot_name, cur, 1) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        .Up => {
+            if s.tree.step_cursor(s.volumes, s.boot_name, cur, -1) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        .PageDown => {
+            if s.tree.step_cursor(s.volumes, s.boot_name, cur, 10) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        .PageUp => {
+            if s.tree.step_cursor(s.volumes, s.boot_name, cur, -10) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        .Home => {
+            if s.tree.edge_cursor(s.volumes, s.boot_name, false) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        .End => {
+            if s.tree.edge_cursor(s.volumes, s.boot_name, true) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        .Right => {
+            match s.tree.right_action(s.volumes, s.boot_name, cur) {
+                .Expand(k) => { s.tree_expand(mut app, k.root, k.path); s.tree_reveal = true }
+                .Focus(child) => { s.tree_focus = .Some(move child); s.tree_reveal = true }
+                _ => ()
+            }
+            true
+        }
+        .Left => {
+            match s.tree.left_action(s.volumes, s.boot_name, cur) {
+                .Collapse(k) => { s.tree_collapse(mut app, k.root, k.path); s.tree_reveal = true }
+                .Focus(parent) => { s.tree_focus = .Some(move parent); s.tree_reveal = true }
+                _ => ()
+            }
+            true
+        }
+        .Enter => {
+            let path = cur.key().path
+            s.leave_search(mut app, s.active)
+            s.go_to(mut app, move path)
+            true
+        }
+        .Space => {
+            match cur {
+                .Node(k) => {
+                    if s.tree.is_expanded(k.root, k.path) {
+                        s.tree_collapse(mut app, k.root, k.path)
+                        s.tree_reveal = true
+                    } else if s.tree.row_for_cursor(s.volumes, s.boot_name, .Node(k.clone())) is .Some(row) && row.expandable {
+                        s.tree_expand(mut app, k.root, k.path)
+                        s.tree_reveal = true
+                    }
+                }
+                .More(k) => {
+                    s.leave_search(mut app, s.active)
+                    s.go_to(mut app, k.path)
+                }
+            }
+            true
+        }
+        .Char { ch } => {
+            if ch < 32 || ch == 127 { return false }
+            if s.tree.prefix_cursor(s.volumes, s.boot_name, cur, ch) is .Some(next) {
+                s.tree_focus = .Some(move next)
+                s.tree_reveal = true
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 /// What `key` types, when it types anything.
@@ -147,6 +254,7 @@ pub fn State.unavailable(s: State, app: App, cmd: satchel.commands.Cmd) -> Optio
         .MoveTabLeft => if p.tabs.len() == 1 { .Some("There's only one tab here") } else { no(p.tab == 0, "This is already the first tab") }
         .MoveTabRight => if p.tabs.len() == 1 { .Some("There's only one tab here") } else { no(p.tab + 1 == p.tabs.len(), "This is already the last tab") }
         .MoveTabOther | .OtherPane => no(!s.split(), NOT_SPLIT)
+        .FocusSidebar => no(!(s.settings.style.sidebar is .Tree), "Switch Sidebar to File tree in Settings first")
         .GoTrash => no(s.trash_place is .None, "The Recycle Bin is a shell folder Satchel can't show: open it in Explorer")
         .Search => if drives { .Some("Open a drive first") } else { .None }
         .AsList => no(f.view is .List, "Already showing as a list")
@@ -255,6 +363,17 @@ fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
         .MoveTabOther => if s.split() { s.move_tab_to_pane(mut app, ix, s.panes[ix].tab, 1 - ix, std.u64.MAX) }
         .Split => s.toggle_split(mut app)
         .OtherPane => s.activate(1 - std.num.min(ix, 1))
+        .FocusSidebar => {
+            if s.tree_focus is .Some(_) {
+                s.tree_focus = .None
+            } else if s.settings.style.sidebar is .Tree {
+                s.end_rename()
+                s.focus_results(ix)
+                s.tree_focus = s.tree.default_cursor(s.volumes, s.boot_name, .Some(s.panes[ix].f.cwd.clone()))
+                if s.tree_focus is .Some(_) { s.tree_reveal = true }
+                s.fx.push(.Blur)
+            }
+        }
         .AsList => s.set_view(.List)
         .AsIcons => s.set_view(.Icons)
         .AsColumns => s.set_view(.Columns)

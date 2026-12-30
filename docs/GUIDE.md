@@ -1180,6 +1180,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Move Tab to Other Pane | ⇧⌘\ | Ctrl+Shift+\ | `tab.move_to_other_pane` |
 | Split View (Toggle) | ⌘\ | Ctrl+\ | `pane.split` |
 | Switch to Other Pane | ⇥ | Tab | `pane.switch` |
+| Focus Sidebar | ⇧⌘E | Ctrl+Shift+E | `sidebar.focus` |
 | Add to Sidebar | ⇧⌘B | Ctrl+Shift+B | `sidebar.add` |
 | Remove from Sidebar |  |  | `sidebar.remove` |
 | Eject | ⌘E | Ctrl+E | `volume.eject` |
