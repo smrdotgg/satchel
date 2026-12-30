@@ -448,6 +448,13 @@ test "keyboard focus in a tall tree programmatically scrolls the sidebar to reve
         assert scrolled_end > 2000.0 && g.rig.s.side_at > 0.0
         let r_last = g.rect(last_id)
         assert r_last.y >= list.y - 0.5 && r_last.bottom() <= list.bottom() + 0.5
+        // Manually scrolling to the physical bottom (including bottom padding) and pressing End
+        // must not pull the scroll offset back upward.
+        g.to(list.x + 40.0, list.y + 40.0)
+        g.wheel(0.0, 200.0, PLAIN)
+        let physical_bottom = g.w.scroll_of(g.part("sidebar/all/places"))
+        g.key("end")
+        assert g.w.scroll_of(g.part("sidebar/all/places")) == physical_bottom
 
         // Step PageUp: focused row stays built and inside the visible sidebar viewport.
         g.key("pageup")
@@ -502,5 +509,26 @@ test "screen reader announces focused sidebar tree rows with expand state and de
 
         d.key("escape")
         assert !d.rig.s.tree_focused()
+    }
+}
+
+test "focusing the sidebar tree keeps the active pane Columns preview visible" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["alpha/", "note.txt"], true)?
+        let stick = g.rig.path("stick")
+        g.rig.go(stick)
+        g.rig.run(.AsColumns)
+        g.rig.settle()
+        g.show()
+        g.key("down")
+        g.rig.settle()
+        g.show()
+        assert g.rig.s.col_preview
+        let preview_slot = g.of_pane(0, "body").child("columns").child("strip").child("preview")
+        assert g.w.rect_of(preview_slot.child("preview")) is .Some(_)
+        g.key("mod+shift+e")
+        assert g.rig.s.tree_focused()
+        assert g.w.rect_of(preview_slot.child("preview")) is .Some(_)
+        g.close()
     }
 }

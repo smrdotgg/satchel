@@ -141,8 +141,7 @@ priv fn State.tree_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods)
         }
         .Enter => {
             let path = cur.key().path
-            s.leave_search(mut app, s.active)
-            s.go_to(mut app, move path)
+            s.tree_open(mut app, move path)
             true
         }
         .Space => {
@@ -157,21 +156,35 @@ priv fn State.tree_key(mut s: State, mut app: App, key: ui.KeyIn, mods: ui.Mods)
                     }
                 }
                 .More(k) => {
-                    s.leave_search(mut app, s.active)
-                    s.go_to(mut app, k.path)
+                    let path = k.path
+                    s.tree_open(mut app, move path)
                 }
             }
             true
         }
         .Char { ch } => {
-            if ch < 32 || ch == 127 { return false }
-            if s.tree.prefix_cursor(s.volumes, s.boot_name, cur, ch) is .Some(next) {
-                s.tree_focus = .Some(move next)
-                s.tree_reveal = true
+            if ch >= 32 && ch != 127 {
+                if s.tree.prefix_cursor(s.volumes, s.boot_name, cur, ch) is .Some(next) {
+                    s.tree_focus = .Some(move next)
+                    s.tree_reveal = true
+                }
             }
             true
         }
-        _ => false
+        // Consume all other plain keys (Delete, Backspace, F2, F5, F6, etc.) so they never leak to
+        // the dimmed file selection while the sidebar tree holds keyboard focus.
+        _ => true
+    }
+}
+
+/// Navigates the active pane to a tree folder without doing a redundant synchronous reload of the
+/// previous folder when leaving a search for a different destination.
+priv fn State.tree_open(mut s: State, mut app: App, move path: std.path.OsPath) needs { satchel.Os } {
+    let ix = s.active
+    if s.panes[ix].f.searching() && path == s.panes[ix].f.cwd {
+        s.leave_search(mut app, ix)
+    } else {
+        s.go_to(mut app, move path)
     }
 }
 
@@ -384,6 +397,7 @@ fn State.run_now(mut s: State, mut app: App, cmd: satchel.commands.Cmd) needs { 
 
 /// Opens the go-to field on the folder on screen.
 priv fn State.open_goto(mut s: State, app: App) {
+    s.tree_focus = .None
     let ix = s.active
     let p = if s.panes[ix].f.is_drives() { "" } else { satchel.fs.pretty_in(s.panes[ix].f.cwd, app.dirs.home) }
     let sep = if std.os.target() is .Windows { "\\" } else { "/" }

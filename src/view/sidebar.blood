@@ -14,8 +14,8 @@ pub enum SideMsg {
     TreeToggle { root: std.path.OsPath, path: std.path.OsPath }
     /// Navigate the active pane to a folder in the sidebar file tree and focus its row.
     TreeGo { cursor: satchel.tree.TreeCursor, path: std.path.OsPath }
-    /// A right press on a folder in the sidebar file tree.
-    TreeMenu { path: std.path.OsPath, x: f32, y: f32 }
+    /// A right press on a folder or volume root in the sidebar file tree.
+    TreeMenu { root: std.path.OsPath, path: std.path.OsPath, place: Option<u64>, x: f32, y: f32 }
 }
 
 /// The room over the first heading: on macOS the window runs under its transparent title bar, so the
@@ -23,8 +23,9 @@ pub enum SideMsg {
 priv const STRIP_H: f32 = 10.0
 priv const FOOT_H: f32 = 28.0
 const EJECT_W: f32 = 18.0
-/// The room at each side of the places, and between two of them.
+/// The room at each side of the places, at its foot, and between two of them.
 const PLACES_PAD: f32 = 8.0
+const PLACES_BOTTOM: f32 = 10.0
 const PLACES_GAP: f32 = 1.0
 
 fn sidebar_strip_h(macos: bool) -> f32 { if macos { BAR_H } else { STRIP_H } }
@@ -37,7 +38,7 @@ pub fn sidebar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.
     let l = l.side()
     let all = v.open_col("all", ui.Box { w: .Fill, h: .Fill })
     v.spacer("strip", .Fill, .Fixed(sidebar_strip_h(std.os.target() is .MacOs)))
-    let list = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: PLACES_GAP, pad: ui.Insets { left: PLACES_PAD, top: 0.0, right: PLACES_PAD, bottom: 10.0 } })
+    let list = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: PLACES_GAP, pad: ui.Insets { left: PLACES_PAD, top: 0.0, right: PLACES_PAD, bottom: PLACES_BOTTOM } })
     v.describe(0, "Places")
     heading(mut v, "favorites", l.labels().favorites_heading(), l)
     for i in 0..s.places.len() { place_row(mut v, s, home, i, l) }
@@ -205,7 +206,9 @@ pub fn reveal_sidebar(mut scene: ui.Scene<satchel.app.Msg>, mut s: satchel.app.S
     let .Some((row_top, row_h, total_h)) = s.tree.cursor_bounds(s.volumes, s.boot_name, cur, over, PLACE_ROW.h, TREE_NOTE_H, PLACES_GAP) else { return false }
     let places_id = ui.key("window").child("parts").child("sidebar").child("all").child("places")
     let cur_scroll = scene.scroll_of(places_id)
-    let max_scroll = std.f32.max(total_h - room, 0.0)
+    // Match `places`' bottom inset and strip the trailing inter-row gap from `cursor_bounds`.
+    let content_h = (if total_h > 0.0 { total_h - PLACES_GAP } else { 0.0 }) + PLACES_BOTTOM
+    let max_scroll = std.f32.max(content_h - room, 0.0)
     let target = cur_scroll
     if row_top < cur_scroll { target = row_top }
     else if row_top + row_h > cur_scroll + room { target = row_top + row_h - room }
@@ -277,7 +280,7 @@ priv fn tree_folder(
     let go: satchel.app.Msg = .Side(.TreeGo { cursor, path: path.clone() })
     v.button_box("press", name, .Fill, .Fill, look, go.clone())
     v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, on_says(here, ""))
-    on_down_over(mut v, l, go, { x, y => tree_menu_at(place, path, x, y) })
+    on_down_over(mut v, l, go, { x, y => tree_menu_at(place, row.root, path, x, y) })
     let on = l.over(c.fill)
     // The small marks: as strong as the name on the folder that's shown, whose fill they'd be faint on.
     let ink = if here { l.t.text } else { l.t.text_secondary }
@@ -288,7 +291,7 @@ priv fn tree_folder(
         let s = v.style(hovers(ui.Style { radius: l.control_radius(), color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }, on, CLEAR))
         let toggle: satchel.app.Msg = .Side(.TreeToggle { root: row.root.clone(), path: path.clone() })
         v.button_box("toggle", if row.expanded { "Collapse $name" } else { "Expand $name" }, .Fixed(CHEVRON_W), .Fixed(CHEVRON_H), s, toggle.clone())
-        on_down_over(mut v, l, toggle, { x, y => tree_menu_at(place, path, x, y) })
+        on_down_over(mut v, l, toggle, { x, y => tree_menu_at(place, row.root, path, x, y) })
         v.end(move at)
     }
     let marks = open_marks(mut v)
@@ -305,18 +308,16 @@ priv fn tree_folder(
     v.end(move marks)
     if eject {
         let at = v.open_row("out", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: pad(how.x, 0.0) })
-        glyph_over(mut v, "eject", "⏏", "Eject “$name”", Glyph { w: EJECT_W, h: BODY.line(), t: BODY, color: ink, radius: 4.0 }, on, .Eject(path.clone()), { x, y => tree_menu_at(place, path, x, y) })
+        glyph_over(mut v, "eject", "⏏", "Eject “$name”", Glyph { w: EJECT_W, h: BODY.line(), t: BODY, color: ink, radius: 4.0 }, on, .Eject(path.clone()), { x, y => tree_menu_at(place, row.root, path, x, y) })
         v.end(move at)
     }
     v.end(move box)
 }
 
-/// The other button at (`x`, `y`) on the tree's `path`: a volume's menu is the one it has as a place.
-priv fn tree_menu_at(place: Option<u64>, path: std.path.OsPath, x: f32, y: f32) -> satchel.app.Msg {
-    match place {
-        .Some(i) => .Side(.Place { i, t: .Down { x, y, button: .Right, mods: ui.Mods {}, now: 0 } })
-        .None => .Side(.TreeMenu { path: path.clone(), x, y })
-    }
+/// The other button at (`x`, `y`) on the tree's `path`: focuses the row consistently for both
+/// volume roots and subfolders before opening its context menu.
+priv fn tree_menu_at(place: Option<u64>, root: std.path.OsPath, path: std.path.OsPath, x: f32, y: f32) -> satchel.app.Msg {
+    .Side(.TreeMenu { root: root.clone(), path: path.clone(), place, x, y })
 }
 
 /// A faint line down from the chevron of each folder that a row `depth` down is in. It reaches over the gap to the
@@ -367,7 +368,7 @@ priv fn tree_more(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, key: u6
     let go: satchel.app.Msg = .Side(.TreeGo { cursor, path: parent.clone() })
     v.button_box("press", "+$count more…", .Fill, .Fill, st, go.clone())
     v.describe(0, "Open ${satchel.folder.tab_label(parent)}")
-    on_down_over(mut v, l, go, { x, y => tree_menu_at(.None, parent, x, y) })
+    on_down_over(mut v, l, go, { x, y => tree_menu_at(.None, row.root, parent, x, y) })
     let marks = open_marks(mut v)
     guides(mut v, row.depth, TREE_NOTE_H, focused, l.over(c.fill))
     v.end(move marks)
