@@ -122,6 +122,10 @@ priv fn got_manifest(r: Result<FetchManifest, satchel.Refused>) -> str {
     }
 }
 
+priv fn expect_has(got: str, needle: str) fails { satchel.Refused } {
+    if !got.contains(needle) { fail refused("expected '$needle' in '$got'") }
+}
+
 test "parse_http_headers reads the final response block after redirects" {
     let raw = "HTTP/1.1 302 Found\r\nLocation: https://satchel.smr.gg/x\r\nETag: \"old\"\r\n\r\nHTTP/2 200\r\netag: \"final-tag\"\r\n"
     let (status, etag, loc) = parse_http_headers(raw)
@@ -145,13 +149,13 @@ test "curl fetch_manifest supports 200+ETag, 304 NotModified, 404 NotFound, 500 
         assert got_manifest(try fetch_manifest(sure, manifest_url("err"), .None, stop)) == "refused: Update server returned HTTP 500"
 
         // Untrusted cert is refused, even with ~/.curlrc setting `insecure`.
-        assert got_manifest(try fetch_manifest(wary, stable, .None, stop)).contains("certificate")
+        expect_has(got_manifest(try fetch_manifest(wary, stable, .None, stop)), "certificate")?
         put(at(d, ".curlrc"), "insecure\n")?
-        assert got_manifest(try fetch_manifest(wary, stable, .None, stop)).contains("certificate")
-        assert failed(try download_file(wary, "$RELEASE_ORIGIN/files/redirect", "$d/x", stop, { _ => })).contains("certificate")
-        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/plain", "$d/x", stop, { _ => })).contains("rotocol")
+        expect_has(got_manifest(try fetch_manifest(wary, stable, .None, stop)), "certificate")?
+        expect_has(failed(try download_file(wary, "$RELEASE_ORIGIN/files/redirect", "$d/x", stop, { _ => })), "certificate")?
+        expect_has(failed(try download_file(sure, "$RELEASE_ORIGIN/files/plain", "$d/x", stop, { _ => })), "rotocol")?
         assert failed(try download_file(sure, "https://example.com/package", "$d/x", stop, { _ => })) == "Refused download URL outside satchel.smr.gg/release"
-        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/missing", "$d/x", stop, { _ => })).contains("404")
+        expect_has(failed(try download_file(sure, "$RELEASE_ORIGIN/files/missing", "$d/x", stop, { _ => })), "404")?
         assert held(at(d, "x")) == "(none)"
     }? } }
 }
