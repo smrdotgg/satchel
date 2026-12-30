@@ -37,7 +37,7 @@ priv fn from_node(root: satchel.json.Node, move lines: Lines, move errors: Vec<s
                 "select" => if r.switch(t, "select", "case_sensitive") is .Some(b) { r.set.case_sensitive = .Some(b) }
                 "search" => if r.switch(t, "search", "cross_devices") is .Some(b) { r.set.search_cross_devices = b }
                 "view" => r.view(t)
-                "updates" => if r.switch(t, "updates", "include_prereleases") is .Some(b) { r.set.updates_include_prereleases = b }
+                "updates" => r.updates(t)
                 _ => keys = r.keys(t)
             }
         } else if known {
@@ -170,6 +170,18 @@ priv fn Reading.switch(mut r: Reading, t: Vec<satchel.json.Field>, section: str,
         }
     }
     on
+}
+
+priv fn Reading.updates(mut r: Reading, t: Vec<satchel.json.Field>) {
+    for i in 0..t.len() {
+        let f = t[i]
+        if f.value.is_null() { continue }
+        match f.name {
+            "auto" => if f.value.as_bool() is .Some(b) { r.set.updates_auto = b } else { r.bad(f, "true or false") }
+            "include_prereleases" => if f.value.as_bool() is .Some(b) { r.set.updates_include_prereleases = b } else { r.bad(f, "true or false") }
+            _ => r.wrong(f, "unknown setting '${f.name}' under 'updates' (settings are auto, include_prereleases)")
+        }
+    }
 }
 
 priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {

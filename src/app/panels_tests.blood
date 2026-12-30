@@ -120,3 +120,168 @@ test "the Updates card" {
         assert rig.s.updates is .None
     }
 }
+
+test "auto-update broadcasts ReadyUpdate to all open and newly opened windows, and RestartUpdate relaunches or respects busy" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-auto-update-broadcast")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.app.auto_update.suspended = false
+        // Open a second window before the update finishes.
+        rig.run(.NewWindow)
+        assert rig.more.len() == 1 && rig.s.update_ready is .None && rig.more[0].update_ready is .None
+
+        // Start background auto-update and walk through Check -> Available -> Installing -> Installed.
+        assert rig.app.start_auto_update(rig.s.settings, 1_000)
+        assert rig.app.auto_update.phase is .Checking
+        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), 2_000)
+        assert rig.app.auto_update.phase is .Downloading { version, .. } && version == "9.0.0"
+        rig.app.land_auto_update(.Installing("9.0.0"), 3_000)
+        assert rig.app.auto_update.phase == .Installing { version: "9.0.0" }
+        let target = rig.path("satchel-new")
+        rig.app.land_auto_update(.Installed(.Ok(("9.0.0", target.clone()))), 4_000)
+        rig.carry()
+
+        let want = satchel.update.ReadyUpdate { version: "9.0.0", launch_target: target.clone() }
+        assert rig.s.update_ready == .Some(want.clone())
+        assert rig.more[0].update_ready == .Some(want.clone())
+
+        // A third window opened afterwards inherits update_ready immediately.
+        rig.run(.NewWindow)
+        assert rig.more.len() == 2 && rig.more[1].update_ready == .Some(want.clone())
+
+        // While a file operation is running, clicking the corner button refuses cleanly without quitting.
+        rig.app.job = .Some(OpJob { owner: rig.s.win, asked: rig.s.win, verb: "Copying", cancellable: true, req: 1 })
+        rig.on(.RestartUpdate)
+        assert rig.s.note == .Some(satchel.update.BUSY) && !rig.asked.contains(.Quit)
+        rig.app.job = .None
+
+        // Once idle, clicking the corner button relaunches and quits.
+        rig.on(.RestartUpdate)
+        assert rig.app.opened == .Some([target]) && rig.asked.contains(.Quit)
+
+        rig.app.desk.hold(false)
+    }
+}
+
+test "manual CheckUpdates coordinates safely with background Checking, Downloading, Installing, and Ready" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-auto-update-coord")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.app.auto_update.suspended = false
+        rig.run(.NewWindow)
+
+        // 1. Opening manual CheckUpdates while background is Checking cancels the auto lane cleanly.
+        assert rig.app.start_auto_update(rig.s.settings, 1_000)
+        assert rig.app.auto_update.phase is .Checking
+        rig.can(.CheckUpdates)
+        assert rig.app.auto_update.phase is .Idle && rig.app.auto_update.next_check_ns is .Some(_)
+        assert rig.s.updates is .Some(u) && u.phase is .Checking
+        // Close manual card.
+        let _ = rig.key("escape")
+        assert rig.s.updates is .None
+
+        // 2. Opening manual CheckUpdates while background is Downloading cancels the auto lane cleanly.
+        let due = rig.app.auto_update.next_check_ns ?? 0
+        assert rig.app.poll_auto_update(due)
+        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), due + 10)
+        assert rig.app.auto_update.phase is .Downloading { .. }
+        rig.can(.CheckUpdates)
+        assert rig.app.auto_update.phase is .Idle
+        assert rig.s.updates is .Some(u) && u.phase is .Checking
+        let _ = rig.key("escape")
+
+        // 3. Opening manual CheckUpdates while background is Installing does NOT cancel the swap,
+        //    shows Installing, and mirrors both failure and success cleanly.
+        let due2 = rig.app.auto_update.next_check_ns ?? 0
+        assert rig.app.poll_auto_update(due2)
+        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), due2 + 10)
+        rig.app.land_auto_update(.Installing("9.0.0"), due2 + 20)
+        rig.can(.CheckUpdates)
+        assert rig.app.auto_update.phase == .Installing { version: "9.0.0" }
+        assert rig.s.updates is .Some(u) && u.phase == .Installing { version: "9.0.0" }
+        rig.app.land_auto_update(.Installed(.Err(satchel.Refused { say: "disk full" })), due2 + 25)
+        rig.carry()
+        assert rig.s.updates is .Some(u) && u.phase == .Error { message: "disk full", url: satchel.update.RELEASES_PAGE }
+        let _ = rig.key("escape")
+
+        let due3 = rig.app.auto_update.next_check_ns ?? 0
+        assert rig.app.poll_auto_update(due3)
+        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), due3 + 10)
+        rig.app.land_auto_update(.Installing("9.0.0"), due3 + 20)
+        rig.can(.CheckUpdates)
+        let target = rig.path("satchel-swap")
+        rig.app.land_auto_update(.Installed(.Ok(("9.0.0", target.clone()))), due3 + 30)
+        rig.carry()
+        assert rig.s.updates is .Some(u) && u.phase == .ReadyToRestart { version: "9.0.0", launch_target: target.clone() }
+        let _ = rig.key("escape")
+
+        // 4. Opening manual CheckUpdates when already Ready opens directly in ReadyToRestart with no check.
+        let waiting_before = rig.app.desk.waiting()
+        rig.can(.CheckUpdates)
+        assert rig.s.updates is .Some(u) && u.phase == .ReadyToRestart { version: "9.0.0", launch_target: target }
+        assert rig.app.desk.waiting() == waiting_before
+        let _ = rig.key("escape")
+
+        rig.app.desk.hold(false)
+    }
+}
+
+test "manual install reaching ReadyToRestart sets update_ready across all windows" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-manual-ready-broadcast")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.run(.NewWindow)
+        rig.can(.CheckUpdates)
+        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        rig.on(.Box(.Install))
+        let target = rig.path("satchel-manual")
+        answer(mut rig, .Installed(.Ok(("9.0.0", target.clone()))))
+        // Clicking Later closes the card, yet every window keeps update_ready for the corner button.
+        let _ = rig.key("escape")
+        let want = satchel.update.ReadyUpdate { version: "9.0.0", launch_target: target }
+        assert rig.s.updates is .None
+        assert rig.s.update_ready == .Some(want.clone())
+        assert rig.more[0].update_ready == .Some(want.clone())
+        assert rig.app.auto_update.phase == .Ready(want)
+        rig.app.desk.hold(false)
+    }
+}
+
+test "toggling Pref.AutoUpdates updates auto_update and persists updates.auto to settings.json" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-pref-auto-updates")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.app.auto_update.suspended = false
+        assert rig.s.settings.updates_auto
+        assert rig.app.start_auto_update(rig.s.settings, 1_000)
+        assert rig.app.auto_update.phase is .Checking
+
+        // Turn Automatic updates off via Settings: cancels in-flight check and queues save.
+        rig.run(.Settings)
+        rig.on(.Box(.Set(.AutoUpdates, .On(false))))
+        assert !rig.s.settings.updates_auto
+        assert !rig.app.auto_update.enabled && rig.app.auto_update.phase is .Idle && rig.app.auto_update.next_check_ns is .None
+
+        // Let the settings file save run while keeping auto_update disabled.
+        rig.app.desk.hold(false)
+        rig.settle()
+        let saved = satchel.config.Config.load(rig.app.dirs)
+        assert saved.errors == [] && !saved.settings.updates_auto
+
+        // Turn Automatic updates back on: kicks off a check immediately and persists true.
+        rig.app.desk.hold(true)
+        rig.on(.Box(.Set(.AutoUpdates, .On(true))))
+        assert rig.s.settings.updates_auto
+        assert rig.app.auto_update.enabled && rig.app.auto_update.phase is .Checking
+        // Cancel the held network check so settle() only writes settings.json.
+        rig.app.cancel(rig.app.own.update)
+        rig.app.desk.hold(false)
+        rig.settle()
+        let saved2 = satchel.config.Config.load(rig.app.dirs)
+        assert saved2.errors == [] && saved2.settings.updates_auto
+    }
+}

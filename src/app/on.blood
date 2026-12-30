@@ -54,6 +54,7 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n.volumes_asked = true
     n.show_wait = s.show_wait
     n.trash_place = s.trash_place.clone()
+    n.update_ready = if app.auto_update.ready() is .Some(r) { .Some(r) } else { s.update_ready.clone() }
     n.dark = s.dark
     n.panes[0].f.set_hidden(s.show_hidden)
     n.panes[0].f.request(app.next_request(), path.clone(), .Fresh, [], false)
@@ -112,6 +113,7 @@ pub fn State.on(mut s: State, mut app: App, move msg: Msg) needs { satchel.Os } 
         .Cols(m) => s.on_cols(mut app, m)
         .Drives(m) => s.on_drives(mut app, m)
         .ShowLeftover => s.show_leftover(mut app)
+        .RestartUpdate => s.restart_ready_update(mut app)
     }
     let _ = s.look(mut app)
 }
@@ -237,6 +239,17 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .Undone(n) => s.outcome_undone(n)
         .Show(ask) => s.show_external(mut app, ask.shows)
         .Say { note, failed } => if failed { s.fail_note(move note) } else { s.note = .Some(move note) }
+        .UpdateReady(ready) => {
+            s.update_ready = ready.clone()
+            if ready is .Some(r) && s.updates is .Some(u) && u.phase is .Installing { .. } {
+                s.updates = .Some(satchel.update.UpdateBox { phase: .ReadyToRestart { version: r.version.clone(), launch_target: r.launch_target.clone() } })
+            }
+        }
+        .UpdateFailed(say) => {
+            if s.updates is .Some(u) && u.phase is .Installing { .. } {
+                s.updates = .Some(satchel.update.UpdateBox { phase: .Error { message: move say, url: satchel.update.RELEASES_PAGE } })
+            }
+        }
     }
 }
 

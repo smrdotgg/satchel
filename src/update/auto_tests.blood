@@ -1,0 +1,168 @@
+/// Pure unit tests for [`AutoUpdate`] — zero network I/O.
+namespace satchel.update
+
+priv fn sample_release(with_asset: bool) -> AvailableRelease {
+    AvailableRelease {
+        version: "2.0.0", tag: "v2.0.0", title: "Two", html_url: "https://github.com/smrdotgg/satchel/releases/tag/v2.0.0", notes: "Notes", prerelease: false, published: "2026-12-30"
+        asset: if with_asset { .Some(Asset { name: "satchel-2.0.0-linux-x86_64.tar.gz", url: "https://github.com/smrdotgg/satchel/releases/download/v2.0.0/satchel.tar.gz", size: 4096 }) } else { .None }
+    }
+}
+
+test "start_after_boot respects enabled, suspended, and idempotence" {
+    let u = AutoUpdate.new()
+    u.suspended = true
+    assert u.start_after_boot(true, true, 100) is .None && !u.started && u.phase is .Idle
+
+    let off = AutoUpdate.new()
+    assert off.start_after_boot(false, false, 100) is .None && off.started && !off.enabled && !off.include_prereleases && off.phase is .Idle && off.next_check_ns is .None
+
+    let on = AutoUpdate.new()
+    assert on.start_after_boot(true, false, 100) is .Some(.Check { include_prereleases: false })
+    assert on.started && on.enabled && !on.include_prereleases && on.phase is .Checking && on.next_check_ns is .None
+    // Calling start_after_boot again is a no-op.
+    assert on.start_after_boot(true, true, 200) is .None && on.phase is .Checking
+}
+
+test "full auto-update flow reaches Ready and stops periodic checks" {
+    let u = AutoUpdate.new()
+    assert u.start_after_boot(true, true, 1_000) is .Some(.Check { include_prereleases: true })
+    assert u.wait_ms(1_000) is .None
+
+    let rel = sample_release(true)
+    let (ask, ready) = u.land(.Checked(.Ok(.Available(rel.clone()))), 2_000)
+    assert ask is .Some(.Install { release }) && release == rel && ready is .None
+    assert u.phase == .Downloading { version: "2.0.0", done: 0, total: 4096 } && u.next_check_ns is .None
+
+    let (a2, r2) = u.land(.Downloaded(1024), 3_000)
+    assert a2 is .None && r2 is .None && u.phase == .Downloading { version: "2.0.0", done: 1024, total: 4096 }
+
+    let (a3, r3) = u.land(.Installing("2.0.0"), 4_000)
+    assert a3 is .None && r3 is .None && u.phase == .Installing { version: "2.0.0" }
+
+    let target = std.path.OsPath.from_str("/opt/satchel/satchel")
+    let (a4, r4) = u.land(.Installed(.Ok(("2.0.0", target.clone()))), 5_000)
+    let want = ReadyUpdate { version: "2.0.0", launch_target: target }
+    assert a4 is .None && r4 == .Some(want.clone())
+    assert u.phase == .Ready(want) && u.next_check_ns is .None
+    // Once installed, periodic checks never run again.
+    assert u.wait_ms(5_000 + AUTO_CHECK_INTERVAL_NS) is .None
+    assert u.poll(5_000 + AUTO_CHECK_INTERVAL_NS) is .None
+}
+
+test "UpToDate, missing asset, check error, and install error silently reschedule in 4 hours" {
+    let now: u64 = 10_000_000_000
+    let due = now + AUTO_CHECK_INTERVAL_NS
+
+    // UpToDate
+    let u1 = AutoUpdate.new()
+    let _ = u1.start_after_boot(true, true, 0)
+    let (a1, r1) = u1.land(.Checked(.Ok(.UpToDate { latest: .Some("1.0.0"), url: RELEASES_PAGE })), now)
+    assert a1 is .None && r1 is .None && u1.phase is .Idle && u1.next_check_ns == .Some(due)
+
+    // Available without platform asset
+    let u2 = AutoUpdate.new()
+    let _ = u2.start_after_boot(true, true, 0)
+    let (a2, r2) = u2.land(.Checked(.Ok(.Available(sample_release(false)))), now)
+    assert a2 is .None && r2 is .None && u2.phase is .Idle && u2.next_check_ns == .Some(due)
+
+    // Check error (offline / rate limit)
+    let u3 = AutoUpdate.new()
+    let _ = u3.start_after_boot(true, true, 0)
+    let (a3, r3) = u3.land(.Checked(.Err(satchel.Refused { say: "offline" })), now)
+    assert a3 is .None && r3 is .None && u3.phase is .Idle && u3.next_check_ns == .Some(due)
+
+    // Install error (rollback already restored running app)
+    let u4 = AutoUpdate.new()
+    let _ = u4.start_after_boot(true, true, 0)
+    let _ = u4.land(.Checked(.Ok(.Available(sample_release(true)))), now - 100)
+    let (a4, r4) = u4.land(.Installed(.Err(satchel.Refused { say: "bad archive" })), now)
+    assert a4 is .None && r4 is .None && u4.phase is .Idle && u4.next_check_ns == .Some(due)
+}
+
+test "4-hour poll and wait_ms boundary math and i32 clamping" {
+    let start: u64 = 5_000_000_000
+    let due = start + AUTO_CHECK_INTERVAL_NS
+    let u = AutoUpdate.new()
+    let _ = u.start_after_boot(true, false, start)
+    let _ = u.land(.Checked(.Ok(.UpToDate { latest: .None, url: RELEASES_PAGE })), start)
+
+    assert u.wait_ms(start) == .Some(14_400_000i32)
+    // 1 ns before due rounds up to 1 ms so Host.wait never wakes early and spins.
+    assert u.wait_ms(due - 1) == .Some(1i32)
+    assert u.poll(due - 1) is .None
+    // Exact boundary: 0 ms wait, poll fires check.
+    assert u.wait_ms(due) == .Some(0i32)
+    assert u.wait_ms(due + 5_000_000) == .Some(0i32)
+    assert u.poll(due) is .Some(.Check { include_prereleases: false })
+    assert u.phase is .Checking && u.next_check_ns is .None && u.wait_ms(due) is .None
+
+    // Huge remaining time clamps cleanly to 1_000_000_000 ms (fits i32 without overflow).
+    let far = AutoUpdate { phase: .Idle, enabled: true, started: true, next_check_ns: .Some(std.u64.MAX) }
+    assert far.wait_ms(0) == .Some(1_000_000_000i32)
+}
+
+test "configure disables cleanly without interrupting Installing or discarding Ready" {
+    // Disabling while Checking cancels lane and clears schedule; re-enabling starts check.
+    let u = AutoUpdate.new()
+    let _ = u.start_after_boot(true, true, 0)
+    let (c1, a1) = u.configure(false, true, 10)
+    assert c1 && a1 is .None
+    assert u.phase is .Idle && !u.enabled && u.next_check_ns is .None
+    let (cancel, ask) = u.configure(true, false, 20)
+    assert !cancel && ask is .Some(.Check { include_prereleases: false }) && u.phase is .Checking
+
+    // Disabling while Downloading cancels lane.
+    let _ = u.land(.Checked(.Ok(.Available(sample_release(true)))), 30)
+    assert u.phase is .Downloading { .. }
+    let (c2, a2) = u.configure(false, false, 40)
+    assert c2 && a2 is .None
+    assert u.phase is .Idle && u.next_check_ns is .None
+
+    // Disabling while Installing does NOT cancel mid-swap.
+    let _ = u.configure(true, true, 50)
+    let _ = u.land(.Checked(.Ok(.Available(sample_release(true)))), 60)
+    let _ = u.land(.Installing("2.0.0"), 70)
+    let (c3, a3) = u.configure(false, true, 80)
+    assert !c3 && a3 is .None
+    assert u.phase == .Installing { version: "2.0.0" }
+    // If that install fails while disabled, it stays Idle without scheduling a new check.
+    let _ = u.land(.Installed(.Err(satchel.Refused { say: "disk" })), 90)
+    assert u.phase is .Idle && u.next_check_ns is .None
+
+    // Disabling while Ready keeps Ready intact.
+    let r = ReadyUpdate { version: "2.0.0", launch_target: std.path.OsPath.from_str("/bin/satchel") }
+    u.mark_ready(r.clone())
+    let (c4, a4) = u.configure(false, true, 100)
+    assert !c4 && a4 is .None
+    assert u.phase == .Ready(r.clone())
+    let (c5, a5) = u.configure(true, true, 110)
+    assert !c5 && a5 is .None
+    assert u.phase == .Ready(r)
+
+    // Reconfiguring while enabled with a pending schedule keeps the schedule instead of re-checking.
+    let sched = AutoUpdate.new()
+    let _ = sched.start_after_boot(true, true, 1_000)
+    let _ = sched.land(.Checked(.Ok(.UpToDate { latest: .None, url: RELEASES_PAGE })), 2_000)
+    let (c6, a6) = sched.configure(true, false, 3_000)
+    assert !c6 && a6 is .None
+    assert sched.phase is .Idle && sched.next_check_ns == .Some(2_000 + AUTO_CHECK_INTERVAL_NS) && !sched.include_prereleases
+}
+
+test "cancel_for_manual and cancel_for_quit leave Installing and Ready untouched" {
+    let u = AutoUpdate.new()
+    let _ = u.start_after_boot(true, true, 100)
+    assert u.cancel_for_manual(500)
+    assert u.phase is .Idle && u.next_check_ns == .Some(500 + AUTO_CHECK_INTERVAL_NS)
+
+    // poll fires again at due time; cancel_for_quit stops Downloading and clears timer.
+    assert u.poll(500 + AUTO_CHECK_INTERVAL_NS) is .Some(.Check { .. })
+    let _ = u.land(.Checked(.Ok(.Available(sample_release(true)))), 600 + AUTO_CHECK_INTERVAL_NS)
+    assert u.cancel_for_quit()
+    assert u.phase is .Idle && u.next_check_ns is .None
+
+    // Installing is never cancelled by manual check or quit.
+    u.phase = .Installing { version: "2.0.0" }
+    let manual_cancelled = u.cancel_for_manual(700)
+    let quit_cancelled = u.cancel_for_quit()
+    assert !manual_cancelled && !quit_cancelled && u.phase == .Installing { version: "2.0.0" }
+}

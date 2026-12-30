@@ -70,6 +70,15 @@ fn Shell.tips_due(mut s: Shell) -> bool needs { satchel.Os } {
 /// How long the loop may wait, with `ms` what others leave it.
 fn Shell.rests(s: Shell, ms: i32) -> i32 needs { satchel.Os } {
     let least = ms
-    for w in s.wins { if w.rest is .Some(_) { least = wait_for(w.rest, std.sys.Clock.now(), least) } }
-    least
+    let need_rest = s.wins.any({ w => w.rest is .Some(_) })
+    let need_auto = s.app.auto_update.next_check_ns is .Some(_)
+    if !need_rest && !need_auto { return least }
+    let now = std.sys.Clock.now()
+    for w in s.wins { if w.rest is .Some(_) { least = wait_for(w.rest, now, least) } }
+    min_wait(least, s.app.auto_update_wait_ms(now))
+}
+
+fn min_wait(ms: i32, next: Option<i32>) -> i32 {
+    let .Some(w) = next else { return ms }
+    if ms < 0 || w < ms { w } else { ms }
 }

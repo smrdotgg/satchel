@@ -1,19 +1,24 @@
-/// In-app updates: check GitHub Releases on demand, show the current and latest versions,
-/// download the platform package over HTTPS with progress, verify and extract it with Satchel's
-/// own archive reader, swap the app on disk, and restart.
+/// In-app updates: check GitHub Releases automatically in the background or on demand, show the
+/// current and latest versions, download the platform package over HTTPS with progress, verify and
+/// extract it with Satchel's own archive reader, swap the app on disk, and restart.
 ///
 /// NORTHSTAR's rules for it:
 ///
-/// - **No polling, no startup cost:** nothing runs on a timer or as Satchel starts. Network and
-///   disk work start only when the user clicks the version badge or runs "Check for Updates…".
+/// - **Logged exception (`NORTHSTAR.md`):** `updates.auto` (default `true`) runs one background
+///   check per launch (deferred until after first paint and boot settings settle, so cold start
+///   pays nothing) and sleeps via `Host.wait` for 4 hours between checks (zero idle CPU or
+///   redraws; disabled in timing/benchmark runs and tests, and toggleable off in Settings).
 /// - **No caching:** every check asks GitHub afresh; what's downloaded lives in a temporary
 ///   folder only while it's installed and is removed right after.
-/// - **Safe:** nothing is installed without a click. The new files are staged beside the running
-///   ones and checked, then swapped in by renaming, with the old ones put back on an error;
-///   Windows' `satchel.exe.old` is removed on the next launch.
+/// - **Safe:** the new files are staged beside the running ones and checked, then swapped in
+///   atomically by renaming, with the old ones put back on an error; Windows' `satchel.exe.old` is
+///   removed on the next launch. Satchel never restarts itself without a click on "Restart to
+///   update" or in the Updates card.
 ///
-/// The window holds an [`UpdateBox`]; a worker does what's in an [`Ask`] and answers with
-/// [`Got`]s. Closing the box cancels its lane, which stops a check or a download.
+/// Process-wide background updates run once per [`satchel.app.App`] through [`AutoUpdate`] on an
+/// app-owned lane; a window's manual check holds an [`UpdateBox`]. A worker does what's in an
+/// [`Ask`] and answers with [`Got`]s. Closing the box cancels its lane, which stops a check or a
+/// download.
 namespace satchel.update
 
 /// GitHub Releases API endpoint for `smrdotgg/satchel` (includes pre-releases, newest first).

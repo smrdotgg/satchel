@@ -90,6 +90,10 @@ pub linear struct App {
     pub dragged: Option<satchel.app.Dragged> = .None
     /// The log of drags, drops and keys, when it's on.
     pub drags: satchel.draglog.Log = satchel.draglog.Log.off()
+    /// Process-wide automatic background updater (one lane for the whole process).
+    pub auto_update: satchel.update.AutoUpdate = satchel.update.AutoUpdate.new()
+    /// True when a window's Updates card is mirroring an in-flight background `.Installing`.
+    priv auto_update_watched: bool = false
     /// Who has each lane.
     priv lent: Vec<Option<u64>> = []
     /// Answers that came while somebody waited for another.
@@ -109,7 +113,7 @@ pub struct Member {
 }
 
 /// The lanes of what the app itself has done.
-priv struct OwnLanes { history: u64 = 0, favorites: u64 = 0, cols: u64 = 0, settings: u64 = 0, op: u64 = 0, halt: u64 = 0, record: u64 = 0, spaces: Vec<u64> = [] }
+priv struct OwnLanes { history: u64 = 0, favorites: u64 = 0, cols: u64 = 0, settings: u64 = 0, op: u64 = 0, halt: u64 = 0, record: u64 = 0, update: u64 = 0, spaces: Vec<u64> = [] }
 
 /// `files` says where user data is kept; `None` keeps everything in memory, as tests do.
 pub fn App.open(move desk: satchel.Desk, dirs: satchel.config.Dirs, user: str) -> App needs { satchel.Os } {
@@ -136,12 +140,14 @@ pub fn App.open(move desk: satchel.Desk, dirs: satchel.config.Dirs, user: str) -
     app.own.op = app.lane(NO_WINDOW)
     app.own.halt = app.lane(NO_WINDOW)
     app.own.record = app.lane(NO_WINDOW)
+    app.own.update = app.lane(NO_WINDOW)
     for _ in 0..satchel.volinfo.THREADS { app.own.spaces.push(app.lane(NO_WINDOW)) }
     move app
 }
 
 /// Lets go of everything. Work still being done on a thread goes on, and nobody hears of it.
 pub fn App.close(move app: App) needs { satchel.Os } {
+    app.stop_auto_update_for_quit()
     let App { desk, .. } = move app
     desk.release()
 }

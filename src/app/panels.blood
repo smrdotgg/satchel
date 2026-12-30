@@ -62,14 +62,89 @@ pub fn State.copy_info_path(mut s: State) {
 
 // ---- updates ------------------------------------------------------------------------------------
 
-/// Check for Updates…: opens the card and looks.
+/// Starts the process-wide background updater once after first paint and boot settings settle.
+pub fn App.start_auto_update(mut app: App, settings: satchel.config.Settings, now_ns: u64) -> bool needs { satchel.Os } {
+    let .Some(ask) = app.auto_update.start_after_boot(settings.updates_auto, settings.updates_include_prereleases, now_ns) else { return false }
+    let _ = app.ask(app.own.update, .Update(move ask))
+    true
+}
+
+/// Applies changes to `updates.auto` and `updates.include_prereleases` immediately.
+pub fn App.configure_auto_update(mut app: App, enabled: bool, include_prereleases: bool, now_ns: u64) needs { satchel.Os } {
+    let (cancel, next) = app.auto_update.configure(enabled, include_prereleases, now_ns)
+    if cancel { app.cancel(app.own.update) }
+    if move next is .Some(ask) { let _ = app.ask(app.own.update, .Update(move ask)) }
+}
+
+/// Runs the next periodic 4-hour background check when `now_ns` reaches its due time.
+pub fn App.poll_auto_update(mut app: App, now_ns: u64) -> bool needs { satchel.Os } {
+    let .Some(ask) = app.auto_update.poll(now_ns) else { return false }
+    let _ = app.ask(app.own.update, .Update(move ask))
+    true
+}
+
+/// Remaining milliseconds until the next background check, or `None` when none is scheduled.
+pub fn App.auto_update_wait_ms(app: App, now_ns: u64) -> Option<i32> {
+    app.auto_update.wait_ms(now_ns)
+}
+
+/// Handles an answer from `app.own.update`: dispatches automatic download/install when a newer
+/// release is found, or broadcasts `Mail.UpdateReady` to every window once installed.
+pub fn App.land_auto_update(mut app: App, move got: satchel.update.Got, now_ns: u64) needs { satchel.Os } {
+    let failed: Option<str> = if got is .Installed(.Err(e)) { .Some(e.say.clone()) } else { .None }
+    let (next, ready) = app.auto_update.land(move got, now_ns)
+    if move next is .Some(ask) { let _ = app.ask(app.own.update, .Update(move ask)) }
+    if move ready is .Some(r) {
+        app.auto_update_watched = false
+        app.tell_others(NO_WINDOW, .UpdateReady(.Some(move r)))
+    } else if move failed is .Some(say) && app.auto_update_watched {
+        app.auto_update_watched = false
+        app.tell_others(NO_WINDOW, .UpdateFailed(move say))
+    }
+}
+
+/// Cancels an in-flight background check or download so the manual Updates card owns the work
+/// with no concurrency. Leaves `.Installing` and `.Ready` untouched.
+pub fn App.cancel_auto_for_manual(mut app: App, now_ns: u64) {
+    if app.auto_update.cancel_for_manual(now_ns) { app.cancel(app.own.update) }
+}
+
+/// Records an update installed via the manual Updates card as ready across every window.
+pub fn App.mark_update_ready(mut app: App, move ready: satchel.update.ReadyUpdate) {
+    app.cancel(app.own.update)
+    app.auto_update.mark_ready(ready.clone())
+    app.auto_update_watched = false
+    app.tell_others(NO_WINDOW, .UpdateReady(.Some(move ready)))
+}
+
+/// Cancels any background check or download on app exit (leaving an active disk swap to finish).
+pub fn App.stop_auto_update_for_quit(mut app: App) {
+    if app.auto_update.cancel_for_quit() { app.cancel(app.own.update) }
+}
+
+/// Check for Updates…: opens the card and looks (or shows an already-installed/installing update).
 pub fn State.open_updates(mut s: State, mut app: App) needs { satchel.Os } {
     s.close_overlays(app)
+    if app.auto_update.phase is .Ready(r) {
+        s.updates = .Some(satchel.update.UpdateBox { phase: .ReadyToRestart { version: r.version.clone(), launch_target: r.launch_target.clone() } })
+        return
+    }
+    if app.auto_update.phase is .Installing { version } {
+        app.auto_update_watched = true
+        s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: version.clone() } })
+        return
+    }
     s.check_updates(mut app)
 }
 
 /// Looks for a newer Satchel, in the card that's open.
 pub fn State.check_updates(mut s: State, mut app: App) needs { satchel.Os } {
+    if app.auto_update.phase is .Installing { version } {
+        app.auto_update_watched = true
+        s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: version.clone() } })
+        return
+    }
+    app.cancel_auto_for_manual(std.sys.Clock.now())
     s.updates = .Some(satchel.update.UpdateBox.new())
     let _ = app.ask(s.lanes.updates, .Update(.Check { include_prereleases: s.settings.updates_include_prereleases }))
 }
@@ -81,11 +156,18 @@ pub fn State.close_updates(mut s: State, app: App) {
     app.cancel(s.lanes.updates)
 }
 
-fn State.land_update(mut s: State, move got: satchel.update.Got) -> bool {
+fn State.land_update(mut s: State, mut app: App, move got: satchel.update.Got) -> bool {
+    let ready: Option<satchel.update.ReadyUpdate> = if got is .Installed(.Ok((version, launch_target))) {
+        .Some(satchel.update.ReadyUpdate { version: version.clone(), launch_target: launch_target.clone() })
+    } else { .None }
     let .Some(took) = std.mem.take(mut s.updates) else { return false }
     let u = move took
     let changed = u.land(move got)
     s.updates = .Some(move u)
+    if move ready is .Some(r) {
+        s.update_ready = .Some(r.clone())
+        app.mark_update_ready(move r)
+    }
     changed
 }
 
@@ -108,6 +190,12 @@ fn State.update_does(mut s: State, mut app: App, act: satchel.update.Act) needs 
 }
 
 priv fn State.install_update(mut s: State, mut app: App) needs { satchel.Os } {
+    if app.auto_update.phase is .Installing { version } {
+        app.auto_update_watched = true
+        s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: version.clone() } })
+        return
+    }
+    app.cancel_auto_for_manual(std.sys.Clock.now())
     let .Some(took) = std.mem.take(mut s.updates) else { return }
     let u = move took
     let ask = u.install()
@@ -121,12 +209,24 @@ fn State.open_page(mut s: State, mut app: App, url: str) needs { satchel.Os } {
     match (try satchel.update.open_page(url)) { .Ok(pid) => satchel.host.reap(pid), .Err(e) => s.note = .Some("Couldn't open: ${e.say}") }
 }
 
+/// Restarts Satchel into the background-installed update (from the corner "Restart to update" button).
+pub fn State.restart_ready_update(mut s: State, mut app: App) needs { satchel.Os } {
+    let .Some(r) = s.update_ready.clone() else { return }
+    s.restart(mut app, r.launch_target)
+}
+
 /// Starts the Satchel just installed, and quits this one.
 priv fn State.restart(mut s: State, mut app: App, target: std.path.OsPath) needs { satchel.Os } {
     if app.busy() { s.note = .Some(satchel.update.BUSY); return }
     if app.opens(target) { app.fx.push(.Quit); return }
     match (try satchel.update.relaunch(target)) {
         .Ok(_) => app.fx.push(.Quit)
-        .Err(e) => if std.mem.take(mut s.updates) is .Some(took) { let u = move took; u.not_restarted(e.say); s.updates = .Some(move u) }
+        .Err(e) => if std.mem.take(mut s.updates) is .Some(took) {
+            let u = move took
+            u.not_restarted(e.say)
+            s.updates = .Some(move u)
+        } else {
+            s.fail_note("Update installed, but couldn't relaunch automatically (${e.say}). Close and reopen Satchel.")
+        }
     }
 }
