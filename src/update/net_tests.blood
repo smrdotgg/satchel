@@ -1,6 +1,7 @@
-/// Fetching, from a server of the tests' own on 127.0.0.1 that has a certificate for GitHub's names
-/// signed by an authority made for the test: `curl` is the real one, told by a script around it to
-/// connect there and to trust that authority (or not). Nothing goes to the network.
+/// Fetching, from a server of the tests' own on 127.0.0.1 that has a certificate for
+/// `satchel.smr.gg` signed by an authority made for the test: `curl` and `wget` are the real
+/// ones, told by a script around them to connect there and to trust that authority (or not).
+/// Nothing goes to the network.
 namespace satchel.update
 
 priv const SERVE: str = """
@@ -12,17 +13,31 @@ priv const SERVE: str = """
             for k, v in more.items(): self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if body: self.wfile.write(body)
         def do_GET(self):
             host = self.headers["Host"]
             if not self.headers["User-Agent"].startswith("satchel/"): self.say(400)
-            elif host == "api.github.com" and self.path.startswith("/repos/smrdotgg/satchel/releases?"):
-                self.say(200 if self.headers["Accept"] == "application/vnd.github+json" else 400, open("answer.json", "rb").read())
-            elif host == "github.com" and self.path == "/package": self.say(302, Location="https://objects.githubusercontent.com/package")
-            elif host == "objects.githubusercontent.com": self.say(200, open("package.tar.gz", "rb").read())
-            elif self.path == "/plain": self.say(302, Location="http://github.com/package")
-            elif self.path == "/round": self.say(302, Location="https://github.com/round")
-            elif self.path == "/slow":
+            elif host == "satchel.smr.gg" and self.path == "/release/desktop/stable.json":
+                etag = '"v99"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.say(304, ETag=etag)
+                else:
+                    self.say(200, open("manifest.json", "rb").read(), ETag=etag)
+            elif host == "satchel.smr.gg" and self.path == "/release/desktop/staged.json":
+                self.say(200, open("staged.json", "rb").read(), ETag='"staged"')
+            elif host == "satchel.smr.gg" and self.path == "/release/desktop/redirect.json":
+                self.say(302, Location="https://satchel.smr.gg/release/desktop/stable.json")
+            elif host == "satchel.smr.gg" and self.path == "/release/desktop/err.json":
+                self.say(500, b"boom")
+            elif host == "satchel.smr.gg" and self.path == "/release/files/redirect":
+                self.say(302, Location="https://satchel.smr.gg/release/files/ok/package.tar.gz")
+            elif host == "satchel.smr.gg" and self.path == "/release/files/ok/package.tar.gz":
+                self.say(200, open("package.tar.gz", "rb").read())
+            elif host == "satchel.smr.gg" and self.path == "/release/files/plain":
+                self.say(302, Location="http://satchel.smr.gg/release/files/ok/package.tar.gz")
+            elif host == "satchel.smr.gg" and self.path == "/release/files/round":
+                self.say(302, Location="https://satchel.smr.gg/release/files/round")
+            elif host == "satchel.smr.gg" and self.path == "/release/files/slow":
                 self.send_response(200)
                 self.send_header("Content-Length", "1000000")
                 self.end_headers()
@@ -51,9 +66,9 @@ priv fn Server.stop(move s: Server) needs { satchel.Os } {
 priv fn Server.start(d: str) -> Server needs { satchel.Os } fails { satchel.fs.IoError, std.sys.IoError, std.sys.Nonzero } {
     put(at(d, "serve.py"), SERVE)?
     put(at(d, "ca.cnf"), "[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\nCN=Test CA\n[ca]\nbasicConstraints=critical,CA:TRUE\n")?
-    put(at(d, "names"), "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:objects.githubusercontent.com,DNS:localhost\n")?
+    put(at(d, "names"), "subjectAltName=DNS:satchel.smr.gg,DNS:localhost\n")?
     let _ = satchel.archive.made.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", "$d/ca.cnf", "-keyout", "$d/ca.key", "-out", "$d/ca.pem", "-days", "2"])?
-    let _ = satchel.archive.made.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=github.com", "-keyout", "$d/s.key", "-out", "$d/s.csr"])?
+    let _ = satchel.archive.made.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=satchel.smr.gg", "-keyout", "$d/s.key", "-out", "$d/s.csr"])?
     let _ = satchel.archive.made.run(["openssl", "x509", "-req", "-in", "$d/s.csr", "-CA", "$d/ca.pem", "-CAkey", "$d/ca.key", "-CAcreateserial", "-days", "2", "-extfile", "$d/names", "-out", "$d/s.pem"])?
     let cmd = std.sys.command("python3")
     cmd.args = ["$d/serve.py", d.clone()]
@@ -98,50 +113,77 @@ priv fn tools() -> bool needs { satchel.Os, std.sys.Stdio } {
     !(std.os.target() is .Windows)
 }
 
-priv fn got(r: Result<str, satchel.Refused>) -> str { match r { .Ok(s) => s.clone(), .Err(e) => "refused: ${e.say}" } }
+priv fn got_manifest(r: Result<FetchManifest, satchel.Refused>) -> str {
+    match r {
+        .Ok(.Body { json, etag }) => "200:${etag ?? "-"}:$json"
+        .Ok(.NotModified) => "304"
+        .Ok(.NotFound) => "404"
+        .Err(e) => "refused: ${e.say}"
+    }
+}
 
-test "a server the system doesn't trust, and a way out of HTTPS, are refused" {
+test "parse_http_headers reads the final response block after redirects" {
+    let raw = "HTTP/1.1 302 Found\r\nLocation: https://satchel.smr.gg/x\r\nETag: \"old\"\r\n\r\nHTTP/2 200\r\netag: \"final-tag\"\r\n"
+    let (status, etag, loc) = parse_http_headers(raw)
+    assert status == .Some(200) && etag == .Some("\"final-tag\"") && loc is .None
+}
+
+test "curl fetch_manifest supports 200+ETag, 304 NotModified, 404 NotFound, 500 error, TLS, and HTTPS-only" {
     provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if tools() { std.r#test.with_temp_dir("satchel_update_tls") { d =>
-        put(at(d, "answer.json"), "[]")?
+        put(at(d, "manifest.json"), "{\"version\":\"1.0.0\"}")?
         let server = Server.start(d)?
         defer server.stop()
         let stop = satchel.Stop.new()
         defer satchel.Stop.release(move stop)
         let (sure, wary) = (curl(d, server.port, true)?, curl(d, server.port, false)?)
-        assert got(try fetch_json(sure, RELEASES_API, stop)) == "[]"
-        assert got(try fetch_json(wary, RELEASES_API, stop)).contains("certificate")
-        // Not even with a setting of the user's own that turns the check off.
+        let stable = manifest_url("stable")
+
+        assert got_manifest(try fetch_manifest(sure, stable, .None, stop)) == "200:\"v99\":{\"version\":\"1.0.0\"}"
+        assert got_manifest(try fetch_manifest(sure, stable, .Some("\"v99\""), stop)) == "304"
+        assert got_manifest(try fetch_manifest(sure, manifest_url("missing"), .None, stop)) == "404"
+        assert got_manifest(try fetch_manifest(sure, manifest_url("redirect"), .None, stop)) == "200:\"v99\":{\"version\":\"1.0.0\"}"
+        assert got_manifest(try fetch_manifest(sure, manifest_url("err"), .None, stop)) == "refused: Update server returned HTTP 500"
+
+        // Untrusted cert is refused, even with ~/.curlrc setting `insecure`.
+        assert got_manifest(try fetch_manifest(wary, stable, .None, stop)).contains("certificate")
         put(at(d, ".curlrc"), "insecure\n")?
-        assert got(try fetch_json(wary, RELEASES_API, stop)).contains("certificate")
-        assert failed(try download_file(wary, "https://github.com/package", "$d/x", stop, { _ => })).contains("certificate")
-        assert failed(try download_file(sure, "https://github.com/plain", "$d/x", stop, { _ => })).contains("rotocol")
-        assert failed(try download_file(sure, "https://example.com/package", "$d/x", stop, { _ => })) == "Refused download URL outside github.com"
-        assert failed(try download_file(sure, "https://github.com/missing", "$d/x", stop, { _ => })).contains("404")
+        assert got_manifest(try fetch_manifest(wary, stable, .None, stop)).contains("certificate")
+        assert failed(try download_file(wary, "$RELEASE_ORIGIN/files/redirect", "$d/x", stop, { _ => })).contains("certificate")
+        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/plain", "$d/x", stop, { _ => })).contains("rotocol")
+        assert failed(try download_file(sure, "https://example.com/package", "$d/x", stop, { _ => })) == "Refused download URL outside satchel.smr.gg/release"
+        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/missing", "$d/x", stop, { _ => })).contains("404")
         assert held(at(d, "x")) == "(none)"
     }? } }
 }
 
-test "wget checks certificates and stays in HTTPS as curl does" {
+test "wget fetch_manifest supports 200+ETag, 304, 404, redirects, and TLS enforcement" {
     provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if tools() && satchel.archive.made.has("wget") { std.r#test.with_temp_dir("satchel_update_wget_tls") { d =>
-        put(at(d, "answer.json"), "[]")?
+        put(at(d, "manifest.json"), "{\"version\":\"1.0.0\"}")?
         put(at(d, "package.tar.gz"), "the package")?
         let server = Server.start(d)?
         defer server.stop()
         let stop = satchel.Stop.new()
         defer satchel.Stop.release(move stop)
         let (sure, wary) = (wget(d, server.port, true)?, wget(d, server.port, false)?)
-        assert got(try fetch_json(sure, RELEASES_API, stop)) == "[]"
-        assert got(try fetch_json(wary, RELEASES_API, stop)) == "refused: Request failed (exit status: 5)"
+        let stable = manifest_url("stable")
+
+        assert got_manifest(try fetch_manifest(sure, stable, .None, stop)) == "200:\"v99\":{\"version\":\"1.0.0\"}"
+        assert got_manifest(try fetch_manifest(sure, stable, .Some("\"v99\""), stop)) == "304"
+        assert got_manifest(try fetch_manifest(sure, manifest_url("missing"), .None, stop)) == "404"
+        assert got_manifest(try fetch_manifest(sure, manifest_url("redirect"), .None, stop)) == "200:\"v99\":{\"version\":\"1.0.0\"}"
+        assert got_manifest(try fetch_manifest(sure, manifest_url("err"), .None, stop)) == "refused: Request failed (exit status: 8)"
+
+        assert got_manifest(try fetch_manifest(wary, stable, .None, stop)) == "refused: Request failed (exit status: 5)"
         put(at(d, ".wgetrc"), "check_certificate = off\n")?
-        assert got(try fetch_json(wary, RELEASES_API, stop)) == "refused: Request failed (exit status: 5)"
-        // GitHub sends a download on to another of its hosts.
+        assert got_manifest(try fetch_manifest(wary, stable, .None, stop)) == "refused: Request failed (exit status: 5)"
+
         let come = 0u64
-        download_file(sure, "https://github.com/package", "$d/x", stop, { n => come = n })?
+        download_file(sure, "$RELEASE_ORIGIN/files/redirect", "$d/x", stop, { n => come = n })?
         assert held(at(d, "x")) == "the package" && come == 11
-        assert failed(try download_file(sure, "https://github.com/plain", "$d/y", stop, { _ => })) == "Refused a redirect out of HTTPS"
-        assert failed(try download_file(sure, "https://github.com/round", "$d/y", stop, { _ => })) == "Download failed: too many redirects"
-        assert failed(try download_file(sure, "https://github.com/missing", "$d/y", stop, { _ => })) == "Download failed (exit status: 8)"
-        assert failed(try download_file(wary, "https://github.com/package", "$d/y", stop, { _ => })) == "Download failed (exit status: 5)"
+        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/plain", "$d/y", stop, { _ => })) == "Refused a redirect out of HTTPS"
+        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/round", "$d/y", stop, { _ => })) == "Download failed: too many redirects"
+        assert failed(try download_file(sure, "$RELEASE_ORIGIN/files/missing", "$d/y", stop, { _ => })) == "Download failed (exit status: 8)"
+        assert failed(try download_file(wary, "$RELEASE_ORIGIN/files/redirect", "$d/y", stop, { _ => })) == "Download failed (exit status: 5)"
     }? } }
 }
 
@@ -153,46 +195,92 @@ test "a download that's stopped ends at once" {
         defer satchel.Stop.release(move stop)
         let from = std.sys.Clock.now()
         let come = 0u64
-        assert failed(try download_file(curl(d, server.port, true)?, "https://github.com/slow", "$d/x", stop, { n =>
+        assert failed(try download_file(curl(d, server.port, true)?, "$RELEASE_ORIGIN/files/slow", "$d/x", stop, { n =>
             come = n
             stop.set()
         })) == "Cancelled"
         assert come > 0 && come <= 5000 && std.sys.Clock.now() - from < 20_000_000_000
         // Stopped before it began: nothing runs.
-        assert got(try fetch_json(Fetcher { curl: "$d/none", wget: .None }, RELEASES_API, stop)) == "refused: Cancelled"
+        assert got_manifest(try fetch_manifest(Fetcher { curl: "$d/none", wget: .None }, manifest_url("stable"), .None, stop)) == "refused: Cancelled"
     }? } }
 }
 
-test "checks, downloads, unpacks and swaps on Linux" {
+test "checks, verifies exact size and SHA-256 before extraction, unpacks and swaps on Linux" {
     provide { satchel.Live, std.sys.SystemStdio, std.Unsafe } { if std.os.target() is .Linux && tools() { std.r#test.with_temp_dir("satchel_update_whole") { d =>
-        let arch = Target.current().arch
-        put(at(d, "answer.json"), "[{\"tag_name\": \"v99.0.0\", \"prerelease\": true, \"html_url\": \"https://github.com/r\", \"assets\": [{\"name\": \"satchel-99.0.0-linux-$arch.tar.gz\", \"browser_download_url\": \"https://github.com/package\", \"size\": 1}]}]")?
-        package(at(d, "package.tar.gz"), [("satchel-99.0.0/satchel", NEW_BIN)])?
-        let server = Server.start(d)?
-        defer server.stop()
         let stop = satchel.Stop.new()
         defer satchel.Stop.release(move stop)
+        let pkg = at(d, "package.tar.gz")
+        package(pkg, [("satchel-99.0.0/satchel", NEW_BIN)])?
+        let pkg_len = satchel.fs.metadata(pkg)?.len
+        let pkg_sha = sha256_file(pkg, stop)?
+        let .Some(tkey) = Target.current().key() else { fail refused("no target key") }
+        let dl_url = "$RELEASE_ORIGIN/files/ok/package.tar.gz"
+        put(at(d, "manifest.json"), "{\"version\":\"99.0.0\",\"published_at\":\"2026-12-30T00:00:00Z\",\"notes_url\":\"https://github.com/smrdotgg/satchel/releases/tag/v99.0.0\",\"rollout_percent\":100,\"required\":false,\"targets\":{\"$tkey\":{\"url\":\"$dl_url\",\"size\":$pkg_len,\"sha256\":\"$pkg_sha\"}}}")?
+        put(at(d, "staged.json"), "{\"version\":\"99.0.0\",\"rollout_percent\":25,\"required\":false,\"targets\":{\"$tkey\":{\"url\":\"$dl_url\",\"size\":$pkg_len,\"sha256\":\"$pkg_sha\"}}}")?
+
+        let server = Server.start(d)?
+        defer server.stop()
         let f = curl(d, server.port, true)?
-        assert check(f, false, stop)? is .UpToDate { .. }
-        let .Available(r) = check(f, true, stop)? else { fail refused("nothing offered") }
+
+        // 100% rollout does NOT lazily assign a rollout bucket.
+        let res = check(f, "stable", .None, .None, stop)?
+        assert res.etag == .Some("\"v99\"") && res.assigned_bucket is .None
+        let .Outcome(.Available(r)) = res.status else { fail refused("nothing offered") }
+
+        // Conditional re-check with ETag returns NotModified.
+        let res304 = check(f, "stable", res.etag.clone(), .None, stop)?
+        assert res304.status is .NotModified && res304.etag == .Some("\"v99\"") && res304.assigned_bucket is .None
+
+        // Unpublished channel (404) is treated gracefully as UpToDate.
+        let res404 = check(f, "missing", .None, .None, stop)?
+        assert res404.status == .Outcome(.UpToDate { latest: .None, url: RELEASES_PAGE }) && res404.etag is .None
+
+        // Staged rollout (25%) lazily assigns a bucket in 0..99 when none is stored.
+        let staged_res = check(f, "staged", .None, .None, stop)?
+        assert staged_res.assigned_bucket is .Some(b) && b < 100
+        // Passing an existing bucket does not re-assign one.
+        let staged_res2 = check(f, "staged", .None, .Some(10), stop)?
+        assert staged_res2.assigned_bucket is .None && staged_res2.status is .Outcome(.Available(_))
+
         satchel.fs.create_dir(at(d, "app"))?
         let exe = at(d, "app/satchel")
         put(exe, "old")?
+
+        // Size mismatch is rejected BEFORE extraction (binary stays untouched).
+        let bad_size = r.clone()
+        if bad_size.asset is .Some(a) {
+            let a2 = a.clone()
+            a2.size = pkg_len + 1
+            bad_size.asset = .Some(a2)
+        }
+        let saw_install = false
+        let err_size = try { let _ = install(f, bad_size, exe, stop, { g => if g is .Installing(_) { saw_install = true } })?; "" } catch { satchel.Refused { say } => say }
+        assert err_size.contains("size mismatch") && !saw_install && held(exe) == "old"
+
+        // SHA-256 mismatch is rejected BEFORE extraction (binary stays untouched).
+        let bad_sha = r.clone()
+        if bad_sha.asset is .Some(a) {
+            let a2 = a.clone()
+            a2.sha256 = HASH_A
+            bad_sha.asset = .Some(a2)
+        }
+        let err_sha = try { let _ = install(f, bad_sha, exe, stop, { g => if g is .Installing(_) { saw_install = true } })?; "" } catch { satchel.Refused { say } => say }
+        assert err_sha.contains("checksum mismatch") && !saw_install && held(exe) == "old"
+
+        // Matching size + SHA-256 succeeds and swaps atomically.
         let told: str = ""
         let (version, target) = install(f, r, exe, stop, { got => told.push(match got { .Downloaded(n) => "$n ", .Installing(v) => "installing $v", _ => "?" }) })?
         assert version == "99.0.0" && target == exe
-        assert told == "${satchel.fs.metadata(at(d, "package.tar.gz"))?.len} installing 99.0.0"
+        assert told == "$pkg_len installing 99.0.0"
         assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
         assert satchel.fs.metadata(exe)?.mode & 0o777 == 0o755
+
         // Unattended background downloads suppress `.Downloaded` progress callbacks while still
         // emitting `.Installing` and swapping cleanly.
         let silent: str = ""
         let (version2, target2) = install_with(f, r, exe, stop, false, { got => silent.push(match got { .Downloaded(_) => "D", .Installing(v) => "installing $v", _ => "?" }) })?
         assert version2 == "99.0.0" && target2 == exe && silent == "installing 99.0.0"
-        // A package that's damaged leaves the app as it was, and nothing beside it.
-        put(at(d, "package.tar.gz"), "not a package")?
-        assert (try install(f, r, exe, stop, { _ => })) is .Err(_)
-        assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
+
         // What was downloaded is gone.
         let mine = "satchel-update-${std.sys.Process.pid()}-"
         for n in satchel.fs.names_in(std.path.OsPath.from_str(std.sys.temp_dir()))? { assert !satchel.fs.lossy(n).starts_with(mine) }
@@ -203,19 +291,20 @@ test "wget stands in for curl, and is told to check certificates too" {
     provide { satchel.Live, std.Unsafe } { if !(std.os.target() is .Windows) { std.r#test.with_temp_dir("satchel_update_wget") { d =>
         let stop = satchel.Stop.new()
         defer satchel.Stop.release(move stop)
-        let f = Fetcher { curl: "$d/none", wget: .Some(script(d, "wget", "printf '%s\\n' \"$@\"")?) }
-        let args = fetch_json(f, RELEASES_API, stop)?
-        assert args.contains("--check-certificate\n") && args.contains("--https-only\n") && args.ends_with("$RELEASES_API\n")
+        let url = manifest_url("stable")
+        let f = Fetcher { curl: "$d/none", wget: .Some(script(d, "wget", "echo '  HTTP/1.1 200 OK' >&2; printf '%s\\n' \"$@\"")?) }
+        let .Body { json: args, .. } = fetch_manifest(f, url, .Some("\"tag\""), stop)? else { fail refused("expected body") }
+        assert args.contains("--check-certificate\n") && args.contains("--https-only\n") && args.contains("--header=If-None-Match: \"tag\"\n") && args.ends_with("$url\n")
         let neither = Fetcher { curl: "$d/none", wget: .Some("$d/nor-this") }
-        assert got(try fetch_json(neither, RELEASES_API, stop)) == "refused: Couldn't start $d/none (it isn't there) or $d/nor-this to check for updates"
-        assert got(try fetch_json(Fetcher { curl: "$d/none", wget: .None }, RELEASES_API, stop)) == "refused: Couldn't start $d/none: it isn't there"
+        assert got_manifest(try fetch_manifest(neither, url, .None, stop)) == "refused: Couldn't start $d/none (it isn't there) or $d/nor-this to check for updates"
+        assert got_manifest(try fetch_manifest(Fetcher { curl: "$d/none", wget: .None }, url, .None, stop)) == "refused: Couldn't start $d/none: it isn't there"
         // One that fails without a word, and one that complains.
         let quiet = Fetcher { curl: script(d, "quiet", "exit 7")?, wget: .None }
-        assert got(try fetch_json(quiet, RELEASES_API, stop)) == "refused: Request failed (exit status: 7)"
+        assert got_manifest(try fetch_manifest(quiet, url, .None, stop)) == "refused: Request failed (exit status: 7)"
         let loud = Fetcher { curl: script(d, "loud", "echo ' no network ' >&2; exit 6")?, wget: .None }
-        assert got(try fetch_json(loud, RELEASES_API, stop)) == "refused: no network"
+        assert got_manifest(try fetch_manifest(loud, url, .None, stop)) == "refused: no network"
         // More than any answer is.
         let endless = Fetcher { curl: script(d, "endless", "exec cat /dev/zero")?, wget: .None }
-        assert got(try fetch_json(endless, RELEASES_API, stop)) == "refused: GitHub's answer is too long"
+        assert got_manifest(try fetch_manifest(endless, url, .None, stop)) == "refused: Update server's answer is too long"
     }? } }
 }

@@ -2,8 +2,8 @@
 ///
 /// Owned once per [`satchel.app.App`] on a dedicated app-owned lane so multiple windows never
 /// duplicate checks or race while swapping the binary on disk. Every transition takes an explicit
-/// monotonic timestamp (`now_ns`), so scheduling, retries, cancellation, and installs are tested
-/// deterministically without network I/O.
+/// monotonic timestamp (`now_ns`), so scheduling, retries, cancellation, ETag reuse, and installs
+/// are tested deterministically without network I/O.
 namespace satchel.update
 
 /// Interval between automatic background update checks: 4 hours in nanoseconds.
@@ -17,6 +17,7 @@ priv const MAX_WAIT_MS: u64 = 1_000_000_000
 pub struct ReadyUpdate {
     pub version: str
     pub launch_target: std.path.OsPath
+    pub required: bool = false
 }
 
 /// Phase of the process-wide updater (owns ALL update installs — both background and manual).
@@ -25,7 +26,7 @@ pub enum AutoPhase {
     Idle
     Checking
     Downloading { release: AvailableRelease, done: u64, total: u64, manual: bool }
-    Installing { version: str, manual: bool }
+    Installing { version: str, manual: bool, required: bool = false }
     Ready(ReadyUpdate)
 }
 
@@ -34,10 +35,15 @@ pub enum AutoPhase {
 pub struct AutoUpdate {
     pub phase: AutoPhase = .Idle
     pub enabled: bool = true
-    pub include_prereleases: bool = true
     pub started: bool = false
     pub next_check_ns: Option<u64> = .None
-    /// True in tests, timing/benchmark runs, and unstamped dev builds so they never contact GitHub unprompted.
+    /// In-memory session `ETag` from the last up-to-date manifest check (never written to disk).
+    pub etag: Option<str> = .None
+    /// Sticky rollout cohort (`0..99`) from `settings.json`, if already assigned.
+    pub rollout_bucket: Option<u64> = .None
+    /// Release channel (`stable`, or `preview-<slug>` for branch previews).
+    pub channel: str = current_channel()
+    /// True in tests, timing/benchmark runs, and unstamped dev builds so they never contact the release server unprompted.
     pub suspended: bool = false
 }
 
@@ -48,31 +54,32 @@ pub fn AutoUpdate.ready(u: AutoUpdate) -> Option<ReadyUpdate> {
     if u.phase is .Ready(r) { .Some(r.clone()) } else { .None }
 }
 
+priv fn AutoUpdate.check_ask(u: AutoUpdate) -> Ask {
+    .Check { channel: u.channel.clone(), etag: u.etag.clone(), rollout_bucket: u.rollout_bucket }
+}
+
 /// Starts the background updater once after first paint and boot settings have settled.
 /// Returns the initial `.Check` ask when enabled, idle, and not suspended.
-pub fn AutoUpdate.start_after_boot(mut u: AutoUpdate, enabled: bool, include_prereleases: bool, now_ns: u64) -> Option<Ask> {
+pub fn AutoUpdate.start_after_boot(mut u: AutoUpdate, enabled: bool, rollout_bucket: Option<u64>, now_ns: u64) -> Option<Ask> {
     let _ = now_ns
     if u.suspended || u.started { return .None }
     u.started = true
     u.enabled = enabled
-    u.include_prereleases = include_prereleases
+    u.rollout_bucket = rollout_bucket
     if !enabled || !(u.phase is .Idle) { return .None }
     u.phase = .Checking
     u.next_check_ns = .None
-    .Some(.Check { include_prereleases })
+    .Some(u.check_ask())
 }
 
-/// Applies updated `updates.auto` and `updates.include_prereleases` settings.
+/// Applies updated `updates.auto` and `updates.rollout_bucket` settings.
 /// Returns `(cancel_lane, next_ask)`: disabling cancels automatic `.Checking`/`.Downloading`
-/// (never a manual download, never mid-swap `.Installing`, and never discards `.Ready`); turning
-/// pre-releases off while an automatic check or pre-release download is in flight cancels it and
-/// restarts a stable-only check; enabling while started and idle with no scheduled check kicks off
-/// a check immediately.
-pub fn AutoUpdate.configure(mut u: AutoUpdate, enabled: bool, include_prereleases: bool, now_ns: u64) -> (bool, Option<Ask>) {
+/// (never a manual download, never mid-swap `.Installing`, and never discards `.Ready`); enabling
+/// while started and idle with no scheduled check kicks off a check immediately.
+pub fn AutoUpdate.configure(mut u: AutoUpdate, enabled: bool, rollout_bucket: Option<u64>, now_ns: u64) -> (bool, Option<Ask>) {
     let _ = now_ns
-    let was_pre = u.include_prereleases
     u.enabled = enabled
-    u.include_prereleases = include_prereleases
+    u.rollout_bucket = rollout_bucket
     if !enabled {
         u.next_check_ns = .None
         if u.phase is .Checking || (u.phase is .Downloading { manual, .. } && !manual) {
@@ -81,20 +88,9 @@ pub fn AutoUpdate.configure(mut u: AutoUpdate, enabled: bool, include_prerelease
         }
         return (false, .None)
     }
-    if was_pre && !include_prereleases {
-        if u.phase is .Checking || (u.phase is .Downloading { release, manual, .. } && !manual && release.prerelease) {
-            u.next_check_ns = .None
-            if u.started && !u.suspended {
-                u.phase = .Checking
-                return (true, .Some(.Check { include_prereleases: false }))
-            }
-            u.phase = .Idle
-            return (true, .None)
-        }
-    }
     if u.started && !u.suspended && u.phase is .Idle && u.next_check_ns is .None {
         u.phase = .Checking
-        return (false, .Some(.Check { include_prereleases }))
+        return (false, .Some(u.check_ask()))
     }
     (false, .None)
 }
@@ -106,7 +102,7 @@ pub fn AutoUpdate.poll(mut u: AutoUpdate, now_ns: u64) -> Option<Ask> {
     if now_ns < due { return .None }
     u.phase = .Checking
     u.next_check_ns = .None
-    .Some(.Check { include_prereleases: u.include_prereleases })
+    .Some(u.check_ask())
 }
 
 /// Milliseconds until the next scheduled check (clamped to `[0, 1_000_000_000]`), or `None` when
@@ -127,26 +123,39 @@ pub fn AutoUpdate.wait_ms(u: AutoUpdate, now_ns: u64) -> Option<i32> {
 /// with a platform asset is found; returns `.Some(ready)` when installation succeeds.
 pub fn AutoUpdate.land(mut u: AutoUpdate, move got: Got, now_ns: u64) -> (Option<Ask>, Option<ReadyUpdate>) {
     match move got {
-        .Checked(.Ok(.Available(rel))) => {
-            if !u.enabled {
-                u.phase = .Idle
-                u.next_check_ns = .None
-                return (.None, .None)
+        .Checked(.Ok(res)) => {
+            if res.assigned_bucket is .Some(b) { u.rollout_bucket = .Some(b) }
+            match move res.status {
+                .NotModified => {
+                    u.schedule_idle(now_ns)
+                    (.None, .None)
+                }
+                .Outcome(.UpToDate { .. }) => {
+                    u.etag = res.etag
+                    u.schedule_idle(now_ns)
+                    (.None, .None)
+                }
+                .Outcome(.Available(rel)) => {
+                    if !u.enabled {
+                        u.phase = .Idle
+                        u.next_check_ns = .None
+                        return (.None, .None)
+                    }
+                    if rel.asset is .Some(asset) {
+                        // Do not cache the ETag until installed, so a failed or cancelled download retries cleanly.
+                        u.etag = .None
+                        let size = asset.size
+                        u.phase = .Downloading { release: rel.clone(), done: 0, total: size, manual: false }
+                        u.next_check_ns = .None
+                        return (.Some(.Install { release: rel, report_progress: false }), .None)
+                    }
+                    u.etag = res.etag
+                    u.schedule_idle(now_ns)
+                    (.None, .None)
+                }
             }
-            if rel.prerelease && !u.include_prereleases {
-                u.schedule_idle(now_ns)
-                return (.None, .None)
-            }
-            if rel.asset is .Some(asset) {
-                let size = asset.size
-                u.phase = .Downloading { release: rel.clone(), done: 0, total: size, manual: false }
-                u.next_check_ns = .None
-                return (.Some(.Install { release: rel, report_progress: false }), .None)
-            }
-            u.schedule_idle(now_ns)
-            (.None, .None)
         }
-        .Checked(.Ok(.UpToDate { .. })) | .Checked(.Err(_)) => {
+        .Checked(.Err(_)) => {
             u.schedule_idle(now_ns)
             (.None, .None)
         }
@@ -157,17 +166,19 @@ pub fn AutoUpdate.land(mut u: AutoUpdate, move got: Got, now_ns: u64) -> (Option
             (.None, .None)
         }
         .Installing(version) => {
-            let manual = if u.phase is .Downloading { manual, .. } { manual } else { false }
-            u.phase = .Installing { version, manual }
+            let (manual, required) = if u.phase is .Downloading { release, manual, .. } { (manual, release.required) } else { (false, false) }
+            u.phase = .Installing { version, manual, required }
             (.None, .None)
         }
         .Installed(.Ok((version, launch_target))) => {
-            let ready = ReadyUpdate { version, launch_target }
+            let required = if u.phase is .Installing { required, .. } { required } else { false }
+            let ready = ReadyUpdate { version, launch_target, required }
             u.phase = .Ready(ready.clone())
             u.next_check_ns = .None
             (.None, .Some(ready))
         }
         .Installed(.Err(_)) => {
+            u.etag = .None
             u.schedule_idle(now_ns)
             (.None, .None)
         }
@@ -182,6 +193,7 @@ pub fn AutoUpdate.start_manual_install(mut u: AutoUpdate, release: AvailableRele
     if u.phase is .Downloading { manual, .. } && manual { return .None }
     let .Some(asset) = release.asset else { return .None }
     let size = asset.size
+    u.etag = .None
     u.phase = .Downloading { release: release.clone(), done: 0, total: size, manual: true }
     u.next_check_ns = .None
     .Some(.Install { release: release.clone(), report_progress: true })

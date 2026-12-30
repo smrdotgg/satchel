@@ -199,7 +199,7 @@ test "json sets everything" {
               "jump": {"enabled": false, "exclude": ["/tmp/**"]},
               "search": {"cross_devices": true},
               "select": {"case_sensitive": true},
-              "updates": {"auto": false, "include_prereleases": false},
+              "updates": {"auto": false, "rollout_bucket": 42, "include_prereleases": false},
               "keys": {"file.duplicate": [], "app.palette": "ctrl+space", "file.trash": ["f8"],},
             }
             """)
@@ -218,7 +218,7 @@ test "json sets everything" {
         view_default: .Tiles
         icon_size: .Small
         updates_auto: false
-        updates_include_prereleases: false
+        updates_rollout_bucket: .Some(42)
         click_on_press: false
     }
     assert keys_of(c, .Duplicate) == [] && keys_of(c, .Palette) == ["ctrl+space"] && keys_of(c, .Trash) == ["f8"]
@@ -239,6 +239,15 @@ test "json sets everything" {
         let c = json(nothing)
         assert c.errors == [] && c.settings == Settings {} && keys_of(c, .Copy) == ["cmd+c"]
     }
+    // updates.rollout_bucket validates 0..=99, ignores null, and legacy include_prereleases stays silent.
+    assert json("{\"updates\": {\"rollout_bucket\": 0, \"include_prereleases\": true}}").errors == []
+    assert json("{\"updates\": {\"rollout_bucket\": 99}}").settings.updates_rollout_bucket == .Some(99)
+    assert json("{\"updates\": {\"rollout_bucket\": null}}").settings.updates_rollout_bucket is .None
+    for bad_b in ["-1", "100", "12.5", "\"50\"", "true"] {
+        let r = json("{\"updates\": {\"rollout_bucket\": $bad_b}}")
+        assert r.settings.updates_rollout_bucket is .None
+        assert r.errors == ["line 1: rollout_bucket should be a whole number from 0 to 99"]
+    }
 }
 
 test "the drives view and an empty folder as the start folder" {
@@ -257,6 +266,7 @@ test "a new file is the defaults" {
     let c = json(t)
     assert c.errors == [] && c.settings == Settings {} && keys_of(c, .Trash) == ["cmd+backspace", "delete"]
     assert !t.contains("//") && !t.contains(",\n}") && !t.contains(",\n  }")
+    assert !t.contains("rollout_bucket") && !t.contains("include_prereleases")
     let root = satchel.json.parse(t)?
     let .Some(sections) = root.as_table() else { assert false; return }
     assert sections.len() == SECTIONS.len()

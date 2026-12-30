@@ -45,8 +45,11 @@ pub fn UpdateBox.land(mut u: UpdateBox, move got: Got) -> bool {
             if done == n { return false }
             .Downloading { release: release.clone(), done: n, total }
         }
-        .Checked(.Ok(.UpToDate { latest, url })) => .UpToDate { latest, url }
-        .Checked(.Ok(.Available(r))) => .Available(r)
+        .Checked(.Ok(res)) => match move res.status {
+            .Outcome(.UpToDate { latest, url }) => .UpToDate { latest, url }
+            .Outcome(.Available(r)) => .Available(r)
+            .NotModified => .UpToDate { latest: .Some(current_version()), url: RELEASES_PAGE }
+        }
         .Checked(.Err(e)) => .Error { message: e.say, url: RELEASES_PAGE }
         .Installing(version) => .Installing { version }
         .Installed(.Ok((version, launch_target))) => .ReadyToRestart { version, launch_target }
@@ -75,11 +78,10 @@ pub fn UpdateBox.not_restarted(mut u: UpdateBox, why: str) {
     u.phase = .Error { message: "Update installed, but couldn't relaunch automatically ($why). Close and reopen Satchel.", url: RELEASES_PAGE }
 }
 
-/// Opens a release's page in the browser: the process to wait for ([`satchel.fs.open`]). Only a page of
-/// GitHub's: the address comes from what it answered, and goes to a program of the system's.
+/// Opens a release's page in the browser: the process to wait for ([`satchel.fs.open`]). Only a
+/// page on GitHub or `satchel.smr.gg`: the address comes from the manifest, and goes to a program
+/// of the system's.
 pub fn open_page(url: str) -> i32 needs { satchel.Os } fails { satchel.Refused } {
-    let plain = url.starts_with("https://github.com/")
-    for i in 0..url.len() { if url.byte(i) <= ' ' || url.byte(i) >= 127 || url.byte(i) == '"' || url.byte(i) == '\\' { plain = false } }
-    if !plain { fail refused("that isn't a page on GitHub") }
+    if !is_safe_page_url(url) { fail refused("that isn't a supported release page") }
     satchel.fs.open(std.path.OsPath.from_str(url))?
 }

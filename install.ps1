@@ -1,6 +1,6 @@
-# Installs Satchel on Windows, or updates it, from its newest release on GitHub:
+# Installs Satchel on Windows, or updates it, from release.smr.gg:
 #
-#   irm https://raw.githubusercontent.com/smrdotgg/satchel/main/install.ps1 | iex
+#   irm https://satchel.smr.gg/install.ps1 | iex
 #
 # Into %LOCALAPPDATA%\Programs\Satchel, with a Start menu shortcut. For this user, without
 # administrator rights. Settings and history stay as they are. macOS and Linux have install.sh.
@@ -8,45 +8,35 @@
 # Windows PowerShell 5.1 and PowerShell 7 alike, and under the Restricted execution policy a new
 # PC has: `iex` isn't stopped by it, but modules written as scripts are (Expand-Archive).
 #
-# SATCHEL_GITHUB_TOKEN: sent to GitHub's API with the one question asked there. Only CI needs it,
-# where many machines share an address and its hourly limit.
+# SATCHEL_CHANNEL: release channel to install from (default: stable; e.g. preview-<slug>).
 
 # In a scope of its own: `iex` runs in the caller's session, whose settings stay as they were.
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue' # 5.1's progress bar slows a download many times over
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $repo = 'smrdotgg/satchel'
+    $origin = 'https://satchel.smr.gg/release'
 
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Satchel needs 64-bit Windows.' }
 
-    # The highest version, not the first in the list, skipping tags that aren't versions
-    # (previews). GitHub's own "latest release" leaves out alphas, so far all of them.
-    $headers = @{}
-    if ($env:SATCHEL_GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:SATCHEL_GITHUB_TOKEN" }
-    $releases = Invoke-RestMethod "https://api.github.com/repos/$repo/releases" -Headers $headers -UseBasicParsing
-    $url = $null
-    $version = $null
-    $best = ''
-    foreach ($release in $releases) {
-        if ($release.tag_name -notmatch '^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') { continue }
-        $key = '{0:d5}{1:d5}{2:d5}' -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
-        $pre = $Matches[4]
-        if ($pre) {
-            foreach ($part in $pre.Split('.')) {
-                $key += '.' + $(if ($part -match '^\d+$') { '{0:d9}' -f [int]$part } else { $part })
-            }
-        } else {
-            $key += '~' # 0.1.0 comes after 0.1.0-alpha.9
-        }
-        $asset = $release.assets | Where-Object { $_.name -like 'satchel-*-windows-x86_64.zip' } | Select-Object -First 1
-        if ($asset -and [string]::CompareOrdinal($key, $best) -gt 0) {
-            $best = $key
-            $url = $asset.browser_download_url
-            $version = $release.tag_name.Substring(1)
-        }
+    $channel = if ($env:SATCHEL_CHANNEL) { $env:SATCHEL_CHANNEL } else { 'stable' }
+    if ($channel -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid SATCHEL_CHANNEL: $channel" }
+
+    $manifestUrl = "$origin/desktop/$channel.json"
+    $manifest = Invoke-RestMethod $manifestUrl -UseBasicParsing
+    $version = [string]$manifest.version
+    $target = $manifest.targets.'windows-x64'
+    if (-not $version -or -not $target -or -not $target.url) {
+        throw "Found no package for Windows at $manifestUrl"
     }
-    if (-not $url) { throw "Found no package for Windows at https://github.com/$repo/releases" }
+    $url = [string]$target.url
+    if ($url -notlike "$origin/*") {
+        throw "Refused download URL outside $origin/: $url"
+    }
+    $expectedSize = [int64]$target.size
+    $expectedSha = ([string]$target.sha256).ToLowerInvariant()
+    if ($expectedSize -le 0) { throw 'Invalid package size in manifest.' }
+    if ($expectedSha -notmatch '^[0-9a-f]{64}$') { throw 'Invalid SHA-256 in manifest.' }
 
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\Satchel'
     $exe = Join-Path $dir 'satchel.exe'
@@ -54,10 +44,33 @@
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('satchel-' + [Guid]::NewGuid())
     New-Item $tmp -ItemType Directory | Out-Null
     try {
-        Write-Host "Downloading $url"
-        Invoke-WebRequest $url -OutFile "$tmp\satchel.zip" -UseBasicParsing
+        $zip = "$tmp\satchel.zip"
+        Write-Host "Downloading Satchel $version ($url)"
+        Invoke-WebRequest $url -OutFile $zip -UseBasicParsing
+
+        # Verify exact size and SHA-256 using .NET BCL (works under Restricted policy on PS 5.1 & 7)
+        # before extracting or modifying the installed app.
+        $actualSize = (Get-Item -LiteralPath $zip).Length
+        if ($actualSize -ne $expectedSize) {
+            throw "Downloaded package size mismatch (got $actualSize bytes, expected $expectedSize)."
+        }
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [IO.File]::OpenRead($zip)
+            try {
+                $actualSha = ([BitConverter]::ToString($sha256.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+            } finally {
+                $stream.Dispose()
+            }
+        } finally {
+            $sha256.Dispose()
+        }
+        if ($actualSha -ne $expectedSha) {
+            throw 'Downloaded package checksum mismatch.'
+        }
+
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory("$tmp\satchel.zip", "$tmp\files")
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$tmp\files")
         $files = (Get-ChildItem "$tmp\files" -Filter satchel.exe -Recurse | Select-Object -First 1).DirectoryName
 
         # A running program can be renamed but not overwritten. Satchel deletes satchel.exe.old
