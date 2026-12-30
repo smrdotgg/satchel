@@ -353,7 +353,7 @@ test "a listing that lands ends it where it is" {
     assert chosen(s, rows) == [1, 2]
 }
 
-test "a click in empty space clears a multiple selection" {
+test "a click in empty space deselects both single and multiple selections" {
     let rows = sized(100)
     let s = marking([5, 6], rows)
     // On a row, or with ⇧ or ⌘: it doesn't.
@@ -362,14 +362,58 @@ test "a click in empty space clears a multiple selection" {
     let shifted = pressed(.Add, true, false, s)
     assert !shifted.release(false, 1, mut s, rows)
     shifted.click_empty(mut s)
+    let toggled = pressed(.Toggle, true, false, s)
+    assert !toggled.release(false, 1, mut s, rows)
+    toggled.click_empty(mut s)
     assert chosen(s, rows) == [5, 6]
     // The pointer was lost: it doesn't.
     let lost = pressed(.Replace, true, false, s)
     assert !lost.release(true, 1, mut s, rows)
     assert chosen(s, rows) == [5, 6]
+    // Plain empty-space click deselects multi-selection completely.
     let b = pressed(.Replace, true, false, s)
     assert !b.release(false, 1, mut s, rows)
-    assert chosen(s, rows) == [0]
+    assert chosen(s, rows) == [] && s.none && s.marked.is_empty()
+    // Single selection: Shift/Cmd empty-space click preserves it; plain empty-space click deselects it.
+    s.select(4, rows)
+    assert chosen(s, rows) == [4] && !s.none
+    let shifted = pressed(.Add, true, false, s)
+    shifted.click_empty(mut s)
+    let toggled = pressed(.Toggle, true, false, s)
+    toggled.click_empty(mut s)
+    assert chosen(s, rows) == [4] && !s.none
+    let b = pressed(.Replace, true, false, s)
+    assert !b.release(false, 1, mut s, rows)
+    assert chosen(s, rows) == [] && s.none && s.sel == 4
+}
+
+/// Pressing in empty space with click_on_press deselects immediately, dragging >= 6 pt restores
+/// the pre-press selection before applying the band, and Esc restores the original selection.
+test "click_on_press empty press then drag then Esc restores prior single and multi selection" {
+    let rows = sized(100)
+    // Single selection: Replace and Add both restore the prior single selection on Esc.
+    for mode in [Mode.Replace, Mode.Add] {
+        let s = satchel.select.Selection.new()
+        s.select(4, rows)
+        let b = pressed(mode, true, true, s)
+        b.click_empty(mut s)
+        if mode is .Replace { assert s.none && chosen(s, rows) == [] } else { assert !s.none && chosen(s, rows) == [4] }
+        assert b.drag([110.0, 100.0], 0.0, 25.0, 1, 0.0, mut s, rows) == .To { scroll: .None }
+        if mode is .Replace { assert chosen(s, rows) == [1, 2] } else { assert chosen(s, rows) == [1, 2, 4] }
+        assert !b.release(true, 1, mut s, rows)
+        assert !s.none && s.marked.is_empty() && s.sel == 4 && s.anchor == 4 && chosen(s, rows) == [4]
+    }
+    // Multi-selection: press deselects immediately, drag selects band, Esc restores multi-selection.
+    let s = marking([5, 6], rows)
+    s.sel = 6
+    s.anchor = 5
+    let b = pressed(.Replace, true, true, s)
+    b.click_empty(mut s)
+    assert s.none && chosen(s, rows) == []
+    assert b.drag([110.0, 100.0], 0.0, 25.0, 1, 0.0, mut s, rows) == .To { scroll: .None }
+    assert chosen(s, rows) == [1, 2]
+    assert !b.release(true, 1, mut s, rows)
+    assert !s.none && chosen(s, rows) == [5, 6] && s.sel == 6 && s.anchor == 5
 }
 
 /// A rectangle over 400,000 of 500,000 rows grows and shrinks a row at a time: no memory taken, and

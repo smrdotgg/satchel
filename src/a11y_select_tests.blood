@@ -46,11 +46,11 @@ test "a rectangle from an empty part selects the rows it touches, and a click th
         let below = (last.x + 200.0, last.y + last.h * 3.0)
         d.drag(below, [down_by(below, 0.0, -20.0), (below.0 - 50.0, d.row("f10.txt").y + 5.0)])
         assert d.picked() == numbers(10, 11) && d.rig.cursor() == "f10.txt"
-        // A click on one of them moves the cursor there and keeps them; one below the rows lets go of them.
+        // A click on one of them moves the cursor there and keeps them; one below the rows deselects everything.
         d.click(d.on_row("f11.txt").1)
         assert d.picked() == numbers(10, 11) && d.rig.cursor() == "f11.txt"
         d.click(below)
-        assert d.rig.s.panes[0].f.selection.marked.is_empty()
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none && d.rig.s.panes[0].f.selection.marked.is_empty()
         assert d.idle()
     }
 }
@@ -247,12 +247,12 @@ test "a rectangle starts from the selection before its own press, and Esc puts t
         d.key("escape")
         assert d.picked() == " f01.txt f04.txt" && d.rig.cursor() == before
         d.up(to)
-        // A press in empty space lets go of the selection as it goes down.
+        // A press in empty space deselects everything as it goes down.
         two(mut d)
         let last = d.row("f11.txt")
         let below = (last.x + 200.0, last.y + last.h * 3.0)
         d.down(below)
-        assert d.rig.s.panes[0].f.selection.marked.is_empty()
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none && d.rig.s.panes[0].f.selection.marked.is_empty()
         d.up(below)
     }
 }
@@ -348,5 +348,157 @@ test "with clicks acting on the release, everything waits for it" {
         d.up(at)
         d.settle()
         assert d.rig.at() == d.rig.path("d/a-dir")
+    }
+}
+
+test "clicking empty space in list view deselects single and multi selection, survives reload and tab switch, and respects modifiers" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-empty-list", 6)?
+        defer d.close()
+        let last = d.row("f05.txt")
+        let below = (last.x + 120.0, last.y + last.h * 3.0)
+        // Single selection deselected on empty-space click, screen reader announces "Nothing selected".
+        d.click(d.on_row("f02.txt").0)
+        assert d.picked() == " f02.txt" && !d.rig.s.panes[0].f.selection.none
+        d.click(below)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none && d.last() == "Nothing selected"
+        // Stays deselected through reload and tab switch.
+        d.run(.Reload)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        d.run(.NewTab)
+        d.run(.PrevTab)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        // Arrow key re-selects cleanly from cursor position.
+        d.key("down")
+        assert d.picked() == " f03.txt" && !d.rig.s.panes[0].f.selection.none
+        // Multi-selection deselected on empty-space click.
+        two(mut d)
+        d.click(below)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        // Shift-click, Cmd-click, and right-click in empty space preserve single and multi selection.
+        d.click(d.on_row("f03.txt").0)
+        d.held = SHIFT
+        d.click(below)
+        assert d.picked() == " f03.txt"
+        d.held = CMD
+        d.click(below)
+        assert d.picked() == " f03.txt"
+        d.held = 0
+        d.right(below)
+        assert d.rig.s.menu is .Some(_) && d.picked() == " f03.txt"
+        d.key("escape")
+        two(mut d)
+        d.held = SHIFT
+        d.click(below)
+        assert d.picked() == " f01.txt f04.txt"
+        d.held = CMD
+        d.click(below)
+        assert d.picked() == " f01.txt f04.txt"
+        d.held = 0
+        d.right(below)
+        assert d.rig.s.menu is .Some(_) && d.picked() == " f01.txt f04.txt"
+        d.key("escape")
+        // Pressing in empty space with click_on_press deselects, dragging and pressing Esc restores single selection.
+        d.click(d.on_row("f02.txt").0)
+        d.down(below)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        d.glide(down_by(below, 0.0, -20.0))
+        d.glide((below.0 - 40.0, d.row("f04.txt").y + 5.0))
+        assert d.picked() == " f04.txt f05.txt"
+        d.key("escape")
+        assert d.picked() == " f02.txt" && !d.rig.s.panes[0].f.selection.none
+        d.up((below.0 - 40.0, d.row("f04.txt").y + 5.0))
+        // With click_on_press = false, empty-space click deselects on mouse-up rather than mouse-down.
+        d.rig.s.settings.click_on_press = false
+        d.show()
+        d.click(d.on_row("f03.txt").0)
+        assert d.picked() == " f03.txt"
+        d.down(below)
+        assert d.picked() == " f03.txt" && !d.rig.s.panes[0].f.selection.none
+        d.up(below)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none && d.rig.s.band is .None
+        assert d.idle()
+    }
+}
+
+test "clicking empty space in Icons and Tiles views deselects" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = many("satchel-a11y-empty-grid", 6)?
+        defer d.close()
+        // Icons view: click below rows and in gutter between icons.
+        d.run(.AsIcons)
+        d.click(middle_of(d.row("f01.txt")))
+        assert d.picked() == " f01.txt"
+        let list = d.place("list-0")
+        let below = (list.x + 100.0, list.bottom() - 20.0)
+        d.click(below)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        // Gutter between f00 and f01.
+        d.click(middle_of(d.row("f02.txt")))
+        assert d.picked() == " f02.txt"
+        let (a, b) = (d.row("f00.txt"), d.row("f01.txt"))
+        let gutter = ((a.right() + b.x) / 2.0, a.y + a.h / 2.0)
+        d.click(gutter)
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        // Tiles view: click below rows and in gutter between tiles.
+        d.run(.AsTiles)
+        d.click(middle_of(d.row("f01.txt")))
+        assert d.picked() == " f01.txt"
+        let list = d.place("list-0")
+        d.click((list.x + 100.0, list.bottom() - 20.0))
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        d.click(middle_of(d.row("f00.txt")))
+        assert d.picked() == " f00.txt"
+        let (a, b) = (d.row("f00.txt"), d.row("f01.txt"))
+        d.click(((a.right() + b.x) / 2.0, a.y + a.h / 2.0))
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+        assert d.idle()
+    }
+}
+
+test "clicking empty space during inline rename commits and deselects, or keeps rename open while busy" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for on_press in [true, false] {
+            let d = many("satchel-a11y-empty-rename-$on_press", 4)?
+            defer d.close()
+            d.rig.s.settings.click_on_press = on_press
+            d.show()
+            let last = d.row("f03.txt")
+            let below = (last.x + 120.0, last.y + last.h * 3.0)
+            // Start rename on f01.txt, type new name, click empty space -> commits and deselects.
+            d.click(d.on_row("f01.txt").0)
+            d.key("f2")
+            assert d.rig.s.rename is .Some(_)
+            d.type("renamed")
+            d.click(below)
+            d.settle()
+            assert d.rig.s.rename is .None && d.rig.s.band is .None
+            assert d.has("d/renamed.txt") && !d.has("d/f01.txt")
+            assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
+            // While another file operation is busy, clicking empty space keeps rename open without deselecting.
+            d.click(d.on_row("f02.txt").0)
+            d.rig.app.desk.hold(true)
+            d.rig.run(.Duplicate)
+            d.click(d.on_row("f00.txt").0)
+            d.key("f2")
+            assert d.rig.s.rename is .Some(_)
+            d.type("blocked")
+            d.click(below)
+            assert d.rig.s.rename is .Some(_) && d.picked() == " f00.txt" && !d.rig.s.panes[0].f.selection.none && d.rig.s.band is .None
+            d.rig.app.desk.hold(false)
+            d.settle()
+            d.key("escape")
+        }
+        // Clicking empty space in search results takes keyboard focus out of the search box and deselects.
+        let d = many("satchel-a11y-empty-search", 4)?
+        defer d.close()
+        d.run(.Search)
+        d.type("f0")
+        d.settle()
+        assert d.rig.s.panes[0].f.search is .Some(q) && q.focused
+        let list = d.place("list-0")
+        d.click((list.x + 120.0, list.bottom() - 20.0))
+        assert d.rig.s.panes[0].f.search is .Some(q) && !q.focused
+        assert d.picked() == "" && d.rig.s.panes[0].f.selection.none
     }
 }

@@ -237,7 +237,7 @@ fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel
     }
     let .Some(i) = p.item else {
         s.held = .Some(held)
-        if s.clicks.click_down(on_press) { s.click_room(ix) }
+        if s.clicks.click_down(on_press) { s.click_room(mut app, ix) }
         return
     }
     s.clicks.clicks_done()
@@ -250,8 +250,11 @@ fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel
     s.held = .Some(held)
 }
 
-/// A click in a list's empty space.
-priv fn State.click_room(mut s: State, ix: u64) {
+/// A click in a list's empty space: commits an inline rename first, takes keyboard focus out of the
+/// search box, then deselects. Stops while a rename can't commit (another file op is running).
+priv fn State.click_room(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
+    if !s.rename_let_go(mut app) { return }
+    s.focus_results(ix)
     if std.mem.take(mut s.band) is .Some(took) {
         let b = move took
         b.click_empty(mut s.panes[ix].f.selection)
@@ -332,6 +335,13 @@ fn State.list_up(mut s: State, mut app: App, id: u64, p: satchel.view.Spot, x: f
         .Room { pane, i, version } => {
             if std.mem.take(mut s.band) is .Some(took) {
                 let b = move took
+                if !b.moved && b.on_empty {
+                    if !s.clicks.click_over(p.now) && s.panes[ix].f.version == b.version && s.rename_let_go(mut app) {
+                        s.focus_results(ix)
+                        b.click_empty(mut s.panes[ix].f.selection)
+                    }
+                    return
+                }
                 // The release of a rectangle isn't a click.
                 if b.release(false, s.panes[ix].f.version, mut s.panes[ix].f.selection, s.panes[ix].f.visible) { return }
             }

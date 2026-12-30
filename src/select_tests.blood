@@ -215,3 +215,32 @@ test "clicks, ⌘-clicks, ⇧ ranges and arrows" {
     s.select_all(none)
     assert s.count(none) == 0 && s.invert_selection(none) == 0
 }
+
+test "deselect clears single and multi selections, is idempotent, and arrows re-select" {
+    let rows = shown(FILES, false, "")
+    let s = Selection.new()
+    // Single selection: deselect clears it, keeps cursor/anchor, and bumps picks.
+    s.select(3, rows)
+    let picks = s.picks
+    s.deselect()
+    assert s.none && s.marked.is_empty() && s.count(rows) == 0 && s.selected_row(rows) is .None
+    assert !s.is_selected(3) && s.sel == 3 && s.anchor == 3 && s.picks == picks + 1
+    // Idempotent when already deselected: picks stays unchanged.
+    s.deselect()
+    assert s.none && s.marked.is_empty() && s.sel == 3 && s.anchor == 3 && s.picks == picks + 1
+    // Multi-selection: deselect clears everything and bumps picks once.
+    s.select(1, rows)
+    s.extend_to(4, rows)
+    assert s.count(rows) == 4 && s.sel == 4 && s.anchor == 1
+    let picks = s.picks
+    s.deselect()
+    assert s.none && s.marked.is_empty() && s.count(rows) == 0 && s.selected_row(rows) is .None
+    assert s.sel == 4 && s.anchor == 1 && s.picks == picks + 1
+    // Arrow keys re-select cleanly from the cursor/anchor.
+    s.step(1, false, rows)
+    assert !s.none && s.sel == 5 && s.count(rows) == 1 && s.is_selected(5)
+    s.deselect()
+    assert s.none && s.sel == 5 && s.anchor == 5
+    s.step(-1, true, rows)
+    assert !s.none && s.sel == 4 && s.anchor == 5 && s.count(rows) == 2 && s.is_selected(4) && s.is_selected(5)
+}
