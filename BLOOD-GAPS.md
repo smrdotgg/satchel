@@ -188,9 +188,11 @@ Everything here is worked around in `src/host/`; nothing in `pkg/` is touched.
 
 ### macOS (tests only: nobody has used a window there)
 
-- **Buttons, drops, drags out.** `ui`'s view answers none of AppKit's messages for them. Satchel
-  adds the methods to `ui`'s own classes at run time (`src/host/mac_taught.blood`), and AppKit
-  then calls Satchel. If `ui` grows one of them itself, `ui`'s wins.
+- **Buttons, drops, drags out.** `ui` handles left, right and middle clicks itself, and drops
+  mouse Back and Forward (`buttonNumber` 3 and 4). Satchel installs an AppKit local event monitor
+  (`NSEvent addLocalMonitorForEventsMatchingMask:handler:`) for Back and Forward
+  (`src/host/mac.blood`), and adds drop methods to `ui`'s window delegate class at run time
+  (`src/host/mac_taught.blood`). If `ui` grows one of those delegate methods itself, `ui`'s wins.
 - **A drag of Satchel's own over its own windows.** AppKit may hold on to the loop until the button
   comes up. If it does, the drop still arrives, but the row under the pointer isn't lit on the way
   and `Host.hover`'s answer isn't asked for. A real Mac has to say.

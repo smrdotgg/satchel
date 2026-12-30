@@ -1,14 +1,12 @@
-/// The methods Satchel adds to `ui`'s window and view, and to its own drag source. AppKit calls
-/// them on the main thread, from inside `ui`'s poll or the wait.
+/// The callbacks Satchel hands to AppKit: the local event monitor for mouse side buttons, the
+/// methods added to `ui`'s window delegate for drops, and its own drag source. AppKit calls them
+/// on the main thread, from inside `ui`'s poll or the wait.
 namespace satchel.host
 
 /// Their addresses, to hand to AppKit.
 @target(os: "macos")
 pub shareable extern service Taught {
-    @c_symbol("satchel_right_down") fn right_down() -> std.ffi.CFn<u64>;
-    @c_symbol("satchel_right_up") fn right_up() -> std.ffi.CFn<u64>;
-    @c_symbol("satchel_other_down") fn other_down() -> std.ffi.CFn<u64>;
-    @c_symbol("satchel_other_up") fn other_up() -> std.ffi.CFn<u64>;
+    @c_symbol("satchel_side_mouse") fn side_mouse() -> std.ffi.CFn<fn(u64, u64) -> u64>;
     @c_symbol("satchel_drag_in") fn drag_in() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_drag_over") fn drag_over() -> std.ffi.CFn<u64>;
     @c_symbol("satchel_drag_out") fn drag_out() -> std.ffi.CFn<u64>;
@@ -19,39 +17,26 @@ pub shareable extern service Taught {
     @c_symbol("satchel_drag_ended") fn drag_ended() -> std.ffi.CFn<u64>;
 }
 
+/// AppKit local event monitor callback (`NSEvent * (^)(NSEvent *)`) for `otherMouseDown` and
+/// `otherMouseUp`. Consumes Back (`buttonNumber == 3`) and Forward (`4`) on Satchel's windows,
+/// leaving Middle (`2`) and all other events untouched for `ui`.
 @target(os: "macos")
-@c_fn("satchel_right_down")
-pub fn right_down(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { knob(view, event, .Right, true) } }
-
-@target(os: "macos")
-@c_fn("satchel_right_up")
-pub fn right_up(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { knob(view, event, .Right, false) } }
-
-@target(os: "macos")
-@c_fn("satchel_other_down")
-pub fn other_down(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { other(view, event, true) } }
-
-@target(os: "macos")
-@c_fn("satchel_other_up")
-pub fn other_up(view: u64, cmd: u64, event: u64) { provide { satchel.Live, std.Unsafe } { other(view, event, false) } }
-
-priv fn other(view: u64, event: u64, down: bool) needs { satchel.Os } {
-    if !(std.os.target() is .MacOs) { return }
-    match Cocoa.get(event, sel(c"buttonNumber")) {
-        2 => knob(view, event, .Middle, down)
-        3 => knob(view, event, .Back, down)
-        4 => knob(view, event, .Forward, down)
-        _ => ()
+@c_fn("satchel_side_mouse")
+pub fn side_mouse(block: u64, event: u64) -> u64 {
+    provide { satchel.Live, std.Unsafe } {
+        if side_mouse_event(std.ffi.Ptr.from_raw<u64>(block).read_at(4), event) { 0u64 } else { event }
     }
 }
 
-priv fn knob(view: u64, event: u64, knob: Knob, down: bool) needs { satchel.Os } {
-    if !(std.os.target() is .MacOs) { return }
-    let post = post_of(view)
-    if post == 0 { return }
-    let at = Cocoa.convert(view, sel(c"convertPoint:fromView:"), Cocoa.spot(event, sel(c"locationInWindow")), 0)
-    let press = Press { win: Cocoa.get(view, sel(c"window")), knob, down, x: at.x.to_f32(), y: at.y.to_f32(), mods: mac_mods(Cocoa.get(event, sel(c"modifierFlags"))) }
+priv fn side_mouse_event(post: u64, event: u64) -> bool needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) || post == 0 || event == 0 { return false }
+    let .Some((knob, down)) = mac_side_knob(Cocoa.get(event, sel(c"type")), Cocoa.get(event, sel(c"buttonNumber"))) else { return false }
+    let win = Cocoa.get(event, sel(c"window"))
+    let .Some(w) = post_seen(post, win) else { return false }
+    let at = if w.view != 0 { Cocoa.convert(w.view, sel(c"convertPoint:fromView:"), Cocoa.spot(event, sel(c"locationInWindow")), 0) } else { Spot {} }
+    let press = Press { win, knob, down, x: at.x.to_f32(), y: at.y.to_f32(), mods: mac_mods(Cocoa.get(event, sel(c"modifierFlags"))) }
     post_put(post, .Press(press))
+    true
 }
 
 @target(os: "macos")

@@ -111,6 +111,24 @@ test "the Mac's modifiers in ui's bits" {
     assert mac_mods(0x1_0108) == 0
 }
 
+test "the Mac's side mouse buttons classify Back and Forward without duplicating Middle" {
+    assert MASK_OTHER_MOUSE == ((1u64 << 25) | (1u64 << 26))
+    assert mac_side_knob(EV_OTHER_DOWN, 3) == .Some((.Back, true))
+    assert mac_side_knob(EV_OTHER_UP, 3) == .Some((.Back, false))
+    assert mac_side_knob(EV_OTHER_DOWN, 4) == .Some((.Forward, true))
+    assert mac_side_knob(EV_OTHER_UP, 4) == .Some((.Forward, false))
+    // Left, right, middle (`ui` handles those) and unknown button numbers are left alone.
+    for btn in [0u64, 1, 2, 5, 99] {
+        assert mac_side_knob(EV_OTHER_DOWN, btn) is .None
+        assert mac_side_knob(EV_OTHER_UP, btn) is .None
+    }
+    // Non-otherMouse events (e.g. LeftMouseDown=1, RightMouseDown=3, OtherMouseDragged=27) are ignored.
+    for kind in [1u64, 2, 3, 4, 27] {
+        assert mac_side_knob(kind, 3) is .None
+        assert mac_side_knob(kind, 4) is .None
+    }
+}
+
 /// What `bytes` say as UTF-16.
 fn wide_said(bytes: [u8]) -> str {
     let units: Vec<u16> = [bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8) for i in 0..bytes.len() / 2]
