@@ -343,3 +343,23 @@ test "a row's colours say what it is" {
     let w_cell = cell_shade(Mark { selected: true, ..m }, win)
     assert w_cell.edge_w == 1.0 && w_cell.fill.a > 0.0
 }
+
+test "a name starts past its folder's mark, which with Windows' rows is an icon clear of the one at the edge" {
+    let mac = look(.Blue, true, true, Faces.system()).in_mode(.MacOs)
+    let win = mac.in_mode(.Windows)
+    let one = Advances { ascii: [1.0; 95], signs: [1.0; 6], other: 1.0 }
+    assert mac.mark_w() == 16.0 && win.mark_w() == 20.0
+    let cols: [Col; 1] = [Col { text: "", w: 80.0 }]
+    for px in [12.0f32, COL_PX] {
+        let f = FileRow { name: "notes", folder: true, px, mark: Mark {} }
+        // What the name has and what's beside it are the row's whole width.
+        for l in [mac, win] {
+            assert f.room(300.0, cols, l) + 2.0 * px + l.mark_w() + 80.0 + COL_GAP == 300.0 && f.room(20.0, cols, l) == 0.0
+            assert f.name_end(100.0, one, l) == px + l.mark_w() + 5.0 && f.name_end(3.0, one, l) == px + l.mark_w() + 3.0
+            // A file's name is where a folder's is.
+            assert FileRow { name: "notes", px, mark: Mark {} }.name_end(100.0, one, l) == f.name_end(100.0, one, l)
+        }
+        // The mark of a selected row ends 5 points in.
+        assert px - 5.0 >= 5.0 && win.mark_w() - ROW_ICON >= 5.0
+    }
+}

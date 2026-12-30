@@ -47,7 +47,8 @@ pub fn State.apply_settings(mut s: State, mut app: App, c: satchel.config.Config
     s.reveal()
     if new.style.labels != old.style.labels && s.panes[s.active].f.is_drives() { s.fx.push(.Title(title_in(s.panes[s.active].f.cwd, new.style.labels))) }
     if say { s.note = .Some(c.summary() ?? "Settings reloaded") }
-    if new.scale != old.scale { s.scale_set = true }
+    let scale_changed = new.scale != old.scale
+    if scale_changed { s.scale_set = true }
     if c.user_keys != s.user_keys { s.keys_set = true }
     if new.style != old.style { s.style_set = true }
     let tree_off = old.style.sidebar is .Tree && !(new.style.sidebar is .Tree)
@@ -55,7 +56,10 @@ pub fn State.apply_settings(mut s: State, mut app: App, c: satchel.config.Config
     s.user_keys = c.user_keys.clone()
     s.settings = move new
     if tree_off { s.clear_tree(app) }
-    else if hidden_changed { s.refresh_tree_all(mut app) }
+    else {
+        if scale_changed && s.tree_focus is .Some(_) { s.tree_reveal = true }
+        if hidden_changed { s.refresh_tree_all(mut app) }
+    }
 }
 
 /// Makes Satchel the default for folders, or puts the old default back, on a worker: it writes files,

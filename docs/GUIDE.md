@@ -381,7 +381,7 @@ when its cell leaves the screen, and scrolling back decodes it again.
 
 **Drag-select:** press in empty space and drag to draw a selection rectangle; everything it
 touches is selected as it moves. Empty space is the room after an unselected row's name (its
-Kind, Size and Date cells too, and its ▸), the space below the rows, and the gutters between
+Kind, Size and Date cells too), the space below the rows, and the gutters between
 icons. A press
 on a name or icon, or anywhere on a row that's already selected, still acts on the item (a drag
 drags files). ⇧ adds what the rectangle touches to the selection; ⌘ (Ctrl) toggles it; Esc puts
@@ -562,6 +562,11 @@ The sidebar lists **Favorites**, in your order, then **Locations**, the volumes 
   watched. Those that are open are read again by ⌘R, when hidden files are shown or hidden, and after
   Satchel changes something in them. The first 500 folders in each show, and "+12 more…" goes to the folder for the
   rest. However many there are, only the rows near those on screen are built.
+  **Focus Sidebar** (⇧⌘E, Ctrl+Shift+E) puts the keys on the tree: ↑↓, Page Up and Down, Home and End move,
+  → and ← open and close a folder or go in and out of it, Space opens or closes it, a letter goes to the next
+  name that starts with it, Enter goes to the folder, and Esc or Tab goes back to the files. The row the keys
+  are on has a ring; the folder on screen keeps its fill, tinted when it's the same row. The files'
+  selection is grey meanwhile.
 - **Disk images** (`.dmg`, on macOS): the mounted ones are kept apart from the drives, under a
   heading of their own in the sidebar and in Drives. There each is a low chip with the app's icon
   (or a drawn disc), its name, its size and "Read-only", but no usage bar: an image is made as big
@@ -1180,6 +1185,7 @@ sync, `SATCHEL_WRITE_GUIDE=1 blood test src/commands_tests.blood` rewrites it):
 | Move Tab to Other Pane | ⇧⌘\ | Ctrl+Shift+\ | `tab.move_to_other_pane` |
 | Split View (Toggle) | ⌘\ | Ctrl+\ | `pane.split` |
 | Switch to Other Pane | ⇥ | Tab | `pane.switch` |
+| Focus Sidebar | ⇧⌘E | Ctrl+Shift+E | `sidebar.focus` |
 | Add to Sidebar | ⇧⌘B | Ctrl+Shift+B | `sidebar.add` |
 | Remove from Sidebar |  |  | `sidebar.remove` |
 | Eject | ⌘E | Ctrl+E | `volume.eject` |
@@ -1274,7 +1280,7 @@ Windows to set all five again.
 | Sidebar (`sidebar`) | Places (`places`) | File tree (`tree`) |
 | Tab bar (`tabs`) | Below path (`below`) | Top (`above`) |
 | Address bar (`address_bar`) | Flat, the view switcher beside it (`flat`) | Framed, the view switcher in the status bar (`framed`) |
-| Rows & chrome (`row_style`) | Striped rows, solid selection (`macos`) | No stripes, a mark at the left edge, crisper corners (`windows`) |
+| Rows & chrome (`row_style`) | Striped rows, solid selection, ▸ on folders (`macos`) | No stripes, a mark at the left edge, folder icons, crisper corners (`windows`) |
 | Labels & shortcuts (`labels`) | Favorites, Drives, Get Info (`macos`) | Quick access, This PC, Properties; starts in This PC; `Alt+Enter`, `Alt+D`, `F4` (`windows`) |
 
 **Everything is in one JSON file**, `settings.json`, keybindings included, so you can keep it with

@@ -28,6 +28,10 @@ pub struct Heard {
     priv said: str = ""
     priv cwd: Option<std.path.OsPath> = .None
     priv total: str = ""
+    /// What was last announced for the focused sidebar file-tree row.
+    priv tree_on: bool = false
+    priv tree_cur: Option<satchel.tree.TreeCursor> = .None
+    priv tree_said: str = ""
 }
 
 pub fn Heard.new() -> Heard { Heard {} }
@@ -40,6 +44,7 @@ priv struct Item { pane: u64, version: u64, sel: u64, none: bool, marked: u64, o
 pub fn Heard.next(mut h: Heard, s: satchel.app.State, app: satchel.app.App) -> Vec<Said> {
     let out: Vec<Said> = []
     h.of_card(s, app, mut out)
+    h.of_tree(s, mut out)
     h.of_list(s, mut out)
     if s.note is .Some(n) { if n != h.note { out.push(Said { text: n.clone(), polite: s.alert != s.note }) } }
     h.note = s.note.clone() ?? ""
@@ -163,10 +168,40 @@ priv fn shortcut_open(s: satchel.app.State) -> bool { s.prefs is .Some(b) && b.t
 
 priv fn placed_in(what: str, i: u64, n: u64) -> str { "$what, ${i + 1} of $n" }
 
+/// The focused row of the sidebar file tree, while the tree holds keyboard focus.
+priv fn Heard.of_tree(mut h: Heard, s: satchel.app.State, mut out: Vec<Said>) {
+    if !s.tree_focused() {
+        h.tree_on = false
+        h.tree_cur = .None
+        h.tree_said = ""
+        return
+    }
+    let .Some(cur) = s.tree_focus.clone() else { return }
+    let .Some(row) = s.tree.row_for_cursor(s.volumes, s.boot_name, cur.clone()) else { return }
+    let text = tree_row_says(row)
+    let same_cur = h.tree_cur is .Some(prev) && satchel.tree.TreeCursor.eq(prev, cur)
+    if h.tree_on && same_cur && h.tree_said == text { return }
+    h.tree_on = true
+    h.tree_cur = .Some(move cur)
+    h.tree_said = text.clone()
+    out.push(Said { text: move text })
+}
+
+priv fn tree_row_says(row: satchel.tree.FlatRow) -> str {
+    let level = row.depth + 1
+    let state = if !row.expandable { "" } else if row.expanded { ", expanded" } else { ", collapsed" }
+    match row.kind {
+        .Root { name, .. } => "$name, folder$state, level $level"
+        .Folder { name, .. } => "$name, folder$state, level $level"
+        .More { parent, count } => "+$count more, open ${satchel.folder.tab_label(parent)}, level $level"
+        _ => ""
+    }
+}
+
 /// The item the cursor is on, while the keys are the list's.
 priv fn Heard.of_list(mut h: Heard, s: satchel.app.State, mut out: Vec<Said>) {
     let f = s.panes[s.active].f
-    let on = !s.carded() && s.rename is .None && !(f.search is .Some(q) && q.focused) && !f.is_drives() && !f.is_loading()
+    let on = !s.carded() && !s.tree_focused() && s.rename is .None && !(f.search is .Some(q) && q.focused) && !f.is_drives() && !f.is_loading()
     let now = Item { pane: f.id, version: f.version, sel: f.selection.sel, none: f.selection.none, marked: f.selection.marked.len(), on }
     let was = h.item
     if !on || was == .Some(now) { return }

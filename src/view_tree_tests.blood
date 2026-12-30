@@ -350,5 +350,185 @@ test "the tree can be read in every theme: the folder on screen, the notes, and 
         let f = kind_color(t, .Folder)
         for here in [l, on] { assert (f.r - here.on.r).abs() + (f.g - here.on.g).abs() + (f.b - here.on.b).abs() > 0.4 }
         assert on.on != l.on && contrast(l.accent_text, on.on) >= 1.6
+        // The row the keys are on: its ring stands out from the sidebar and from what's in it, which can still be read.
+        let (keys, both) = (l.over(tree_shade(false, true, l).fill), l.over(tree_shade(true, true, l).fill))
+        assert contrast(l.accent_text, l.on) >= 2.5
+        for at in [keys, both] {
+            assert contrast(l.accent_text, at.on) >= 1.9 && contrast(l.t.text, at.on) >= 6.0
+            assert (f.r - at.on.r).abs() + (f.g - at.on.g).abs() + (f.b - at.on.b).abs() > 0.3
+        }
+        // Each of the three looks like itself alone.
+        assert contrast(l.t.text_secondary, keys.on) >= 3.0 && keys.on != l.on && both.on != keys.on && both.on != on.on
+        assert tree_shade(true, false, l).fill == place_shade(true, false, l).fill && tree_shade(false, false, l).hovers
     } } }
+}
+
+/// The style that `id` has in `g.w`'s current frame.
+priv fn style_on(g: Glass, id: ui.Id) -> ui.Style {
+    let decl = g.w.slab.v.decl
+    let .Some(ix) = decl.find(id) else { assert "the part" == "drawn"; return ui.Style {} }
+    decl.styles[decl.style[ix.to_u64()].to_u64()]
+}
+
+priv fn of_root(root: std.path.OsPath, path: std.path.OsPath) -> satchel.tree.NodeKey { satchel.tree.NodeKey { root: root.clone(), path: path.clone() } }
+
+test "the ring is on the row the keys are on alone, and the folder on screen keeps its fill, and with Windows' rows its mark" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for rows in [satchel.mode.RowChrome.Windows, .MacOs] {
+            let g = tree_of(["alpha/", "beta/"], true)?
+            g.rig.s.settings.style.rows = rows
+            let stick = g.rig.path("stick")
+            grow(mut g, stick, 3)
+            g.rig.go(stick)
+            g.show()
+            let l = look(g.rig.s.settings.theme, g.rig.s.dark, true, g.rig.s.faces).in_style(g.rig.s.settings.style).side()
+            let folder = stick.join_str("folder 1")
+            // The folder on screen, another one, and the count of the rest.
+            let ids = [node_of(g, stick, false), node_of(g, folder, false), node_of(g, stick, true)]
+            let at: [satchel.tree.TreeCursor; 3] = [.Node(of_root(stick, stick)), .Node(of_root(stick, folder)), .More(of_root(stick, stick))]
+            for on in 0..4 {
+                g.rig.s.tree_focus = if on < 3 { .Some(at[on].clone()) } else { .None }
+                g.show()
+                for i in 0..3 {
+                    let st = style_on(g, ids[i].child("press"))
+                    let shade = tree_shade(i == 0, i == on, l)
+                    assert st.bg == .Some(l.flat(shade.fill)) && (st.border_w > 0.0) == (i == on)
+                    if i == on { assert st.border_w == TREE_RING && st.border == .Some(l.accent_text) && st.hover_bg == st.bg }
+                }
+                // The mark at the left edge gives way to the ring.
+                let marked = first_paint_of(g, ids[0].child("marks")) is .Some(p) && p.at.x < TREE_X && p.at.h == 14.0
+                assert marked == (rows is .Windows && on != 0)
+                // The lines down from the folders above stay inside the ring.
+                for i in 1..3 {
+                    let .Some(line) = first_paint_of(g, ids[i].child("marks")) else { assert false; return }
+                    let h = if i == 1 { PLACE_ROW.h } else { TREE_NOTE_H }
+                    assert if i == on { line.at.y == TREE_RING && line.at.bottom() == h - TREE_RING } else { line.at.y == 0.0 && line.at.bottom() == h + PLACES_GAP }
+                }
+            }
+            assert g.idle()
+            g.close()
+        }
+    }
+}
+
+/// First painted rect mark on `id` in `g.w`'s current frame.
+priv fn first_paint_of(g: Glass, id: ui.Id) -> Option<ui.PaintRect> {
+    let decl = g.w.slab.v.decl
+    let .Some(ix) = decl.find(id) else { return .None }
+    for p in decl.paints { if p.node == ix { return .Some(p.mark) } }
+    .None
+}
+
+test "keyboard focus in a tall tree programmatically scrolls the sidebar to reveal focused rows and dims the pane selection" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["alpha/", "beta/"], true)?
+        let stick = g.rig.path("stick")
+        grow(mut g, stick, 200)
+        // Navigate into `stick` so the active pane has a selected item (`alpha`).
+        g.rig.go(stick)
+        g.show()
+        let list = g.rect(g.part("sidebar/all/places"))
+        let pane_row0 = g.of_pane(0, "body").child(g.rig.s.panes[0].f.list_key()).child("rows").index(0)
+        let .Some(sel_pane_focused) = first_paint_of(g, pane_row0) else { assert false; return }
+        assert sel_pane_focused.border_w > 0.0
+
+        // Focus the sidebar tree via Cmd+Shift+E: pane selection dims immediately!
+        g.key("mod+shift+e")
+        assert g.rig.s.tree_focused()
+        let .Some(sel_pane_dimmed) = first_paint_of(g, pane_row0) else { assert false; return }
+        assert sel_pane_dimmed.border_w == 0.0 && sel_pane_dimmed.fill != sel_pane_focused.fill
+
+        // Jump to End (the `+12 more…` row 200+ rows down): sidebar scrolls automatically and builds/reveals it!
+        let rows = g.rig.s.tree.flatten(g.rig.s.volumes, g.rig.s.boot_name)
+        let last_row = rows[rows.len() - 1]
+        let last_id = tree_part(g.part("sidebar/all/places"), g.rig.s, last_row)
+        assert g.w.scroll_of(g.part("sidebar/all/places")) == 0.0
+        g.key("end")
+        let scrolled_end = g.w.scroll_of(g.part("sidebar/all/places"))
+        assert scrolled_end > 2000.0 && g.rig.s.side_at > 0.0
+        let r_last = g.rect(last_id)
+        assert r_last.y >= list.y - 0.5 && r_last.bottom() <= list.bottom() + 0.5
+        // Manually scrolling to the physical bottom (including bottom padding) and pressing End
+        // must not pull the scroll offset back upward.
+        g.to(list.x + 40.0, list.y + 40.0)
+        g.wheel(0.0, 200.0, PLAIN)
+        let physical_bottom = g.w.scroll_of(g.part("sidebar/all/places"))
+        g.key("end")
+        assert g.w.scroll_of(g.part("sidebar/all/places")) == physical_bottom
+
+        // Step PageUp: focused row stays built and inside the visible sidebar viewport.
+        g.key("pageup")
+        let .Some(cur_up) = g.rig.s.tree_focus.clone() else { assert false; return }
+        let .Some(up_row) = g.rig.s.tree.row_for_cursor(g.rig.s.volumes, g.rig.s.boot_name, cur_up) else { assert false; return }
+        let r_up = g.rect(tree_part(g.part("sidebar/all/places"), g.rig.s, up_row))
+        assert r_up.y >= list.y - 0.5 && r_up.bottom() <= list.bottom() + 0.5
+
+        // Jump back to Home: sidebar scrolls back to top and reveals the first root!
+        g.key("home")
+        assert g.w.scroll_of(g.part("sidebar/all/places")) < scrolled_end
+        let first_id = tree_part(g.part("sidebar/all/places"), g.rig.s, rows[0])
+        let r_first = g.rect(first_id)
+        assert r_first.y >= list.y - 0.5 && r_first.bottom() <= list.bottom() + 0.5
+
+        // Escape returns focus to the pane and restores the accent pane selection!
+        g.key("escape")
+        assert !g.rig.s.tree_focused()
+        let .Some(sel_pane_restored) = first_paint_of(g, pane_row0) else { assert false; return }
+        assert sel_pane_restored.border_w > 0.0 && sel_pane_restored.fill == sel_pane_focused.fill
+        assert g.idle()
+        g.close()
+    }
+}
+
+test "screen reader announces focused sidebar tree rows with expand state and depth" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let rig = satchel.app.Rig.new("satchel-tree-heard")?
+        errdefer rig.close()
+        rig.fill(["stick/", "stick/alpha/", "stick/alpha/leaf/", "stick/beta/"])?
+        rig.start(rig.path("stick"), 5000)
+        rig.settle()
+        rig.s.settings.set_mode(.Windows)
+        let stick = rig.path("stick")
+        rig.s.volumes = [satchel.volumes.Volume { name: "Stick", path: stick.clone(), eject: true }]
+        let d = window(move rig)
+        defer d.close()
+        d.told.clear()
+
+        d.run(.FocusSidebar)
+        assert d.told.any({ t => t == "Stick, folder, collapsed, level 1" })
+        d.told.clear()
+
+        d.key("right")
+        d.settle()
+        assert d.told.any({ t => t == "Stick, folder, expanded, level 1" })
+        d.told.clear()
+
+        d.key("right")
+        assert d.told.any({ t => t == "alpha, folder, collapsed, level 2" })
+        d.told.clear()
+
+        d.key("escape")
+        assert !d.rig.s.tree_focused()
+    }
+}
+
+test "focusing the sidebar tree keeps the active pane Columns preview visible" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = tree_of(["alpha/", "note.txt"], true)?
+        let stick = g.rig.path("stick")
+        g.rig.go(stick)
+        g.rig.run(.AsColumns)
+        g.rig.settle()
+        g.show()
+        g.key("down")
+        g.rig.settle()
+        g.show()
+        assert g.rig.s.col_preview
+        let preview_slot = g.of_pane(0, "body").child("columns").child("strip").child("preview")
+        assert g.w.rect_of(preview_slot.child("preview")) is .Some(_)
+        g.key("mod+shift+e")
+        assert g.rig.s.tree_focused()
+        assert g.w.rect_of(preview_slot.child("preview")) is .Some(_)
+        g.close()
+    }
 }

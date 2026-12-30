@@ -39,14 +39,41 @@ priv fn far(d: (f32, f32)) -> bool { std.f32.hypot(d.0, d.1) > satchel.view.DRAG
 
 fn State.on_side(mut s: State, mut app: App, move m: satchel.view.SideMsg) needs { satchel.Os } {
     match move m {
-        .Go(i) => s.go_place(mut app, i)
-        .Place { i, t } => s.place_touched(mut app, i, t)
-        .Drives => s.go_drives(mut app)
-        .Trash => if s.unavailable(app, .GoTrash) is .None { s.run(mut app, .GoTrash) }
+        .Go(i) => { s.tree_focus = .None; s.go_place(mut app, i) }
+        .Place { i, t } => { if t is .Down { .. } { s.tree_focus = .None }; s.place_touched(mut app, i, t) }
+        .Drives => { s.tree_focus = .None; s.go_drives(mut app) }
+        .Trash => { s.tree_focus = .None; if s.unavailable(app, .GoTrash) is .None { s.run(mut app, .GoTrash) } }
         .TrashMenu { x, y } => s.on_menu(mut app, .Open { on: .Trash, x, y })
-        .TreeToggle { root, path } => s.tree_toggle(mut app, root, path)
-        .TreeGo(path) => s.go_to(mut app, move path)
-        .TreeMenu { path, x, y } => s.tree_menu(mut app, path, x, y)
+        .TreeToggle { root, path } => {
+            if s.settings.style.sidebar is .Tree {
+                s.end_rename()
+                s.focus_results(s.active)
+                s.tree_focus = .Some(.Node(satchel.tree.NodeKey { root: root.clone(), path: path.clone() }))
+                s.fx.push(.Blur)
+            }
+            s.tree_toggle(mut app, root, path)
+        }
+        .TreeGo { cursor, path } => {
+            if s.settings.style.sidebar is .Tree {
+                s.end_rename()
+                s.focus_results(s.active)
+                s.tree_focus = .Some(move cursor)
+                s.fx.push(.Blur)
+            }
+            s.go_to(mut app, move path)
+        }
+        .TreeMenu { root, path, place, x, y } => {
+            if s.settings.style.sidebar is .Tree {
+                s.end_rename()
+                s.focus_results(s.active)
+                s.tree_focus = .Some(.Node(satchel.tree.NodeKey { root: root.clone(), path: path.clone() }))
+                s.fx.push(.Blur)
+            }
+            match place {
+                .Some(i) => s.on_menu(mut app, .Open { on: .Place(i), x, y })
+                .None => s.tree_menu(mut app, path, x, y)
+            }
+        }
     }
 }
 
@@ -83,6 +110,7 @@ priv fn State.move_place(mut s: State, mut app: App, i: u64, stage: satchel.side
 }
 
 fn State.on_pane(mut s: State, mut app: App, move m: satchel.view.PaneMsg) needs { satchel.Os } {
+    s.tree_focus = .None
     match move m {
         .Activate(id) => { let _ = s.activate_id(id) }
         .Run { pane, cmd } => if s.activate_id(pane) && s.unavailable(app, cmd) is .None { s.run(mut app, cmd) }
@@ -151,13 +179,19 @@ priv fn State.tab_over(s: State, id: u64, x: f32, y: f32, d: (f32, f32)) -> Opti
 
 fn State.on_list(mut s: State, mut app: App, move m: satchel.view.ListMsg) needs { satchel.Os } {
     match move m {
-        .Sort { pane, key } => if s.activate_id(pane) { s.set_sort(key); s.reveal() }
-        .HeaderMenu { pane, x, y } => s.on_menu(mut app, .Open { on: .Header { pane }, x, y })
+        .Sort { pane, key } => { s.tree_focus = .None; if s.activate_id(pane) { s.set_sort(key); s.reveal() } }
+        .HeaderMenu { pane, x, y } => { s.tree_focus = .None; s.on_menu(mut app, .Open { on: .Header { pane }, x, y }) }
         .Edge { pane, field, slack, slide } => {
-            if slide is .Start && !s.activate_id(pane) { return }
+            if slide is .Start {
+                s.tree_focus = .None
+                if !s.activate_id(pane) { return }
+            }
             s.on_size(mut app, .Head { field, slack, pull: pull_of(slide), dx: dx_of(slide) })
         }
-        .Ev { pane, version, grab, ev } => s.list_event(mut app, pane, version, grab, ev)
+        .Ev { pane, version, grab, ev } => {
+            if ev is .Down { .. } { s.tree_focus = .None }
+            s.list_event(mut app, pane, version, grab, ev)
+        }
     }
 }
 

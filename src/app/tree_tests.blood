@@ -156,7 +156,7 @@ test "sidebar tree expands, navigates, collapses descendants, refreshes on reloa
         assert [c.name.clone() for c in rig.s.tree.nodes[ai].children] == ["nested"]
 
         // Navigate via SideMsg.TreeGo.
-        rig.on(.Side(.TreeGo(beta.clone())))
+        rig.on(.Side(.TreeGo { cursor: .Node(satchel.tree.NodeKey { root: root.clone(), path: beta.clone() }), path: beta.clone() }))
         rig.settle()
         assert rig.at() == beta
 
@@ -182,7 +182,7 @@ test "sidebar tree expands, navigates, collapses descendants, refreshes on reloa
         assert rig.s.tree.nodes[ri4].children.any({ c => c.name.starts_with("untitled folder") || c.name.starts_with("New folder") })
 
         // Context menu on a tree folder offers Open, Open in New Tab, Open in New Window, Add to Sidebar, Reveal.
-        rig.on(.Side(.TreeMenu { path: nested.clone(), x: 80.0, y: 120.0 }))
+        rig.on(.Side(.TreeMenu { root: root.clone(), path: nested.clone(), place: .None, x: 80.0, y: 120.0 }))
         assert rig.s.menu is .Some(_)
         let titles = rig.menu_titles()
         assert titles == ["Open", "Open in New Tab", satchel.commands.Cmd.OpenInNewWindow.title(), "—", "Add to Sidebar", satchel.commands.REVEAL]
@@ -383,5 +383,257 @@ test "refreshing more expanded tree nodes than worker lanes queues and completes
             let .Some(idx) = rig.s.tree.find(p, p) else { assert false; return }
             assert !rig.s.tree.nodes[idx].loading && rig.s.tree.nodes[idx].children.len() == 1
         }
+    }
+}
+
+test "sidebar tree focus: Cmd.FocusSidebar toggle, pointer transitions, keyboard navigation, global shortcuts, and reconciliation" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tree-focus")?
+        defer rig.close()
+        rig.fill([
+            "stick/", "stick/alpha/", "stick/alpha/deep/", "stick/beta/", "stick/file.txt"
+            "other/", "other/one/"
+        ])?
+        // Start in macOS mode (Places sidebar): FocusSidebar is unavailable.
+        rig.set("{\"view\": {\"mode\": \"macos\"}}")?
+        rig.start(rig.path("stick"), 5000)
+        rig.settle()
+        assert rig.s.unavailable(rig.app, .FocusSidebar) == .Some("Switch Sidebar to File tree in Settings first")
+        assert !rig.s.tree_focused()
+
+        // Switch Sidebar -> File tree.
+        rig.can(.Settings)
+        rig.on(.Box(.Set(.Sidebar, .Choice(1))))
+        rig.s.close_prefs()
+        rig.settle()
+        let stick = rig.path("stick")
+        let alpha = rig.path("stick/alpha")
+        let deep = rig.path("stick/alpha/deep")
+        let beta = rig.path("stick/beta")
+        let other = rig.path("other")
+        rig.s.volumes = [
+            satchel.volumes.Volume { name: "Stick", path: stick.clone(), eject: true, device: .Some("/dev/sdb1"), id: .Some("stick-id") }
+            satchel.volumes.Volume { name: "Other", path: other.clone(), eject: false, device: .Some("/dev/sda1"), id: .Some("other-id") }
+        ]
+        assert rig.s.unavailable(rig.app, .FocusSidebar) is .None
+
+        // 1) Cmd.FocusSidebar via shortcut toggles focus onto the matching visible cwd root (`Stick`) and emits Blur.
+        rig.fx.clear()
+        assert rig.key("mod+shift+e")
+        assert rig.s.tree_focused() && rig.s.tree_reveal
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: stick.clone() }))
+        assert rig.fx.any({ f => f is .Blur })
+
+        // Right expands `Stick`, keeping focus on `Stick`.
+        rig.s.tree_reveal = false
+        assert rig.key("right")
+        assert rig.s.tree.is_expanded(stick, stick) && rig.s.tree_reveal
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: stick.clone() }))
+        rig.settle()
+
+        // Right again moves focus into first child (`alpha`), without changing pane selection/cwd!
+        let pane_sel_before = rig.cursor()
+        assert rig.key("right")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+        assert rig.at() == stick && rig.cursor() == pane_sel_before
+
+        // Down moves to `beta`, Up moves back to `alpha`, End moves to `Other`, Home moves to first root.
+        assert rig.key("down")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: beta.clone() }))
+        assert rig.key("up")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+        assert rig.key("end")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: other.clone(), path: other.clone() }))
+        assert rig.key("home")
+        let first_root = rig.s.tree.edge_cursor(rig.s.volumes, rig.s.boot_name, false)
+        assert rig.s.tree_focus == first_root
+
+        // Single-letter jump (`'b'`) jumps to `beta` without typing into the pane filter!
+        assert rig.key("b")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: beta.clone() }))
+        assert rig.s.panes[rig.s.active].f.filter.is_empty()
+
+        // Enter navigates active pane to `beta`, KEEPING focus in the tree!
+        assert rig.key("enter")
+        rig.settle()
+        assert rig.at() == beta && rig.s.tree_focused()
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: beta.clone() }))
+
+        // Space on `alpha` toggles expand/collapse (does NOT open Quick Preview in the pane!).
+        assert rig.key("a")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+        assert rig.key("space")
+        rig.settle()
+        assert rig.s.tree.is_expanded(stick, alpha) && rig.s.preview is .None
+        assert rig.key("right")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: deep.clone() }))
+
+        // Left on collapsed `deep` jumps to parent `alpha`; Left on expanded `alpha` collapses `alpha`!
+        assert rig.key("left")
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+        assert rig.key("left")
+        assert !rig.s.tree.is_expanded(stick, alpha)
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+
+        // Global Cmd shortcuts (e.g. Cmd+T new tab, Cmd+Shift+E toggle off/on) still work while tree is focused!
+        assert rig.s.panes[rig.s.active].tabs.len() == 1
+        assert rig.key("mod+t")
+        assert rig.s.panes[rig.s.active].tabs.len() == 2 && rig.s.tree_focused()
+        assert rig.key("mod+w")
+        assert rig.s.panes[rig.s.active].tabs.len() == 1
+
+        // Cmd+Shift+E toggles focus OFF back to pane; Escape and Tab also exit cleanly without leaking!
+        assert rig.key("mod+shift+e")
+        assert !rig.s.tree_focused()
+
+        // Split view: Tab switches panes when tree is NOT focused, but exits tree WITHOUT switching panes when focused!
+        rig.run(.Split)
+        rig.settle()
+        assert rig.s.split() && rig.s.active == 1
+        assert rig.key("tab")
+        assert rig.s.active == 0
+        assert rig.key("mod+shift+e")
+        assert rig.s.tree_focused()
+        assert rig.key("tab")
+        assert !rig.s.tree_focused() && rig.s.active == 0
+        // Shift+Tab also exits tree without switching panes.
+        assert rig.key("mod+shift+e")
+        assert rig.key("shift+tab")
+        assert !rig.s.tree_focused() && rig.s.active == 0
+        // Escape exits tree without clearing pane selection.
+        rig.go(stick)
+        rig.s.panes[rig.s.active].f.select_all()
+        let marked_before = rig.s.panes[rig.s.active].f.selection.marked.len()
+        assert marked_before > 1
+        assert rig.key("mod+shift+e")
+        assert rig.key("escape")
+        assert !rig.s.tree_focused() && rig.s.panes[rig.s.active].f.selection.marked.len() == marked_before
+        rig.run(.Split) // unsplit
+
+        // Pointer transitions: TreeToggle and TreeGo focus the clicked row and emit Blur; pane/sidebar clicks clear focus.
+        rig.fx.clear()
+        rig.on(.Side(.TreeToggle { root: stick.clone(), path: alpha.clone() }))
+        rig.settle()
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+        assert rig.fx.any({ f => f is .Blur })
+
+        rig.fx.clear()
+        rig.on(.Side(.TreeGo { cursor: .Node(satchel.tree.NodeKey { root: stick.clone(), path: deep.clone() }), path: deep.clone() }))
+        rig.settle()
+        assert rig.at() == deep && rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: deep.clone() }))
+        assert rig.fx.any({ f => f is .Blur })
+
+        // Collapsing `stick` while `deep` is focused reconciles focus up to `stick`!
+        rig.s.tree_collapse(mut rig.app, stick, stick)
+        assert rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: stick.clone() }))
+
+        // Volume removal via `.Volumes` reconciles focus away from removed `stick`!
+        let _ = rig.s.land(mut rig.app, rig.s.lanes.volumes, 0, .Volumes(satchel.volumes.Listed {
+            list: [satchel.volumes.Volume { name: "Other", path: other.clone(), eject: false, device: .Some("/dev/sda1"), id: .Some("other-id") }]
+            boot_name: .None
+        }))
+        assert rig.s.tree_focus is .Some(fc) && !satchel.tree.path_eq(fc.key().root, stick)
+
+        // Clicking a pane clears tree_focus.
+        rig.on(.Pane(.Activate(rig.s.panes[0].f.id)))
+        assert !rig.s.tree_focused()
+
+        // Clicking Drives clears tree_focus.
+        assert rig.key("mod+shift+e")
+        assert rig.s.tree_focused()
+        rig.on(.Side(.Drives))
+        rig.settle()
+        assert !rig.s.tree_focused()
+
+        // Switching Sidebar back to Places clears tree_focus.
+        rig.go(stick)
+        assert rig.key("mod+shift+e")
+        assert rig.s.tree_focused()
+        rig.can(.Settings)
+        rig.on(.Box(.Set(.Sidebar, .Choice(0))))
+        rig.s.close_prefs()
+        rig.settle()
+        assert !rig.s.tree_focused() && rig.s.tree_focus is .None
+    }
+}
+
+test "sidebar tree focus blocks destructive pane keys, clears on GoTo/search-tab, reveals async updates, and keeps right-click focus consistent" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-tree-focus-guards")?
+        defer rig.close()
+        rig.fill(["stick/", "stick/alpha/", "stick/beta/", "stick/keep.txt", "other/"])?
+        rig.start(rig.path("stick"), 5000)
+        rig.settle()
+        rig.s.settings.set_mode(.Windows)
+        let stick = rig.path("stick")
+        let alpha = rig.path("stick/alpha")
+        let other = rig.path("other")
+        let keep = rig.path("stick/keep.txt")
+        rig.s.volumes = [
+            satchel.volumes.Volume { name: "Stick", path: stick.clone(), eject: true, device: .Some("/dev/disk2"), id: .Some("stick-id") },
+            satchel.volumes.Volume { name: "Other", path: other.clone(), eject: false, device: .Some("/dev/disk3"), id: .Some("other-id") },
+        ]
+        // Select `keep.txt` in the active pane, then focus the sidebar tree.
+        rig.pick("keep.txt")
+        assert rig.key("mod+shift+e") && rig.s.tree_focused()
+
+        // Plain destructive / pane keys (Delete, Shift+Delete, Backspace, F2, F5, F6) are consumed
+        // by the tree and must NEVER trash, rename, navigate up, or act on the dimmed file selection.
+        assert rig.key("delete")
+        assert rig.key("shift+delete")
+        assert rig.key("backspace")
+        assert rig.key("f2")
+        assert rig.key("f5")
+        assert rig.key("f6")
+        rig.settle()
+        assert rig.s.asking is .None && rig.s.rename is .None && rig.at() == stick && satchel.fs.exists(keep)
+
+        // Cmd/Ctrl+L (Go to Path) clears tree_focus so typing/Enter go to the path field.
+        assert rig.key("mod+l")
+        assert !rig.s.tree_focused() && rig.s.panes[0].f.goto
+        assert rig.key("escape")
+
+        // Right-clicking either a tree volume root or a subfolder focuses that row consistently.
+        rig.s.tree_expand(mut rig.app, stick, stick)
+        rig.settle()
+        rig.on(.Side(.TreeMenu { root: stick.clone(), path: alpha.clone(), place: .None, x: 40.0, y: 80.0 }))
+        assert rig.s.menu is .Some(_) && rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: stick.clone(), path: alpha.clone() }))
+        rig.s.close_menu()
+        rig.on(.Side(.TreeMenu { root: other.clone(), path: other.clone(), place: .Some(rig.s.places.len() + 1), x: 40.0, y: 100.0 }))
+        assert rig.s.menu is .Some(_) && rig.s.tree_focus == .Some(.Node(satchel.tree.NodeKey { root: other.clone(), path: other.clone() }))
+        rig.s.close_menu()
+
+        // Async `land_tree` and zoom change both request `tree_reveal` when the tree is focused.
+        rig.s.tree_reveal = false
+        rig.s.tree_expand(mut rig.app, stick, stick)
+        rig.settle()
+        assert rig.s.tree_reveal
+        rig.s.tree_reveal = false
+        rig.run(.ZoomIn)
+        assert rig.s.tree_reveal
+
+        // Restoring a saved search tab clears tree_focus so the search field and tree never compete.
+        rig.run(.NewTab)
+        rig.settle()
+        rig.run(.Search)
+        rig.on(.Pane(.Search { pane: rig.s.panes[0].f.id, change: says("keep") }))
+        rig.settle()
+        assert rig.s.panes[0].f.search is .Some(q) && q.focused
+        rig.run(.PrevTab)
+        rig.settle()
+        assert rig.key("mod+shift+e") && rig.s.tree_focused()
+        rig.run(.NextTab)
+        rig.settle()
+        assert rig.s.panes[0].f.searching() && !rig.s.tree_focused() && rig.s.tree_focus is .None
+
+        // Pressing Enter in the tree while on a search tab navigates directly to the destination
+        // without redundantly reading the previous folder first.
+        rig.s.focus_results(0)
+        assert rig.key("mod+shift+e") && rig.s.tree_focused()
+        rig.s.tree_focus = .Some(.Node(satchel.tree.NodeKey { root: other.clone(), path: other.clone() }))
+        let lands_before = rig.s.lands
+        assert rig.key("enter")
+        rig.settle()
+        assert rig.at() == other && !rig.s.panes[0].f.searching() && rig.s.lands == lands_before + 1
     }
 }
