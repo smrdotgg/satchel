@@ -80,6 +80,8 @@ pub struct Lanes {
     pub complete: u64
     /// What was dropped on the sidebar, being looked at.
     pub dropped: u64
+    /// Sidebar file tree directory reads.
+    pub tree: Vec<u64>
 }
 
 fn Lanes.lend(mut app: App, win: u64) -> Lanes {
@@ -88,6 +90,7 @@ fn Lanes.lend(mut app: App, win: u64) -> Lanes {
         looks: [app.lane(win) for _ in 0..satchel.sidebar.LOOKERS]
         count: app.lane(win), apps: app.lane(win), eject: app.lane(win), batch: app.lane(win), plan: app.lane(win)
         info: app.lane(win), total: app.lane(win), updates: app.lane(win), complete: app.lane(win), dropped: app.lane(win)
+        tree: [app.lane(win) for _ in 0..satchel.tree.LANES]
     }
 }
 
@@ -226,8 +229,18 @@ pub struct State {
     pub external_shows: u64 = 0
     /// The sidebar's favorites' state beyond `places`.
     pub side: satchel.sidebar.Side
+    /// Expanded nodes in the Explorer-style sidebar file tree (empty when `SidebarStyle.Places`).
+    pub tree: satchel.tree.Tree = satchel.tree.Tree.new()
+    /// Active request number in each `lanes.tree` slot (0 when idle).
+    pub tree_reqs: Vec<u64> = []
+    /// Expanded tree folders waiting for a free worker lane.
+    pub tree_queue: Vec<satchel.tree.NodeKey> = []
+    /// How far down the sidebar is, to a step ([`satchel.view.follow_sidebar`]): which of the tree's rows are built.
+    pub side_at: f32 = 0.0
     /// The sidebar's Locations, read on a worker after the first frame.
     pub volumes: Vec<satchel.volumes.Volume> = []
+    /// macOS: the startup disk's name (the symlink to `/` in `/Volumes`), read on the Volumes worker.
+    pub boot_name: Option<str> = .None
     /// Whether the first read of the volumes was asked for.
     pub volumes_asked: bool = false
     /// The volume being ejected.
@@ -236,6 +249,8 @@ pub struct State {
     pub menu_volume: Option<(u64, satchel.volumes.Volume)> = .None
     /// The drive a context menu was opened on in the Drives view.
     pub menu_drive: Option<satchel.drives.Drive> = .None
+    /// The folder a context menu was opened on in the sidebar file tree.
+    pub menu_tree: Option<std.path.OsPath> = .None
     /// The sidebar's Trash: the folder it opens (`None` on Windows). A path only.
     pub trash_place: Option<std.path.OsPath> = .None
     /// A tab being dragged: its pane, from where, and where it would land in its own strip.
@@ -255,6 +270,9 @@ pub struct State {
     pub scale_set: bool = false
     /// The user edited keyboard shortcuts since the window opened, so late startup settings merge with them.
     pub keys_set: bool = false
+    /// The user changed UI mode or one of its five style settings since the window opened, so late
+    /// startup settings leave `settings.style` alone.
+    pub style_set: bool = false
     /// Device pixels per point, written as the window is drawn: thumbnails decode to the icon's side
     /// in them.
     pub ui_scale: f32 = 1.0

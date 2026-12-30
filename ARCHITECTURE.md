@@ -48,7 +48,7 @@ A module is a namespace. `foo.blood` holds what others use of it, `foo/*.blood` 
 | Commands | `commands`, `commands/` | The command table (`Cmd`: id, title, default keys), key chords and their labels, palette scoring |
 | | `config`, `config/`, `json`, `toml` | `settings.json`: settings and key bindings, its writer, taking over an older `config.toml`; the JSON and TOML readers |
 | | `settings` | The Settings page: which settings it has, changing one in every window |
-| | `theme`, `mode` | The themes' names (`view/themes` has their colours) and UI modes (`macOS`, `Windows`) |
+| | `theme`, `mode` | The themes' names (`view/themes` has their colours) and UI modes: the presets (`macOS`, `Windows`) over five settings |
 | | `click` | When a click acts, as the button goes down or comes up |
 | | `palette`, `menu`, `confirm` | The palette, the in-window context menu, the one dialog |
 | File ops | `ops`, `ops/` | The operation worker (`worker`), copies and moves (`copy`), undo and redo (`undo`), batch rename (`batch`), fingerprints (`print`), Empty Trash and Put Back (`trashed`), New File and Make Symbolic Link (`links`, `lnk`), Compress and Extract Here (`archive`) |
@@ -67,6 +67,7 @@ A module is a namespace. `foo.blood` holds what others use of it, `foo/*.blood` 
 | | `complete` | Tab completion in go-to mode |
 | | `info`, `openwith`, `openwith/` | Get Info and its streaming total; Open With, per platform |
 | | `sidebar`, `sidebar/`, `volumes`, `volumes/`, `volinfo`, `drives` | Favorites and their file; Locations and Eject; free space; the Drives / This PC view |
+| | `tree` | The sidebar's file tree: which folders are open, their folders read on a worker, and the rows they come to |
 | | `listcols` | The list's columns after the name: which show, how wide, `columns.toml` |
 | | `update`, `update/` | In-app updates: the check, the HTTPS download (by the system's `curl` or `wget`), verifying, the swap |
 | Platform glue | `host/` | Everything `ui` leaves out: other mouse buttons, drags in and out, the clipboard, light or dark, raising a window, and the wait with no timeout. One set of files per system (`x11*`, `wl*`, `mac*`, `win*`) behind `Host` |

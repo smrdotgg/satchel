@@ -100,18 +100,20 @@ priv fn mac_is_disk_image(session: MacObj, path: std.path.OsPath) -> bool needs 
     is_disk_image_model(model, proto)
 }
 
-priv fn mac_list() -> Vec<Volume> needs { satchel.Os } {
+priv fn mac_list_with_boot() -> (Vec<Volume>, Option<str>) needs { satchel.Os } {
     let dir = std.path.OsPath.from_str(VOLUMES)
-    let .Some(base) = (try std.sys.Fs.stat_follow_os(dir)).ok() else { return [] }
+    let .Some(base) = (try std.sys.Fs.stat_follow_os(dir)).ok() else { return ([], .None) }
     let pool: Option<MacObj> = if std.os.target() is .MacOs { MacVolumes.pool() } else { .None }
     defer release_pool(pool)
     let session: Option<MacObj> = if std.os.target() is .MacOs { MacVolumes.da_session(.None) } else { .None }
     defer release_cf(session)
     let entries: Vec<VolumesEntry> = []
+    let boot_name: Option<str> = .None
     for e in std.sys.Fs.list(VOLUMES) ?? [] {
         let at = dir.join_str(e.name)
         let link = e.kind is .Symlink
         let root_link = link && (std.sys.Fs.read_link(at.to_str_lossy()) ?? "") == "/"
+        if root_link && boot_name is .None { boot_name = .Some(e.name.clone()) }
         let mounted = !link && (if (try std.sys.Fs.stat_os(at)).ok() is .Some(s) { s.dev != base.dev } else { false })
         let (nobrowse, readonly, kind): (bool, bool, VolumeKind) = (false, false, .Drive)
         if mounted && !root_link && !e.name.starts_with(".") && !e.name.starts_with("com.apple.") {
@@ -123,7 +125,7 @@ priv fn mac_list() -> Vec<Volume> needs { satchel.Os } {
         }
         entries.push(VolumesEntry { name: e.name.clone(), root_link, mounted, kind, readonly, nobrowse })
     }
-    from_volumes_dir(entries, dir)
+    (from_volumes_dir(entries, dir), boot_name)
 }
 
 /// What the startup disk is called: the name of the link to `/` in `/Volumes`.

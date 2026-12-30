@@ -12,7 +12,11 @@ namespace satchel.settings
 
 /// A setting on the page.
 @derive(Copy, Eq, Show)
-pub enum Pref { ClickOnPress, ShowHidden, FoldersFirst, Theme, Mode, View, IconSize, Scale, Jump, CrossDevices, Prereleases }
+pub enum Pref {
+    ClickOnPress, ShowHidden, FoldersFirst, Theme,
+    Mode, Sidebar, TabsPos, AddressBar, RowStyle, Labels,
+    View, IconSize, Scale, Jump, CrossDevices, Prereleases
+}
 
 /// What a setting is set to: a switch, or which of its choices.
 @derive(Copy, Eq, Show)
@@ -33,7 +37,11 @@ priv const VIEWS: [satchel.grid.ViewMode; 4] = [.List, .Icons, .Columns, .Tiles]
 priv const SIZES: [satchel.grid.IconSize; 3] = [.Small, .Medium, .Large]
 
 /// The page's settings, top to bottom.
-pub const Pref.ALL: [Pref; 11] = [.ClickOnPress, .ShowHidden, .FoldersFirst, .Theme, .Mode, .View, .IconSize, .Scale, .Jump, .CrossDevices, .Prereleases]
+pub const Pref.ALL: [Pref; 16] = [
+    .ClickOnPress, .ShowHidden, .FoldersFirst, .Theme,
+    .Mode, .Sidebar, .TabsPos, .AddressBar, .RowStyle, .Labels,
+    .View, .IconSize, .Scale, .Jump, .CrossDevices, .Prereleases
+]
 
 /// Its section and name in the settings file.
 pub fn Pref.id(p: Pref) -> (str, str) {
@@ -43,6 +51,11 @@ pub fn Pref.id(p: Pref) -> (str, str) {
         .FoldersFirst => ("general", "folders_first")
         .Theme => ("view", "theme")
         .Mode => ("view", "mode")
+        .Sidebar => ("view", "sidebar")
+        .TabsPos => ("view", "tabs")
+        .AddressBar => ("view", "address_bar")
+        .RowStyle => ("view", "row_style")
+        .Labels => ("view", "labels")
         .View => ("view", "default")
         .IconSize => ("view", "icon_size")
         .Scale => ("view", "scale")
@@ -59,6 +72,11 @@ pub fn Pref.title(p: Pref) -> str {
         .FoldersFirst => "Folders first"
         .Theme => "Theme"
         .Mode => "Mode"
+        .Sidebar => "Sidebar"
+        .TabsPos => "Tab bar"
+        .AddressBar => "Address bar"
+        .RowStyle => "Rows & chrome"
+        .Labels => "Labels & shortcuts"
         .View => "New tabs open as"
         .IconSize => "Icon size"
         .Scale => "Zoom"
@@ -73,11 +91,22 @@ pub fn Pref.detail(p: Pref) -> Option<str> {
     if p is .ClickOnPress { .Some("Off: clicks act when you let go of the button") } else { .None }
 }
 
+/// One of the five that a preset on `Mode` sets together.
+pub fn Pref.in_mode(p: Pref) -> bool { p is .Sidebar | .TabsPos | .AddressBar | .RowStyle | .Labels }
+
+/// Whether choice `i` is there to be picked. `Custom` isn't: it's what `Mode` is once the five match neither preset.
+pub fn Pref.can_pick(p: Pref, i: u64) -> bool { !(p is .Mode && i < satchel.mode.Preset.ALL.len() && satchel.mode.Preset.ALL[i] is .Custom) }
+
 /// Its choices, for a setting that isn't a switch.
 pub fn Pref.choices(p: Pref) -> Vec<str> {
     match p {
         .Theme => [t.title() for t in satchel.theme.Theme.ALL]
-        .Mode => [m.title() for m in satchel.mode.Mode.ALL]
+        .Mode => [m.title() for m in satchel.mode.Preset.ALL]
+        .Sidebar => [v.title() for v in satchel.mode.SidebarStyle.ALL]
+        .TabsPos => [v.title() for v in satchel.mode.TabPosition.ALL]
+        .AddressBar => [v.title() for v in satchel.mode.AddressStyle.ALL]
+        .RowStyle => [v.title() for v in satchel.mode.RowChrome.ALL]
+        .Labels => [v.title() for v in satchel.mode.Mode.ALL]
         .View => ["List", "Icons", "Columns", "Tiles"]
         .IconSize => ["Small", "Medium", "Large"]
         .Scale => ["${v}%" for v in satchel.scale.STEPS]
@@ -91,7 +120,12 @@ pub fn Pref.get(p: Pref, s: satchel.config.Settings) -> Value {
         .ShowHidden => .On(s.show_hidden)
         .FoldersFirst => .On(s.sort.dirs_first)
         .Theme => .Choice(for i in 0..satchel.theme.Theme.ALL.len() { if satchel.theme.Theme.ALL[i] == s.theme { break i } } else { 0 })
-        .Mode => .Choice(for i in 0..satchel.mode.Mode.ALL.len() { if satchel.mode.Mode.ALL[i] == s.mode { break i } } else { 0 })
+        .Mode => .Choice(match s.style.preset() { .MacOs => 0, .Windows => 1, .Custom => 2 })
+        .Sidebar => .Choice(match s.style.sidebar { .Places => 0, .Tree => 1 })
+        .TabsPos => .Choice(match s.style.tabs { .BelowBar => 0, .AboveBar => 1 })
+        .AddressBar => .Choice(match s.style.address { .Flat => 0, .Framed => 1 })
+        .RowStyle => .Choice(match s.style.rows { .MacOs => 0, .Windows => 1 })
+        .Labels => .Choice(match s.style.labels { .MacOs => 0, .Windows => 1 })
         .View => .Choice(for i in 0..VIEWS.len() { if VIEWS[i] == s.view_default { break i } } else { 0 })
         .IconSize => .Choice(for i in 0..SIZES.len() { if SIZES[i] == s.icon_size { break i } } else { 0 })
         .Scale => .Choice(s.scale.nearest_step_index())
@@ -101,36 +135,91 @@ pub fn Pref.get(p: Pref, s: satchel.config.Settings) -> Value {
     }
 }
 
-/// Sets it in `s`, and says how the file does. `None`: that isn't a value of it.
-pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<satchel.config.Change> {
-    let value = match v {
+/// The `settings.json` changes for `st`: a clean single `"mode"` when matching a preset (dropping
+/// individual overrides), or `"mode": "custom"` alongside all five explicit keys so custom setups
+/// round-trip identically on every platform.
+pub fn style_changes(st: satchel.mode.Style) -> Vec<satchel.config.Change> {
+    let preset = st.preset()
+    let out: Vec<satchel.config.Change> = [satchel.config.Change { section: "view", name: "mode", value: satchel.json.quote(preset.id()) }]
+    match preset {
+        .MacOs | .Windows => {
+            for name in ["sidebar", "tabs", "address_bar", "row_style", "labels"] {
+                out.push(satchel.config.Change { section: "view", name: name.clone(), remove: true })
+            }
+        }
+        .Custom => {
+            out.push(satchel.config.Change { section: "view", name: "sidebar", value: satchel.json.quote(st.sidebar.id()) })
+            out.push(satchel.config.Change { section: "view", name: "tabs", value: satchel.json.quote(st.tabs.id()) })
+            out.push(satchel.config.Change { section: "view", name: "address_bar", value: satchel.json.quote(st.address.id()) })
+            out.push(satchel.config.Change { section: "view", name: "row_style", value: satchel.json.quote(st.rows.id()) })
+            out.push(satchel.config.Change { section: "view", name: "labels", value: satchel.json.quote(st.labels.id()) })
+        }
+    }
+    out
+}
+
+/// Sets it in `s`, and says what changes to write to the file. `None`: that isn't a value of it.
+pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<Vec<satchel.config.Change>> {
+    match v {
         .Choice(i) => match p {
             .Theme => {
                 if i >= satchel.theme.Theme.ALL.len() { return .None }
                 s.theme = satchel.theme.Theme.ALL[i]
-                satchel.json.quote(s.theme.id())
+                let (section, name) = p.id()
+                .Some([satchel.config.Change { section, name, value: satchel.json.quote(s.theme.id()) }])
             }
             .Mode => {
+                if i >= satchel.mode.Preset.ALL.len() { return .None }
+                match satchel.mode.Preset.ALL[i] {
+                    .MacOs => { s.style = satchel.mode.Style.for_mode(.MacOs); .Some(style_changes(s.style)) }
+                    .Windows => { s.style = satchel.mode.Style.for_mode(.Windows); .Some(style_changes(s.style)) }
+                    .Custom => .Some([])
+                }
+            }
+            .Sidebar => {
+                if i >= satchel.mode.SidebarStyle.ALL.len() { return .None }
+                s.style.sidebar = satchel.mode.SidebarStyle.ALL[i]
+                .Some(style_changes(s.style))
+            }
+            .TabsPos => {
+                if i >= satchel.mode.TabPosition.ALL.len() { return .None }
+                s.style.tabs = satchel.mode.TabPosition.ALL[i]
+                .Some(style_changes(s.style))
+            }
+            .AddressBar => {
+                if i >= satchel.mode.AddressStyle.ALL.len() { return .None }
+                s.style.address = satchel.mode.AddressStyle.ALL[i]
+                .Some(style_changes(s.style))
+            }
+            .RowStyle => {
+                if i >= satchel.mode.RowChrome.ALL.len() { return .None }
+                s.style.rows = satchel.mode.RowChrome.ALL[i]
+                .Some(style_changes(s.style))
+            }
+            .Labels => {
                 if i >= satchel.mode.Mode.ALL.len() { return .None }
-                s.mode = satchel.mode.Mode.ALL[i]
-                satchel.json.quote(s.mode.id())
+                s.style.labels = satchel.mode.Mode.ALL[i]
+                .Some(style_changes(s.style))
             }
             .View => {
                 if i >= VIEWS.len() { return .None }
                 s.view_default = VIEWS[i]
-                satchel.json.quote(s.view_default.id())
+                let (section, name) = p.id()
+                .Some([satchel.config.Change { section, name, value: satchel.json.quote(s.view_default.id()) }])
             }
             .IconSize => {
                 if i >= SIZES.len() { return .None }
                 s.icon_size = SIZES[i]
-                satchel.json.quote(s.icon_size.id())
+                let (section, name) = p.id()
+                .Some([satchel.config.Change { section, name, value: satchel.json.quote(s.icon_size.id()) }])
             }
             .Scale => {
                 if i >= satchel.scale.STEPS.len() { return .None }
                 s.scale = satchel.scale.Scale { pct: satchel.scale.STEPS[i] }
-                "${s.scale.pct}"
+                let (section, name) = p.id()
+                .Some([satchel.config.Change { section, name, value: "${s.scale.pct}" }])
             }
-            _ => return .None
+            _ => .None
         }
         .On(on) => {
             match p {
@@ -140,20 +229,25 @@ pub fn Pref.set(p: Pref, mut s: satchel.config.Settings, v: Value) -> Option<sat
                 .Jump => s.jump_enabled = on
                 .CrossDevices => s.search_cross_devices = on
                 .Prereleases => s.updates_include_prereleases = on
-                .Theme | .Mode | .View | .IconSize | .Scale => return .None
+                .Theme | .Mode | .Sidebar | .TabsPos | .AddressBar | .RowStyle | .Labels | .View | .IconSize | .Scale => return .None
             }
-            if on { "true" } else { "false" }
+            let (section, name) = p.id()
+            .Some([satchel.config.Change { section, name, value: if on { "true" } else { "false" } }])
         }
     }
-    let (section, name) = p.id()
-    .Some(satchel.config.Change { section, name, value })
 }
 
 /// The value after the one it has: a switch flips, and past the last choice comes the first.
+/// On `Mode`, toggles `macOS <-> Windows` and jumps from `Custom` to `macOS` so keyboard cycling
+/// never stalls on `Custom`.
 pub fn Pref.next(p: Pref, s: satchel.config.Settings) -> Value {
     match p.get(s) {
         .On(on) => .On(!on)
-        .Choice(i) => if p is .Scale { .Choice(if s.scale.step(1) is .Some(to) { to.nearest_step_index() } else { 0 }) } else { .Choice((i + 1) % p.choices().len()) }
+        .Choice(i) => match p {
+            .Scale => .Choice(if s.scale.step(1) is .Some(to) { to.nearest_step_index() } else { 0 })
+            .Mode => .Choice(if i == 0 { 1 } else { 0 })
+            _ => .Choice((i + 1) % p.choices().len())
+        }
     }
 }
 
@@ -161,6 +255,7 @@ pub fn Pref.next(p: Pref, s: satchel.config.Settings) -> Value {
 /// written by hand lies between two choices, and goes to the nearest on that side.
 priv fn Pref.beside(p: Pref, s: satchel.config.Settings, i: u64, by: i32) -> u64 {
     if p is .Scale { return if s.scale.step(by) is .Some(to) { to.nearest_step_index() } else { i } }
+    if p is .Mode { return if by < 0 { 0 } else { 1 } }
     if by < 0 { if i == 0 { 0 } else { i - 1 } } else { std.num.min(i + 1, p.choices().len() - 1) }
 }
 

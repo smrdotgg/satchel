@@ -31,7 +31,8 @@ pub fn State.apply_settings(mut s: State, mut app: App, c: satchel.config.Config
     let (old, new) = (s.settings.clone(), c.settings.clone())
     if new.sort.dirs_first != old.sort.dirs_first { s.set_folders_first(new.sort.dirs_first) }
     if (new.sort.key, new.sort.desc) != (old.sort.key, old.sort.desc) { s.sort_tabs(new.sort, false) }
-    if new.show_hidden != old.show_hidden {
+    let hidden_changed = new.show_hidden != old.show_hidden
+    if hidden_changed {
         s.show_hidden = new.show_hidden
         for p in mut s.panes { p.f.set_hidden(new.show_hidden) }
     }
@@ -44,13 +45,17 @@ pub fn State.apply_settings(mut s: State, mut app: App, c: satchel.config.Config
     }
     app.keep_history_as(new)
     s.reveal()
-    if new.mode != old.mode && s.panes[s.active].f.is_drives() { s.fx.push(.Title(title_in(s.panes[s.active].f.cwd, new.mode))) }
+    if new.style.labels != old.style.labels && s.panes[s.active].f.is_drives() { s.fx.push(.Title(title_in(s.panes[s.active].f.cwd, new.style.labels))) }
     if say { s.note = .Some(c.summary() ?? "Settings reloaded") }
     if new.scale != old.scale { s.scale_set = true }
     if c.user_keys != s.user_keys { s.keys_set = true }
+    if new.style != old.style { s.style_set = true }
+    let tree_off = old.style.sidebar is .Tree && !(new.style.sidebar is .Tree)
     s.keymap = c.keymap.clone()
     s.user_keys = c.user_keys.clone()
     s.settings = move new
+    if tree_off { s.clear_tree(app) }
+    else if hidden_changed { s.refresh_tree_all(mut app) }
 }
 
 /// Makes Satchel the default for folders, or puts the old default back, on a worker: it writes files,

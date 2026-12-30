@@ -45,6 +45,8 @@ pub enum Work {
     Eject { volume: satchel.volumes.Volume, how: satchel.volumes.Ejecting }
     /// What was dropped on the sidebar, each with the identity its listing read.
     Dropped(Vec<(std.path.OsPath, Option<satchel.fs.Ident>)>)
+    /// Immediate subdirectories of an expanded sidebar tree node.
+    Tree { root: std.path.OsPath, path: std.path.OsPath, show_hidden: bool }
 }
 
 pub enum Answer {
@@ -69,13 +71,14 @@ pub enum Answer {
     Favorites(satchel.sidebar.Written)
     Looked { slot: u64, gone: bool }
     Space { slot: u64, space: Option<satchel.fs.DiskSpace> }
-    Volumes(Vec<satchel.volumes.Volume>)
+    Volumes(satchel.volumes.Listed)
     /// The next of what the count found; `None`: that was all.
     Counted(Option<satchel.trash.Counted>)
     OpenWith(satchel.openwith.Got)
     Batch(satchel.batch.Got)
     Ejected { name: str, how: Result<(), satchel.volumes.EjectError> }
     Dropped(satchel.sidebar.Dropped)
+    Tree { root: std.path.OsPath, path: std.path.OsPath, result: Result<satchel.tree.ReadDirs, str> }
 }
 
 /// Whether `work` runs below the window's priority, for processor and disk alike: on a busy machine it slows,
@@ -102,7 +105,7 @@ fn run(move work: Work, task: Task) -> Answer needs { Os } {
         .Favorites(batch) => .Favorites(batch.write())
         .Look(look) => .Looked { slot: look.slot, gone: satchel.sidebar.is_gone(look.path) }
         .Space(q) => .Space { slot: q.slot, space: satchel.fs.volume_space(q.path) }
-        .Volumes { user } => .Volumes(satchel.volumes.list(user))
+        .Volumes { user } => .Volumes(satchel.volumes.list_with_boot(user))
         .Count(which) => {
             satchel.trash.count(which, task.stop) { move c => task.tell(.Counted(.Some(move c))) }
             .Counted(.None)
@@ -111,5 +114,6 @@ fn run(move work: Work, task: Task) -> Answer needs { Os } {
         .Batch(ask) => .Batch(satchel.batch.run(move ask, task))
         .Eject { volume, how } => .Ejected { name: volume.name.clone(), how: match (try satchel.volumes.eject(volume, how)) { .Ok(_) => .Ok(()), .Err(e) => .Err(move e) } }
         .Dropped(items) => .Dropped(satchel.sidebar.check_dropped(items))
+        .Tree { root, path, show_hidden } => .Tree { root: root.clone(), path: path.clone(), result: satchel.tree.read_dirs(path, show_hidden, task.stop) }
     }
 }

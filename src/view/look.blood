@@ -93,7 +93,7 @@ pub const WINDOW: [f32; 2] = [980.0, 620.0]
 @derive(Copy)
 pub struct Look {
     pub theme: satchel.theme.Theme
-    pub mode: satchel.mode.Mode = satchel.mode.DEFAULT
+    pub style: satchel.mode.Style = satchel.mode.Style.for_mode(satchel.mode.DEFAULT)
     pub dark: bool
     pub t: Colors
     pub accent: ui.Color
@@ -159,20 +159,27 @@ pub fn Look.edge(l: Look, w: f32) -> f32 { if w > 0.0 { std.f32.max(std.f32.floo
 /// The look for a window of `scale` pixels a point.
 pub fn Look.at_scale(l: Look, scale: f32) -> Look { Look { scale: std.f32.max(scale, 1.0), ..l } }
 
-/// The look in UI `mode`.
-pub fn Look.in_mode(l: Look, mode: satchel.mode.Mode) -> Look { Look { mode, ..l } }
+/// The look with UI preferences `style`.
+pub fn Look.in_style(l: Look, style: satchel.mode.Style) -> Look { Look { style, ..l } }
 
-/// True when drawing in Windows (Explorer-like) mode.
-pub fn Look.win(l: Look) -> bool { l.mode is .Windows }
+/// The look in full UI preset `mode`.
+pub fn Look.in_mode(l: Look, mode: satchel.mode.Mode) -> Look { Look { style: satchel.mode.Style.for_mode(mode), ..l } }
 
-/// Corner radii by mode: softer in macOS mode, crisper in Windows mode.
-pub fn Look.card_radius(l: Look) -> f32 { if l.win() { 6.0 } else { 10.0 } }
-pub fn Look.menu_radius(l: Look) -> f32 { if l.win() { 5.0 } else { 7.0 } }
-pub fn Look.button_radius(l: Look) -> f32 { if l.win() { 4.0 } else { 6.0 } }
-pub fn Look.control_radius(l: Look) -> f32 { if l.win() { 3.0 } else { 5.0 } }
-pub fn Look.row_radius(l: Look) -> f32 { if l.win() { 3.0 } else { 4.0 } }
-pub fn Look.drive_radius(l: Look) -> f32 { if l.win() { 4.0 } else { 8.0 } }
-pub fn Look.bar_radius(l: Look) -> f32 { if l.win() { 2.0 } else { 3.0 } }
+/// Independent UI style queries.
+pub fn Look.win_rows(l: Look) -> bool { l.style.rows is .Windows }
+pub fn Look.framed_bar(l: Look) -> bool { l.style.address is .Framed }
+pub fn Look.tabs_above(l: Look) -> bool { l.style.tabs is .AboveBar }
+pub fn Look.sidebar_tree(l: Look) -> bool { l.style.sidebar is .Tree }
+pub fn Look.labels(l: Look) -> satchel.mode.Mode { l.style.labels }
+
+/// Corner radii by row chrome: softer in macOS style, crisper in Windows style.
+pub fn Look.card_radius(l: Look) -> f32 { if l.win_rows() { 6.0 } else { 10.0 } }
+pub fn Look.menu_radius(l: Look) -> f32 { if l.win_rows() { 5.0 } else { 7.0 } }
+pub fn Look.button_radius(l: Look) -> f32 { if l.win_rows() { 4.0 } else { 6.0 } }
+pub fn Look.control_radius(l: Look) -> f32 { if l.win_rows() { 3.0 } else { 5.0 } }
+pub fn Look.row_radius(l: Look) -> f32 { if l.win_rows() { 3.0 } else { 4.0 } }
+pub fn Look.drive_radius(l: Look) -> f32 { if l.win_rows() { 4.0 } else { 8.0 } }
+pub fn Look.bar_radius(l: Look) -> f32 { if l.win_rows() { 2.0 } else { 3.0 } }
 
 /// The look of what's drawn on `fill`, itself on this.
 pub fn Look.over(l: Look, fill: ui.Color) -> Look { Look { on: satchel.view.over(fill, l.on), ..l } }
@@ -182,7 +189,7 @@ pub fn Look.side(l: Look) -> Look {
     let dark = side_fill(l.theme, l.dark).1
     let l = l.over(l.sidebar)
     if dark == l.dark { return l }
-    Look { mode: l.mode, on: l.on, sidebar: l.sidebar, scale: l.scale, from_x: l.from_x, from_y: l.from_y, ..look(l.theme, dark, l.press, l.faces) }
+    Look { style: l.style, on: l.on, sidebar: l.sidebar, scale: l.scale, from_x: l.from_x, from_y: l.from_y, ..look(l.theme, dark, l.press, l.faces) }
 }
 
 /// `c` as it shows here. Nothing at all stays nothing.

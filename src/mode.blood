@@ -1,5 +1,6 @@
-/// The look and feel Satchel follows: `view.mode` in the settings. Defaults to macOS on Apple
-/// devices and Windows on Windows and Linux.
+/// The look and feel Satchel follows: `view.mode` (a preset: macOS, Windows, or Custom) over five
+/// independent settings (`sidebar`, `tabs`, `address_bar`, `row_style`, `labels`). Defaults to macOS
+/// on Apple devices and Windows on Windows and Linux.
 namespace satchel.mode
 
 @derive(Copy, Eq, Hash, Show)
@@ -10,13 +11,13 @@ pub enum Mode {
     Windows
 }
 
-/// All of them, in the order the Settings page has them.
+/// All base modes / conventions, in the order the Settings page has them.
 pub const Mode.ALL: [Mode; 2] = [.MacOs, .Windows]
 
 /// The platform default: macOS on macOS, Windows on Windows and Linux.
 pub const DEFAULT: Mode = if std.os.target() is .MacOs { .MacOs } else { .Windows }
 
-/// Reads `view.mode` from the settings.
+/// Reads a base mode (`macos` or `windows`) from the settings.
 pub fn Mode.named(s: str) -> Option<Mode> {
     match s {
         "macos" | "mac" => .Some(.MacOs)
@@ -46,3 +47,122 @@ pub fn Mode.close_info_title(m: Mode) -> str { match m { .MacOs => "Close Get In
 /// Sidebar section headings in this mode.
 pub fn Mode.favorites_heading(m: Mode) -> str { match m { .MacOs => "Favorites", .Windows => "Quick access" } }
 pub fn Mode.locations_heading(m: Mode) -> str { match m { .MacOs => "Locations", .Windows => "Devices" } }
+
+/// A named preset on `view.mode`, or `Custom` when any of the five independent settings diverges
+/// from both presets.
+@derive(Copy, Eq, Hash, Show)
+pub enum Preset { MacOs, Windows, Custom }
+
+pub const Preset.ALL: [Preset; 3] = [.MacOs, .Windows, .Custom]
+
+/// Reads `view.mode` from the settings.
+pub fn Preset.named(s: str) -> Option<Preset> {
+    match s {
+        "macos" | "mac" => .Some(.MacOs)
+        "windows" | "win" => .Some(.Windows)
+        "custom" => .Some(.Custom)
+        _ => .None
+    }
+}
+
+pub fn Preset.id(p: Preset) -> str { match p { .MacOs => "macos", .Windows => "windows", .Custom => "custom" } }
+pub fn Preset.title(p: Preset) -> str { match p { .MacOs => "macOS", .Windows => "Windows", .Custom => "Custom" } }
+
+/// What the sidebar shows under Favorites: flat Locations or an Explorer-style folder tree.
+@derive(Copy, Eq, Hash, Show)
+pub enum SidebarStyle { Places, Tree }
+
+pub const SidebarStyle.ALL: [SidebarStyle; 2] = [.Places, .Tree]
+
+pub fn SidebarStyle.named(s: str) -> Option<SidebarStyle> {
+    match s {
+        "places" => .Some(.Places)
+        "tree" => .Some(.Tree)
+        _ => .None
+    }
+}
+
+pub fn SidebarStyle.id(v: SidebarStyle) -> str { match v { .Places => "places", .Tree => "tree" } }
+pub fn SidebarStyle.title(v: SidebarStyle) -> str { match v { .Places => "Places", .Tree => "File tree" } }
+
+/// Where a pane's tab strip sits relative to its path / address bar.
+@derive(Copy, Eq, Hash, Show)
+pub enum TabPosition { BelowBar, AboveBar }
+
+pub const TabPosition.ALL: [TabPosition; 2] = [.BelowBar, .AboveBar]
+
+pub fn TabPosition.named(s: str) -> Option<TabPosition> {
+    match s {
+        "below" => .Some(.BelowBar)
+        "above" => .Some(.AboveBar)
+        _ => .None
+    }
+}
+
+pub fn TabPosition.id(v: TabPosition) -> str { match v { .BelowBar => "below", .AboveBar => "above" } }
+pub fn TabPosition.title(v: TabPosition) -> str { match v { .BelowBar => "Below path", .AboveBar => "Top" } }
+
+/// Path bar chrome and view-switcher placement: flat (view switcher at top-right) or framed (click
+/// empty space for Go to Path, view switcher in bottom-right of status bar).
+@derive(Copy, Eq, Hash, Show)
+pub enum AddressStyle { Flat, Framed }
+
+pub const AddressStyle.ALL: [AddressStyle; 2] = [.Flat, .Framed]
+
+pub fn AddressStyle.named(s: str) -> Option<AddressStyle> {
+    match s {
+        "flat" => .Some(.Flat)
+        "framed" => .Some(.Framed)
+        _ => .None
+    }
+}
+
+pub fn AddressStyle.id(v: AddressStyle) -> str { match v { .Flat => "flat", .Framed => "framed" } }
+pub fn AddressStyle.title(v: AddressStyle) -> str { match v { .Flat => "Flat", .Framed => "Framed" } }
+
+/// Row striping, selection highlights and corner radii.
+@derive(Copy, Eq, Hash, Show)
+pub enum RowChrome { MacOs, Windows }
+
+pub const RowChrome.ALL: [RowChrome; 2] = [.MacOs, .Windows]
+
+pub fn RowChrome.named(s: str) -> Option<RowChrome> {
+    match s {
+        "macos" | "mac" => .Some(.MacOs)
+        "windows" | "win" => .Some(.Windows)
+        _ => .None
+    }
+}
+
+pub fn RowChrome.id(v: RowChrome) -> str { match v { .MacOs => "macos", .Windows => "windows" } }
+pub fn RowChrome.title(v: RowChrome) -> str { match v { .MacOs => "macOS", .Windows => "Windows" } }
+
+pub const DEFAULT_SIDEBAR: SidebarStyle = if DEFAULT is .MacOs { .Places } else { .Tree }
+pub const DEFAULT_TABS: TabPosition = if DEFAULT is .MacOs { .BelowBar } else { .AboveBar }
+pub const DEFAULT_ADDRESS: AddressStyle = if DEFAULT is .MacOs { .Flat } else { .Framed }
+pub const DEFAULT_ROWS: RowChrome = if DEFAULT is .MacOs { .MacOs } else { .Windows }
+
+/// The five orthogonal UI preferences behind a preset.
+@derive(Copy, Eq, Hash, Show)
+pub struct Style {
+    pub sidebar: SidebarStyle = DEFAULT_SIDEBAR
+    pub tabs: TabPosition = DEFAULT_TABS
+    pub address: AddressStyle = DEFAULT_ADDRESS
+    pub rows: RowChrome = DEFAULT_ROWS
+    pub labels: Mode = DEFAULT
+}
+
+/// The exact preset values for `m`.
+pub fn Style.for_mode(m: Mode) -> Style {
+    match m {
+        .MacOs => Style { sidebar: .Places, tabs: .BelowBar, address: .Flat, rows: .MacOs, labels: .MacOs }
+        .Windows => Style { sidebar: .Tree, tabs: .AboveBar, address: .Framed, rows: .Windows, labels: .Windows }
+    }
+}
+
+/// Which preset `st` matches, or `Custom` when any of the five settings diverges.
+pub fn Style.preset(st: Style) -> Preset {
+    if st == Style.for_mode(.MacOs) { .MacOs }
+    else if st == Style.for_mode(.Windows) { .Windows }
+    else { .Custom }
+}

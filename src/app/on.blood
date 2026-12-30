@@ -21,6 +21,7 @@ fn State.assemble(mut app: App, win: u64, config: satchel.config.Config, cwd: st
         icon_size: s.icon_size
         settings: s
         side: move side
+        tree_reqs: [0u64 for _ in 0..satchel.tree.LANES]
         clicks: satchel.click.Clicks.new()
         preview_seat: Seat.lend(mut app, win)
         thumbs: Thumbs.lend(mut app, win)
@@ -47,7 +48,9 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n.view_chosen = s.view_chosen
     n.scale_set = s.scale_set
     n.keys_set = s.keys_set
+    n.style_set = s.style_set
     n.volumes = s.volumes.clone()
+    n.boot_name = s.boot_name.clone()
     n.volumes_asked = true
     n.show_wait = s.show_wait
     n.trash_place = s.trash_place.clone()
@@ -55,7 +58,7 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n.panes[0].f.set_hidden(s.show_hidden)
     n.panes[0].f.request(app.next_request(), path.clone(), .Fresh, [], false)
     n.send(mut app, 0)
-    n.fx.push(.Title(title_in(path, s.settings.mode)))
+    n.fx.push(.Title(title_in(path, s.settings.style.labels)))
     n
 }
 
@@ -67,6 +70,7 @@ pub fn State.leave(mut s: State, mut app: App) -> bool needs { satchel.Os } {
         if app.recent_but(s.win) is .Some(to) { app.own_op(to) } else { app.stop_op_for_quit() }
     }
     for ix in 0..s.panes.len() { s.leave_folder(mut app, ix) }
+    s.clear_tree(app)
     s.leave_boxes(mut app)
     app.part(s.win)
     app.windows() == 0
@@ -145,11 +149,29 @@ pub fn State.refresh_volumes(mut s: State, mut app: App) needs { satchel.Os } {
     let _ = app.ask(s.lanes.volumes, .Volumes { user: app.user.clone() })
 }
 
-/// The volumes there are: any pane showing the drives reads them again.
-priv fn State.take_volumes(mut s: State, mut app: App, list: Vec<satchel.volumes.Volume>) -> bool needs { satchel.Os } {
-    if s.volumes == list { return false }
-    s.volumes = list.clone()
-    for ix in 0..s.panes.len() { if s.panes[ix].f.is_drives() { s.reload_pane(mut app, ix, [], false) } }
+/// The volumes there are: any volume that disappeared or changed identity/device has its expanded
+/// sidebar tree branch dropped and reads cancelled, and any pane showing drives reads them again.
+priv fn State.take_volumes(mut s: State, mut app: App, listed: satchel.volumes.Listed) -> bool needs { satchel.Os } {
+    if s.volumes == listed.list && s.boot_name == listed.boot_name { return false }
+    let vols_changed = s.volumes != listed.list
+    if vols_changed {
+        let old_vols = s.volumes.clone()
+        for old in old_vols {
+            let drop = match listed.list.find_index({ v => satchel.tree.path_eq(v.path, old.path) }) {
+                .None => true
+                .Some(i) => {
+                    let cur = listed.list[i]
+                    old.id != cur.id || old.device != cur.device
+                }
+            }
+            if drop { s.drop_tree_volume(mut app, old.path) }
+        }
+    }
+    s.volumes = listed.list.clone()
+    s.boot_name = listed.boot_name.clone()
+    if vols_changed {
+        for ix in 0..s.panes.len() { if s.panes[ix].f.is_drives() { s.reload_pane(mut app, ix, [], false) } }
+    }
     true
 }
 
@@ -174,10 +196,10 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
             true
         }
         .Looked { slot, gone } => s.side.looked(slot, gone)
-        .Volumes(list) => {
+        .Volumes(listed) => {
             // The other windows show the same list, without reading it themselves.
-            let news = s.take_volumes(mut app, list)
-            if news { app.tell_others(s.win, .Volumes(move list)) }
+            let news = s.take_volumes(mut app, listed)
+            if news { app.tell_others(s.win, .Volumes(move listed)) }
             news
         }
         .Counted(got) => s.land_count(move got)
@@ -185,6 +207,7 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
         .Batch(got) => s.land_batch(mut app, move got)
         .Ejected { name, how } => { s.ejected(mut app, name, how); true }
         .Dropped(d) => s.land_dropped(mut app, d)
+        .Tree { root, path, result } => s.land_tree(mut app, lane, req, root, path, move result)
         other => s.land_box(mut app, lane, req, move other)
     }
     if s.look(mut app) { true } else { changed }
@@ -204,7 +227,7 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .Redraw => ()
         .Settings(c) => s.apply_settings(mut app, c, false)
         .Favorites(f) => { let _ = s.side.take_favorites(mut s.places, f) }
-        .Volumes(list) => { let _ = s.take_volumes(mut app, list) }
+        .Volumes(listed) => { let _ = s.take_volumes(mut app, listed) }
         .VolumesChanged => s.refresh_volumes(mut app)
         .Space(a) => for p in mut s.panes { let _ = p.f.land_free(a) }
         .HistoryLanded => s.history_landed(mut app)

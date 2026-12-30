@@ -472,11 +472,21 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
         assert d.rig.s.settings.theme is .Leather
         d.key("down")
         d.key("right")
-        assert d.rig.s.settings.mode is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
+        assert d.rig.s.settings.style.preset() is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
         d.key("left")
-        assert d.rig.s.settings.mode is .MacOs && d.says("$rows/pref-mode/choices/pref-mode-0") == chosen_says("macOS, button")
+        assert d.rig.s.settings.style.preset() is .MacOs && d.says("$rows/pref-mode/choices/pref-mode-0") == chosen_says("macOS, button")
         d.click(d.mid("$rows/pref-mode/choices/pref-mode-1"))
-        assert d.rig.s.settings.mode is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
+        assert d.rig.s.settings.style.preset() is .Windows && d.says("$rows/pref-mode/choices/pref-mode-1") == chosen_says("Windows, button")
+        // Toggle an independent setting (Sidebar -> Places) and verify Mode automatically shows Custom.
+        d.key("down")
+        d.key("left")
+        assert d.rig.s.settings.style.sidebar is .Places && d.rig.s.settings.style.preset() is .Custom
+        assert d.says("$rows/pref-mode/choices/pref-mode-2") == chosen_says("Custom, button")
+        // Step past the remaining 4 independent settings to New tabs open as.
+        d.key("down")
+        d.key("down")
+        d.key("down")
+        d.key("down")
         d.key("down")
         d.key("right")
         d.key("enter")
@@ -492,6 +502,62 @@ test "the Settings page's switches and choices work by pointer and by keys, and 
 }
 
 priv const ROWS: str = "settings/room/card/settings-general/rows"
+
+test "Custom is dimmed until the five under Mode match neither preset, and pressing it does nothing" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] {
+            let d = cards("satchel-cards-custom")?
+            defer d.close()
+            d.rig.s.settings.click_on_press = press
+            d.run(.Settings)
+            let (custom, tree, places) = ("$ROWS/pref-mode/choices/pref-mode-2", "$ROWS/pref-sidebar/choices/pref-sidebar-1", "$ROWS/pref-sidebar/choices/pref-sidebar-0")
+            for m in [0u64, 1] {
+                d.click(d.mid("$ROWS/pref-mode/choices/pref-mode-$m"))
+                let was = d.rig.s.settings.style
+                assert was == satchel.mode.Style.for_mode(satchel.mode.Mode.ALL[m]) && d.says(custom) == "Custom, button, dimmed"
+                d.click(d.mid(custom))
+                assert d.rig.s.settings.style == was && d.says(custom) == "Custom, button, dimmed"
+                // One of the five changed: that's what Custom is, and changed back it isn't.
+                let at = d.rect(custom)
+                d.click(d.mid(if m == 0 { tree } else { places }))
+                assert d.rig.s.settings.style.preset() is .Custom && d.says(custom) == chosen_says("Custom, button") && d.rect(custom) == at
+                d.click(d.mid(custom))
+                assert d.rig.s.settings.style.preset() is .Custom && d.focused(custom)
+                d.click(d.mid(if m == 0 { places } else { tree }))
+                assert d.rig.s.settings.style == was && d.says(custom) == "Custom, button, dimmed"
+            }
+            assert d.idle()
+        }
+    }
+}
+
+test "General's rows lie where the scrolling has them, the five under Mode set in, and no title runs into its choices" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = cards("satchel-cards-general-rows")?
+        defer d.close()
+        let prefs = satchel.settings.Pref.ALL
+        // Custom, as the longest of what's under Mode: 100%, 125% and 160%, and the smallest window at both ends.
+        d.rig.s.settings.style.sidebar = if d.rig.s.settings.style.sidebar is .Tree { .Places } else { .Tree }
+        for size in [STAGE, [784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [416.0, 256.0]] {
+            d.resize(size)
+            d.run(.Settings)
+            let room = d.rect("$SETTINGS/settings-general")
+            let at = d.rect("$ROWS/pref-click_on_press").y
+            for i in 0..prefs.len() {
+                let r = d.rect("$ROWS/${pref_key(prefs[i])}")
+                assert (r.y - at - (pref_top(i, 0.0) - pref_top(0, 0.0))).abs() <= 0.01 && r.x == room.x + 8.0 && r.right() <= room.right()
+                if prefs[i].get(d.rig.s.settings) is .Choice(_) {
+                    let (key, control) = (pref_key(prefs[i]), if prefs[i] is .Scale { "stepper" } else { "choices" })
+                    let (title, c) = (d.rect("$ROWS/$key/words/title"), d.rect("$ROWS/$key/$control"))
+                    assert title.x == r.x + 8.0 + (if prefs[i].in_mode() { SET_IN } else { 0.0 })
+                    assert title.right() <= c.x && c.right() <= r.right() - 7.0 && c.y >= r.y && c.bottom() <= r.bottom()
+                }
+            }
+            assert d.place("settings-done").bottom() <= size[1]
+            d.key("escape")
+        }
+    }
+}
 
 /// The row of a command on the Shortcuts tab.
 priv fn sc_row(c: satchel.commands.Cmd) -> str { "$SETTINGS/${satchel.app.SHORTCUTS_LIST}/rows/sc-${c.id()}/press" }
@@ -655,7 +721,7 @@ test "every state of the Shortcuts tab lies inside its card, in each theme and m
             for size in [STAGE, [612.0, 387.0], [325.0, 387.0], [520.0, 320.0], [416.0, 256.0], [325.0, 200.0]] {
                 d.resize(size)
                 d.rig.s.settings.theme = theme
-                d.rig.s.settings.mode = mode
+                d.rig.s.settings.set_mode(mode)
                 d.run(.Shortcuts)
                 d.rig.on(.Box(.ShortcutUnbind(.Into)))
                 // With four shortcuts, with none, waiting for one, and asking.
@@ -716,11 +782,12 @@ test "General scrolls between a head and a foot that stay in the window, by the 
         defer d.close()
         let (list, last) = ("$SETTINGS/settings-general", "$ROWS/${pref_key(.Prereleases)}/press")
         let prefs = satchel.settings.Pref.ALL
-        // At 100% it's all there. Then at 125% and 160%, and the smallest window, at 100% and at 160%.
+        // In a tall window it's all there. Then at 100%, 125% and 160%, and the smallest window, at 100% and at 160%.
+        d.resize([STAGE[0], 820.0])
         d.run(.Settings)
-        assert general_rows(0.0, STAGE[1]).end() == 0.0 && d.rect(last).bottom() <= d.rect(list).bottom()
+        assert general_rows(0.0, 820.0).end() == 0.0 && d.rect(last).bottom() <= d.rect(list).bottom()
         d.key("escape")
-        for size in [[784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [325.0, 200.0]] { for press in [true, false] {
+        for size in [STAGE, [784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [325.0, 200.0]] { for press in [true, false] {
             d.resize(size)
             d.rig.s.settings.click_on_press = press
             d.run(.Settings)
@@ -742,7 +809,7 @@ test "General scrolls between a head and a foot that stay in the window, by the 
             // The wheel counts over anything on the rows: a switch, a choice, a title, the stepper's buttons, one that's
             // dimmed too.
             d.rig.s.settings.scale = satchel.scale.Scale { pct: satchel.scale.MAX_PCT }
-            for key in ["pref-show_hidden/press", "pref-theme/choices/pref-theme-1", "pref-mode/words", "pref-scale/stepper/pref-scale-out/press", "pref-scale/stepper/pref-scale-in/press", "pref-scale/pref-scale-reset"] {
+            for key in ["pref-show_hidden/press", "pref-theme/choices/pref-theme-1", "pref-mode/words", "pref-mode/choices/pref-mode-2", "pref-labels/words", "pref-labels/choices/pref-labels-0", "pref-scale/stepper/pref-scale-out/press", "pref-scale/stepper/pref-scale-in/press", "pref-scale/pref-scale-reset"] {
                 d.rig.s.scroll_card(satchel.app.GENERAL_LIST, 0.0)
                 let i = prefs.find_index({ p => key.starts_with("${pref_key(p)}/") }) ?? 99
                 let _ = d.rig.s.reveal_card(satchel.app.GENERAL_LIST, i)

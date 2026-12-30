@@ -1,0 +1,344 @@
+/// Unit tests for the Explorer-style sidebar file tree engine (`satchel.tree`).
+namespace satchel.tree
+
+priv fn p(s: str) -> std.path.OsPath { satchel.fs.native(std.path.OsPath.from_str(s)) }
+priv fn raw(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+priv fn ok(children: Vec<Child>, more: u64) -> Result<ReadDirs, str> { .Ok(ReadDirs { children: children.clone(), more, dir_id: .None }) }
+
+test "tree expand, land, collapse, and drop descendants" {
+    let t = Tree.new()
+    let root = p("/work")
+    let sub_a = p("/work/a")
+    let sub_b = p("/work/b")
+    let deep = p("/work/a/deep")
+    let other = p("/other")
+
+    // Expand root and land children.
+    t.expand(root, root, 1)
+    assert t.is_expanded(root, root) && t.nodes.len() == 1 && t.nodes[0].loading
+    // Stale request number is ignored.
+    let (landed_stale, disc_stale) = t.land(99, root, root, ok([Child { name: "stale", path: sub_a.clone() }], 0))
+    assert !landed_stale && disc_stale.is_empty() && t.nodes[0].loading
+    // Matching request lands.
+    let (landed, disc) = t.land(1, root, root, ok([Child { name: "a", path: sub_a.clone() }, Child { name: "b", path: sub_b.clone() }], 0))
+    assert landed && disc.is_empty() && !t.nodes[0].loading && t.nodes[0].children.len() == 2
+
+    // Expand descendants and an unrelated root.
+    t.expand(root, sub_a, 2)
+    assert t.land(2, root, sub_a, ok([Child { name: "deep", path: deep.clone() }], 0)) == (true, [])
+    t.expand(root, deep, 3)
+    t.expand(other, other, 4)
+    assert t.nodes.len() == 4
+
+    // Collapsing `/work/a` drops `/work/a` AND `/work/a/deep`, returning both request IDs, leaving `/work` and `/other`.
+    let dropped = t.collapse(root, sub_a)
+    assert dropped == [2, 3]
+    assert !t.is_expanded(root, sub_a) && !t.is_expanded(root, deep)
+    assert t.is_expanded(root, root) && t.is_expanded(other, other)
+    // Stale answer for collapsed node is dropped cleanly.
+    assert t.land(3, root, deep, ok([], 0)) == (false, [])
+
+    // Clear drops everything immediately.
+    t.clear()
+    assert t.nodes.is_empty()
+}
+
+test "tree land reconciles reachable descendants on success, overflow (more > 0), and error" {
+    let t = Tree.new()
+    let root = p("/work")
+    let a = p("/work/a")
+    let a_deep = p("/work/a/deep")
+    let b = p("/work/b")
+    let b_deep = p("/work/b/deep")
+    let sib = p("/other")
+
+    t.expand(root, root, 1)
+    assert t.land(1, root, root, ok([Child { name: "a", path: a.clone() }, Child { name: "b", path: b.clone() }], 0)) == (true, [])
+    t.expand(root, a, 2)
+    assert t.land(2, root, a, ok([Child { name: "deep", path: a_deep.clone() }], 0)) == (true, [])
+    t.expand(root, a_deep, 3)
+    t.expand(root, b, 4)
+    assert t.land(4, root, b, ok([Child { name: "deep", path: b_deep.clone() }], 0)) == (true, [])
+    t.expand(root, b_deep, 5)
+    t.expand(sib, sib, 6)
+
+    // Overflow landing (more > 0): `b` fell past the cap, so `b` and `b/deep` MUST be pruned and
+    // their request IDs returned, while `a`, `a/deep`, and sibling root `/other` stay.
+    t.expand(root, root, 10)
+    let (landed, discarded) = t.land(10, root, root, ok([Child { name: "a", path: a.clone() }], 25))
+    assert landed && discarded == [4, 5]
+    assert t.is_expanded(root, a) && t.is_expanded(root, a_deep)
+    assert !t.is_expanded(root, b) && !t.is_expanded(root, b_deep)
+    assert t.is_expanded(sib, sib)
+
+    // Error landing: clears children and drops ALL expanded descendants under `(root, root)`,
+    // returning their request IDs, while sibling root `/other` stays untouched.
+    t.expand(root, root, 11)
+    let (err_landed, err_discarded) = t.land(11, root, root, .Err("Permission denied"))
+    assert err_landed && err_discarded == [2, 3]
+    assert t.is_expanded(root, root)
+    let .Some(ri) = t.find(root, root) else { assert false; return }
+    assert t.nodes[ri].children.is_empty() && t.nodes[ri].more == 0 && t.nodes[ri].error == .Some("Permission denied")
+    assert !t.is_expanded(root, a) && !t.is_expanded(root, a_deep)
+    assert t.is_expanded(sib, sib)
+}
+
+test "root-scoped expansion isolates sibling roots on collapse and prune, while drop_under clears all volume branches" {
+    let t = Tree.new()
+    let fs_root = raw("/")
+    let vols_dir = raw("/Volumes")
+    let usb_root = raw("/Volumes/USB")
+    let usb_sub = raw("/Volumes/USB/photos")
+
+    // Expand `/` -> `/Volumes` -> `/Volumes/USB/photos` under root `/`.
+    t.expand(fs_root, fs_root, 1)
+    let _ = t.land(1, fs_root, fs_root, ok([Child { name: "Volumes", path: vols_dir.clone() }], 0))
+    t.expand(fs_root, vols_dir, 2)
+    let _ = t.land(2, fs_root, vols_dir, ok([Child { name: "USB", path: usb_root.clone() }], 0))
+    t.expand(fs_root, usb_root, 3)
+    let _ = t.land(3, fs_root, usb_root, ok([Child { name: "photos", path: usb_sub.clone() }], 0))
+    t.expand(fs_root, usb_sub, 4)
+
+    // Independently expand the sibling volume root `/Volumes/USB` and `/Volumes/USB/photos`.
+    t.expand(usb_root, usb_root, 10)
+    let _ = t.land(10, usb_root, usb_root, ok([Child { name: "photos", path: usb_sub.clone() }], 0))
+    t.expand(usb_root, usb_sub, 11)
+
+    // Collapsing `/` drops ONLY nodes under root `/`, leaving `/Volumes/USB`'s branch intact.
+    let dropped_fs = t.collapse(fs_root, fs_root)
+    assert dropped_fs == [1, 2, 3, 4]
+    assert !t.is_expanded(fs_root, fs_root) && !t.is_expanded(fs_root, usb_root)
+    assert t.is_expanded(usb_root, usb_root) && t.is_expanded(usb_root, usb_sub)
+
+    // Re-expand `/` -> `/Volumes` -> `/Volumes/USB` and verify `drop_under("/Volumes/USB")`
+    // removes BOTH the dedicated USB root branch AND the USB node navigated through `/`, while
+    // keeping `/` and `/Volumes` intact.
+    t.expand(fs_root, fs_root, 20)
+    t.expand(fs_root, vols_dir, 21)
+    t.expand(fs_root, usb_root, 22)
+    let dropped_vol = t.drop_under(usb_root)
+    assert dropped_vol == [22, 10, 11]
+    assert t.is_expanded(fs_root, fs_root) && t.is_expanded(fs_root, vols_dir)
+    assert !t.is_expanded(fs_root, usb_root) && !t.is_expanded(usb_root, usb_root) && !t.is_expanded(usb_root, usb_sub)
+}
+
+test "platform-aware path comparison handles Windows case-insensitivity and slashes, and POSIX case-sensitivity" {
+    let win = std.path.PathFlavor.Windows
+    assert path_eq_in(win, raw("C:\\Users\\Alice"), raw("c:/users/alice/"))
+    assert path_eq_in(win, raw("\\\\NAS\\Share\\Docs"), raw("//nas/share/docs/"))
+    assert path_under_in(win, raw("C:\\Users\\Alice\\Photos"), raw("c:/users/alice"))
+    assert path_under_in(win, raw("C:\\Users\\Alice"), raw("C:\\"))
+    assert !path_under_in(win, raw("C:\\Users\\Alice2"), raw("c:\\users\\alice"))
+    assert !path_under_in(win, raw("D:\\Users\\Alice"), raw("C:\\Users\\Alice"))
+    assert path_cmp_in(win, raw("c:\\a"), raw("C:\\a\\b")) is .Less
+    assert path_cmp_in(win, raw("C:\\a\\b"), raw("c:\\a-c")) is .Less
+
+    let pos = std.path.PathFlavor.Posix
+    assert path_eq_in(pos, raw("/home/a/"), raw("/home//a"))
+    assert !path_eq_in(pos, raw("/Home/a"), raw("/home/a"))
+    assert path_under_in(pos, raw("/home/a/b"), raw("/home/a"))
+    assert !path_under_in(pos, raw("/home/ab"), raw("/home/a"))
+    assert path_cmp_in(pos, raw("/a"), raw("/a/b")) is .Less
+    assert path_cmp_in(pos, raw("/a/b"), raw("/a-c")) is .Less
+}
+
+test "FlatRow.key is deterministic, non-positional, and distinguishes root, path, and row kind" {
+    let r1 = raw("/")
+    let r2 = raw("/Volumes/USB")
+    let path = raw("/Volumes/USB/sub")
+    let k_folder_r1 = FlatRow { root: r1.clone(), depth: 2, expanded: false, expandable: true, kind: .Folder { name: "sub", path: path.clone() } }.key()
+    let k_folder_r2 = FlatRow { root: r2.clone(), depth: 1, expanded: false, expandable: true, kind: .Folder { name: "sub", path: path.clone() } }.key()
+    let k_loading = FlatRow { root: r2.clone(), depth: 2, expanded: false, expandable: false, kind: .Loading { parent: path.clone() } }.key()
+    let k_empty = FlatRow { root: r2.clone(), depth: 2, expanded: false, expandable: false, kind: .Empty { parent: path.clone() } }.key()
+    let k_more = FlatRow { root: r2.clone(), depth: 2, expanded: false, expandable: false, kind: .More { parent: path.clone(), count: 3 } }.key()
+    let k_err = FlatRow { root: r2.clone(), depth: 2, expanded: false, expandable: false, kind: .Error { parent: path.clone(), say: "Denied" } }.key()
+    assert k_folder_r1 != k_folder_r2
+    assert k_folder_r2 != k_loading && k_loading != k_empty && k_empty != k_more && k_more != k_err && k_folder_r2 != k_err
+    // Stable across depth / expansion changes.
+    let k_folder_r2_again = FlatRow { root: r2.clone(), depth: 1, expanded: true, expandable: true, kind: .Folder { name: "sub", path: path.clone() } }.key()
+    assert k_folder_r2 == k_folder_r2_again
+    // Windows key is case- and slash-insensitive.
+    assert row_key_in(.Windows, raw("C:\\"), raw("C:\\Users\\Me"), 2) == row_key_in(.Windows, raw("c:/"), raw("c:/users/me/"), 2)
+}
+
+test "tree flatten emits loading, children, more, error, and removes chevron on empty expanded nodes" {
+    let t = Tree.new()
+    let root = p("/r")
+    let empty_dir = p("/r/empty")
+    let full_dir = p("/r/full")
+    let err_dir = p("/r/nope")
+    let leaf = p("/r/full/leaf")
+    let roots: Vec<TreeRoot> = [TreeRoot { name: "Root", path: root.clone(), eject: false, vol_ix: .None }]
+
+    // Collapsed root.
+    let f0 = t.flatten_roots(roots)
+    assert f0 == [FlatRow { root: root.clone(), depth: 0, expanded: false, expandable: true, kind: .Root { name: "Root", path: root.clone(), eject: false, vol_ix: .None } }]
+
+    // Loading root shows Loading row at depth 1.
+    t.expand(root, root, 1)
+    let f1 = t.flatten_roots(roots)
+    assert f1.len() == 2 && f1[0].expanded && f1[0].expandable
+    assert f1[1] == FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: false, kind: .Loading { parent: root.clone() } }
+
+    // Land root with 3 children + 12 overflow.
+    assert t.land(1, root, root, ok([
+        Child { name: "empty", path: empty_dir.clone() }
+        Child { name: "full", path: full_dir.clone() }
+        Child { name: "nope", path: err_dir.clone() }
+    ], 12)) == (true, [])
+    // Expand empty_dir (0 subdirs), full_dir (1 subdir), err_dir (error).
+    t.expand(root, empty_dir, 2)
+    assert t.land(2, root, empty_dir, ok([], 0)) == (true, [])
+    t.expand(root, full_dir, 3)
+    assert t.land(3, root, full_dir, ok([Child { name: "leaf", path: leaf.clone() }], 0)) == (true, [])
+    t.expand(root, err_dir, 4)
+    assert t.land(4, root, err_dir, .Err("Permission denied")) == (true, [])
+
+    let f2 = t.flatten_roots(roots)
+    // Order: Root, empty (expanded, expandable=false!), full (expanded), leaf (depth 2), nope (expanded), Error (depth 2), More(+12, depth 1).
+    assert f2.len() == 7
+    assert f2[0].depth == 0 && f2[0].expanded && f2[0].expandable
+    assert f2[1] == FlatRow { root: root.clone(), depth: 1, expanded: true, expandable: false, kind: .Folder { name: "empty", path: empty_dir.clone() } }
+    assert f2[2] == FlatRow { root: root.clone(), depth: 1, expanded: true, expandable: true, kind: .Folder { name: "full", path: full_dir.clone() } }
+    assert f2[3] == FlatRow { root: root.clone(), depth: 2, expanded: false, expandable: true, kind: .Folder { name: "leaf", path: leaf.clone() } }
+    assert f2[4] == FlatRow { root: root.clone(), depth: 1, expanded: true, expandable: true, kind: .Folder { name: "nope", path: err_dir.clone() } }
+    assert f2[5] == FlatRow { root: root.clone(), depth: 2, expanded: false, expandable: false, kind: .Error { parent: err_dir.clone(), say: "Permission denied" } }
+    assert f2[6] == FlatRow { root: root.clone(), depth: 1, expanded: false, expandable: false, kind: .More { parent: root.clone(), count: 12 } }
+}
+
+test "roots_for matches macOS (with boot name fallback), Windows, and Linux conventions without duplicate root" {
+    let vols: Vec<satchel.volumes.Volume> = [
+        satchel.volumes.Volume { name: "Root", path: std.path.OsPath.from_str("/"), eject: false }
+        satchel.volumes.Volume { name: "USB", path: std.path.OsPath.from_str("/media/USB"), eject: true }
+    ]
+    let mac = roots_for(.Mac, vols, .None)
+    assert mac.len() == 2 && mac[0].name == "Macintosh HD" && mac[0].path == std.path.OsPath.from_str("/") && mac[0].vol_ix is .None
+    assert mac[1].name == "USB" && mac[1].eject && mac[1].vol_ix == .Some(1)
+
+    let mac_named = roots_for(.Mac, vols, .Some("Studio SSD"))
+    assert mac_named.len() == 2 && mac_named[0].name == "Studio SSD" && mac_named[0].path == std.path.OsPath.from_str("/")
+    let mac_empty = roots_for(.Mac, vols, .Some(""))
+    assert mac_empty[0].name == "Macintosh HD"
+
+    let lin = roots_for(.Linux, vols, .Some("Ignored"))
+    assert lin.len() == 2 && lin[0].name == "File System" && lin[0].path == std.path.OsPath.from_str("/") && lin[0].vol_ix is .None
+    assert lin[1].name == "USB" && lin[1].eject && lin[1].vol_ix == .Some(1)
+
+    let win_vols: Vec<satchel.volumes.Volume> = [
+        satchel.volumes.Volume { name: "OS (C:)", path: std.path.OsPath.from_str("C:\\"), eject: false }
+        satchel.volumes.Volume { name: "Stick (D:)", path: std.path.OsPath.from_str("D:\\"), eject: true }
+    ]
+    let win = roots_for(.Windows, win_vols, .None)
+    assert win.len() == 2 && win[0].name == "OS (C:)" && win[0].vol_ix == .Some(0) && !win[0].eject
+    assert win[1].name == "Stick (D:)" && win[1].vol_ix == .Some(1) && win[1].eject
+}
+
+test "sorted binary-search lookup, flatten_range, slice_roots, and row_at_y stay accurate across 50x50 expanded parents" {
+    let t = Tree.new()
+    let root = p("/big")
+    let roots: Vec<TreeRoot> = [TreeRoot { name: "Big", path: root.clone(), eject: false, vol_ix: .None }]
+
+    // Insert 50 parents in non-sorted order to prove Tree.nodes stays sorted.
+    let parents: Vec<Child> = []
+    for i in 0..50 {
+        let name = "parent_$i"
+        parents.push(Child { name: name.clone(), path: root.join_str(name) })
+    }
+    t.expand(root, root, 1)
+    assert t.land(1, root, root, ok(parents.clone(), 0)) == (true, [])
+
+    let req: u64 = 2
+    for step in 0..50 {
+        // Scramble insertion order.
+        let i = (step * 17 + 13) % 50
+        let parent_path = parents[i].path.clone()
+        let kids: Vec<Child> = [Child { name: "child_$j", path: parent_path.join_str("child_$j") } for j in 0..50]
+        t.expand(root, parent_path, req)
+        assert t.land(req, root, parent_path, ok(kids, 0)) == (true, [])
+        req += 1
+    }
+    assert t.nodes.len() == 51
+    // Verify strictly sorted invariant and O(log E) find for every parent.
+    for k in 1..t.nodes.len() {
+        assert key_cmp(t.nodes[k - 1].root, t.nodes[k - 1].path, t.nodes[k].root, t.nodes[k].path) is .Less
+    }
+    for i in 0..50 { assert t.find(root, parents[i].path) is .Some(_) }
+
+    // Total visible rows: 1 root + 50 parents + 50*50 children = 2551.
+    let all = t.flatten_roots(roots)
+    assert all.len() == 2551
+
+    // flatten_roots_range matches exact sub-slices without cloning offscreen rows.
+    for (s, e) in [(0u64, 15u64), (1200u64, 1245u64), (2530u64, 2600u64)] {
+        let (part, total) = t.flatten_roots_range(roots, s, e)
+        assert total == 2551
+        let want_end = std.num.min(e, all.len())
+        assert part.len() == want_end - s
+        for k in 0..part.len() { assert part[k] == all[s + k] }
+    }
+
+    // slice_roots matches exact geometry and row contents at top, middle, and bottom.
+    let (fh, nh, gap) = (26.0f32, 22.0f32, 1.0f32)
+    let step_h = fh + gap
+    for at in [0.0f32, 18_000.0, 68_000.0] {
+        let sl = t.slice_roots(roots, 100.0, at, 500.0, 270.0, fh, nh, gap)
+        assert (sl.total_h - 2551.0 * step_h).abs() <= 0.5
+        assert !sl.rows.is_empty() && sl.rows.len() < 80
+        let first_idx = std.f32.round(sl.above / step_h).to_u64()
+        for k in 0..sl.rows.len() { assert sl.rows[k] == all[first_idx + k] }
+        let rem_h = sl.above + sl.rows.len().to_f32() * step_h + sl.below
+        assert (rem_h - sl.total_h).abs() <= 0.5
+    }
+
+    // row_at_y_roots directly finds the exact row at sampled offsets across the entire tree.
+    for idx in [0u64, 1, 2, 51, 52, 1275, 2550] {
+        let hit = t.row_at_y_roots(roots, idx.to_f32() * step_h + 5.0, fh, nh, gap)
+        assert hit == .Some(all[idx].clone())
+    }
+    assert t.row_at_y_roots(roots, -1.0, fh, nh, gap) is .None
+    assert t.row_at_y_roots(roots, 2551.0 * step_h + 1.0, fh, nh, gap) is .None
+}
+
+test "read_dirs lists only directories, honors show_hidden, sorts naturally, compacts in bounded memory, captures DirId, and honors Stop" {
+    provide { satchel.Live, std.Unsafe } {
+        let d = std.r#test.TempDir.with_prefix("satchel-tree-read")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = satchel.fs.real(d.path())
+        satchel.folder.fill(root, ["file.txt", "beta/", "Alpha/", "dir10/", "dir2/", ".secret/", ".hidden_file"])?
+
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+
+        // Default (show_hidden = false): only non-hidden directories, natural case-insensitive sort, DirId captured.
+        let .Ok(res) = read_dirs(root, false, stop) else { assert false; return }
+        assert res.more == 0 && [c.name.clone() for c in res.children] == ["Alpha", "beta", "dir2", "dir10"]
+        assert res.dir_id == satchel.noclobber.dir_id(root) && res.dir_id is .Some(_)
+
+        // show_hidden = true includes `.secret` but still skips `.hidden_file` and `file.txt`.
+        let .Ok(all) = read_dirs(root, true, stop) else { assert false; return }
+        assert all.more == 0 && [c.name.clone() for c in all.children] == [".secret", "Alpha", "beta", "dir2", "dir10"]
+
+        // Capped read returns `limit` items and exact overflow count.
+        let .Ok(capped) = read_dirs_capped(root, false, stop, 2) else { assert false; return }
+        assert capped.more == 2 && [c.name.clone() for c in capped.children] == ["Alpha", "beta"]
+
+        // Bounded compaction over many directories (45 subdirs with limit=5 triggers repeated 2*limit compactions).
+        let many = root.join_str("many")
+        satchel.fs.create_dir(many)?
+        let names = ["item$i/" for i in 1..=45]
+        satchel.folder.fill(many, names)?
+        let .Ok(top5) = read_dirs_capped(many, false, stop, 5) else { assert false; return }
+        assert top5.more == 40 && [c.name.clone() for c in top5.children] == ["item1", "item2", "item3", "item4", "item5"]
+        assert top5.dir_id == satchel.noclobber.dir_id(many)
+
+        // limit = 0 still counts overflow cleanly without allocating children.
+        let .Ok(zero) = read_dirs_capped(many, false, stop, 0) else { assert false; return }
+        assert zero.children.is_empty() && zero.more == 45
+
+        // A triggered Stop aborts immediately.
+        let halted = satchel.Stop.new()
+        defer satchel.Stop.release(move halted)
+        halted.set()
+        assert read_dirs(root, false, halted) is .Err("stopped")
+    }
+}

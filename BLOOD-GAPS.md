@@ -136,6 +136,10 @@ Not tried: a window on macOS or Windows, and Wayland beyond the small compositor
 - **No public command for focus or scrolling.** `ui` moves the keys and scrolls only while it handles an
   event. `src/window.blood` steps events of its own for the keys, and the views place each list where the
   state says ([Drawing and the pointer](#drawing-and-the-pointer)). Nothing to notice.
+- **A view can't tell how far its own scroll area is scrolled,** and a turn of the wheel doesn't build it again, so
+  all of what scrolls has to be there. The sidebar's file tree can have thousands of rows: before each frame
+  `src/window.blood` asks the scene (`Scene.scroll_of`), and past each ten rows or so has the view built with the
+  ones near the screen (`follow_sidebar` in `src/view/sidebar.blood`). Nothing to notice.
 - **No key hook for a window.** `ui` gives keys to whatever has them and drops the rest. `src/window.blood`
   turns the raw event into a key itself (`Window.event_input`) and asks Satchel first while no field has the
   keys. Nothing to notice.

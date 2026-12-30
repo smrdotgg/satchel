@@ -37,10 +37,10 @@ fn path_bar(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, w: f32, l
     // As their keys do: in a search, Back leaves it and Up waits until it has.
     nav(mut v, "back", "‹", .Back, !f.back.is_empty() || f.searching(), id, l)
     nav(mut v, "forward", "›", .Forward, !f.fwd.is_empty(), id, l)
-    nav(mut v, "up", "↑", .Parent, !f.is_drives() && (f.cwd.parent() is .Some(_) || l.win() || std.os.windows()) && !f.searching(), id, l)
+    nav(mut v, "up", "↑", .Parent, !f.is_drives() && (f.cwd.parent() is .Some(_) || l.labels() is .Windows || std.os.windows()) && !f.searching(), id, l)
     v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
-    let switch = !f.is_drives() && !l.win()
-    if l.win() {
+    let switch = !f.is_drives() && !l.framed_bar()
+    if l.framed_bar() {
         let room = std.f32.max(w - WIN_PATHBAR_CHROME, 0.0)
         crumbs(mut v, f, room, room, l)
     } else {
@@ -68,7 +68,7 @@ priv fn nav(mut v: ui.View<satchel.app.Msg>, key: str, text: str, cmd: satchel.c
 /// In Windows mode, sits inside a framed address box whose empty space opens Go to Path.
 priv fn crumbs(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, avail: f32, room: f32, l: Look) {
     let id = f.id
-    let box = if l.win() {
+    let box = if l.framed_bar() {
         let s = v.style(filled(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(l.t.card_border), clip_children: true, ..ui.Style {} }, l, l.t.card))
         ui.Box { w: .Fill, h: .Fixed(26.0), gap: CRUMB_GAP, align: .Center, pad: pad(6.0, 0.0), style: s }
     } else {
@@ -76,8 +76,8 @@ priv fn crumbs(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, avail:
     }
     let g = v.open_row("crumbs", box)
     v.describe(0, "Path")
-    let inner = if l.win() { l.over(l.t.card) } else { l }
-    let all = crumbs_of_in(f.cwd, l.mode)
+    let inner = if l.framed_bar() { l.over(l.t.card) } else { l }
+    let all = crumbs_of_in(f.cwd, l.labels())
     let font = inner.font(CRUMB, .Left)
     let widths: Vec<f32> = []
     for c in all { widths.push(v.measure_text(c.label, font)) }
@@ -107,7 +107,7 @@ priv fn crumbs(mut v: ui.View<satchel.app.Msg>, f: satchel.folder.Folder, avail:
         used += w + CRUMB_GAP
     }
     v.end(move g)
-    if l.win() {
+    if l.framed_bar() {
         let press = l.press
         v.on_input({ move e => match e.kind {
             .Down { button: .Left, .. } => if press { .Send(.Pane(.Run { pane: id, cmd: .GoTo })) } else { .Take }
@@ -309,7 +309,7 @@ fn tab_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app
     let id = p.f.id
     let n = p.tabs.len()
     let at = strip_of(n, p.tab, w)
-    let bar_fill = if l.win() { l.t.hover } else { CLEAR }
+    let bar_fill = if l.win_rows() { l.t.hover } else { CLEAR }
     let bar_style = v.style(filled(ui.Style {}, l, bar_fill))
     let bar = v.open_row("tabs", ui.Box { w: .Fill, h: .Fixed(TABS_H), gap: TAB_GAP, align: .Center, pad: pad(6.0, 0.0), style: bar_style })
     v.describe(0, "Tabs")
@@ -318,7 +318,7 @@ fn tab_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app
     let drag: Option<(u64, u64)> = if s.tab_drag is .Some((pane, from, to)) && pane == id { .Some((from, to)) } else { .None }
     for j in at.from..at.to {
         let on = j == p.tab
-        let active_fill = if l.win() { l.t.card } else { l.t.control_off }
+        let active_fill = if l.win_rows() { l.t.card } else { l.t.control_off }
         let (fill, k): (ui.Color, f32) = match drag {
             // The dragged tab, dimmed, and where it would land.
             .Some((from, _)) if from == j => (active_fill.scale_alpha(0.6), 0.6)
@@ -326,13 +326,13 @@ fn tab_bar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, p: satchel.app
             _ => (if on { active_fill } else { CLEAR }, 1.0)
         }
         let ink = (if on { l.t.text } else { l.t.text_secondary }).scale_alpha(k)
-        let border_w: f32 = if on && l.win() && drag is .None { 1.0 } else { 0.0 }
+        let border_w: f32 = if on && l.win_rows() && drag is .None { 1.0 } else { 0.0 }
         let base = ui.Style {
-            font: l.font(TAB, .Center), color: .Some(ink), pad: pad(10.0, 0.0), radius: if l.win() { 4.0 } else { 5.0 }
+            font: l.font(TAB, .Center), color: .Some(ink), pad: pad(10.0, 0.0), radius: if l.win_rows() { 4.0 } else { 5.0 }
             border_w, border: .Some(l.t.card_border), ..ui.Style {}
         }
         let look = v.style(if on || drag is .Some(_) { filled(base, l, fill) } else { hovers(base, l, fill) })
-        v.button_box("tab-$j", satchel.app.title_in(p.tab_path(j), l.mode), .Fixed(at.tab_w), .Fixed(22.0), look, .Pane(.ShowTab { pane: id, j }))
+        v.button_box("tab-$j", satchel.app.title_in(p.tab_path(j), l.labels()), .Fixed(at.tab_w), .Fixed(22.0), look, .Pane(.ShowTab { pane: id, j }))
         chosen(mut v, on)
         let held = s.held is .Some(h) && h.on is .Tab { pane, j: k, .. } && pane == id && k == j
         let step = at.tab_w + TAB_GAP

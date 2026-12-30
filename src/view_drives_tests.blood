@@ -143,7 +143,7 @@ test "an image's own icon takes the place of the drawn disc, in every look" {
                     g.rig.s.dark = dark
                     let shapes: Vec<u64> = []
                     for mode in [satchel.mode.Mode.MacOs, .Windows] {
-                        g.rig.s.settings.mode = mode
+                        g.rig.s.settings.set_mode(mode)
                         g.show()
                         assert pic_at(g, 2) is .Some(_) && sel(g) == 2
                         let l = look(theme, dark, true, g.rig.s.faces).in_mode(mode)
@@ -265,6 +265,9 @@ test "wheel scrolling Drives drops offscreen chip icons and loads newly visible 
 test "the sidebar has the disk images in a group of their own" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let g = on_drives(["One", "Two"], 980.0)?
+        // The "Disk images" sidebar heading lives in the Places sidebar (macOS preset default).
+        g.rig.s.settings.style.sidebar = .Places
+        g.show()
         // Home, then the stick, then the two that were listed before it.
         let head = g.rect(g.part("sidebar/all/places/images"))
         let rows = [g.rect(g.part("sidebar/all/places").child("place").index(i)) for i in 0..4]
@@ -279,6 +282,18 @@ test "the sidebar has the disk images in a group of their own" {
             g.rig.s.volumes = [mounted(g, n, n != "Stick", 0).to_volume() for n in ["One", "Two", "Stick"]]
             g.show()
         }
+        // In Tree mode, regular drives also precede disk images and keep matching volume menus.
+        g.rig.s.settings.style.sidebar = .Tree
+        g.show()
+        let tree_rows = [g.rect(g.part("sidebar/all/places").child("place").index(i)) for i in 1..4]
+        assert tree_rows[0].y < tree_rows[1].y && tree_rows[1].y < tree_rows[2].y
+        let tree_at = g.mid(g.part("sidebar/all/places").child("place").index(2).child("out").child("eject"))
+        g.click_with(tree_at.0, tree_at.1, OTHER)
+        assert g.rig.s.menu_volume is .Some((k, v)) && k == 2 && v.name == "One"
+        g.key("escape")
+        g.rig.s.volumes = [mounted(g, n, n != "Stick", 0).to_volume() for n in ["One", "Two", "Stick"]]
+        g.rig.s.settings.style.sidebar = .Places
+        g.show()
         let at = g.mid(g.part("sidebar/all/places").child("place").index(3).child("out").child("eject"))
         g.click(at.0, at.1)
         assert g.rig.s.ejecting == .Some("Two")

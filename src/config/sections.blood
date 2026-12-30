@@ -49,7 +49,7 @@ priv fn from_node(root: satchel.json.Node, move lines: Lines, move errors: Vec<s
         }
     }
     let user_keys = [UserKey { cmd: b.cmd, chords: b.chords.clone() } for b in keys]
-    let keymap = build_keymap(keys, platform, r.set.mode, mut r.errors)
+    let keymap = build_keymap(keys, platform, r.set.style.labels, mut r.errors)
     // Syntax errors are found first; list everything in file order.
     r.errors.sort_by { a, b => line_said(a).cmp(line_said(b)) }
     Config { settings: move r.set, keymap, user_keys, errors: move r.errors }
@@ -173,6 +173,12 @@ priv fn Reading.switch(mut r: Reading, t: Vec<satchel.json.Field>, section: str,
 }
 
 priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {
+    let base_mode = satchel.mode.DEFAULT
+    let sidebar: Option<satchel.mode.SidebarStyle> = .None
+    let tabs: Option<satchel.mode.TabPosition> = .None
+    let address: Option<satchel.mode.AddressStyle> = .None
+    let rows: Option<satchel.mode.RowChrome> = .None
+    let labels: Option<satchel.mode.Mode> = .None
     for i in 0..t.len() {
         let f = t[i]
         if f.value.is_null() { continue }
@@ -185,8 +191,47 @@ priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {
                 }
             }
             "mode" => {
-                if f.value.as_str() is .Some(s) && satchel.mode.Mode.named(s) is .Some(m) {
-                    r.set.mode = m
+                if f.value.as_str() is .Some(s) && satchel.mode.Preset.named(s) is .Some(p) {
+                    base_mode = match p {
+                        .MacOs => .MacOs
+                        .Windows => .Windows
+                        .Custom => satchel.mode.DEFAULT
+                    }
+                } else {
+                    r.bad(f, "\"macos\", \"windows\" or \"custom\"")
+                }
+            }
+            "sidebar" => {
+                if f.value.as_str() is .Some(s) && satchel.mode.SidebarStyle.named(s) is .Some(v) {
+                    sidebar = .Some(v)
+                } else {
+                    r.bad(f, "\"places\" or \"tree\"")
+                }
+            }
+            "tabs" => {
+                if f.value.as_str() is .Some(s) && satchel.mode.TabPosition.named(s) is .Some(v) {
+                    tabs = .Some(v)
+                } else {
+                    r.bad(f, "\"below\" or \"above\"")
+                }
+            }
+            "address_bar" => {
+                if f.value.as_str() is .Some(s) && satchel.mode.AddressStyle.named(s) is .Some(v) {
+                    address = .Some(v)
+                } else {
+                    r.bad(f, "\"flat\" or \"framed\"")
+                }
+            }
+            "row_style" => {
+                if f.value.as_str() is .Some(s) && satchel.mode.RowChrome.named(s) is .Some(v) {
+                    rows = .Some(v)
+                } else {
+                    r.bad(f, "\"macos\" or \"windows\"")
+                }
+            }
+            "labels" => {
+                if f.value.as_str() is .Some(s) && satchel.mode.Mode.named(s) is .Some(v) {
+                    labels = .Some(v)
                 } else {
                     r.bad(f, "\"macos\" or \"windows\"")
                 }
@@ -212,9 +257,16 @@ priv fn Reading.view(mut r: Reading, t: Vec<satchel.json.Field>) {
                     r.bad(f, "a whole number from 75 to 160 (percent)")
                 }
             }
-            _ => r.wrong(f, "unknown setting '${f.name}' under 'view' (settings are theme, mode, default, icon_size, scale)")
+            _ => r.wrong(f, "unknown setting '${f.name}' under 'view' (settings are theme, mode, sidebar, tabs, address_bar, row_style, labels, default, icon_size, scale)")
         }
     }
+    let st = satchel.mode.Style.for_mode(base_mode)
+    if sidebar is .Some(v) { st.sidebar = v }
+    if tabs is .Some(v) { st.tabs = v }
+    if address is .Some(v) { st.address = v }
+    if rows is .Some(v) { st.rows = v }
+    if labels is .Some(v) { st.labels = v }
+    r.set.style = st
 }
 
 priv fn Reading.keys(mut r: Reading, t: Vec<satchel.json.Field>) -> Vec<Bound> {
