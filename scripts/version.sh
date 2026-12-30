@@ -68,9 +68,10 @@ version=${base%.*}.$((last + since))
 if [ "${1:-}" = --stamp ]; then
 	# What the app says it is, compares releases with, and is packaged as.
 	awk -v v="$version" '
-		/^pub const VERSION: str = "/ { $0 = "pub const VERSION: str = \"" v "\""; done = 1 }
+		/^pub const VERSION: str = "/ { $0 = "pub const VERSION: str = \"" v "\""; done_v = 1 }
+		/^pub const STAMPED: bool = / { $0 = "pub const STAMPED: bool = true"; done_s = 1 }
 		{ print }
-		END { exit !done }' "$file" >"$file.stamped"
+		END { exit !(done_v && done_s) }' "$file" >"$file.stamped"
 	cat "$file.stamped" >"$file"
 	rm "$file.stamped"
 fi

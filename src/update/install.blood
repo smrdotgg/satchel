@@ -172,12 +172,15 @@ pub fn install_downloaded(archive: std.path.OsPath, exe: std.path.OsPath, stop: 
     defer { let _ = try satchel.fs.remove_file(staged) }
     if std.os.target() is .Windows {
         extract_exe_from_zip(archive, staged, stop)?
+        if stop.now() { fail cancelled() }
+        // Once the rename swap starts, never abort between the two renames.
         swap_windows_exe(exe, staged)?
         return exe.clone()
     }
     if std.os.target() is .MacOs { return install_mac(archive, exe, dir, staged, stop)? }
     extract_bin_from_targz(archive, staged, stop)?
     satchel.fs.set_mode(staged, 0o755) catch { e => fail refused("Couldn't mark updated binary executable: ${e.say}") }
+    if stop.now() { fail cancelled() }
     swap_linux_bin(exe, staged)?
     exe.clone()
 }
@@ -201,11 +204,14 @@ priv fn install_mac(archive: std.path.OsPath, exe: std.path.OsPath, dir: std.pat
             remove_tree(staged_app)
             fail e
         } }
+        if stop.now() { remove_tree(staged_app); fail cancelled() }
+        // Once the bundle swap starts, never abort between the two renames.
         swap_bundle(app, staged_app, old_app)?
         return app
     }
     ditto([satchel.fs.lossy(new_app.join_str("Contents/MacOS/satchel")), satchel.fs.lossy(staged)], "stage binary", stop)?
     satchel.fs.set_mode(staged, 0o755) catch { e => fail refused("Couldn't mark binary executable: ${e.say}") }
+    if stop.now() { fail cancelled() }
     satchel.fs.rename(staged, exe) catch { e => fail refused("Couldn't replace ${satchel.fs.pretty(exe)}: ${e.say}") }
     exe.clone()
 }

@@ -49,6 +49,7 @@ pub fn State.new_window(s: State, mut app: App, path: std.path.OsPath) -> State 
     n.scale_set = s.scale_set
     n.keys_set = s.keys_set
     n.style_set = s.style_set
+    n.updates_set = s.updates_set
     n.volumes = s.volumes.clone()
     n.boot_name = s.boot_name.clone()
     n.volumes_asked = true
@@ -188,6 +189,7 @@ pub fn State.land(mut s: State, mut app: App, lane: u64, req: u64, move answer: 
         .Path(got) => s.went_path(mut app, req, move got)
         .Settings(c) => {
             // Every window takes them; this one says so.
+            app.settings_loaded = true
             app.tell_others(s.win, .Settings(c.clone()))
             s.apply_settings(mut app, c, true)
             true
@@ -239,15 +241,27 @@ priv fn State.read(mut s: State, mut app: App, move m: Mail) needs { satchel.Os 
         .Undone(n) => s.outcome_undone(n)
         .Show(ask) => s.show_external(mut app, ask.shows)
         .Say { note, failed } => if failed { s.fail_note(move note) } else { s.note = .Some(move note) }
+        .UpdateProgress(done) => {
+            if s.updates is .Some(u) && u.phase is .Downloading { release, done: prev, total } && prev != done {
+                s.updates = .Some(satchel.update.UpdateBox { phase: .Downloading { release: release.clone(), done, total } })
+            }
+        }
+        .UpdateInstalling(version) => {
+            if s.updates is .Some(u) && u.phase is .Downloading { .. } {
+                s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: move version } })
+            }
+        }
         .UpdateReady(ready) => {
             s.update_ready = ready.clone()
-            if ready is .Some(r) && s.updates is .Some(u) && u.phase is .Installing { .. } {
+            if ready is .Some(r) && s.updates is .Some(_) {
+                app.cancel(s.lanes.updates)
                 s.updates = .Some(satchel.update.UpdateBox { phase: .ReadyToRestart { version: r.version.clone(), launch_target: r.launch_target.clone() } })
             }
         }
         .UpdateFailed(say) => {
-            if s.updates is .Some(u) && u.phase is .Installing { .. } {
-                s.updates = .Some(satchel.update.UpdateBox { phase: .Error { message: move say, url: satchel.update.RELEASES_PAGE } })
+            if s.updates is .Some(u) && u.phase is .Downloading { .. } | .Installing { .. } {
+                let url = if u.phase is .Downloading { release, .. } { release.html_url.clone() } else { satchel.update.RELEASES_PAGE }
+                s.updates = .Some(satchel.update.UpdateBox { phase: .Error { message: move say, url } })
             }
         }
     }

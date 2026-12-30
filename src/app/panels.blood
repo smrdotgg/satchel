@@ -89,71 +89,130 @@ pub fn App.auto_update_wait_ms(app: App, now_ns: u64) -> Option<i32> {
 }
 
 /// Handles an answer from `app.own.update`: dispatches automatic download/install when a newer
-/// release is found, or broadcasts `Mail.UpdateReady` to every window once installed.
+/// release is found, syncs progress/installing/failure to open Updates cards, and broadcasts
+/// `Mail.UpdateReady` to every window once installed.
 pub fn App.land_auto_update(mut app: App, move got: satchel.update.Got, now_ns: u64) needs { satchel.Os } {
+    let was_manual = match app.auto_update.phase {
+        .Downloading { manual, .. } => manual
+        .Installing { manual, .. } => manual
+        _ => false
+    }
+    let prev_done = if app.auto_update.phase is .Downloading { done, .. } { done } else { 0u64 }
+    let progress: Option<u64> = if was_manual && got is .Downloaded(n) && n != prev_done { .Some(n) } else { .None }
+    let installing: Option<str> = if (was_manual || app.auto_update_watched) && got is .Installing(v) { .Some(v.clone()) } else { .None }
     let failed: Option<str> = if got is .Installed(.Err(e)) { .Some(e.say.clone()) } else { .None }
     let (next, ready) = app.auto_update.land(move got, now_ns)
     if move next is .Some(ask) { let _ = app.ask(app.own.update, .Update(move ask)) }
-    if move ready is .Some(r) {
+    if progress is .Some(n) {
+        app.tell_others(NO_WINDOW, .UpdateProgress(n))
+    } else if move installing is .Some(v) {
+        app.update_watchers.clear()
+        app.tell_others(NO_WINDOW, .UpdateInstalling(move v))
+    } else if move ready is .Some(r) {
         app.auto_update_watched = false
+        app.update_watchers.clear()
         app.tell_others(NO_WINDOW, .UpdateReady(.Some(move r)))
-    } else if move failed is .Some(say) && app.auto_update_watched {
+    } else if move failed is .Some(say) {
+        let notify = was_manual || app.auto_update_watched
         app.auto_update_watched = false
-        app.tell_others(NO_WINDOW, .UpdateFailed(move say))
+        app.update_watchers.clear()
+        if notify { app.tell_others(NO_WINDOW, .UpdateFailed(move say)) }
     }
 }
 
-/// Cancels an in-flight background check or download so the manual Updates card owns the work
-/// with no concurrency. Leaves `.Installing` and `.Ready` untouched.
+/// Cancels an in-flight background check or download so a manual Updates card check runs cleanly.
+/// Leaves a manual download, `.Installing`, and `.Ready` untouched.
 pub fn App.cancel_auto_for_manual(mut app: App, now_ns: u64) {
     if app.auto_update.cancel_for_manual(now_ns) { app.cancel(app.own.update) }
 }
 
-/// Records an update installed via the manual Updates card as ready across every window.
+/// Records an update as ready across every window.
 pub fn App.mark_update_ready(mut app: App, move ready: satchel.update.ReadyUpdate) {
     app.cancel(app.own.update)
     app.auto_update.mark_ready(ready.clone())
     app.auto_update_watched = false
+    app.update_watchers.clear()
     app.tell_others(NO_WINDOW, .UpdateReady(.Some(move ready)))
 }
 
-/// Cancels any background check or download on app exit (leaving an active disk swap to finish).
-pub fn App.stop_auto_update_for_quit(mut app: App) {
-    if app.auto_update.cancel_for_quit() { app.cancel(app.own.update) }
+/// Cancels any check or download on app exit (leaving an active `.Installing` disk swap uncancelled
+/// so `App.drain` waits for it to commit or roll back cleanly).
+pub fn App.stop_auto_update_for_quit(mut app: App) needs { satchel.Os } {
+    // If the worker already sent `.Installing` before quit, land it first so we don't cancel a swap.
+    if app.auto_update.phase is .Downloading { .. } {
+        let hold: Vec<satchel.Done> = []
+        while app.desk.take() is .Some(d) {
+            if d.lane == app.own.update {
+                let satchel.Done { answer, .. } = app.taken(move d)
+                app.land(move answer)
+            } else {
+                hold.push(move d)
+            }
+        }
+        for d in move hold { app.kept.push(move d) }
+    }
+    if app.auto_update.cancel_for_quit() {
+        app.update_watchers.clear()
+        app.cancel(app.own.update)
+    }
 }
 
-/// Check for Updates…: opens the card and looks (or shows an already-installed/installing update).
-pub fn State.open_updates(mut s: State, mut app: App) needs { satchel.Os } {
-    s.close_overlays(app)
-    if app.auto_update.phase is .Ready(r) {
-        s.updates = .Some(satchel.update.UpdateBox { phase: .ReadyToRestart { version: r.version.clone(), launch_target: r.launch_target.clone() } })
-        return
+priv fn App.watch_manual_download(mut app: App, win: u64) {
+    if !app.update_watchers.any({ w => w == win }) { app.update_watchers.push(win) }
+}
+
+priv fn App.unwatch_manual_download(mut app: App, win: u64, now_ns: u64) {
+    app.update_watchers.retain { w => w != win }
+    if app.update_watchers.is_empty() && app.auto_update.cancel_manual_download(now_ns) {
+        app.cancel(app.own.update)
     }
-    if app.auto_update.phase is .Installing { version } {
+}
+
+/// Check for Updates…: opens the card and looks (or attaches to an active install/manual download/ready update).
+pub fn State.open_updates(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(mut app)
+    if s.attach_active_update(mut app) { return }
+    s.check_updates(mut app)
+}
+
+/// If a process-wide update is already `.Ready`, `.Installing`, or manually `.Downloading`,
+/// attaches this window's Updates card to it instead of starting duplicate work.
+priv fn State.attach_active_update(mut s: State, mut app: App) -> bool {
+    if app.auto_update.phase is .Ready(r) {
+        app.cancel(s.lanes.updates)
+        s.updates = .Some(satchel.update.UpdateBox { phase: .ReadyToRestart { version: r.version.clone(), launch_target: r.launch_target.clone() } })
+        return true
+    }
+    if app.auto_update.phase is .Installing { version, .. } {
+        app.cancel(s.lanes.updates)
         app.auto_update_watched = true
         s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: version.clone() } })
-        return
+        return true
     }
-    s.check_updates(mut app)
+    if app.auto_update.phase is .Downloading { release, done, total, manual } && manual {
+        app.cancel(s.lanes.updates)
+        app.watch_manual_download(s.win)
+        s.updates = .Some(satchel.update.UpdateBox { phase: .Downloading { release: release.clone(), done, total } })
+        return true
+    }
+    false
 }
 
 /// Looks for a newer Satchel, in the card that's open.
 pub fn State.check_updates(mut s: State, mut app: App) needs { satchel.Os } {
-    if app.auto_update.phase is .Installing { version } {
-        app.auto_update_watched = true
-        s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: version.clone() } })
-        return
-    }
+    if s.attach_active_update(mut app) { return }
     app.cancel_auto_for_manual(std.sys.Clock.now())
     s.updates = .Some(satchel.update.UpdateBox.new())
     let _ = app.ask(s.lanes.updates, .Update(.Check { include_prereleases: s.settings.updates_include_prereleases }))
 }
 
-/// The card goes, and the check or download with it.
-pub fn State.close_updates(mut s: State, app: App) {
+/// The card goes, along with any manual check or manual download (when no other card watches it).
+/// Never cancels an in-flight `.Installing` disk swap.
+pub fn State.close_updates(mut s: State, mut app: App) needs { satchel.Os } {
     if s.updates is .None { return }
     s.updates = .None
     app.cancel(s.lanes.updates)
+    app.unwatch_manual_download(s.win, std.sys.Clock.now())
 }
 
 fn State.land_update(mut s: State, mut app: App, move got: satchel.update.Got) -> bool {
@@ -173,7 +232,7 @@ fn State.land_update(mut s: State, mut app: App, move got: satchel.update.Got) -
 
 /// The card has every key: Enter does what its main button does, Esc closes.
 fn State.update_key(mut s: State, mut app: App, key: ui.KeyIn) needs { satchel.Os } {
-    if key is .Escape { s.close_updates(app) }
+    if key is .Escape { s.close_updates(mut app) }
     if key is .Enter && s.updates is .Some(u) { s.update_does(mut app, u.enter()) }
 }
 
@@ -184,23 +243,24 @@ fn State.update_does(mut s: State, mut app: App, act: satchel.update.Act) needs 
         .Install => s.install_update(mut app)
         .OpenPage(url) => s.open_page(mut app, url)
         .Restart(target) => s.restart(mut app, target)
-        .Close => s.close_updates(app)
+        .Close => s.close_updates(mut app)
         .CheckAgain => s.check_updates(mut app)
     }
 }
 
 priv fn State.install_update(mut s: State, mut app: App) needs { satchel.Os } {
-    if app.auto_update.phase is .Installing { version } {
-        app.auto_update_watched = true
-        s.updates = .Some(satchel.update.UpdateBox { phase: .Installing { version: version.clone() } })
-        return
-    }
-    app.cancel_auto_for_manual(std.sys.Clock.now())
+    if s.attach_active_update(mut app) { return }
     let .Some(took) = std.mem.take(mut s.updates) else { return }
     let u = move took
     let ask = u.install()
     s.updates = .Some(move u)
-    if move ask is .Some(a) { let _ = app.ask(s.lanes.updates, .Update(move a)) }
+    if move ask is .Some(.Install { release, .. }) {
+        app.cancel(s.lanes.updates)
+        if app.auto_update.start_manual_install(release) is .Some(a) {
+            app.watch_manual_download(s.win)
+            let _ = app.ask(app.own.update, .Update(move a))
+        }
+    }
 }
 
 /// Opens a page in the browser.

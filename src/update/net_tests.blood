@@ -184,6 +184,11 @@ test "checks, downloads, unpacks and swaps on Linux" {
         assert told == "${satchel.fs.metadata(at(d, "package.tar.gz"))?.len} installing 99.0.0"
         assert held(exe) == NEW_BIN && names("$d/app")? == "satchel"
         assert satchel.fs.metadata(exe)?.mode & 0o777 == 0o755
+        // Unattended background downloads suppress `.Downloaded` progress callbacks while still
+        // emitting `.Installing` and swapping cleanly.
+        let silent: str = ""
+        let (version2, target2) = install_with(f, r, exe, stop, false, { got => silent.push(match got { .Downloaded(_) => "D", .Installing(v) => "installing $v", _ => "?" }) })?
+        assert version2 == "99.0.0" && target2 == exe && silent == "installing 99.0.0"
         // A package that's damaged leaves the app as it was, and nothing beside it.
         put(at(d, "package.tar.gz"), "not a package")?
         assert (try install(f, r, exe, stop, { _ => })) is .Err(_)

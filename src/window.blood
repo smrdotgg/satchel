@@ -215,11 +215,18 @@ linear struct Shell {
     time: Option<Timed> = .None
 }
 
+/// Whether automatic background updates should be suspended at startup: always during timing runs,
+/// and on unstamped dev/PR builds unless `SATCHEL_AUTO_UPDATE=1` opts in for testing.
+fn should_suspend_auto_update(timed: bool, release_build: bool, env_force: Option<str>) -> bool {
+    timed || (!release_build && env_force != .Some("1"))
+}
+
 /// Opens the first window and runs until the last one closes. `false` when there's no opening one. `log` is the
 /// speed log, when it's on.
 pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHost, satchel.Os } {
     // Before there are threads that might read the environment.
     let token = satchel.host.startup_token()
+    let env_auto_update = std.sys.Env.var("SATCHEL_AUTO_UPDATE")
     // The first folder's read overlaps the making of the window.
     let boot = satchel.app.Boot.read()
     let time = follow(move log)
@@ -227,7 +234,9 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
     let env = satchel.incoming.Env.read()
     let desk = satchel.Desk.new()
     let app = satchel.app.App.open(move desk, boot.dirs, boot.user)
-    if time is .Some(_) { app.auto_update.suspended = true }
+    if should_suspend_auto_update(time is .Some(_), satchel.update.is_release_build(), env_auto_update) {
+        app.auto_update.suspended = true
+    }
     app.drags = satchel.draglog.Log.open()
     let first = app.first_window(move boot)
     let host = satchel.host.Host.open()
@@ -290,7 +299,7 @@ fn Shell.turn(mut s: Shell, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.Wi
     if s.ending || s.wins.is_empty() { return false }
     if s.app.auto_update.next_check_ns is .Some(_) { let _ = s.app.poll_auto_update(std.sys.Clock.now()) }
     for i in 0..s.wins.len() { s.show(i) }
-    if s.first_painted && !s.app.auto_update.started && !s.app.auto_update.suspended && !s.wins.is_empty() && !s.wins[0].state.booting() && !driven(s.time) {
+    if s.first_painted && s.app.settings_loaded && !s.app.auto_update.started && !s.app.auto_update.suspended && !s.wins.is_empty() && !driven(s.time) {
         let _ = s.app.start_auto_update(s.wins[0].state.settings, std.sys.Clock.now())
     }
     if s.frames_drawn() { busy = true }

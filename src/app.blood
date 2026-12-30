@@ -74,6 +74,12 @@ pub linear struct App {
     /// once no window is open, in milliseconds.
     pub record: Option<std.path.OsPath> = .None
     pub quit_wait: u64 = satchel.leftovers.QUIT_WAIT
+    /// How long `App.drain` waits for an in-flight update swap (`.Installing`) to finish or roll back
+    /// before exiting, in milliseconds.
+    pub update_drain_wait: u64 = UPDATE_DRAIN_WAIT
+    /// Whether boot settings have actually arrived from disk (or been reloaded), so auto-update never
+    /// starts with provisional defaults if window 0 closes before boot finishes.
+    pub settings_loaded: bool = false
     /// The last outcome's number: what a note says was done, and what undoing it takes back.
     pub outcomes: u64 = 0
     /// Bells closed windows had, for the next one's reads ([`Seat`]).
@@ -90,10 +96,12 @@ pub linear struct App {
     pub dragged: Option<satchel.app.Dragged> = .None
     /// The log of drags, drops and keys, when it's on.
     pub drags: satchel.draglog.Log = satchel.draglog.Log.off()
-    /// Process-wide automatic background updater (one lane for the whole process).
+    /// Process-wide automatic background updater (one lane for the whole process; owns ALL update installs).
     pub auto_update: satchel.update.AutoUpdate = satchel.update.AutoUpdate.new()
     /// True when a window's Updates card is mirroring an in-flight background `.Installing`.
     priv auto_update_watched: bool = false
+    /// Windows currently showing a manual `.Downloading` on `app.own.update`.
+    priv update_watchers: Vec<u64> = []
     /// Who has each lane.
     priv lent: Vec<Option<u64>> = []
     /// Answers that came while somebody waited for another.
@@ -223,7 +231,7 @@ pub fn App.take_within(mut app: App, ms: u64) -> Option<satchel.Done> needs { sa
 }
 
 /// `got` goes to whoever asked: after the last answer its lane waits for nothing.
-priv fn App.taken(app: App, move got: satchel.Done) -> satchel.Done {
+fn App.taken(app: App, move got: satchel.Done) -> satchel.Done {
     if got.last { app.desk.settle(got.lane, got.req) }
     move got
 }

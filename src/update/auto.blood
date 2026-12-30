@@ -19,13 +19,13 @@ pub struct ReadyUpdate {
     pub launch_target: std.path.OsPath
 }
 
-/// Phase of the process-wide background auto-updater.
+/// Phase of the process-wide updater (owns ALL update installs — both background and manual).
 @derive(Eq, Show)
 pub enum AutoPhase {
     Idle
     Checking
-    Downloading { version: str, done: u64, total: u64 }
-    Installing { version: str }
+    Downloading { release: AvailableRelease, done: u64, total: u64, manual: bool }
+    Installing { version: str, manual: bool }
     Ready(ReadyUpdate)
 }
 
@@ -37,7 +37,7 @@ pub struct AutoUpdate {
     pub include_prereleases: bool = true
     pub started: bool = false
     pub next_check_ns: Option<u64> = .None
-    /// True in tests and timing/benchmark runs so they never contact GitHub unprompted.
+    /// True in tests, timing/benchmark runs, and unstamped dev builds so they never contact GitHub unprompted.
     pub suspended: bool = false
 }
 
@@ -63,20 +63,34 @@ pub fn AutoUpdate.start_after_boot(mut u: AutoUpdate, enabled: bool, include_pre
 }
 
 /// Applies updated `updates.auto` and `updates.include_prereleases` settings.
-/// Returns `(cancel_lane, next_ask)`: disabling cancels `.Checking`/`.Downloading` (never
-/// mid-swap `.Installing`, and never discards `.Ready`); enabling while started and idle with
-/// no scheduled check kicks off a check immediately.
+/// Returns `(cancel_lane, next_ask)`: disabling cancels automatic `.Checking`/`.Downloading`
+/// (never a manual download, never mid-swap `.Installing`, and never discards `.Ready`); turning
+/// pre-releases off while an automatic check or pre-release download is in flight cancels it and
+/// restarts a stable-only check; enabling while started and idle with no scheduled check kicks off
+/// a check immediately.
 pub fn AutoUpdate.configure(mut u: AutoUpdate, enabled: bool, include_prereleases: bool, now_ns: u64) -> (bool, Option<Ask>) {
     let _ = now_ns
+    let was_pre = u.include_prereleases
     u.enabled = enabled
     u.include_prereleases = include_prereleases
     if !enabled {
         u.next_check_ns = .None
-        if u.phase is .Checking | .Downloading { .. } {
+        if u.phase is .Checking || (u.phase is .Downloading { manual, .. } && !manual) {
             u.phase = .Idle
             return (true, .None)
         }
         return (false, .None)
+    }
+    if was_pre && !include_prereleases {
+        if u.phase is .Checking || (u.phase is .Downloading { release, manual, .. } && !manual && release.prerelease) {
+            u.next_check_ns = .None
+            if u.started && !u.suspended {
+                u.phase = .Checking
+                return (true, .Some(.Check { include_prereleases: false }))
+            }
+            u.phase = .Idle
+            return (true, .None)
+        }
     }
     if u.started && !u.suspended && u.phase is .Idle && u.next_check_ns is .None {
         u.phase = .Checking
@@ -119,10 +133,15 @@ pub fn AutoUpdate.land(mut u: AutoUpdate, move got: Got, now_ns: u64) -> (Option
                 u.next_check_ns = .None
                 return (.None, .None)
             }
+            if rel.prerelease && !u.include_prereleases {
+                u.schedule_idle(now_ns)
+                return (.None, .None)
+            }
             if rel.asset is .Some(asset) {
-                u.phase = .Downloading { version: rel.version.clone(), done: 0, total: asset.size }
+                let size = asset.size
+                u.phase = .Downloading { release: rel.clone(), done: 0, total: size, manual: false }
                 u.next_check_ns = .None
-                return (.Some(.Install { release: rel }), .None)
+                return (.Some(.Install { release: rel, report_progress: false }), .None)
             }
             u.schedule_idle(now_ns)
             (.None, .None)
@@ -132,13 +151,14 @@ pub fn AutoUpdate.land(mut u: AutoUpdate, move got: Got, now_ns: u64) -> (Option
             (.None, .None)
         }
         .Downloaded(n) => {
-            if u.phase is .Downloading { version, done: _, total } {
-                u.phase = .Downloading { version: version.clone(), done: n, total }
+            if u.phase is .Downloading { release, done: _, total, manual } {
+                u.phase = .Downloading { release: release.clone(), done: n, total, manual }
             }
             (.None, .None)
         }
         .Installing(version) => {
-            u.phase = .Installing { version }
+            let manual = if u.phase is .Downloading { manual, .. } { manual } else { false }
+            u.phase = .Installing { version, manual }
             (.None, .None)
         }
         .Installed(.Ok((version, launch_target))) => {
@@ -154,10 +174,31 @@ pub fn AutoUpdate.land(mut u: AutoUpdate, move got: Got, now_ns: u64) -> (Option
     }
 }
 
-/// Cancels an in-flight background check or download so a manual Updates card can take over
-/// without concurrency. Never cancels `.Installing` or discards `.Ready`.
+/// Starts a manual install on the single process-wide update lane, superseding any background
+/// `.Checking` or `.Downloading`. Refuses (returns `None`) if a manual download, any `.Installing`,
+/// or `.Ready` is already active.
+pub fn AutoUpdate.start_manual_install(mut u: AutoUpdate, release: AvailableRelease) -> Option<Ask> {
+    if u.phase is .Ready(_) | .Installing { .. } { return .None }
+    if u.phase is .Downloading { manual, .. } && manual { return .None }
+    let .Some(asset) = release.asset else { return .None }
+    let size = asset.size
+    u.phase = .Downloading { release: release.clone(), done: 0, total: size, manual: true }
+    u.next_check_ns = .None
+    .Some(.Install { release: release.clone(), report_progress: true })
+}
+
+/// Cancels an active manual download when all manual Updates cards watching it close.
+/// Never cancels `.Installing`, `.Ready`, or unattended background work.
+pub fn AutoUpdate.cancel_manual_download(mut u: AutoUpdate, now_ns: u64) -> bool {
+    if !(u.phase is .Downloading { manual, .. } && manual) { return false }
+    u.schedule_idle(now_ns)
+    true
+}
+
+/// Cancels an in-flight background check or download so a manual Updates card can check without
+/// concurrency. Never cancels a manual download, `.Installing`, or `.Ready`.
 pub fn AutoUpdate.cancel_for_manual(mut u: AutoUpdate, now_ns: u64) -> bool {
-    if !(u.phase is .Checking | .Downloading { .. }) { return false }
+    if !(u.phase is .Checking || (u.phase is .Downloading { manual, .. } && !manual)) { return false }
     u.schedule_idle(now_ns)
     true
 }
@@ -169,7 +210,7 @@ pub fn AutoUpdate.mark_ready(mut u: AutoUpdate, move ready: ReadyUpdate) {
 }
 
 /// Cancels an in-flight check or download during app shutdown (leaves `.Installing` alone so
-/// an atomic rename swap finishes cleanly).
+/// the disk swap finishes or rolls back cleanly during `App.drain`).
 pub fn AutoUpdate.cancel_for_quit(mut u: AutoUpdate) -> bool {
     if !(u.phase is .Checking | .Downloading { .. }) { return false }
     u.phase = .Idle

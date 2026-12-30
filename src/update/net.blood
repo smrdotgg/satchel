@@ -49,6 +49,13 @@ pub fn fetch_json(f: Fetcher, url: str, stop: satchel.Stop) -> str needs { satch
 
 /// Downloads `url` into the new file `dest`, saying how much has come each time it's more.
 pub fn download_file(f: Fetcher, url: str, dest: str, stop: satchel.Stop, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.Refused } {
+    download_with(f, url, dest, stop, true, tell)?
+}
+
+/// Downloads `url` into the new file `dest`. When `report_progress` is false (unattended
+/// background downloads), suppresses periodic `.Downloaded` callbacks so the main event loop is
+/// never woken while still checking `stop` for responsive cancellation.
+pub fn download_with(f: Fetcher, url: str, dest: str, stop: satchel.Stop, report_progress: bool, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.Refused } {
     if !is_safe_download_url(url) { fail refused("Refused download URL outside github.com") }
     let way = Way { at: url.clone() }
     let to = std.path.OsPath.from_str(dest)
@@ -57,7 +64,7 @@ pub fn download_file(f: Fetcher, url: str, dest: str, stop: satchel.Stop, tell: 
         if stop.now() { fail cancelled() }
         let child = way.start(f, "300", [], dest, .Null, "download the update")?
         let end = ended(move child, stop, DOWNLOAD_NS, "Download", { =>
-            if (try satchel.fs.metadata(to)) is .Ok(m) && m.len != last { last = m.len; tell(last) }
+            if report_progress && (try satchel.fs.metadata(to)) is .Ok(m) && m.len != last { last = m.len; tell(last) }
         })?
         if way.arrived(end, "Download")? { return }
     }

@@ -2,8 +2,14 @@
 namespace satchel.update
 
 priv fn sample_release(with_asset: bool) -> AvailableRelease {
+    sample_release_kind(with_asset, false)
+}
+
+priv fn sample_release_kind(with_asset: bool, prerelease: bool) -> AvailableRelease {
     AvailableRelease {
-        version: "2.0.0", tag: "v2.0.0", title: "Two", html_url: "https://github.com/smrdotgg/satchel/releases/tag/v2.0.0", notes: "Notes", prerelease: false, published: "2026-12-30"
+        version: if prerelease { "2.0.0-alpha.1" } else { "2.0.0" }
+        tag: if prerelease { "v2.0.0-alpha.1" } else { "v2.0.0" }
+        title: "Two", html_url: "https://github.com/smrdotgg/satchel/releases/tag/v2.0.0", notes: "Notes", prerelease, published: "2026-12-30"
         asset: if with_asset { .Some(Asset { name: "satchel-2.0.0-linux-x86_64.tar.gz", url: "https://github.com/smrdotgg/satchel/releases/download/v2.0.0/satchel.tar.gz", size: 4096 }) } else { .None }
     }
 }
@@ -30,14 +36,14 @@ test "full auto-update flow reaches Ready and stops periodic checks" {
 
     let rel = sample_release(true)
     let (ask, ready) = u.land(.Checked(.Ok(.Available(rel.clone()))), 2_000)
-    assert ask is .Some(.Install { release }) && release == rel && ready is .None
-    assert u.phase == .Downloading { version: "2.0.0", done: 0, total: 4096 } && u.next_check_ns is .None
+    assert ask is .Some(.Install { release, report_progress }) && release == rel && !report_progress && ready is .None
+    assert u.phase == .Downloading { release: rel.clone(), done: 0, total: 4096, manual: false } && u.next_check_ns is .None
 
     let (a2, r2) = u.land(.Downloaded(1024), 3_000)
-    assert a2 is .None && r2 is .None && u.phase == .Downloading { version: "2.0.0", done: 1024, total: 4096 }
+    assert a2 is .None && r2 is .None && u.phase == .Downloading { release: rel, done: 1024, total: 4096, manual: false }
 
     let (a3, r3) = u.land(.Installing("2.0.0"), 4_000)
-    assert a3 is .None && r3 is .None && u.phase == .Installing { version: "2.0.0" }
+    assert a3 is .None && r3 is .None && u.phase == .Installing { version: "2.0.0", manual: false }
 
     let target = std.path.OsPath.from_str("/opt/satchel/satchel")
     let (a4, r4) = u.land(.Installed(.Ok(("2.0.0", target.clone()))), 5_000)
@@ -124,7 +130,7 @@ test "configure disables cleanly without interrupting Installing or discarding R
     let _ = u.land(.Installing("2.0.0"), 70)
     let (c3, a3) = u.configure(false, true, 80)
     assert !c3 && a3 is .None
-    assert u.phase == .Installing { version: "2.0.0" }
+    assert u.phase == .Installing { version: "2.0.0", manual: false }
     // If that install fails while disabled, it stays Idle without scheduling a new check.
     let _ = u.land(.Installed(.Err(satchel.Refused { say: "disk" })), 90)
     assert u.phase is .Idle && u.next_check_ns is .None
@@ -148,6 +154,45 @@ test "configure disables cleanly without interrupting Installing or discarding R
     assert sched.phase is .Idle && sched.next_check_ns == .Some(2_000 + AUTO_CHECK_INTERVAL_NS) && !sched.include_prereleases
 }
 
+test "disabling pre-releases mid-check or mid-prerelease-download never installs a pre-release" {
+    let pre = sample_release_kind(true, true)
+    let stable = sample_release_kind(true, false)
+
+    // 1. Disabling pre-releases mid-check cancels and restarts with include_prereleases: false.
+    let u = AutoUpdate.new()
+    let _ = u.start_after_boot(true, true, 100)
+    assert u.phase is .Checking
+    let (c1, a1) = u.configure(true, false, 200)
+    assert c1 && a1 is .Some(.Check { include_prereleases: false }) && u.phase is .Checking
+
+    // 2. If a stale pre-release check answer lands after pre-releases are off, ignore & reschedule 4h.
+    let (a2, r2) = u.land(.Checked(.Ok(.Available(pre.clone()))), 300)
+    assert a2 is .None && r2 is .None && u.phase is .Idle && u.next_check_ns == .Some(300 + AUTO_CHECK_INTERVAL_NS)
+
+    // 3. Disabling pre-releases while unattended pre-release download is running cancels & restarts stable check.
+    let u2 = AutoUpdate.new()
+    let _ = u2.start_after_boot(true, true, 100)
+    let (a3, _) = u2.land(.Checked(.Ok(.Available(pre.clone()))), 200)
+    assert a3 is .Some(.Install { report_progress: false, .. })
+    assert u2.phase is .Downloading { manual: false, .. }
+    let (c4, a4) = u2.configure(true, false, 300)
+    assert c4 && a4 is .Some(.Check { include_prereleases: false }) && u2.phase is .Checking
+
+    // 4. Disabling pre-releases while a STABLE download is running leaves it alone.
+    let u3 = AutoUpdate.new()
+    let _ = u3.start_after_boot(true, true, 100)
+    let _ = u3.land(.Checked(.Ok(.Available(stable.clone()))), 200)
+    let (c5, a5) = u3.configure(true, false, 300)
+    assert !c5 && a5 is .None && u3.phase == .Downloading { release: stable, done: 0, total: 4096, manual: false }
+
+    // 5. Explicit manual pre-release download is NOT cancelled by auto-update settings changes.
+    let u4 = AutoUpdate.new()
+    let manual_ask = u4.start_manual_install(pre.clone())
+    assert manual_ask is .Some(.Install { release, report_progress: true }) && release == pre
+    let (c6, a6) = u4.configure(false, false, 400)
+    assert !c6 && a6 is .None && u4.phase == .Downloading { release: pre, done: 0, total: 4096, manual: true }
+}
+
 test "cancel_for_manual and cancel_for_quit leave Installing and Ready untouched" {
     let u = AutoUpdate.new()
     let _ = u.start_after_boot(true, true, 100)
@@ -160,9 +205,10 @@ test "cancel_for_manual and cancel_for_quit leave Installing and Ready untouched
     assert u.cancel_for_quit()
     assert u.phase is .Idle && u.next_check_ns is .None
 
-    // Installing is never cancelled by manual check or quit.
-    u.phase = .Installing { version: "2.0.0" }
+    // Installing is never cancelled by manual check, manual close, or quit.
+    u.phase = .Installing { version: "2.0.0", manual: true }
     let manual_cancelled = u.cancel_for_manual(700)
+    let close_cancelled = u.cancel_manual_download(700)
     let quit_cancelled = u.cancel_for_quit()
-    assert !manual_cancelled && !quit_cancelled && u.phase == .Installing { version: "2.0.0" }
+    assert !manual_cancelled && !close_cancelled && !quit_cancelled && u.phase == .Installing { version: "2.0.0", manual: true }
 }

@@ -180,11 +180,12 @@ priv fn flag(n: satchel.json.Node, key: str) -> bool { if n.get(key) is .Some(v)
 /// What a worker is asked. One lane: a newer one takes the older one's place.
 pub enum Ask {
     Check { include_prereleases: bool }
-    Install { release: AvailableRelease }
+    Install { release: AvailableRelease, report_progress: bool }
 }
 
-/// What it answers: `Checked` to a check; to an install `Downloaded` again and again, then
-/// `Installing` once it's all here, and `Installed` last (what to start, or why not).
+/// What it answers: `Checked` to a check; to an install `Downloaded` again and again (when
+/// `report_progress` is true), then `Installing` once it's all here, and `Installed` last (what to
+/// start, or why not).
 pub enum Got {
     Checked(Result<CheckOutcome, satchel.Refused>)
     Downloaded(u64)
@@ -196,9 +197,9 @@ pub enum Got {
 pub fn run(move ask: Ask, task: satchel.Task) -> Got needs { satchel.Os } {
     match move ask {
         .Check { include_prereleases } => .Checked(try check(Fetcher.system(), include_prereleases, task.stop))
-        .Install { release } => .Installed(try {
+        .Install { release, report_progress } => .Installed(try {
             let exe = current_exe()?
-            install(Fetcher.system(), release, exe, task.stop, { got => task.tell(satchel.Answer.Update(got.clone())) })?
+            install_with(Fetcher.system(), release, exe, task.stop, report_progress, { got => task.tell(satchel.Answer.Update(got.clone())) })?
         })
     }
 }
@@ -212,6 +213,13 @@ pub fn check(f: Fetcher, include_prereleases: bool, stop: satchel.Stop) -> Check
 /// Downloads `release`'s package into a temporary folder and installs it over the Satchel at
 /// `exe`: its version, and what to start.
 pub fn install(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath, stop: satchel.Stop, tell: (Got) -> ()) -> (str, std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
+    install_with(f, release, exe, stop, true, tell)?
+}
+
+/// [`install`], with `report_progress` controlling whether periodic `.Downloaded` progress
+/// callbacks are emitted during the download (suppressed for unattended background downloads so
+/// the main event loop is not woken every 80 ms).
+pub fn install_with(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath, stop: satchel.Stop, report_progress: bool, tell: (Got) -> ()) -> (str, std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
     let .Some(asset) = release.asset else { fail refused(NO_PACKAGE) }
     // A folder of its own, that nobody else can put anything in.
     let name = "satchel-update-${std.sys.Process.pid()}-${satchel.fs.random_hex() catch { e => fail refused("Couldn't create temp folder: ${e.say}") }}"
@@ -220,7 +228,8 @@ pub fn install(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath, stop
     defer remove_tree(temp)
     satchel.fs.set_mode(temp, 0o700) catch { e => fail refused("Couldn't create temp folder: ${e.say}") }
     let archive = temp.join_str(if std.os.target() is .Linux { "update.tar.gz" } else { "update.zip" })
-    download_file(f, asset.url, satchel.fs.lossy(archive), stop, { n => tell(.Downloaded(n)) })?
+    download_with(f, asset.url, satchel.fs.lossy(archive), stop, report_progress, { n => tell(.Downloaded(n)) })?
+    if stop.now() { fail cancelled() }
     tell(.Installing(release.version.clone()))
     (release.version.clone(), install_downloaded(archive, exe, stop)?)
 }
