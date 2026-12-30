@@ -91,7 +91,9 @@ pub fn State.context_menu(mut s: State, mut app: App, row: Option<u64>, x: f32, 
 pub fn State.sidebar_menu(mut s: State, mut app: App, i: u64, x: f32, y: f32) needs { satchel.Os } {
     // The volume as it is now: a refresh while the menu is open must not move its rows onto another volume.
     let n = s.places.len()
-    s.menu_volume = if i >= n && i - n < s.volumes.len() { .Some((i, s.volumes[i - n].clone())) } else { .None }
+    s.menu_volume = if i >= n {
+        if satchel.sidebar.volume_at(s.volumes, i - n) is .Some(v) { .Some((i, move v)) } else { .None }
+    } else { .None }
     s.refresh_volumes(mut app)
     let rows = s.sidebar_rows(app, i)
     s.show_menu(mut app, move rows, x, y)
@@ -178,7 +180,7 @@ priv fn State.sidebar_rows(s: State, app: App, i: u64) -> Vec<Row> {
         rows.push(.Act(.Place(.Down, i), "Move Down", i + 1 < n))
         return rows
     }
-    let eject = i - n < s.volumes.len() && s.volumes[i - n].eject && s.ejecting is .None && !app.busy()
+    let eject = satchel.sidebar.volume_at(s.volumes, i - n) is .Some(v) && v.eject && s.ejecting is .None && !app.busy()
     let listed = satchel.sidebar.place_at(s.places, s.volumes, i) is .Some((_, p)) && satchel.sidebar.favorite_here(s.places, p) is .Some(_)
     rows.push(.Act(.Place(.Eject, i), "Eject", eject))
     rows.push(.Act(.Place(.AddToSidebar, i), "Add to Favorites", !listed))

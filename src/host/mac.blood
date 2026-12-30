@@ -1,8 +1,11 @@
-/// macOS: the buttons `ui` drops, files dragged over the windows and out of them, and the wait.
+/// macOS: mouse side buttons `ui` drops, files dragged over the windows and out of them, and the
+/// wait.
 ///
-/// `ui`'s window and view don't answer AppKit's messages about these, so Satchel teaches their
-/// classes to: a method added to a class is there for every window, and one `ui` grows itself
-/// one day wins over ours. Each object carries the box the methods and the loop share ([`Post`]).
+/// `ui` handles left, right and middle mouse buttons itself, but drops Back/Forward (`buttonNumber`
+/// 3 and 4); Satchel installs one AppKit local event monitor (`NSEvent
+/// addLocalMonitorForEventsMatchingMask:handler:`) for those. For drops and drags out, Satchel adds
+/// methods to `ui`'s window delegate class at run time. Each object carries the box the methods and
+/// the loop share ([`Post`]).
 namespace satchel.host
 
 pub linear struct Mac { priv post: u64 }
@@ -14,7 +17,25 @@ const OP_GENERIC: u64 = 4
 const OP_MOVE: u64 = 16
 const OP_DELETE: u64 = 32
 
+/// `NSEventTypeOtherMouseDown` and `NSEventTypeOtherMouseUp`.
+const EV_OTHER_DOWN: u64 = 25
+const EV_OTHER_UP: u64 = 26
+/// `NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp`.
+const MASK_OTHER_MOUSE: u64 = (1 << EV_OTHER_DOWN) | (1 << EV_OTHER_UP)
+
 const FILE_URL: str = "public.file-url"
+
+/// Classifies a macOS `otherMouse` event into a side button (`Back` or `Forward`) and whether it
+/// was pressed (`true`) or released (`false`). Middle (`buttonNumber == 2`) and all other events
+/// return `.None` because `ui` handles left, right and middle clicks natively.
+fn mac_side_knob(kind: u64, button: u64) -> Option<(Knob, bool)> {
+    let down = if kind == EV_OTHER_DOWN { true } else if kind == EV_OTHER_UP { false } else { return .None }
+    match button {
+        3 => .Some((.Back, down))
+        4 => .Some((.Forward, down))
+        _ => .None
+    }
+}
 
 /// The associated object's key: any address nobody else would use.
 fn post_key() -> u64 needs { satchel.Os } { sel(c"satchelPost") }
@@ -32,12 +53,6 @@ pub fn Mac.adopt(m: Mac, ui: u64) -> u64 needs { satchel.Os } {
     let pool = pool()
     defer drain(pool)
     let .Some(w) = find(ui) else { return 0 }
-    let view = Cocoa.class_of(w.view)
-    let _ = Cocoa.add_method(view, sel(c"rightMouseDown:"), Taught.right_down(), c"v@:@")
-    let _ = Cocoa.add_method(view, sel(c"rightMouseUp:"), Taught.right_up(), c"v@:@")
-    let _ = Cocoa.add_method(view, sel(c"otherMouseDown:"), Taught.other_down(), c"v@:@")
-    let _ = Cocoa.add_method(view, sel(c"otherMouseUp:"), Taught.other_up(), c"v@:@")
-    Cocoa.attach(w.view, post_key(), m.post, 0)
     // A window passes what's dragged over it on to its delegate.
     let delegate = Cocoa.get(w.win, sel(c"delegate"))
     let cls = Cocoa.class_of(delegate)
@@ -52,7 +67,21 @@ pub fn Mac.adopt(m: Mac, ui: u64) -> u64 needs { satchel.Os } {
     let _ = Cocoa.get1(w.win, sel(c"setDelegate:"), delegate)
     let _ = Cocoa.get1(w.win, sel(c"registerForDraggedTypes:"), Cocoa.get1(class(c"NSArray"), sel(c"arrayWithObject:"), ns(FILE_URL)))
     std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.wins.push(w) }
+    m.ensure_side_monitor()
     w.win
+}
+
+/// Installs one AppKit local event monitor for Back/Forward mouse side buttons across all adopted
+/// windows, once per `Mac` instance.
+priv fn Mac.ensure_side_monitor(m: Mac) needs { satchel.Os } {
+    if !(std.os.target() is .MacOs) || m.post == 0 { return }
+    if std.hot.with_box<Post, u64>(m.post, { p => p.side_monitor }) != 0 { return }
+    let block: [u64; 5] = [Cocoa.block_class().raw(), 0, Taught.side_mouse().raw(), Cocoa.block_shape().raw(), m.post]
+    let mon = Cocoa.monitor(class(c"NSEvent"), sel(c"addLocalMonitorForEventsMatchingMask:handler:"), MASK_OTHER_MOUSE, block)
+    if mon != 0 {
+        let _ = Cocoa.retain(mon)
+        std.hot.with_box_mut<Post, ()>(m.post) { mut p => p.side_monitor = mon }
+    }
 }
 
 /// `ui`'s window and view for its handle `ui`, which both of them carry.
@@ -117,6 +146,15 @@ pub fn Mac.mods(m: Mac) -> u32 needs { satchel.Os } {
 pub fn Mac.close(move m: Mac) needs { satchel.Os } {
     let Mac { post } = move m
     if post == 0 { return }
+    if std.os.target() is .MacOs {
+        let mon = std.hot.with_box_mut<Post, u64>(post) { mut p => std.mem.replace(mut p.side_monitor, 0u64) }
+        if mon != 0 {
+            let pool = pool()
+            defer drain(pool)
+            let _ = Cocoa.get1(class(c"NSEvent"), sel(c"removeMonitor:"), mon)
+            Cocoa.release(mon)
+        }
+    }
     // AppKit may still hold `ui`'s objects, and whatever they answer now, it isn't this.
     let p = std.hot.box_into_inner<Post>(post)
     if std.os.target() is .MacOs { if p.source != 0 { Cocoa.attach(p.source, post_key(), 0, 0) } }

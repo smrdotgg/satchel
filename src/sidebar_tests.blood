@@ -491,3 +491,23 @@ test "a name that isn't Unicode is said, and loses nothing else" {
         assert in_file(at) == "/a /good" && w.shows() == "/a /good"
     }
 }
+
+test "sidebar orders drive volumes before disk images for shortcuts and menus" {
+    let places: Vec<(str, std.path.OsPath)> = [("Home", os("/Users/me")), ("Docs", os("/Users/me/Docs"))]
+    let volumes: Vec<satchel.volumes.Volume> = [
+        satchel.volumes.Volume { name: "Chrome", path: os("/Volumes/Chrome"), eject: true, kind: .DiskImage, readonly: true },
+        satchel.volumes.Volume { name: "Backup", path: os("/Volumes/Backup"), eject: true, kind: .Drive },
+        satchel.volumes.Volume { name: "Figma", path: os("/Volumes/Figma"), eject: true, kind: .DiskImage, readonly: true },
+        satchel.volumes.Volume { name: "USB", path: os("/Volumes/USB"), eject: false, kind: .Drive },
+    ]
+    assert drive_volume_count(volumes) == 2 && image_volume_count(volumes) == 2
+    assert place_count(places, volumes) == 6
+    let names: Vec<str> = [if place_at(places, volumes, i) is .Some((n, _)) { n.clone() } else { "" } for i in 0..6]
+    assert names == ["Home", "Docs", "Backup", "USB", "Chrome", "Figma"]
+    assert place_at(places, volumes, 6) is .None
+    assert volume_at(volumes, 0) is .Some(v) && v.name == "Backup" && v.eject && !v.is_disk_image()
+    assert volume_at(volumes, 1) is .Some(v) && v.name == "USB" && !v.eject && !v.is_disk_image()
+    assert volume_at(volumes, 2) is .Some(v) && v.name == "Chrome" && v.eject && v.is_disk_image()
+    assert volume_at(volumes, 3) is .Some(v) && v.name == "Figma" && v.eject && v.is_disk_image()
+    assert volume_at(volumes, 4) is .None
+}

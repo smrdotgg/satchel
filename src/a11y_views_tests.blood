@@ -217,6 +217,29 @@ test "the drives say how full they are, and Enter opens one" {
     }
 }
 
+test "a disk image says what it is, how big, that it's read-only, and where it's mounted" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let d = drives_of("satchel-a11y-images")?
+        defer d.close()
+        let (one, two) = (d.rig.path("one"), d.rig.path("two"))
+        let image = satchel.drives.Drive { name: "Helium", lower: "helium", path: one.clone(), kind: .Removable, eject: true, volume_kind: .DiskImage, readonly: true, space: .Some(satchel.fs.DiskSpace { total: 367_000_000, free: 0 }), space_known: true }
+        let bare = satchel.drives.Drive { name: "Notes", lower: "notes", path: two.clone(), kind: .Removable, volume_kind: .DiskImage }
+        let disk = satchel.drives.Drive { name: "Disk", lower: "disk", path: d.rig.home.clone(), kind: .Fixed }
+        d.rig.s.panes[0].f.drives = .Some(satchel.drives.Drives.new([move image, move bare, move disk]))
+        d.show()
+        assert d.tells("Helium").starts_with("group, Helium, Disk image, 367 MB, read-only, ${satchel.fs.lossy(one)}")
+        assert d.tells("Notes").starts_with("group, Notes, Disk image, ${satchel.fs.lossy(two)}")
+        // Its icon is no part of its own, and the ⏏ is, only where there is one.
+        assert d.saying(plain("Eject “Helium”, button")) is .Some(_) && d.saying(plain("Eject “Notes”")) is .None
+        assert d.lines_with("image", "") == ""
+        // From the drive to the first image, over the heading between them.
+        assert d.tells("Disk").ends_with(", selected")
+        d.key("down")
+        assert is_on(d, one) && d.tells("Helium").ends_with(", selected") && cards_on(d) == 1
+        assert d.idle()
+    }
+}
+
 /// A window on the machine's own drives.
 priv fn drives_of(name: str) -> Deck needs { ui.WindowHost, satchel.Os } fails { std.sys.IoError } {
     let d = filled_with(name, 1)?

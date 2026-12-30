@@ -21,6 +21,10 @@ pub shareable extern service QuickLook {
     fn drain(pool: u64) = "objc_autoreleasePoolPop";
     fn release(of: u64) = "objc_release";
     fn get(o: u64, s: u64) -> u64 = "objc_msgSend";
+    fn get1(o: u64, s: u64, a: u64) -> u64 = "objc_msgSend";
+    fn str_utf8(o: u64, s: u64, @ptr text: [u8]) -> u64 = "objc_msgSend";
+    fn set_size(o: u64, s: u64, move size: Size) = "objc_msgSend";
+    fn cg_image(o: u64, s: u64, mut rect: Area, ctx: u64, hints: u64) -> u64 = "objc_msgSend";
     fn url(o: u64, s: u64, @ptr path: [u8], dir: u8, base: u64) -> u64 = "objc_msgSend";
     fn request(o: u64, s: u64, url: u64, move size: Size, scale: f64, types: u64) -> u64 = "objc_msgSend";
     fn best(o: u64, s: u64, request: u64, @ptr handler: [u64]) = "objc_msgSend";
@@ -162,4 +166,50 @@ priv fn drawn(image: u64, fit: [u32; 2], stop: satchel.Stop) -> Thumb needs { sa
         return .Image(Rgba { w: dw, h: dh, px: move px })
     }
     .Nothing
+}
+
+/// Loads the app or volume icon for a mounted macOS volume at `path` via `NSWorkspace.iconForFile:`
+/// and rasterizes it to `max_px × max_px` straight-alpha RGBA. Streams top-level entries only.
+fn mac_volume_icon(path: std.path.OsPath, max_px: u32, stop: satchel.Stop) -> Option<satchel.preview.Decoded> needs { satchel.Os } {
+    if std.os.target() is .MacOs {
+        if stop.now() || path.has_nul() { return .None }
+        let .Some(target) = scan_volume_icon_target(path, stop) else { return .None }
+        if stop.now() || target.has_nul() { return .None }
+        let name: Vec<u8> = []
+        name.push_bytes(target.view_of())
+        name.push(0)
+        let pool = QuickLook.pool()
+        defer QuickLook.drain(pool)
+        let ws = QuickLook.get(QuickLook.class_named(c"NSWorkspace"), QuickLook.selector(c"sharedWorkspace"))
+        if ws == 0 { return .None }
+        let ns_path = QuickLook.str_utf8(QuickLook.class_named(c"NSString"), QuickLook.selector(c"stringWithUTF8String:"), name.view_of())
+        if ns_path == 0 { return .None }
+        let icon = QuickLook.get1(ws, QuickLook.selector(c"iconForFile:"), ns_path)
+        if icon == 0 || stop.now() { return .None }
+        // Copy before `setSize:` so we never mutate the shared `NSImage` returned by `NSWorkspace`.
+        let copy = QuickLook.get(icon, QuickLook.selector(c"copy"))
+        if copy == 0 { return .None }
+        defer QuickLook.release(copy)
+        if stop.now() { return .None }
+        let side = std.num.max<u32>(max_px, 1)
+        let side_f = side.to_f64()
+        QuickLook.set_size(copy, QuickLook.selector(c"setSize:"), move Size { w: side_f, h: side_f })
+        let rect = Area { x: 0.0, y: 0.0, w: side_f, h: side_f }
+        // `CGImageForProposedRect:context:hints:` returns a non-owned (autoreleased) CGImageRef;
+        // do not call `CGImageRelease` on it (the enclosing autorelease pool releases it).
+        let cg = QuickLook.cg_image(copy, QuickLook.selector(c"CGImageForProposedRect:context:hints:"), mut rect, 0, 0)
+        if cg == 0 || stop.now() { return .None }
+        let fit: [u32; 2] = [side, side]
+        return match move drawn(cg, fit, stop) {
+            .Image(rgba) => {
+                let shown = [rgba.w, rgba.h]
+                .Some(satchel.preview.Decoded {
+                    picture: satchel.preview.Picture { width: rgba.w, height: rgba.h, format: .Thumbnail, shown }
+                    rgba: move rgba
+                })
+            }
+            _ => .None
+        }
+    }
+    .None
 }

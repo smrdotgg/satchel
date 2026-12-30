@@ -30,6 +30,23 @@ _The project was called Arbor until 14 November 2026._
     the 8 ms budget; now 0.4 and 0.5 ms. `ui` scrolls the sidebar and doesn't tell the view how far, so the window's
     loop asks it before each frame (`follow_sidebar`).
 
+- **2026-12-29 · Mounted disk images apart from the drives (Review).** The owner picked, from five
+  rendered looks, option 2 (compact chips in a section of their own) with option 4's sidebar group:
+  - **Drives view (`src/view/drives.blood`):** "Disk images" under "Devices and drives", a 52 pt chip
+    each: the app's icon, the name, "367 MB · Read-only" and ⏏. No usage bar: an image is made as big as
+    what's in it, so every one looked nearly full, in red. The path is in the tooltip. A selected chip
+    looks as a selected drive card does in macOS mode, and as a selected list row does (soft fill, left
+    pill) in Windows mode; the drive cards are unchanged. The status bar counts the two apart.
+  - **Sidebar (`src/view/sidebar.blood`):** a "Disk images" heading under the drives. ⌘1–9 number the
+    drives first, then the images. With no image mounted, both views are as they were.
+  - **Which volumes (`src/volumes/mac.blood`):** DiskArbitration says what's a disk image (the device's
+    model or protocol), and volumes mounted `MNT_NOBROWSE`, such as `/Volumes/Recovery`, are left out.
+  - **Icons (`src/thumb/mac.blood`, `src/app/tiles.blood`):** `NSWorkspace`'s `iconForFile:` of the one app
+    in the image, or of a volume with a `.VolumeIcon.icns`; else a drawn disc. Read on the thumbnail
+    workers, two at a time, only for the images on screen, and dropped on leaving: nothing is stored.
+  - Linux and Windows don't tell disk images from drives yet, so they show there as before.
+  - Undo: in `from_volumes_dir` (`src/volumes.blood`) treat every volume as a drive.
+
 - **2026-12-29 · UI scaling and First-Class Keyboard Shortcuts (`feature/shortcuts-and-scaling`; Review).**
   Added whole-UI zoom and an in-app Keyboard Shortcuts editor inside Settings:
   - **UI scaling (`src/scale.blood`, `view.scale`):** whole percent from `75%` to `160%` (matching

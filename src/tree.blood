@@ -457,30 +457,35 @@ pub fn Tree.roots(volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>) 
 }
 
 /// Pure platform-parameterized root list, so all three platforms are tested everywhere.
+/// Volumes follow `satchel.sidebar.volume_at` order (regular drives first, then mounted disk
+/// images) so `vol_ix` always matches sidebar menus, Eject, and place shortcuts.
 pub fn roots_for(target: satchel.commands.KeyPlatform, volumes: Vec<satchel.volumes.Volume>, boot_name: Option<str>) -> Vec<TreeRoot> {
     let out: Vec<TreeRoot> = []
     match target {
         .Windows => {
-            for i in 0..volumes.len() {
-                let v = volumes[i]
-                out.push(TreeRoot { name: v.name.clone(), path: v.path.clone(), eject: v.eject, vol_ix: .Some(i) })
+            for k in 0..volumes.len() {
+                if satchel.sidebar.volume_at(volumes, k) is .Some(v) {
+                    out.push(TreeRoot { name: v.name, path: v.path, eject: v.eject, vol_ix: .Some(k) })
+                }
             }
         }
         .Mac => {
             let label = if boot_name is .Some(n) && !n.is_empty() { n.clone() } else { "Macintosh HD" }
             out.push(TreeRoot { name: label, path: std.path.OsPath.from_str("/"), eject: false, vol_ix: .None })
-            for i in 0..volumes.len() {
-                let v = volumes[i]
-                if v.path.eq_bytes("/") { continue }
-                out.push(TreeRoot { name: v.name.clone(), path: v.path.clone(), eject: v.eject, vol_ix: .Some(i) })
+            for k in 0..volumes.len() {
+                if satchel.sidebar.volume_at(volumes, k) is .Some(v) {
+                    if v.path.eq_bytes("/") { continue }
+                    out.push(TreeRoot { name: v.name, path: v.path, eject: v.eject, vol_ix: .Some(k) })
+                }
             }
         }
         .Linux => {
             out.push(TreeRoot { name: "File System", path: std.path.OsPath.from_str("/"), eject: false, vol_ix: .None })
-            for i in 0..volumes.len() {
-                let v = volumes[i]
-                if v.path.eq_bytes("/") { continue }
-                out.push(TreeRoot { name: v.name.clone(), path: v.path.clone(), eject: v.eject, vol_ix: .Some(i) })
+            for k in 0..volumes.len() {
+                if satchel.sidebar.volume_at(volumes, k) is .Some(v) {
+                    if v.path.eq_bytes("/") { continue }
+                    out.push(TreeRoot { name: v.name, path: v.path, eject: v.eject, vol_ix: .Some(k) })
+                }
             }
         }
     }
