@@ -11,6 +11,19 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-30 · Automatic background updates (Review).** The owner signed off on the rule it breaks (`NORTHSTAR.md`,
+  Exceptions log); how it looks and reads was picked here. It replaces "on-demand only" of 2026-12-21.
+  - **On by default, a check after the first paint and then every 4 hours (`src/update/auto.blood`),** one for
+    the whole process however many windows are open. Undo: `updates.auto`'s default in `src/config.blood`.
+  - **"Restart to update" is a button in the bottom-left corner (`restart_foot` in `src/view/sidebar.blood`),** in
+    the version's place and exactly as tall, so nothing over it moves. It's tinted with the colour of the
+    sidebar's small marks, gold on leather and blue on blue, with a dot of the full colour: solid accent was tried
+    and is too loud for something that may stay there for days. It presses as far as the window's corner.
+  - **The version is said beside it on hover, not on it:** there's no room for `v0.1.0-alpha.812` after the words.
+  - **One click restarts, with no question,** since nothing is lost by it; it refuses while files are being worked on.
+  - **A check or a download that fails in the background says nothing.** Undo: `AutoUpdate.land`.
+  - **The setting's line is "Installs in the background",** short enough to be whole in the smallest window at 160%.
+
 - **2026-12-30 · Folder icons on Windows' rows, and the ring in the sidebar's file tree (Review).**
   - **Windows' rows show a folder's icon where the ▸ was (`file_row` in `src/view/rows.blood`),** in lists and
     columns: the tree's own icon, 14 points, fainter for a hidden folder. macOS' rows keep the ▸. Files get no
