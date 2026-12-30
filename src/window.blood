@@ -209,8 +209,16 @@ linear struct Shell {
     token: str = ""
     /// Satchel is to end.
     ending: bool = false
+    /// At least one window has presented its first frame.
+    first_painted: bool = false
     /// The speed log, when it's on (`window/timed.blood`).
     time: Option<Timed> = .None
+}
+
+/// Whether automatic background updates should be suspended at startup: always during timing runs,
+/// and on unstamped dev/PR builds unless `SATCHEL_AUTO_UPDATE=1` opts in for testing.
+fn should_suspend_auto_update(timed: bool, release_build: bool, env_force: Option<str>) -> bool {
+    timed || (!release_build && env_force != .Some("1"))
 }
 
 /// Opens the first window and runs until the last one closes. `false` when there's no opening one. `log` is the
@@ -218,6 +226,7 @@ linear struct Shell {
 pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHost, satchel.Os } {
     // Before there are threads that might read the environment.
     let token = satchel.host.startup_token()
+    let env_auto_update = std.sys.Env.var("SATCHEL_AUTO_UPDATE")
     // The first folder's read overlaps the making of the window.
     let boot = satchel.app.Boot.read()
     let time = follow(move log)
@@ -225,6 +234,9 @@ pub fn run(move log: Option<satchel.timing.Timing>) -> bool needs { ui.WindowHos
     let env = satchel.incoming.Env.read()
     let desk = satchel.Desk.new()
     let app = satchel.app.App.open(move desk, boot.dirs, boot.user)
+    if should_suspend_auto_update(time is .Some(_), satchel.update.is_release_build(), env_auto_update) {
+        app.auto_update.suspended = true
+    }
     app.drags = satchel.draglog.Log.open()
     let first = app.first_window(move boot)
     let host = satchel.host.Host.open()
@@ -285,7 +297,11 @@ fn Shell.turn(mut s: Shell, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.Wi
     if s.turn_lands() { busy = true }
     if s.tips_due() { busy = true }
     if s.ending || s.wins.is_empty() { return false }
+    if s.app.auto_update.next_check_ns is .Some(_) { let _ = s.app.poll_auto_update(std.sys.Clock.now()) }
     for i in 0..s.wins.len() { s.show(i) }
+    if s.first_painted && s.app.settings_loaded && !s.app.auto_update.started && !s.app.auto_update.suspended && !s.wins.is_empty() && !driven(s.time) {
+        let _ = s.app.start_auto_update(s.wins[0].state.settings, std.sys.Clock.now())
+    }
     if s.frames_drawn() { busy = true }
     if s.happenings() { busy = true }
     for i in 0..s.wins.len() { if s.pump(i, mut ev) { busy = true } }
@@ -433,6 +449,7 @@ priv fn Shell.close(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
 priv fn Shell.end(move s: Shell) needs { ui.WindowHost, satchel.Os } {
     // Satchel is ending: the running operation stops, rather than going to the next window to close.
     s.app.stop_op_for_quit()
+    s.app.stop_auto_update_for_quit()
     while !s.wins.is_empty() { s.close(s.wins.len() - 1) }
     if s.time is .Some(t) { t.log.launch_marks() }
     s.app.drain()
@@ -451,6 +468,7 @@ priv fn Shell.show(mut s: Shell, i: u64) needs { ui.WindowHost, satchel.Os } {
     if drew || s.wins[i].moved { s.wins[i].moved = false; s.wins[i].look_under(s.app, s.host) }
     if !drew || s.wins[i].shown { return }
     s.wins[i].shown = true
+    s.first_painted = true
     let token = std.mem.replace(mut s.token, "")
     s.host.arrived(s.wins[i].native, token)
     if s.watch is .None {

@@ -1,5 +1,5 @@
 /// The sidebar: the favorites and the Trash, then the drives, then the mounted disk images, each a place to
-/// go; Settings and the version at its foot.
+/// go; at its foot Settings, and the version or the button that starts a newer one.
 namespace satchel.view
 
 pub enum SideMsg {
@@ -66,8 +66,12 @@ pub fn sidebar(mut v: ui.View<satchel.app.Msg>, s: satchel.app.State, home: std.
     let keys = s.keymap.label(.Settings)
     foot(mut v, "settings", "Settings", "", BODY, l.t.text, keys, l.t.text_secondary.with_alpha(0.6), l, .Run(.Settings))
     hr(mut v, "foot-line", l)
-    let ver = "v${satchel.update.current_version()}"
-    foot(mut v, "version", ver, "Check for Updates", NUM, l.t.text_secondary, "Updates", l.t.text_secondary.with_alpha(0.75), l, .Run(.CheckUpdates))
+    if s.update_ready is .Some(ready) {
+        restart_foot(mut v, ready, l)
+    } else {
+        let ver = "v${satchel.update.current_version()}"
+        foot(mut v, "version", ver, "Check for Updates", NUM, l.t.text_secondary, "Updates", l.t.text_secondary.with_alpha(0.75), l, .Run(.CheckUpdates))
+    }
     v.end(move all)
     if s.side.drop_hover {
         let mark = v.style(still(ui.Style { border_w: 2.0, border: .Some(l.accent), blocks_input: false, ..ui.Style {} }))
@@ -400,3 +404,37 @@ priv fn foot(mut v: ui.View<satchel.app.Msg>, key: str, name: str, says: str, t:
     v.end(move marks)
     v.end(move box)
 }
+
+/// What the corner button lies on, at rest and under the pointer: the accent of the sidebar's small marks,
+/// gold on leather, thin enough for the sidebar's own text to be read on it.
+fn restart_shade(l: Look) -> (ui.Color, ui.Color) { (l.accent_text.with_alpha(0.25), l.accent_text.with_alpha(0.4)) }
+
+/// The foot's last row once an update is installed: a button in the corner that starts it. As tall as the row
+/// it's there instead of, so nothing over it moves.
+priv fn restart_foot(mut v: ui.View<satchel.app.Msg>, ready: satchel.update.ReadyUpdate, l: Look) {
+    let (rest, lit) = restart_shade(l)
+    let hot: Option<ui.Color> = .Some(l.flat(lit))
+    let edge: Option<ui.Color> = .Some(l.on)
+    let room = l.edge(3.0)
+    let box = v.open_stack(RESTART, ui.Box { w: .Fill, h: .Fixed(FOOT_H) })
+    // The room around it is an edge in the sidebar's own colour, so the window's very corner presses it too.
+    let base = filled(ui.Style { radius: l.control_radius() + room, border_w: room, color: .Some(CLEAR), font: l.font(SMALL, .Center), ..ui.Style {} }, l, rest)
+    let look = v.style(ui.Style { hover_bg: hot, pressed_bg: hot, border: edge, hover_border: edge, pressed_border: edge, ..base })
+    v.button_box("press", RESTART_SAYS, .Fill, .Fill, look, .RestartUpdate)
+    v.describe(0, ready_says(ready))
+    on_down(mut v, l, .RestartUpdate)
+    let marks = open_marks(mut v)
+    let l = l.over(rest)
+    shape(mut v, l, 12.0, (FOOT_H - 6.0) / 2.0, 6.0, 6.0, 3.0, l.accent_text)
+    print(mut v, l, RESTART_SAYS, ui.PaintText { at: ui.Rect.new(RESTART_X, l.lift(CRUMB) - l.lift_in(CRUMB, FOOT_H), SIDEBAR_W - RESTART_X - 12.0, CRUMB.line()), color: l.t.text, font: l.font(CRUMB, .Left), pin_y: .Center })
+    v.end(move marks)
+    v.end(move box)
+}
+
+/// The corner button's key, its words, and where they start: after its dot.
+const RESTART: str = "restart-update"
+const RESTART_SAYS: str = "Restart to update"
+const RESTART_X: f32 = 26.0
+
+/// What the corner button hasn't room for: said beside it, and to a reader after its name.
+fn ready_says(ready: satchel.update.ReadyUpdate) -> str { "Satchel v${ready.version} is ready" }

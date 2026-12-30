@@ -104,6 +104,7 @@ test "resizing This PC / Drives updates layout, state size, and phys_size withou
         let app = satchel.app.App.open(satchel.Desk.by_hand(), dirs, "tester")
         defer app.close()
         app.opened = .Some([])
+        app.auto_update.suspended = true
         let win_id = app.next_window()
         let state = satchel.app.State.assemble(mut app, win_id, satchel.config.Config.defaults(), home, [], satchel.sidebar.Side.new())
         state.on(mut app, .Run(.GoDrives))
@@ -162,4 +163,16 @@ test "resizing This PC / Drives updates layout, state size, and phys_size withou
         assert w.state.size == [1400.0, 800.0]
         assert std.f32.abs(w.phys_size[0] - 1400.0) < 0.5 && std.f32.abs(w.phys_size[1] - 800.0) < 0.5
     }
+}
+
+test "auto-update is suspended on unstamped dev builds and timing runs unless SATCHEL_AUTO_UPDATE=1" {
+    assert !satchel.update.is_release_build()
+    // Unstamped dev build: suspended by default, enabled only with SATCHEL_AUTO_UPDATE=1.
+    assert should_suspend_auto_update(false, false, .None)
+    assert should_suspend_auto_update(false, false, .Some("0"))
+    assert !should_suspend_auto_update(false, false, .Some("1"))
+    // Stamped release build: enabled unless in a timing/benchmark run.
+    assert !should_suspend_auto_update(false, true, .None)
+    assert should_suspend_auto_update(true, true, .Some("1"))
+    assert should_suspend_auto_update(true, false, .Some("1"))
 }

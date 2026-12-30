@@ -156,4 +156,12 @@ Every exception to a hard rule is recorded here before it's built. Each entry ne
 - **Owner sign-off:** smr, 2026-11-08 (approved in the agent session: "Raise cap, log exception").
   Cap lowered from 12 MP to 4 MP by the owner, 2026-11-08, after the 12 MP numbers (1.0 s lossy / 0.35 s lossless on tabot-dev) came in.
 
+### Automatic background updates
+
+- **Rule broken:** `Pay only for what you use` and `No polling`.
+- **Feature:** Automatic background updates (`updates.auto`, default `true`).
+- **Why no compliant design works:** Requiring manual clicks to check and install updates forces users to check on every launch or miss releases during long-running sessions. Deferring the first check until after first paint and boot settings settle, then sleeping the main event loop via `Host.wait` timeout for 4 hours (zero idle CPU or redraws), avoids slowing cold start or wasting CPU.
+- **Measured cost without it:** Deferring the first check until after first paint and boot settings settle avoids adding network or disk work before first paint (timing/benchmark runs and tests disable auto-updates; no separate cold-start delta was measured with it active). Once running, it performs one HTTPS GitHub Releases JSON check per launch and every 4 hours on a worker thread, and when a newer release exists, downloads and extracts it in a temporary directory before replacing the app on disk (a single atomic rename on Linux, or a two-rename swap with rollback on Windows and macOS that is drained to completion before process exit). Can be turned off via `updates.auto: false` in Settings.
+- **Owner sign-off:** smr, 2026-12-30 (approved in the agent session: auto-check and download on launch + periodic 4-hour background check, swapping in background and showing a "Restart to update" button in the bottom-left corner, toggleable in Settings).
+
 _Keep this list as short as possible._

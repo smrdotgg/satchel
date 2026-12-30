@@ -21,12 +21,12 @@ pub const SHORTCUTS_LIST: str = "shortcuts-list"
 pub fn prefs_list(tab: satchel.shortcuts.SettingsTab) -> str { if tab is .General { GENERAL_LIST } else { SHORTCUTS_LIST } }
 
 /// Closes whatever is open over the panes: only one card is open at a time.
-pub fn State.close_overlays(mut s: State, app: App) {
+pub fn State.close_overlays(mut s: State, mut app: App) needs { satchel.Os } {
     s.close_dialogs(app)
     s.close_palette()
     s.close_jump()
     s.close_pick()
-    s.close_updates(app)
+    s.close_updates(mut app)
     s.close_prefs()
     s.card_paste = .None
 }
@@ -66,7 +66,7 @@ fn State.on_box(mut s: State, mut app: App, move m: satchel.view.BoxMsg) needs {
             .Palette => s.close_palette()
             .Jump => s.close_jump()
             .Pattern => s.close_pick()
-            .Updates => s.close_updates(app)
+            .Updates => s.close_updates(mut app)
             .Settings => s.close_prefs()
         }
         .Command(cmd) => if s.palette is .Some(_) { s.pick_command(mut app, cmd) }
@@ -133,8 +133,8 @@ fn State.type_in_card(mut s: State, app: App, text: str) needs { satchel.Os } {
 
 // ---- the command palette ------------------------------------------------------------------------
 
-pub fn State.open_palette(mut s: State, app: App) {
-    s.close_overlays(app)
+pub fn State.open_palette(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(mut app)
     s.palette = .Some(satchel.palette.Palette.new())
     s.fx.push(.Focus(PALETTE_FIELD))
 }
@@ -204,8 +204,8 @@ priv fn State.pick_command(mut s: State, mut app: App, cmd: satchel.commands.Cmd
 /// The case Select by Pattern matches with.
 pub fn State.pick_case(s: State) -> satchel.pattern.Case { satchel.pattern.Case.from_setting(s.settings.case_sensitive) }
 
-pub fn State.open_pick(mut s: State, app: App) {
-    s.close_overlays(app)
+pub fn State.open_pick(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(mut app)
     s.pick = .Some(satchel.select.PickBox.new())
     s.fx.push(.Focus(PICK_FIELD))
     let _ = s.count_pick()
@@ -269,13 +269,13 @@ pub fn State.apply_pick(mut s: State, how: satchel.select.How) {
 
 // ---- the Settings page --------------------------------------------------------------------------
 
-pub fn State.open_prefs(mut s: State, app: App) {
-    s.close_overlays(app)
+pub fn State.open_prefs(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(mut app)
     s.prefs = .Some(satchel.settings.SettingsBox.general())
 }
 
-pub fn State.open_shortcuts(mut s: State, app: App) {
-    s.close_overlays(app)
+pub fn State.open_shortcuts(mut s: State, mut app: App) needs { satchel.Os } {
+    s.close_overlays(mut app)
     s.prefs = .Some(satchel.settings.SettingsBox.shortcuts())
     s.fx.push(.Focus(SHORTCUTS_FIELD))
 }
@@ -579,6 +579,7 @@ pub fn State.set_pref(mut s: State, mut app: App, p: satchel.settings.Pref, v: s
         }
     }
     if p is .Scale { s.scale_set = true }
+    if p is .AutoUpdates | .Prereleases { s.updates_set = true }
     let new = s.settings.clone()
     let .Some(changes) = p.set(mut new, v) else { return }
     let force_preset = p is .Mode && !changes.is_empty()

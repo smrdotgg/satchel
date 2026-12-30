@@ -118,6 +118,7 @@ pub struct First { pub win: u64, pub lane: u64, pub req: u64 }
 
 /// Starts the startup read, for a window that's about to be made.
 pub fn App.first_window(mut app: App, move ask: Boot) -> First needs { satchel.Os } {
+    app.settings_loaded = false
     let win = app.next_window()
     let lane = app.lane(win)
     First { win, lane, req: app.ask(lane, .Boot(move ask)) }
@@ -145,6 +146,7 @@ pub fn App.boot(mut app: App, first: First, ms: u64) -> State needs { satchel.Os
     let (config, cwd, places, note, custom) = if std.mem.take(mut start) is .Some(took) {
         let s = move took
         app.cols = s.cols
+        app.settings_loaded = true
         left = s.leftovers.clone()
         (s.config.clone(), s.start.clone(), s.places.clone(), s.note.clone(), s.custom)
     } else {
@@ -242,10 +244,16 @@ fn State.land_start(mut s: State, mut app: App, move start: Start) needs { satch
     }
     if s.scale_set { new.scale = s.settings.scale }
     if s.style_set { new.style = s.settings.style }
+    if s.updates_set {
+        new.updates_auto = s.settings.updates_auto
+        new.updates_include_prereleases = s.settings.updates_include_prereleases
+    }
+    app.settings_loaded = true
     s.places = start.places.clone()
     s.side.custom = start.custom
     s.side.look_due = true
     app.keep_history_as(new)
+    app.configure_auto_update(new.updates_auto, new.updates_include_prereleases, std.sys.Clock.now())
     let summary = start.config.summary()
     if summary is .Some(_) { s.note = summary } else if start.note is .Some(n) { s.note = .Some(n.clone()) }
     s.take_leftovers(start.leftovers)

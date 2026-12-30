@@ -650,3 +650,55 @@ test "Windows' rows show a folder's icon where macOS' show ▸, and what's press
         }
     }
 }
+
+test "an update that's ready has a button in the sidebar's corner, in the version's place and as tall, and one click restarts" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        for press in [true, false] { for mode in satchel.mode.Mode.ALL {
+            let g = on(["one/", "two.txt"], press)?
+            g.rig.s.settings.set_mode(mode)
+            g.show()
+            let home = g.rig.home.clone()
+            let (version, corner) = (g.part("sidebar/all/version"), g.part("sidebar/all").child(RESTART))
+            // Without one: the version, whose words are all there is to say, and no button.
+            let foot = g.rect(version)
+            let (places, prefs) = (g.rect(g.part("sidebar/all/places")), g.rect(g.part("sidebar/all/settings")))
+            let at = g.mid(version)
+            assert g.w.rect_of(corner) is .None && foot.h == FOOT_H && foot.bottom() == g.size.1
+            assert g.w.a11y.speak(version.child("press")) == "v${satchel.update.current_version()}, button, Check for Updates"
+            assert tip_at(g.w, g.rig.s, home, at.0, at.1) is .None
+            // With one: the button is where the version was, and nothing over it has moved.
+            let target = g.rig.path("satchel-new")
+            g.rig.s.update_ready = .Some(satchel.update.ReadyUpdate { version: "9.0.0-alpha.1234", launch_target: target.clone() })
+            g.show()
+            assert g.w.rect_of(version) is .None && g.rect(corner) == foot
+            assert g.rect(g.part("sidebar/all/places")) == places && g.rect(g.part("sidebar/all/settings")) == prefs
+            assert g.w.a11y.speak(corner.child("press")) == "Restart to update, button, Satchel v9.0.0-alpha.1234 is ready"
+            // It names the version beside it, and answers to the pointer as far as the window's very corner.
+            for (x, y) in [at, (0.5, g.size.1 - 0.5)] {
+                assert tip_at(g.w, g.rig.s, home, x, y) == .Some(Tip { says: "Satchel v9.0.0-alpha.1234 is ready", of: foot })
+                g.to(x, y)
+                assert shape_at(g.w, g.rig.s, g.rig.app.cols, x, y) == .Pointer
+            }
+            assert g.idle() && !g.rig.asked.contains(.Quit)
+            // The other button restarts nothing; one click does, and asks nothing.
+            g.click_with(at.0, at.1, OTHER)
+            assert g.rig.app.opened == .Some([]) && !g.rig.asked.contains(.Quit)
+            g.click(0.5, g.size.1 - 0.5)
+            g.settle()
+            assert g.rig.app.opened == .Some([target]) && g.rig.asked.contains(.Quit) && g.rig.s.updates is .None
+            g.close()
+        } }
+    }
+}
+
+test "the corner button's words fit beside its dot" {
+    provide { satchel.Live, std.Unsafe, ui.WindowHost } {
+        let g = on([], true)?
+        let _ = g.w.step_with(g.rig.s, mut g.sh, ui.OutlineText {}, { s, mut v =>
+            let l = look(s.settings.theme, s.dark, true, s.faces).side()
+            assert v.measure_text(RESTART_SAYS, l.font(CRUMB, .Left)) <= SIDEBAR_W - RESTART_X - 12.0
+            v.rect("nothing", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) })
+        })
+        g.close()
+    }
+}
