@@ -19,13 +19,13 @@ Satchel is in alpha: expect rough edges.
 **macOS and Linux**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/smrdotgg/satchel/main/install.sh | sh
+curl -fsSL https://satchel.smr.gg/install.sh | sh
 ```
 
 **Windows**, in PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/smrdotgg/satchel/main/install.ps1 | iex
+irm https://satchel.smr.gg/install.ps1 | iex
 ```
 
 No administrator rights needed. Then open Satchel from Applications, the Start menu or your app
@@ -35,8 +35,9 @@ It needs an Apple Silicon Mac (macOS 14.4 or later), 64-bit Windows 10 or 11, or
 (x86_64 or arm64) from 2022 or later, such as Ubuntu 22.04 or Debian 12, with a Vulkan graphics
 driver.
 
-**To update,** click the version number at the bottom left of the window, or run the same command
-again.
+**To update,** Satchel checks for and installs updates automatically in the background—click
+**"Restart to update"** in the bottom-left corner when it appears. You can also click the version
+number at the bottom left to check manually, or run the same install command again.
 
 ## Uninstall
 

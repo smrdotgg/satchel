@@ -1,58 +1,84 @@
 /// Pure unit tests for [`AutoUpdate`] — zero network I/O.
 namespace satchel.update
 
-priv fn sample_release(with_asset: bool) -> AvailableRelease {
-    sample_release_kind(with_asset, false)
+priv fn sample_release(with_asset: bool, required: bool = false) -> AvailableRelease {
+    AvailableRelease {
+        version: "2.0.0"
+        tag: "v2.0.0"
+        title: "Two", html_url: "https://github.com/smrdotgg/satchel/releases/tag/v2.0.0", notes: "", prerelease: false, published: "2026-12-30", required
+        asset: if with_asset { .Some(Asset { name: "satchel-2.0.0-linux-x86_64.tar.gz", url: "https://satchel.smr.gg/release/files/$HASH_A/satchel.tar.gz", size: 4096, sha256: HASH_A }) } else { .None }
+    }
 }
 
-priv fn sample_release_kind(with_asset: bool, prerelease: bool) -> AvailableRelease {
-    AvailableRelease {
-        version: if prerelease { "2.0.0-alpha.1" } else { "2.0.0" }
-        tag: if prerelease { "v2.0.0-alpha.1" } else { "v2.0.0" }
-        title: "Two", html_url: "https://github.com/smrdotgg/satchel/releases/tag/v2.0.0", notes: "Notes", prerelease, published: "2026-12-30"
-        asset: if with_asset { .Some(Asset { name: "satchel-2.0.0-linux-x86_64.tar.gz", url: "https://github.com/smrdotgg/satchel/releases/download/v2.0.0/satchel.tar.gz", size: 4096 }) } else { .None }
-    }
+priv fn ok_outcome(move o: CheckOutcome, etag: Option<str> = .None, assigned_bucket: Option<u64> = .None) -> Got {
+    .Checked(.Ok(CheckResult { status: .Outcome(move o), etag: etag.clone(), assigned_bucket }))
 }
 
 test "start_after_boot respects enabled, suspended, and idempotence" {
     let u = AutoUpdate.new()
     u.suspended = true
-    assert u.start_after_boot(true, true, 100) is .None && !u.started && u.phase is .Idle
+    assert u.start_after_boot(true, .None, 100) is .None && !u.started && u.phase is .Idle
 
     let off = AutoUpdate.new()
-    assert off.start_after_boot(false, false, 100) is .None && off.started && !off.enabled && !off.include_prereleases && off.phase is .Idle && off.next_check_ns is .None
+    assert off.start_after_boot(false, .Some(12), 100) is .None && off.started && !off.enabled && off.rollout_bucket == .Some(12) && off.phase is .Idle && off.next_check_ns is .None
 
     let on = AutoUpdate.new()
-    assert on.start_after_boot(true, false, 100) is .Some(.Check { include_prereleases: false })
-    assert on.started && on.enabled && !on.include_prereleases && on.phase is .Checking && on.next_check_ns is .None
+    assert on.start_after_boot(true, .Some(7), 100) == .Some(.Check { channel: "stable", etag: .None, rollout_bucket: .Some(7) })
+    assert on.started && on.enabled && on.rollout_bucket == .Some(7) && on.phase is .Checking && on.next_check_ns is .None
     // Calling start_after_boot again is a no-op.
-    assert on.start_after_boot(true, true, 200) is .None && on.phase is .Checking
+    assert on.start_after_boot(true, .Some(9), 200) is .None && on.phase is .Checking
 }
 
-test "full auto-update flow reaches Ready and stops periodic checks" {
+test "full auto-update flow reaches Ready, propagates required, and stops periodic checks" {
     let u = AutoUpdate.new()
-    assert u.start_after_boot(true, true, 1_000) is .Some(.Check { include_prereleases: true })
+    assert u.start_after_boot(true, .None, 1_000) == .Some(.Check { channel: "stable", etag: .None, rollout_bucket: .None })
     assert u.wait_ms(1_000) is .None
 
-    let rel = sample_release(true)
-    let (ask, ready) = u.land(.Checked(.Ok(.Available(rel.clone()))), 2_000)
+    let rel = sample_release(true, true)
+    let (ask, ready) = u.land(ok_outcome(.Available(rel.clone()), .Some("\"v2\"")), 2_000)
     assert ask is .Some(.Install { release, report_progress }) && release == rel && !report_progress && ready is .None
-    assert u.phase == .Downloading { release: rel.clone(), done: 0, total: 4096, manual: false } && u.next_check_ns is .None
+    assert u.phase == .Downloading { release: rel.clone(), done: 0, total: 4096, manual: false } && u.next_check_ns is .None && u.etag is .None
 
     let (a2, r2) = u.land(.Downloaded(1024), 3_000)
     assert a2 is .None && r2 is .None && u.phase == .Downloading { release: rel, done: 1024, total: 4096, manual: false }
 
     let (a3, r3) = u.land(.Installing("2.0.0"), 4_000)
-    assert a3 is .None && r3 is .None && u.phase == .Installing { version: "2.0.0", manual: false }
+    assert a3 is .None && r3 is .None && u.phase == .Installing { version: "2.0.0", manual: false, required: true }
 
     let target = std.path.OsPath.from_str("/opt/satchel/satchel")
     let (a4, r4) = u.land(.Installed(.Ok(("2.0.0", target.clone()))), 5_000)
-    let want = ReadyUpdate { version: "2.0.0", launch_target: target }
+    let want = ReadyUpdate { version: "2.0.0", launch_target: target, required: true }
     assert a4 is .None && r4 == .Some(want.clone())
     assert u.phase == .Ready(want) && u.next_check_ns is .None
     // Once installed, periodic checks never run again.
     assert u.wait_ms(5_000 + AUTO_CHECK_INTERVAL_NS) is .None
     assert u.poll(5_000 + AUTO_CHECK_INTERVAL_NS) is .None
+}
+
+test "in-memory ETag is reused across 4-hour checks, and NotModified / NotFound reschedule cleanly" {
+    let t0: u64 = 10_000_000_000
+    let u = AutoUpdate.new()
+    assert u.start_after_boot(true, .None, t0) == .Some(.Check { channel: "stable", etag: .None, rollout_bucket: .None })
+
+    // 200 UpToDate with ETag + lazily assigned bucket: both kept in memory, rescheduled 4h.
+    let (a1, r1) = u.land(ok_outcome(.UpToDate { latest: .Some("1.0.0"), url: RELEASES_PAGE }, .Some("\"etag-1\""), .Some(42)), t0)
+    assert a1 is .None && r1 is .None && u.etag == .Some("\"etag-1\"") && u.rollout_bucket == .Some(42)
+    let t1 = t0 + AUTO_CHECK_INTERVAL_NS
+    assert u.next_check_ns == .Some(t1)
+
+    // Next 4h poll sends cached ETag and sticky rollout_bucket.
+    assert u.poll(t1) == .Some(.Check { channel: "stable", etag: .Some("\"etag-1\""), rollout_bucket: .Some(42) })
+
+    // 304 NotModified keeps ETag intact and reschedules 4h.
+    let (a2, r2) = u.land(.Checked(.Ok(CheckResult { status: .NotModified, etag: .Some("\"etag-1\"") })), t1)
+    assert a2 is .None && r2 is .None && u.etag == .Some("\"etag-1\"")
+    let t2 = t1 + AUTO_CHECK_INTERVAL_NS
+    assert u.next_check_ns == .Some(t2)
+
+    // 404 NotFound (unpublished channel / expired preview) arrives as UpToDate { latest: None } with etag: None.
+    assert u.poll(t2) == .Some(.Check { channel: "stable", etag: .Some("\"etag-1\""), rollout_bucket: .Some(42) })
+    let (a3, r3) = u.land(ok_outcome(.UpToDate { latest: .None, url: RELEASES_PAGE }, .None), t2)
+    assert a3 is .None && r3 is .None && u.etag is .None && u.next_check_ns == .Some(t2 + AUTO_CHECK_INTERVAL_NS)
 }
 
 test "UpToDate, missing asset, check error, and install error silently reschedule in 4 hours" {
@@ -61,36 +87,36 @@ test "UpToDate, missing asset, check error, and install error silently reschedul
 
     // UpToDate
     let u1 = AutoUpdate.new()
-    let _ = u1.start_after_boot(true, true, 0)
-    let (a1, r1) = u1.land(.Checked(.Ok(.UpToDate { latest: .Some("1.0.0"), url: RELEASES_PAGE })), now)
+    let _ = u1.start_after_boot(true, .None, 0)
+    let (a1, r1) = u1.land(ok_outcome(.UpToDate { latest: .Some("1.0.0"), url: RELEASES_PAGE }), now)
     assert a1 is .None && r1 is .None && u1.phase is .Idle && u1.next_check_ns == .Some(due)
 
     // Available without platform asset
     let u2 = AutoUpdate.new()
-    let _ = u2.start_after_boot(true, true, 0)
-    let (a2, r2) = u2.land(.Checked(.Ok(.Available(sample_release(false)))), now)
-    assert a2 is .None && r2 is .None && u2.phase is .Idle && u2.next_check_ns == .Some(due)
+    let _ = u2.start_after_boot(true, .None, 0)
+    let (a2, r2) = u2.land(ok_outcome(.Available(sample_release(false)), .Some("\"no-asset\"")), now)
+    assert a2 is .None && r2 is .None && u2.phase is .Idle && u2.etag == .Some("\"no-asset\"") && u2.next_check_ns == .Some(due)
 
-    // Check error (offline / rate limit)
+    // Check error (offline / 5xx)
     let u3 = AutoUpdate.new()
-    let _ = u3.start_after_boot(true, true, 0)
+    let _ = u3.start_after_boot(true, .None, 0)
     let (a3, r3) = u3.land(.Checked(.Err(satchel.Refused { say: "offline" })), now)
     assert a3 is .None && r3 is .None && u3.phase is .Idle && u3.next_check_ns == .Some(due)
 
-    // Install error (rollback already restored running app)
+    // Install error clears ETag so the next 4h check fetches the manifest fresh and retries.
     let u4 = AutoUpdate.new()
-    let _ = u4.start_after_boot(true, true, 0)
-    let _ = u4.land(.Checked(.Ok(.Available(sample_release(true)))), now - 100)
+    let _ = u4.start_after_boot(true, .None, 0)
+    let _ = u4.land(ok_outcome(.Available(sample_release(true)), .Some("\"v2\"")), now - 100)
     let (a4, r4) = u4.land(.Installed(.Err(satchel.Refused { say: "bad archive" })), now)
-    assert a4 is .None && r4 is .None && u4.phase is .Idle && u4.next_check_ns == .Some(due)
+    assert a4 is .None && r4 is .None && u4.phase is .Idle && u4.etag is .None && u4.next_check_ns == .Some(due)
 }
 
 test "4-hour poll and wait_ms boundary math and i32 clamping" {
     let start: u64 = 5_000_000_000
     let due = start + AUTO_CHECK_INTERVAL_NS
     let u = AutoUpdate.new()
-    let _ = u.start_after_boot(true, false, start)
-    let _ = u.land(.Checked(.Ok(.UpToDate { latest: .None, url: RELEASES_PAGE })), start)
+    let _ = u.start_after_boot(true, .None, start)
+    let _ = u.land(ok_outcome(.UpToDate { latest: .None, url: RELEASES_PAGE }), start)
 
     assert u.wait_ms(start) == .Some(14_400_000i32)
     // 1 ns before due rounds up to 1 ms so Host.wait never wakes early and spins.
@@ -99,7 +125,7 @@ test "4-hour poll and wait_ms boundary math and i32 clamping" {
     // Exact boundary: 0 ms wait, poll fires check.
     assert u.wait_ms(due) == .Some(0i32)
     assert u.wait_ms(due + 5_000_000) == .Some(0i32)
-    assert u.poll(due) is .Some(.Check { include_prereleases: false })
+    assert u.poll(due) == .Some(.Check { channel: "stable", etag: .None, rollout_bucket: .None })
     assert u.phase is .Checking && u.next_check_ns is .None && u.wait_ms(due) is .None
 
     // Huge remaining time clamps cleanly to 1_000_000_000 ms (fits i32 without overflow).
@@ -110,25 +136,25 @@ test "4-hour poll and wait_ms boundary math and i32 clamping" {
 test "configure disables cleanly without interrupting Installing or discarding Ready" {
     // Disabling while Checking cancels lane and clears schedule; re-enabling starts check.
     let u = AutoUpdate.new()
-    let _ = u.start_after_boot(true, true, 0)
-    let (c1, a1) = u.configure(false, true, 10)
+    let _ = u.start_after_boot(true, .None, 0)
+    let (c1, a1) = u.configure(false, .None, 10)
     assert c1 && a1 is .None
     assert u.phase is .Idle && !u.enabled && u.next_check_ns is .None
-    let (cancel, ask) = u.configure(true, false, 20)
-    assert !cancel && ask is .Some(.Check { include_prereleases: false }) && u.phase is .Checking
+    let (cancel, ask) = u.configure(true, .Some(5), 20)
+    assert !cancel && ask == .Some(.Check { channel: "stable", etag: .None, rollout_bucket: .Some(5) }) && u.phase is .Checking
 
     // Disabling while Downloading cancels lane.
-    let _ = u.land(.Checked(.Ok(.Available(sample_release(true)))), 30)
+    let _ = u.land(ok_outcome(.Available(sample_release(true))), 30)
     assert u.phase is .Downloading { .. }
-    let (c2, a2) = u.configure(false, false, 40)
+    let (c2, a2) = u.configure(false, .Some(5), 40)
     assert c2 && a2 is .None
     assert u.phase is .Idle && u.next_check_ns is .None
 
     // Disabling while Installing does NOT cancel mid-swap.
-    let _ = u.configure(true, true, 50)
-    let _ = u.land(.Checked(.Ok(.Available(sample_release(true)))), 60)
+    let _ = u.configure(true, .Some(5), 50)
+    let _ = u.land(ok_outcome(.Available(sample_release(true))), 60)
     let _ = u.land(.Installing("2.0.0"), 70)
-    let (c3, a3) = u.configure(false, true, 80)
+    let (c3, a3) = u.configure(false, .Some(5), 80)
     assert !c3 && a3 is .None
     assert u.phase == .Installing { version: "2.0.0", manual: false }
     // If that install fails while disabled, it stays Idle without scheduling a new check.
@@ -138,70 +164,33 @@ test "configure disables cleanly without interrupting Installing or discarding R
     // Disabling while Ready keeps Ready intact.
     let r = ReadyUpdate { version: "2.0.0", launch_target: std.path.OsPath.from_str("/bin/satchel") }
     u.mark_ready(r.clone())
-    let (c4, a4) = u.configure(false, true, 100)
+    let (c4, a4) = u.configure(false, .Some(5), 100)
     assert !c4 && a4 is .None
     assert u.phase == .Ready(r.clone())
-    let (c5, a5) = u.configure(true, true, 110)
+    let (c5, a5) = u.configure(true, .Some(5), 110)
     assert !c5 && a5 is .None
     assert u.phase == .Ready(r)
 
-    // Reconfiguring while enabled with a pending schedule keeps the schedule instead of re-checking.
+    // Reconfiguring while enabled with a pending schedule keeps the schedule instead of re-checking,
+    // and clears any cached ETag when rollout_bucket changes so a newly eligible bucket isn't stuck on 304.
     let sched = AutoUpdate.new()
-    let _ = sched.start_after_boot(true, true, 1_000)
-    let _ = sched.land(.Checked(.Ok(.UpToDate { latest: .None, url: RELEASES_PAGE })), 2_000)
-    let (c6, a6) = sched.configure(true, false, 3_000)
+    let _ = sched.start_after_boot(true, .None, 1_000)
+    let _ = sched.land(ok_outcome(.UpToDate { latest: .None, url: RELEASES_PAGE }, .Some("\"etag-old\"")), 2_000)
+    assert sched.etag == .Some("\"etag-old\"")
+    let (c6, a6) = sched.configure(true, .Some(33), 3_000)
     assert !c6 && a6 is .None
-    assert sched.phase is .Idle && sched.next_check_ns == .Some(2_000 + AUTO_CHECK_INTERVAL_NS) && !sched.include_prereleases
-}
-
-test "disabling pre-releases mid-check or mid-prerelease-download never installs a pre-release" {
-    let pre = sample_release_kind(true, true)
-    let stable = sample_release_kind(true, false)
-
-    // 1. Disabling pre-releases mid-check cancels and restarts with include_prereleases: false.
-    let u = AutoUpdate.new()
-    let _ = u.start_after_boot(true, true, 100)
-    assert u.phase is .Checking
-    let (c1, a1) = u.configure(true, false, 200)
-    assert c1 && a1 is .Some(.Check { include_prereleases: false }) && u.phase is .Checking
-
-    // 2. If a stale pre-release check answer lands after pre-releases are off, ignore & reschedule 4h.
-    let (a2, r2) = u.land(.Checked(.Ok(.Available(pre.clone()))), 300)
-    assert a2 is .None && r2 is .None && u.phase is .Idle && u.next_check_ns == .Some(300 + AUTO_CHECK_INTERVAL_NS)
-
-    // 3. Disabling pre-releases while unattended pre-release download is running cancels & restarts stable check.
-    let u2 = AutoUpdate.new()
-    let _ = u2.start_after_boot(true, true, 100)
-    let (a3, _) = u2.land(.Checked(.Ok(.Available(pre.clone()))), 200)
-    assert a3 is .Some(.Install { report_progress: false, .. })
-    assert u2.phase is .Downloading { manual: false, .. }
-    let (c4, a4) = u2.configure(true, false, 300)
-    assert c4 && a4 is .Some(.Check { include_prereleases: false }) && u2.phase is .Checking
-
-    // 4. Disabling pre-releases while a STABLE download is running leaves it alone.
-    let u3 = AutoUpdate.new()
-    let _ = u3.start_after_boot(true, true, 100)
-    let _ = u3.land(.Checked(.Ok(.Available(stable.clone()))), 200)
-    let (c5, a5) = u3.configure(true, false, 300)
-    assert !c5 && a5 is .None && u3.phase == .Downloading { release: stable, done: 0, total: 4096, manual: false }
-
-    // 5. Explicit manual pre-release download is NOT cancelled by auto-update settings changes.
-    let u4 = AutoUpdate.new()
-    let manual_ask = u4.start_manual_install(pre.clone())
-    assert manual_ask is .Some(.Install { release, report_progress: true }) && release == pre
-    let (c6, a6) = u4.configure(false, false, 400)
-    assert !c6 && a6 is .None && u4.phase == .Downloading { release: pre, done: 0, total: 4096, manual: true }
+    assert sched.phase is .Idle && sched.next_check_ns == .Some(2_000 + AUTO_CHECK_INTERVAL_NS) && sched.rollout_bucket == .Some(33) && sched.etag is .None
 }
 
 test "cancel_for_manual and cancel_for_quit leave Installing and Ready untouched" {
     let u = AutoUpdate.new()
-    let _ = u.start_after_boot(true, true, 100)
+    let _ = u.start_after_boot(true, .None, 100)
     assert u.cancel_for_manual(500)
     assert u.phase is .Idle && u.next_check_ns == .Some(500 + AUTO_CHECK_INTERVAL_NS)
 
     // poll fires again at due time; cancel_for_quit stops Downloading and clears timer.
     assert u.poll(500 + AUTO_CHECK_INTERVAL_NS) is .Some(.Check { .. })
-    let _ = u.land(.Checked(.Ok(.Available(sample_release(true)))), 600 + AUTO_CHECK_INTERVAL_NS)
+    let _ = u.land(ok_outcome(.Available(sample_release(true))), 600 + AUTO_CHECK_INTERVAL_NS)
     assert u.cancel_for_quit()
     assert u.phase is .Idle && u.next_check_ns is .None
 

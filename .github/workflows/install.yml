@@ -1,10 +1,14 @@
 name: Install
 
 # Runs the README's install commands (install.sh, install.ps1) on all three systems, as somebody
-# would, against the newest release on GitHub: a first install, then again over it. After every
-# release (ci.yml), on branches that change the scripts, and by hand.
+# would, against release.smr.gg: a first install, then again over it. After every release or
+# branch preview (ci.yml), on branches that change the scripts, and by hand.
 on:
   workflow_call:
+    inputs:
+      channel:
+        type: string
+        default: stable
   workflow_dispatch:
   push:
     branches-ignore: [main]
@@ -18,8 +22,7 @@ permissions:
   contents: read
 
 env:
-  GH_TOKEN: ${{ github.token }}
-  SATCHEL_GITHUB_TOKEN: ${{ github.token }}
+  SATCHEL_CHANNEL: ${{ inputs.channel || 'stable' }}
 
 jobs:
   install:
@@ -33,20 +36,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The highest version there is (~ sorts before nothing: 0.1.0-alpha.9, then 0.1.0).
-      - name: Newest release
-        shell: bash
-        run: |
-          newest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName --jq '.[].tagName' |
-            grep -E '^v[0-9]' | sed 's/-/~/' | sort -V | tail -n1 | sed 's/~/-/')
-          echo "NEWEST=${newest#v}" | tee -a "$GITHUB_ENV"
-
       - name: Check the script (Linux)
         if: runner.os == 'Linux'
         run: shellcheck install.sh
 
+      # Reads the published version from the channel's manifest on release.smr.gg.
+      - id: manifest
+        name: Newest release
+        shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          url="https://satchel.smr.gg/release/desktop/$SATCHEL_CHANNEL.json"
+          code=$(curl -sSL --retry 3 -o "$tmp" -w '%{http_code}' "$url")
+          if [ "$code" = 404 ] && [ -z "$INPUT_CHANNEL" ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "Channel $SATCHEL_CHANNEL is not published yet (404); skipping live install test on standalone push."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$code" != 200 ]; then
+            echo "::error::Failed to fetch $url (HTTP $code)"
+            exit 1
+          fi
+          newest=$(jq -r '.version // empty' "$tmp")
+          if [ -z "$newest" ]; then
+            echo "::error::Manifest at $url is missing version"
+            exit 1
+          fi
+          echo "NEWEST=$newest" | tee -a "$GITHUB_ENV"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Linux
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.manifest.outputs.skip != 'true'
         run: |
           for _ in 1 2; do sh <install.sh; done
           test "$("$HOME/.local/bin/satchel" --version)" = "satchel $NEWEST"
@@ -55,7 +78,7 @@ jobs:
           test ! -e "$HOME/.local/bin/satchel"
 
       - name: macOS
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.manifest.outputs.skip != 'true'
         run: |
           for _ in 1 2; do sh <install.sh; done
           app=/Applications/Satchel.app
@@ -72,7 +95,7 @@ jobs:
       # As the README's command runs it: `iex`, in both PowerShells, under the execution policy a
       # new PC has.
       - name: Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.manifest.outputs.skip != 'true'
         shell: bash
         run: |
           for ps in powershell pwsh; do

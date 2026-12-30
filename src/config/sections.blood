@@ -178,8 +178,16 @@ priv fn Reading.updates(mut r: Reading, t: Vec<satchel.json.Field>) {
         if f.value.is_null() { continue }
         match f.name {
             "auto" => if f.value.as_bool() is .Some(b) { r.set.updates_auto = b } else { r.bad(f, "true or false") }
-            "include_prereleases" => if f.value.as_bool() is .Some(b) { r.set.updates_include_prereleases = b } else { r.bad(f, "true or false") }
-            _ => r.wrong(f, "unknown setting '${f.name}' under 'updates' (settings are auto, include_prereleases)")
+            "rollout_bucket" => {
+                if f.value.kind is .Num(x) && x.is_finite() && x >= 0.0 && x <= 99.0 && std.f64.floor(x) == x {
+                    r.set.updates_rollout_bucket = .Some(x.to_u64())
+                } else {
+                    r.bad(f, "a whole number from 0 to 99")
+                }
+            }
+            // Silently accepted for backward compatibility with existing settings.json files.
+            "include_prereleases" => if !(f.value.as_bool() is .Some(_)) { r.bad(f, "true or false") }
+            _ => r.wrong(f, "unknown setting '${f.name}' under 'updates' (settings are auto, rollout_bucket)")
         }
     }
 }

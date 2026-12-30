@@ -11,6 +11,25 @@ _The project was called Arbor until 14 November 2026._
 
 ## Waiting for owner review
 
+- **2026-12-30 · Releases, installers, and in-app updater migrated to `release.smr.gg` (Review).**
+  - **GitHub Releases kept alongside `release.smr.gg` (`.github/workflows/ci.yml`):** `release` still creates
+    the GitHub Release on `main` (and still publishes to `release.smr.gg` even if the GitHub Release already
+    existed on a retry), so `--notes-url` links to GitHub Release notes and older installs update seamlessly
+    into the first `release.smr.gg` build. Undo: drop `gh release create` once legacy installs are gone.
+  - **Branch preview builds published on `release.smr.gg` (`.github/workflows/ci.yml`, `scripts/version.sh`):**
+    non-`main` branch pushes stamp `0.0.0-preview.<run>` on channel `preview-<slug>`, publish to
+    `release.smr.gg` without `--notes-url`, and run `.github/workflows/install.yml` against the live preview
+    channel so `install.sh` and `install.ps1` are exercised end-to-end on every PR/branch. Undo: drop the
+    `Preview version`, `preview`, and `install-preview` workflow steps/jobs.
+  - **Removed `Pref.Prereleases` switch from Settings → General (`src/settings.blood`, `src/config/sections.blood`):**
+    channels (`stable` vs `preview-<slug>`) replace GitHub's pre-release filter. Existing `settings.json` files
+    containing `"updates"."include_prereleases"` remain silently accepted without warnings. Undo: restore
+    `Pref.Prereleases` in `src/settings.blood`.
+  - **Sticky rollout cohort lazily persisted (`updates.rollout_bucket`, `src/update.blood`, `src/app/panels.blood`):**
+    a random `0..99` cohort is assigned and written to `settings.json` only when a manifest uses a staged
+    rollout (`1 <= rollout_percent < 100`), avoiding disk writes on normal `100%` releases. Session `ETag`
+    lives in memory only. Undo: drop `updates_rollout_bucket`.
+
 - **2026-12-30 · Automatic background updates (Review).** The owner signed off on the rule it breaks (`NORTHSTAR.md`,
   Exceptions log); how it looks and reads was picked here. It replaces "on-demand only" of 2026-12-21.
   - **On by default, a check after the first paint and then every 4 hours (`src/update/auto.blood`),** one for

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Installs Satchel on macOS or Linux, or updates it, from its newest release on GitHub:
+# Installs Satchel on macOS or Linux, or updates it, from release.smr.gg:
 #
-#   curl -fsSL https://raw.githubusercontent.com/smrdotgg/satchel/main/install.sh | sh
+#   curl -fsSL https://satchel.smr.gg/install.sh | sh
 #
 #   macOS  Satchel.app in /Applications (in ~/Applications when that's where it is already, or
 #          when this account can't write to /Applications)
@@ -9,11 +9,10 @@
 #
 # For this user, without root. Settings and history stay as they are. Windows has install.ps1.
 #
-# SATCHEL_GITHUB_TOKEN: sent to GitHub's API with the one question asked there. Only CI needs it,
-# where many machines share an address and its hourly limit.
+# SATCHEL_CHANNEL: release channel to install from (default: stable; e.g. preview-<slug>).
 set -eu
 
-repo=smrdotgg/satchel
+origin=https://satchel.smr.gg/release
 tmp=
 stage=
 app=
@@ -34,23 +33,130 @@ clean_up() {
 	[ -z "$tmp" ] || rm -rf "$tmp"
 }
 
-# The address of the package with the highest version, from GitHub's list of releases on stdin.
-# $1 is its name as a pattern. Goes by version, not by the list's order, and skips tags that
-# aren't versions (previews). GitHub's own "latest release" leaves out alphas, so far all of them.
-newest() {
-	grep -Eo "https://github\.com/$repo/releases/download/v[0-9][^/\"]*/$1" |
-		awk -F/ '{
-			v = substr($8, 2)
-			split(v, part, "-")
-			split(part[1], n, ".")
-			key = sprintf("%05d%05d%05d", n[1], n[2], n[3])
-			pre = substr(v, length(part[1]) + 2)
-			if (pre == "") key = key "~" # 0.1.0 comes after 0.1.0-alpha.9
-			count = split(pre, p, ".")
-			for (i = 1; i <= count; i++)
-				key = key "." (p[i] ~ /^[0-9]+$/ ? sprintf("%09d", p[i]) : p[i])
-			print key " " $0
-		}' | LC_ALL=C sort | tail -n 1 | cut -d ' ' -f 2
+# Reads version and targets[$1].{url,size,sha256} from a release.smr.gg manifest on stdin.
+# Pure POSIX awk (no jq/python needed); handles arbitrary key order, whitespace and nesting.
+parse_manifest() {
+	awk -v target="$1" '
+	{ s = s $0 "\n" }
+	END {
+		n = length(s)
+		i = 1
+		depth = 0
+		cur_key = ""
+		ver = ""; url = ""; size = ""; sha = ""
+		while (i <= n) {
+			c = substr(s, i, 1)
+			if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+				i++
+			} else if (c == "{") {
+				if (depth > 0) path[depth] = cur_key
+				depth++
+				is_obj[depth] = 1
+				expect_key[depth] = 1
+				cur_key = ""
+				i++
+			} else if (c == "}") {
+				if (depth > 0) depth--
+				cur_key = ""
+				i++
+			} else if (c == "[") {
+				if (depth > 0) path[depth] = cur_key
+				depth++
+				is_obj[depth] = 0
+				expect_key[depth] = 0
+				cur_key = ""
+				i++
+			} else if (c == "]") {
+				if (depth > 0) depth--
+				cur_key = ""
+				i++
+			} else if (c == ":") {
+				expect_key[depth] = 0
+				i++
+			} else if (c == ",") {
+				if (is_obj[depth]) {
+					expect_key[depth] = 1
+					cur_key = ""
+				}
+				i++
+			} else if (c == "\"") {
+				i++
+				val = ""
+				while (i <= n) {
+					ch = substr(s, i, 1)
+					if (ch == "\\") {
+						i++
+						esc = substr(s, i, 1)
+						if (esc == "\"" || esc == "\\" || esc == "/") val = val esc
+						else if (esc == "n") val = val "\n"
+						else if (esc == "r") val = val "\r"
+						else if (esc == "t") val = val "\t"
+						else if (esc == "u") {
+							hex = substr(s, i + 1, 4)
+							if (hex ~ /^[0-9a-fA-F]{4}$/) {
+								h = tolower(hex)
+								if (substr(h, 1, 2) == "00") {
+									cp = (index("0123456789abcdef", substr(h, 3, 1)) - 1) * 16 + (index("0123456789abcdef", substr(h, 4, 1)) - 1)
+									if (cp >= 32 && cp <= 126) val = val sprintf("%c", cp)
+									else exit 2
+								} else {
+									exit 2
+								}
+								i += 4
+							} else {
+								exit 2
+							}
+						} else val = val esc
+						i++
+					} else if (ch == "\"") {
+						i++
+						break
+					} else {
+						val = val ch
+						i++
+					}
+				}
+				if (is_obj[depth] && expect_key[depth]) {
+					cur_key = val
+				} else if (is_obj[depth]) {
+					if (depth == 1 && cur_key == "version") ver = val
+					else if (depth == 3 && path[1] == "targets" && path[2] == target) {
+						if (cur_key == "url") url = val
+						else if (cur_key == "sha256") sha = val
+					}
+				}
+			} else {
+				start = i
+				while (i <= n) {
+					ch = substr(s, i, 1)
+					if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "," || ch == "}" || ch == "]") break
+					i++
+				}
+				tok = substr(s, start, i - start)
+				if (is_obj[depth] && !expect_key[depth] && depth == 3 && path[1] == "targets" && path[2] == target && cur_key == "size") {
+					size = tok
+				}
+			}
+		}
+		printf "%s\n%s\n%s\n%s\n", ver, url, size, sha
+	}'
+}
+
+verify_package() {
+	pkg=$1
+	want_size=$2
+	want_sha=$3
+	got_size=$(wc -c <"$pkg" | tr -d '[:space:]')
+	[ "$got_size" = "$want_size" ] || fail "downloaded package size mismatch (got $got_size bytes, expected $want_size)"
+	if command -v sha256sum >/dev/null 2>&1; then
+		got_sha=$(sha256sum "$pkg" | awk '{print $1}')
+	elif command -v shasum >/dev/null 2>&1; then
+		got_sha=$(shasum -a 256 "$pkg" | awk '{print $1}')
+	else
+		fail "need sha256sum or shasum to verify the download"
+	fi
+	got_sha=$(printf '%s' "$got_sha" | LC_ALL=C tr 'A-F' 'a-f')
+	[ "$got_sha" = "$want_sha" ] || fail "downloaded package checksum mismatch; try again"
 }
 
 install_mac() {
@@ -97,42 +203,76 @@ main() {
 	case $(uname -s) in
 	Darwin)
 		case $(uname -m) in
-		arm64) ;;
+		arm64) target=macos-arm64 ;;
 		*) fail "Satchel on macOS requires Apple Silicon (arm64); Intel Macs are not supported" ;;
 		esac
-		package='Satchel-[^/"]*-macos-(arm64|universal)\.zip'
 		;;
 	Linux)
 		case $(uname -m) in
-		x86_64 | amd64) arch=x86_64 ;;
-		aarch64 | arm64) arch=arm64 ;;
+		x86_64 | amd64) target=linux-x64 ;;
+		aarch64 | arm64) target=linux-arm64 ;;
 		*) fail "there's no Linux version for $(uname -m) yet, only x86_64 and arm64" ;;
 		esac
-		package="satchel-[^/\"]*-linux-$arch\.tar\.gz"
 		;;
 	MINGW* | MSYS* | CYGWIN*)
-		fail "on Windows, run this in PowerShell: irm https://raw.githubusercontent.com/$repo/main/install.ps1 | iex"
+		fail "on Windows, run this in PowerShell: irm https://satchel.smr.gg/install.ps1 | iex"
 		;;
 	*) fail "there's no version for $(uname -s)" ;;
+	esac
+
+	channel=${SATCHEL_CHANNEL:-stable}
+	case $channel in
+	'' | *[!a-zA-Z0-9._-]*) fail "invalid SATCHEL_CHANNEL: $channel" ;;
 	esac
 
 	tmp=$(mktemp -d)
 	trap clean_up EXIT
 	trap 'exit 1' HUP INT TERM
 
-	set --
-	if [ -n "${SATCHEL_GITHUB_TOKEN:-}" ]; then
-		set -- -H "Authorization: Bearer $SATCHEL_GITHUB_TOKEN"
-	fi
-	curl -fsSL --retry 3 "$@" "https://api.github.com/repos/$repo/releases" >"$tmp/releases" ||
-		fail "GitHub didn't answer; try again later, or download it from https://github.com/$repo/releases"
-	url=$(newest "$package" <"$tmp/releases")
-	[ -n "$url" ] || fail "found no package for this system at https://github.com/$repo/releases"
+	manifest_url="$origin/desktop/$channel.json"
+	curl -q --no-insecure -fsSL --proto =https --proto-redir =https --retry 3 "$manifest_url" >"$tmp/manifest.json" ||
+		fail "couldn't reach $manifest_url; try again later"
 
-	echo "Downloading $url"
+	fields=$(parse_manifest "$target" <"$tmp/manifest.json")
+	version=
+	url=
+	size=
+	sha256=
+	{
+		IFS= read -r version || true
+		IFS= read -r url || true
+		IFS= read -r size || true
+		IFS= read -r sha256 || true
+	} <<EOF
+$fields
+EOF
+
+	if [ -z "$version" ] || [ -z "$url" ]; then
+		fail "found no package for $target in $manifest_url"
+	fi
+	case $url in
+	"$origin"/*) ;;
+	*) fail "refused download URL outside $origin/" ;;
+	esac
+	case $size in
+	'' | *[!0-9]*) fail "invalid package size in manifest" ;;
+	esac
+	if [ "$size" -le 0 ]; then
+		fail "invalid package size in manifest"
+	fi
+	sha256=$(printf '%s' "$sha256" | LC_ALL=C tr 'A-F' 'a-f')
+	case $sha256 in
+	*[!0-9a-f]*) fail "invalid SHA-256 in manifest" ;;
+	esac
+	[ "${#sha256}" -eq 64 ] || fail "invalid SHA-256 in manifest"
+
+	echo "Downloading Satchel $version ($url)"
 	progress=-s
 	[ ! -t 2 ] || progress=--progress-bar
-	curl -fSL --retry 3 $progress -o "$tmp/package" "$url" || fail "the download failed; try again"
+	curl -q --no-insecure -fSL --proto =https --proto-redir =https --retry 3 "$progress" -o "$tmp/package" "$url" ||
+		fail "the download failed; try again"
+	verify_package "$tmp/package" "$size" "$sha256"
+
 	case $(uname -s) in
 	Darwin) install_mac ;;
 	*) install_linux ;;

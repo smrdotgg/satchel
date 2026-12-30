@@ -102,25 +102,26 @@ Installing never makes Satchel the default for anything. That's a command:
 
 ### In-app updates
 
-Satchel keeps itself up to date. Once its window is up it checks GitHub Releases on a worker, then every
-4 hours while it runs. A newer release is downloaded and put in place in the background, and
-**"Restart to update"** takes the version's place in the bottom-left corner of every window (hover it for
-the version). One click starts the new version; until then nothing changes, and Satchel never restarts by
-itself. While files are being copied, moved or deleted the click only says so. A check that fails says
-nothing, and the next is 4 hours later. Between checks it sleeps, so nothing runs or redraws.
+Satchel keeps itself up to date. Once its window is up it checks `https://satchel.smr.gg/release/desktop/<channel>.json`
+on a worker (reusing an in-memory `ETag` / `If-None-Match` so unchanged checks return `304 Not Modified`), then every
+4 hours while it runs. Any different published version (including rollbacks) that applies to this rollout cohort is
+downloaded and put in place in the background, and **"Restart to update"** takes the version's place in the
+bottom-left corner of every window (hover it for the version). One click starts the new version; until then nothing
+changes, and Satchel never restarts by itself. While files are being copied, moved or deleted the click only says so.
+A check that fails says nothing, and the next is 4 hours later. Between checks it sleeps, so nothing runs or redraws.
 
 **Settings → General → "Automatic updates"** (`updates.auto`, on by default) turns it off: a check or a
-download on its way stops, and an update that's already in place stays ready. **"Include pre-releases in
-updates"** (`updates.include_prereleases`) says whether alpha and beta releases count, on by default while
-Satchel is in `0.1.x`.
+download on its way stops, and an update that's already in place stays ready. If a release uses a staged rollout
+(`rollout_percent` between `1` and `99`), Satchel lazily assigns a sticky cohort `0..99` in `updates.rollout_bucket`
+in `settings.json`; normal `100%` releases never touch the file.
 
 To check yourself, click the version at the bottom of the sidebar (`v0.1.0 · Updates`), or run **"Check for
 Updates…"** from the command palette: **"Download & Install"** shows its progress and then offers
-**"Restart Satchel"**. Either way the platform package is downloaded over HTTPS, verified and extracted
-with Satchel's archive reader (or `ditto` on macOS for `.app` bundles), and the binary or app bundle is
-replaced atomically, with rollback on failure (on Linux and Windows the binary is all there is to replace:
-the font and everything else it brings is inside it; Windows renames the running `satchel.exe` to
-`satchel.exe.old` and cleans it up on the next launch).
+**"Restart Satchel"**. Either way the platform package is downloaded over HTTPS from `https://satchel.smr.gg/release/`,
+verified by exact byte size and SHA-256 before extraction (plus `codesign --verify --strict` on macOS), extracted with
+Satchel's archive reader (or `ditto` on macOS for `.app` bundles), and the binary or app bundle is replaced atomically,
+with rollback on failure (on Linux and Windows the binary is all there is to replace: the font and everything else it
+brings is inside it; Windows renames the running `satchel.exe` to `satchel.exe.old` and cleans it up on the next launch).
 
 ### Make Satchel the default for folders
 
@@ -1343,8 +1344,7 @@ to fix.
     "case_sensitive": null      // Select by Pattern; null: true on Linux, false on macOS and Windows
   },
   "updates": {
-    "auto": true,               // check on launch and every 4 hours, and install in the background
-    "include_prereleases": true // alpha/beta releases count as updates
+    "auto": true                // check on launch and every 4 hours, and install in the background
   },
   "keys": {                     // ids are in the key table above
     "file.trash": ["cmd+backspace", "delete"], // replaces the command's default keys

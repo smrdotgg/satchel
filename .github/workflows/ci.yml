@@ -16,8 +16,10 @@ name: CI
 #   package-linux    the release build and installable tarball, Linux x86_64 and arm64
 #   package-mac      the release build and Satchel.app zip, macOS arm64
 #   package-windows  the release build and zip, Windows x86_64
-#   release          main only, once all of the above pass: the tag and the GitHub Release
+#   release          main only, once all of the above pass: GitHub Release + release.smr.gg
 #   install          main only, after that: the README's install commands, with the new release
+#   preview          branch pushes only: publishes a preview build to release.smr.gg
+#   install-preview  branch pushes only, after preview: install commands against the live preview
 #
 # What no job checks: that a window opens and draws. The runners have no real screen or GPU.
 
@@ -173,10 +175,17 @@ jobs:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
 
-      # On main, the version this commit is released as.
+      # On main, the version this commit is released as; on other branches, a preview version and
+      # channel matching release.smr.gg so preview builds self-update on their own channel.
       - name: Version
         if: github.ref == 'refs/heads/main'
         run: scripts/version.sh --stamp
+
+      - name: Preview version
+        if: startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+        run: |
+          slug=$(printf %s "$GITHUB_REF_NAME" | LC_ALL=C tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')
+          scripts/version.sh --stamp --version "0.0.0-preview.$GITHUB_RUN_NUMBER" --channel "preview-$slug"
 
       - name: Package
         run: scripts/package.sh
@@ -217,10 +226,17 @@ jobs:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
 
-      # On main, the version this commit is released as.
+      # On main, the version this commit is released as; on other branches, a preview version and
+      # channel matching release.smr.gg so preview builds self-update on their own channel.
       - name: Version
         if: github.ref == 'refs/heads/main'
         run: scripts/version.sh --stamp
+
+      - name: Preview version
+        if: startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+        run: |
+          slug=$(printf %s "$GITHUB_REF_NAME" | LC_ALL=C tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')
+          scripts/version.sh --stamp --version "0.0.0-preview.$GITHUB_RUN_NUMBER" --channel "preview-$slug"
 
       - name: Package
         run: |
@@ -261,10 +277,17 @@ jobs:
           fetch-depth: 0 # scripts/version.sh counts commits
       - uses: ./.github/actions/setup
 
-      # On main, the version this commit is released as.
+      # On main, the version this commit is released as; on other branches, a preview version and
+      # channel matching release.smr.gg so preview builds self-update on their own channel.
       - name: Version
         if: github.ref == 'refs/heads/main'
         run: scripts/version.sh --stamp
+
+      - name: Preview version
+        if: startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+        run: |
+          slug=$(printf %s "$GITHUB_REF_NAME" | LC_ALL=C tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')
+          scripts/version.sh --stamp --version "0.0.0-preview.$GITHUB_RUN_NUMBER" --channel "preview-$slug"
 
       - name: Package
         run: scripts/package.sh
@@ -291,9 +314,10 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  # Publishes the packages above as a GitHub Release, tagged v<version> on this commit. A failed
-  # test or build means no release: "Re-run failed jobs" on the run publishes it once they pass.
-  # Every job above has to be in `needs` (or in the `needs` of one that is).
+  # Publishes the packages above as a GitHub Release (for release notes and legacy updaters) AND to
+  # release.smr.gg (for current installers and in-app updates). A failed test or build means no
+  # release: "Re-run failed jobs" on the run publishes it once they pass. Every job above has to be
+  # in `needs` (or in the `needs` of one that is).
   release:
     name: release
     if: github.ref == 'refs/heads/main'
@@ -301,6 +325,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -320,20 +345,39 @@ jobs:
           # The four packages (Linux x86_64 & arm64, macOS arm64, Windows x86_64), all this version.
           test "$(find dist -type f | wc -l)" -eq 4
           test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 4
-          # A run repeated after it published has nothing left to do.
+          # Create the GitHub Release if it isn't already out for this commit.
+          gh_ready=false
           if at=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
             if [ "$at" != "$GITHUB_SHA" ]; then
               echo "::error::$tag is already another commit ($at): set a version not released yet in src/update/version.blood"
               exit 1
             fi
             if gh release view "$tag" >/dev/null 2>&1; then
-              echo "$tag is already out"
-              exit 0
+              echo "$tag is already on GitHub Releases"
+              gh_ready=true
             fi
           fi
-          # A version with a suffix (0.1.0-alpha.11) is published as a pre-release.
-          pre=(); [[ "$version" == *-* ]] && pre=(--prerelease)
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Satchel $version" --generate-notes "${pre[@]}"
+          if [ "$gh_ready" != true ]; then
+            # A version with a suffix (0.1.0-alpha.11) is published as a pre-release.
+            pre=(); [[ "$version" == *-* ]] && pre=(--prerelease)
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Satchel $version" --generate-notes "${pre[@]}"
+          else
+            # Reuse the exact bytes already published on GitHub Releases so a rerun cannot publish
+            # differently timestamped archives for the same version to release.smr.gg.
+            rm -rf dist && mkdir -p dist
+            gh release download "$tag" -D dist
+            test "$(find dist -type f | wc -l)" -eq 4
+            test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 4
+          fi
+          # Always publish to release.smr.gg (even if the GitHub Release already existed on a retry).
+          curl -fsSL --retry 5 https://release.smr.gg/client.sh -o "$RUNNER_TEMP/release.sh"
+          bash "$RUNNER_TEMP/release.sh" publish \
+            --app satchel --artifact desktop --channel stable --version "$version" \
+            --notes-url "https://github.com/smrdotgg/satchel/releases/tag/$tag" \
+            "macos-arm64=dist/Satchel-$version-macos-arm64.zip" \
+            "linux-x64=dist/satchel-$version-linux-x86_64.tar.gz" \
+            "linux-arm64=dist/satchel-$version-linux-arm64.tar.gz" \
+            "windows-x64=dist/satchel-$version-windows-x86_64.zip"
           echo "Released [$tag]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
 
   # What somebody following the README gets now.
@@ -341,3 +385,46 @@ jobs:
     name: install
     needs: release
     uses: ./.github/workflows/install.yml
+
+  # Publishes branch builds to release.smr.gg under their preview channel (preview-<slug>).
+  preview:
+    name: preview
+    if: startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+    needs: [messages, test, package-linux, package-windows, package-mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      channel: ${{ steps.publish.outputs.channel }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: satchel-*
+          path: dist
+          merge-multiple: true
+      - id: publish
+        name: Publish preview
+        run: |
+          version="0.0.0-preview.$GITHUB_RUN_NUMBER"
+          channel="preview-$(printf %s "$GITHUB_REF_NAME" | LC_ALL=C tr A-Z a-z | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//')"
+          ls -l dist
+          test "$(find dist -type f | wc -l)" -eq 4
+          test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 4
+          curl -fsSL --retry 5 https://release.smr.gg/client.sh -o "$RUNNER_TEMP/release.sh"
+          bash "$RUNNER_TEMP/release.sh" publish \
+            --app satchel --artifact desktop --channel preview --version "$version" \
+            "macos-arm64=dist/Satchel-$version-macos-arm64.zip" \
+            "linux-x64=dist/satchel-$version-linux-x86_64.tar.gz" \
+            "linux-arm64=dist/satchel-$version-linux-arm64.tar.gz" \
+            "windows-x64=dist/satchel-$version-windows-x86_64.zip"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Published preview \`$version\` to channel \`$channel\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Tests install.sh and install.ps1 end-to-end against the branch's live preview channel.
+  install-preview:
+    name: install (preview)
+    needs: preview
+    uses: ./.github/workflows/install.yml
+    with:
+      channel: ${{ needs.preview.outputs.channel }}

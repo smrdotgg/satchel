@@ -4,8 +4,6 @@
 /// own (`insecure` in `~/.curlrc`, `check_certificate = off` in `~/.wgetrc`) is overridden, and no
 /// redirect is followed out of HTTPS. `curl` sees to that itself. `wget` follows one to plain HTTP
 /// whatever it's told, so it's told to follow none, and each is read and checked here ([`Way`]).
-///
-/// A release has no signature of its own, so this check is what says a download comes from GitHub.
 namespace satchel.update
 
 /// The programs to fetch with, in the order they're tried. Tests put their own here.
@@ -16,35 +14,79 @@ pub fn Fetcher.system() -> Fetcher {
     Fetcher { curl: "curl", wget: .Some("wget") }
 }
 
-/// The most of an answer from GitHub that's read. Ten releases are far less.
+/// The most of a manifest answer that's read. A manifest is a few KB.
 priv const MOST_ANSWER: u64 = 4 << 20
 
 /// How long to wait for the program before asking again whether to stop, and (for a download) how
-/// far it is. Only while a check or an update the user asked for runs.
+/// far it is. Only while a check or an update runs.
 priv const CHECK_NS: u64 = 25_000_000
 priv const DOWNLOAD_NS: u64 = 80_000_000
 
-/// What GitHub answers at `url`.
-pub fn fetch_json(f: Fetcher, url: str, stop: satchel.Stop) -> str needs { satchel.Os } fails { satchel.Refused } {
+/// Result of fetching a release manifest with optional `If-None-Match`.
+@derive(Eq, Show)
+pub enum FetchManifest {
+    Body { json: str, etag: Option<str> }
+    NotModified
+    NotFound
+}
+
+/// Fetches a release manifest at `url` with conditional `If-None-Match` when `etag` is given.
+/// Distinguishes `200`, `304 Not Modified`, and `404 Not Found` from network / 5xx errors.
+pub fn fetch_manifest(f: Fetcher, url: str, etag: Option<str>, stop: satchel.Stop) -> FetchManifest needs { satchel.Os } fails { satchel.Refused } {
+    let hdr_name = "satchel-hdr-${std.sys.Process.pid()}-${satchel.fs.random_hex() catch { e => fail refused("Couldn't create temp file: ${e.say}") }}.txt"
+    let hdr_path = std.path.OsPath.from_str(std.sys.temp_dir()).join_str(hdr_name)
+    defer { let _ = try satchel.fs.remove_file(hdr_path) }
+    let hdr_str = satchel.fs.lossy(hdr_path)
+
+    let headers: Vec<str> = ["Accept: application/json"]
+    if etag is .Some(tag) && !tag.is_empty() { headers.push("If-None-Match: $tag") }
+
     let way = Way { at: url.clone() }
     let got = std.bytes.Bytes.new()
     loop {
         if stop.now() { fail cancelled() }
-        let child = way.start(f, "15", ["Accept: application/vnd.github+json"], "-", .Capture, "check for updates")?
+        let _ = try satchel.fs.remove_file(hdr_path)
+        let child = way.start(f, "15", headers.clone(), "-", .Some(hdr_str.clone()), .Capture, "check for updates")?
         got.clear()
         let trouble: Option<str> = .None
         loop {
             if stop.now() { child.abort(); fail cancelled() }
             match (try child.read_stdout_within(mut got, CHECK_NS)) {
                 .Ok(0) => break
-                .Ok(_) => if got.len() > MOST_ANSWER { trouble = .Some("GitHub's answer is too long"); break }
+                .Ok(_) => if got.len() > MOST_ANSWER { trouble = .Some("Update server's answer is too long"); break }
                 .Err(e) => if e.kind != .TimedOut { trouble = .Some("Couldn't wait for update check: ${why(e.kind)}"); break }
             }
         }
         if trouble is .Some(say) { child.abort(); fail refused(say) }
-        if way.arrived(ended(move child, stop, CHECK_NS, "Request", { => })?, "Request")? { break }
+        let end = ended(move child, stop, CHECK_NS, "Request", { => })?
+        if way.wget {
+            let (status, resp_etag, loc) = parse_http_headers(end.said)
+            if loc is .Some(to) && is_redirect_status(status) {
+                way.follow(to, "Request")?
+                continue
+            }
+            if status == .Some(304) { return .NotModified }
+            if status == .Some(404) { return .NotFound }
+            // The headers aren't a complaint.
+            let rest = std.text.join([l.clone() for l in std.text.lines(end.said) if !l.starts_with("  ")], "\n")
+            End { status: end.status, said: rest }.good("Request")?
+            if status is .Some(code) && code != 200 { fail refused("Update server returned HTTP $code") }
+            let json = std.text.from_utf8_slice(got.view_of()) catch { _ => fail refused("Update server returned non-UTF-8 data") }
+            return .Body { json, etag: resp_etag }
+        }
+        end.good("Request")?
+        let hdr_text = (try satchel.fs.read_to_string(hdr_path)).ok() ?? ""
+        let (status, resp_etag, _) = parse_http_headers(hdr_text)
+        match status {
+            .Some(304) => return .NotModified
+            .Some(404) => return .NotFound
+            .Some(200) | .None => {
+                let json = std.text.from_utf8_slice(got.view_of()) catch { _ => fail refused("Update server returned non-UTF-8 data") }
+                return .Body { json, etag: resp_etag }
+            }
+            .Some(code) => fail refused("Update server returned HTTP $code")
+        }
     }
-    std.text.from_utf8_slice(got.view_of()) catch { _ => fail refused("GitHub returned non-UTF-8 data") }
 }
 
 /// Downloads `url` into the new file `dest`, saying how much has come each time it's more.
@@ -56,13 +98,13 @@ pub fn download_file(f: Fetcher, url: str, dest: str, stop: satchel.Stop, tell: 
 /// background downloads), suppresses periodic `.Downloaded` callbacks so the main event loop is
 /// never woken while still checking `stop` for responsive cancellation.
 pub fn download_with(f: Fetcher, url: str, dest: str, stop: satchel.Stop, report_progress: bool, tell: (u64) -> ()) needs { satchel.Os } fails { satchel.Refused } {
-    if !is_safe_download_url(url) { fail refused("Refused download URL outside github.com") }
+    if !is_safe_download_url(url) { fail refused("Refused download URL outside satchel.smr.gg/release") }
     let way = Way { at: url.clone() }
     let to = std.path.OsPath.from_str(dest)
     let last = 0u64
     loop {
         if stop.now() { fail cancelled() }
-        let child = way.start(f, "300", [], dest, .Null, "download the update")?
+        let child = way.start(f, "300", [], dest, .None, .Null, "download the update")?
         let end = ended(move child, stop, DOWNLOAD_NS, "Download", { =>
             if report_progress && (try satchel.fs.metadata(to)) is .Ok(m) && m.len != last { last = m.len; tell(last) }
         })?
@@ -78,14 +120,19 @@ struct End { status: std.sys.Exit, said: str }
 priv struct Way { at: str, wget: bool = false, left: u64 = 10 }
 
 /// Asks for the address: `curl`, or `wget` when there's no `curl`, writing the answer to `dest` (`-`
-/// for its output). `headers` go with it. No window shows on Windows.
-priv fn Way.start(mut w: Way, f: Fetcher, seconds: str, headers: Vec<str>, dest: str, out: std.sys.Stream, purpose: str) -> std.sys.IoChild needs { satchel.Os } fails { satchel.Refused } {
+/// for its output). `headers` go with it. When `hdr_file` is `.Some(path)`, `curl` dumps response
+/// headers to `path` and does not pass `-f` so callers can inspect `304`/`404` status codes.
+/// No window shows on Windows.
+priv fn Way.start(mut w: Way, f: Fetcher, seconds: str, headers: Vec<str>, dest: str, hdr_file: Option<str>, out: std.sys.Stream, purpose: str) -> std.sys.IoChild needs { satchel.Os } fails { satchel.Refused } {
     let ua = "satchel/${current_version()}"
     let first: Option<std.sys.IoKind> = .None
     if !w.wget {
-        // HTTPS alone, redirects too, the certificate checked whatever `~/.curlrc` says, and an HTTP
-        // error is a failure.
-        let args: Vec<str> = ["--proto", "=https", "--proto-redir", "=https", "--no-insecure", "-fsSL", "--max-time", seconds.clone(), "-H", "User-Agent: $ua", "-o", dest.clone()]
+        // HTTPS alone, redirects too, and the certificate checked whatever `~/.curlrc` says.
+        let flags = if hdr_file is .Some(_) { "-sSL" } else { "-fsSL" }
+        let args: Vec<str> = ["--proto", "=https", "--proto-redir", "=https", "--no-insecure", flags, "--max-time", seconds.clone(), "-H", "User-Agent: $ua"]
+        if hdr_file is .Some(h) { args.push("-D"); args.push(h.clone()) }
+        args.push("-o")
+        args.push(dest.clone())
         for h in headers { args.push("-H"); args.push(h.clone()) }
         args.push(w.at.clone())
         match (try launch(f.curl, move args, out)) {
@@ -96,22 +143,27 @@ priv fn Way.start(mut w: Way, f: Fetcher, seconds: str, headers: Vec<str>, dest:
     let said = if first is .Some(k) { why(k) } else { "" }
     let .Some(other) = f.wget else { fail refused("Couldn't start ${f.curl}: $said") }
     w.wget = true
-    // `-S` has it write the answer's headers to its error output, where a redirect is read.
+    // `-S` has it write the answer's headers to its error output, where status, ETag, and redirects are read.
     let args: Vec<str> = ["-q", "-S", "--max-redirect=0", "--timeout=$seconds", "--https-only", "--check-certificate", "--user-agent=$ua", "-O", dest.clone()]
     for h in headers { args.push("--header=$h") }
     args.push(w.at.clone())
     launch(other, move args, out) catch { _ => fail refused(if said.is_empty() { "Couldn't start $other to $purpose" } else { "Couldn't start ${f.curl} ($said) or $other to $purpose" }) }
 }
 
+priv fn Way.follow(mut w: Way, to: str, what: str) fails { satchel.Refused } {
+    if !to.starts_with("https://") { fail refused("Refused a redirect out of HTTPS") }
+    if w.left == 0 { fail refused("$what failed: too many redirects") }
+    w.left -= 1
+    w.at = to.clone()
+}
+
 /// Whether the answer is here, now that the program has ended; `false` when it's at another address,
 /// to be asked next. `what` names it in a failure that doesn't say more ("Download failed …").
 priv fn Way.arrived(mut w: Way, end: End, what: str) -> bool fails { satchel.Refused } {
     if w.wget {
-        if redirect(end.said) is .Some(to) {
-            if !to.starts_with("https://") { fail refused("Refused a redirect out of HTTPS") }
-            if w.left == 0 { fail refused("$what failed: too many redirects") }
-            w.left -= 1
-            w.at = to
+        let (status, _, loc) = parse_http_headers(end.said)
+        if loc is .Some(to) && is_redirect_status(status) {
+            w.follow(to, what)?
             return false
         }
         // The headers aren't a complaint.
@@ -130,13 +182,50 @@ fn End.good(end: End, what: str) fails { satchel.Refused } {
     })
 }
 
-/// Where the headers `wget -S` wrote send it, if they do.
-fn redirect(said: str) -> Option<str> {
-    for l in std.text.lines(said) {
-        let l: str = std.text.trim(l)
-        if std.text.ascii_lower_str(l).starts_with("location:") { return .Some(std.text.trim(l[9..])) }
+priv fn is_redirect_status(status: Option<u64>) -> bool {
+    match status {
+        .Some(301) | .Some(302) | .Some(303) | .Some(307) | .Some(308) => true
+        _ => false
     }
-    .None
+}
+
+/// Parses `(status_code, etag, location)` from the final HTTP response block in `text`
+/// (works for both `curl -D` header dumps and `wget -S` stderr output).
+pub fn parse_http_headers(text: str) -> (Option<u64>, Option<str>, Option<str>) {
+    let status: Option<u64> = .None
+    let etag: Option<str> = .None
+    let location: Option<str> = .None
+    for raw in std.text.lines(text) {
+        let l: str = std.text.trim(raw)
+        if l.starts_with("HTTP/") {
+            status = parse_status_code(l)
+            etag = .None
+            location = .None
+        } else {
+            let lower = std.text.ascii_lower_str(l)
+            if lower.starts_with("etag:") {
+                let v: str = std.text.trim(l[5..])
+                if !v.is_empty() { etag = .Some(v) }
+            } else if lower.starts_with("location:") {
+                let v: str = std.text.trim(l[9..])
+                if !v.is_empty() { location = .Some(v) }
+            }
+        }
+    }
+    (status, etag, location)
+}
+
+/// Extracts the 3-digit HTTP status code from a line like `HTTP/1.1 200 OK` or `HTTP/2 304`.
+priv fn parse_status_code(line: str) -> Option<u64> {
+    let b: [u8] = line
+    let i = 0u64
+    while i < b.len && b[i] != ' ' { i += 1 }
+    while i < b.len && b[i] == ' ' { i += 1 }
+    let start = i
+    while i < b.len && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i == start { return .None }
+    let n: Option<u64> = try std.text.parse_u64(line[start..i])
+    n
 }
 
 /// Starts `program`, found on the `PATH`, with nothing to read and what it complains of kept.

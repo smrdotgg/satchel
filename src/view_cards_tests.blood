@@ -398,7 +398,7 @@ test "Batch Rename's fields, switches and choices are named, and Rename waits wh
 priv fn release() -> satchel.update.AvailableRelease {
     satchel.update.AvailableRelease {
         version: "0.9.0", tag: "v0.9.0", title: "Satchel 0.9.0", html_url: satchel.update.RELEASES_PAGE, notes: "- Faster drives view", prerelease: false, published: "2026-12-21"
-        asset: .Some(satchel.update.Asset { name: "satchel-0.9.0-windows-x86_64.zip", url: "https://github.com/smrdotgg/satchel/releases/download/v0.9.0/satchel-0.9.0-windows-x86_64.zip", size: 8_500_000 })
+        asset: .Some(satchel.update.Asset { name: "satchel-0.9.0-windows-x86_64.zip", url: "https://satchel.smr.gg/release/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/satchel-0.9.0-windows-x86_64.zip", size: 8_500_000 })
     }
 }
 
@@ -559,14 +559,14 @@ test "General's rows lie where the scrolling has them, the five under Mode set i
     }
 }
 
-test "General ends with the two about updates, which the keys and the wheel reach whole at any zoom, and each is a switch" {
+test "General ends with Automatic updates, which the keys and the wheel reach whole at any zoom, and it is a switch" {
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = cards("satchel-cards-updates-rows")?
         defer d.close()
         let prefs = satchel.settings.Pref.ALL
         let n = prefs.len()
-        assert n == 17 && prefs[n - 2] is .AutoUpdates && prefs[n - 1] is .Prereleases
-        let (auto, pre) = ("$ROWS/${pref_key(.AutoUpdates)}", "$ROWS/${pref_key(.Prereleases)}")
+        assert n == 16 && prefs[n - 2] is .CrossDevices && prefs[n - 1] is .AutoUpdates
+        let (prev, auto) = ("$ROWS/${pref_key(.CrossDevices)}", "$ROWS/${pref_key(.AutoUpdates)}")
         // 100%, 125% and 160%, then a short window, and that at 160%.
         for size in [STAGE, [784.0f32, 496.0f32], [612.0, 387.0], [520.0, 320.0], [325.0, 200.0]] { for by_keys in [true, false] {
             d.resize(size)
@@ -577,16 +577,14 @@ test "General ends with the two about updates, which the keys and the wheel reac
                 for _ in 0..60 { d.wheel(0.0, 20.0, false, true) }
                 d.show()
             }
-            let (a, p) = (d.rect(auto), d.rect(pre))
-            // The one with a line about it is taller by that line, and the last leaves the room there is at the end.
+            let (p, a) = (d.rect(prev), d.rect(auto))
+            // The one with a line about it is taller by that line, and reaches the bottom cleanly.
             assert a.h == setting_h(satchel.settings.Pref.AutoUpdates.detail() ?? "") && a.h > p.h && p.h == setting_h("")
-            assert a.bottom() == p.y && a.y >= room.y && p.bottom() <= room.bottom()
+            assert p.bottom() == a.y && p.y >= room.y && a.bottom() <= room.bottom()
             assert d.says("$auto/press") == "Automatic updates, switch, Installs in the background, checked"
-            for (row, key) in [(auto.clone(), satchel.settings.Pref.AutoUpdates), (pre.clone(), .Prereleases)] {
-                for on in [false, true] {
-                    d.click(d.mid("$row/press"))
-                    assert key.get(d.rig.s.settings) == .On(on)
-                }
+            for on in [false, true] {
+                d.click(d.mid("$auto/press"))
+                assert satchel.settings.Pref.AutoUpdates.get(d.rig.s.settings) == .On(on)
             }
             d.key("escape")
         } }
@@ -814,7 +812,7 @@ test "General scrolls between a head and a foot that stay in the window, by the 
     provide { satchel.Live, std.Unsafe, ui.WindowHost } {
         let d = cards("satchel-cards-general-scroll")?
         defer d.close()
-        let (list, last) = ("$SETTINGS/settings-general", "$ROWS/${pref_key(.Prereleases)}/press")
+        let (list, last) = ("$SETTINGS/settings-general", "$ROWS/${pref_key(.AutoUpdates)}/press")
         let prefs = satchel.settings.Pref.ALL
         // In a tall window it's all there. Then at 100%, 125% and 160%, and the smallest window, at 100% and at 160%.
         d.resize([STAGE[0], 820.0])

@@ -73,8 +73,12 @@ test "Get Info and the preview take each other's place" {
 priv fn release(asset: bool) -> satchel.update.AvailableRelease {
     satchel.update.AvailableRelease {
         version: "9.0.0", tag: "v9.0.0", title: "Nine", html_url: "https://github.com/x/y/releases/tag/v9.0.0", notes: "", prerelease: false, published: ""
-        asset: if asset { .Some(satchel.update.Asset { name: "s", url: "https://github.com/x/y", size: 10 }) } else { .None }
+        asset: if asset { .Some(satchel.update.Asset { name: "s", url: "https://satchel.smr.gg/release/files/s", size: 10 }) } else { .None }
     }
+}
+
+priv fn ok_available(asset: bool, assigned_bucket: Option<u64> = .None) -> satchel.update.Got {
+    .Checked(.Ok(satchel.update.CheckResult { status: .Outcome(.Available(release(asset))), assigned_bucket }))
 }
 
 /// Answers what the card asked last, without asking anyone: manual checks land on `s.lanes.updates`
@@ -110,10 +114,10 @@ test "the Updates card" {
         let _ = rig.key("enter")
         assert rig.s.updates is .Some(u) && u.phase is .Checking
         // With no package for this platform Enter opens the release's page.
-        answer(mut rig, .Checked(.Ok(.Available(release(false)))))
+        answer(mut rig, ok_available(false))
         let _ = rig.key("enter")
         assert rig.app.opened is .Some(o) && o.len() == 1 && o[0].to_str_lossy() == release(false).html_url
-        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        answer(mut rig, ok_available(true))
         rig.on(.Box(.Install))
         assert rig.app.desk.wanted(rig.app.own.update) != 0 && rig.app.desk.wanted(rig.s.lanes.updates) == 0
         assert rig.s.updates is .Some(u) && u.phase is .Downloading { done, total, .. } && done == 0 && total == 10
@@ -147,7 +151,7 @@ test "auto-update broadcasts ReadyUpdate to all open and newly opened windows, a
         // Start background auto-update and walk through Check -> Available -> Installing -> Installed.
         assert rig.app.start_auto_update(rig.s.settings, 1_000)
         assert rig.app.auto_update.phase is .Checking
-        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), 2_000)
+        rig.app.land_auto_update(ok_available(true), 2_000)
         assert rig.app.auto_update.phase is .Downloading { release: r, manual: false, .. } && r.version == "9.0.0"
         rig.app.land_auto_update(.Installing("9.0.0"), 3_000)
         assert rig.app.auto_update.phase == .Installing { version: "9.0.0", manual: false }
@@ -198,7 +202,7 @@ test "manual CheckUpdates coordinates safely with background Checking, Downloadi
         // 2. Opening manual CheckUpdates while background is Downloading cancels the auto lane cleanly.
         let due = rig.app.auto_update.next_check_ns ?? 0
         assert rig.app.poll_auto_update(due)
-        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), due + 10)
+        rig.app.land_auto_update(ok_available(true), due + 10)
         assert rig.app.auto_update.phase is .Downloading { manual: false, .. }
         rig.can(.CheckUpdates)
         assert rig.app.auto_update.phase is .Idle
@@ -209,7 +213,7 @@ test "manual CheckUpdates coordinates safely with background Checking, Downloadi
         //    shows Installing, and mirrors both failure and success cleanly.
         let due2 = rig.app.auto_update.next_check_ns ?? 0
         assert rig.app.poll_auto_update(due2)
-        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), due2 + 10)
+        rig.app.land_auto_update(ok_available(true), due2 + 10)
         rig.app.land_auto_update(.Installing("9.0.0"), due2 + 20)
         rig.can(.CheckUpdates)
         assert rig.app.auto_update.phase == .Installing { version: "9.0.0", manual: false }
@@ -221,7 +225,7 @@ test "manual CheckUpdates coordinates safely with background Checking, Downloadi
 
         let due3 = rig.app.auto_update.next_check_ns ?? 0
         assert rig.app.poll_auto_update(due3)
-        rig.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), due3 + 10)
+        rig.app.land_auto_update(ok_available(true), due3 + 10)
         rig.app.land_auto_update(.Installing("9.0.0"), due3 + 20)
         rig.can(.CheckUpdates)
         let target = rig.path("satchel-swap")
@@ -253,10 +257,10 @@ test "manual install runs on single process-wide owner, prevents concurrent inst
 
         // Both windows open the Updates card and see the same Available release.
         rig.can(.CheckUpdates)
-        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        answer(mut rig, ok_available(true))
         rig.turn_to(w1)
         rig.can(.CheckUpdates)
-        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        answer(mut rig, ok_available(true))
 
         // Window 1 starts manual install: runs exclusively on app.own.update.
         rig.on(.Box(.Install))
@@ -291,7 +295,7 @@ test "manual install runs on single process-wide owner, prevents concurrent inst
         // Start manual install again, enter .Installing, then close the card: swap is NEVER cancelled
         // and still broadcasts Mail.UpdateReady to every window when finished.
         rig.can(.CheckUpdates)
-        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        answer(mut rig, ok_available(true))
         rig.on(.Box(.Install))
         let req2 = rig.app.desk.wanted(rig.app.own.update)
         assert req2 != 0
@@ -327,7 +331,7 @@ test "Mail.UpdateReady promotes any open Updates card and Ready guards check_upd
 
         // Window 0: Available, Window 1: Error, Window 2: Checking (with live request on lanes.updates).
         rig.can(.CheckUpdates)
-        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        answer(mut rig, ok_available(true))
         rig.turn_to(w1)
         rig.can(.CheckUpdates)
         answer(mut rig, .Checked(.Err(satchel.Refused { say: "offline" })))
@@ -368,7 +372,7 @@ test "App.drain waits for in-flight Installing swap and cancels Checking/Downloa
         rig1.app.desk.hold(true)
         rig1.app.auto_update.suspended = false
         assert rig1.app.start_auto_update(rig1.s.settings, 1_000)
-        rig1.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), 2_000)
+        rig1.app.land_auto_update(ok_available(true), 2_000)
         assert rig1.app.auto_update.phase is .Downloading { .. } && rig1.app.desk.wanted(rig1.app.own.update) != 0
         rig1.app.stop_auto_update_for_quit()
         assert rig1.app.auto_update.phase is .Idle && rig1.app.desk.wanted(rig1.app.own.update) == 0
@@ -383,7 +387,7 @@ test "App.drain waits for in-flight Installing swap and cancels Checking/Downloa
         rig2.app.desk.hold(true)
         rig2.app.auto_update.suspended = false
         assert rig2.app.start_auto_update(rig2.s.settings, 1_000)
-        rig2.app.land_auto_update(.Checked(.Ok(.Available(release(true)))), 2_000)
+        rig2.app.land_auto_update(ok_available(true), 2_000)
         rig2.app.land_auto_update(.Installing("9.0.0"), 3_000)
         assert rig2.app.desk.wanted(rig2.app.own.update) != 0
         rig2.app.stop_auto_update_for_quit()
@@ -398,32 +402,30 @@ test "App.drain waits for in-flight Installing swap and cancels Checking/Downloa
     }
 }
 
-test "slow startup preserves early AutoUpdates/Prereleases edits and gates startup on App.settings_loaded" {
+test "slow startup preserves early AutoUpdates edits and gates startup on App.settings_loaded" {
     provide { satchel.Live, std.Unsafe } {
         let rig = Rig.new("satchel-slow-boot-updates")?
         defer rig.close()
         rig.start_by_hand()
         assert !rig.app.settings_loaded && !rig.s.updates_set
-        assert rig.s.settings.updates_auto && rig.s.settings.updates_include_prereleases
+        assert rig.s.settings.updates_auto
 
-        // User toggles AutoUpdates and Prereleases off before land_start arrives.
+        // User toggles AutoUpdates off before land_start arrives.
         rig.run(.Settings)
         rig.on(.Box(.Set(.AutoUpdates, .On(false))))
-        rig.on(.Box(.Set(.Prereleases, .On(false))))
-        assert rig.s.updates_set && !rig.s.settings.updates_auto && !rig.s.settings.updates_include_prereleases
+        assert rig.s.updates_set && !rig.s.settings.updates_auto
 
-        // A second window opened before land_start inherits updates_set and the chosen values.
+        // A second window opened before land_start inherits updates_set and the chosen value.
         rig.run(.NewWindow)
-        assert rig.more[0].updates_set && !rig.more[0].settings.updates_auto && !rig.more[0].settings.updates_include_prereleases
+        assert rig.more[0].updates_set && !rig.more[0].settings.updates_auto
 
-        // Late land_start arrives with defaults (both true): user choices survive and settings_loaded flips true.
+        // Late land_start arrives with defaults (true): user choice survives and settings_loaded flips true.
         let disk = satchel.config.Config.defaults().settings
         disk.updates_auto = true
-        disk.updates_include_prereleases = true
         let _ = rig.s.land(mut rig.app, rig.s.lanes.boot, rig.s.boot ?? 0, .Boot(starting(rig.home, disk)))
         assert rig.app.settings_loaded
-        assert !rig.s.settings.updates_auto && !rig.s.settings.updates_include_prereleases
-        assert !rig.app.auto_update.enabled && !rig.app.auto_update.include_prereleases
+        assert !rig.s.settings.updates_auto
+        assert !rig.app.auto_update.enabled
 
         // Separate scenario: window 0 closes before boot finishes while window 1 is open;
         // window 1 is not booting(), yet app.settings_loaded stays false so auto-update never fires early.
@@ -445,7 +447,7 @@ test "manual install reaching ReadyToRestart sets update_ready across all window
         rig.app.desk.hold(true)
         rig.run(.NewWindow)
         rig.can(.CheckUpdates)
-        answer(mut rig, .Checked(.Ok(.Available(release(true)))))
+        answer(mut rig, ok_available(true))
         rig.on(.Box(.Install))
         let target = rig.path("satchel-manual")
         answer(mut rig, .Installed(.Ok(("9.0.0", target.clone()))))
@@ -493,5 +495,88 @@ test "toggling Pref.AutoUpdates updates auto_update and persists updates.auto to
         rig.settle()
         let saved2 = satchel.config.Config.load(rig.app.dirs)
         assert saved2.errors == [] && saved2.settings.updates_auto
+    }
+}
+
+test "lazily assigned rollout bucket persists to settings.json and broadcasts to open windows" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-rollout-bucket")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.app.auto_update.suspended = false
+        rig.run(.NewWindow)
+        assert rig.app.auto_update.rollout_bucket is .None
+        assert rig.s.settings.updates_rollout_bucket is .None && rig.more[0].settings.updates_rollout_bucket is .None
+
+        assert rig.app.start_auto_update(rig.s.settings, 1_000)
+        // Normal 100% check (assigned_bucket: None) does NOT queue a settings write.
+        rig.app.land_auto_update(.Checked(.Ok(satchel.update.CheckResult {
+            status: .Outcome(.UpToDate { latest: .Some("1.0.0"), url: satchel.update.RELEASES_PAGE })
+        })), 2_000)
+        assert rig.app.settings_saver.idle()
+
+        // Staged rollout check with assigned_bucket: Some(37) saves to settings.json and updates all windows.
+        let due = rig.app.auto_update.next_check_ns ?? 0
+        assert rig.app.poll_auto_update(due)
+        rig.app.land_auto_update(.Checked(.Ok(satchel.update.CheckResult {
+            status: .Outcome(.UpToDate { latest: .Some("1.0.0"), url: satchel.update.RELEASES_PAGE })
+            assigned_bucket: .Some(37)
+        })), due + 10)
+        rig.carry()
+        assert rig.app.auto_update.rollout_bucket == .Some(37)
+        assert rig.s.settings.updates_rollout_bucket == .Some(37)
+        assert rig.more[0].settings.updates_rollout_bucket == .Some(37)
+        assert !rig.app.settings_saver.idle()
+
+        rig.app.desk.hold(false)
+        rig.settle()
+        let saved = satchel.config.Config.load(rig.app.dirs)
+        assert saved.errors == [] && saved.settings.updates_rollout_bucket == .Some(37)
+    }
+}
+
+test "concurrent manual checks resolve against one authoritative process-wide rollout bucket" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-concurrent-rollout")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.run(.NewWindow)
+        // Both windows start a manual check before any rollout bucket exists.
+        rig.can(.CheckUpdates)
+        rig.more[0].open_updates(mut rig.app)
+        rig.carry()
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let manifest = satchel.update.Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 20, required: false
+            targets: [satchel.update.ManifestTarget {
+                key: satchel.update.Target.current().key() ?? "linux-x64"
+                url: "https://satchel.smr.gg/release/files/$h/satchel.tar.gz"
+                size: 1024, sha256: h
+            }]
+        }
+        // Window 0 lands first with worker-assigned bucket 80 (>= 20 -> UpToDate), which becomes authoritative.
+        let r0 = satchel.update.CheckResult {
+            status: .Outcome(.UpToDate { latest: .Some(satchel.update.current_version()), url: satchel.update.RELEASES_PAGE })
+            assigned_bucket: .Some(80)
+            manifest: .Some(manifest.clone())
+        }
+        answer(mut rig, .Checked(.Ok(move r0)))
+        assert rig.app.auto_update.rollout_bucket == .Some(80)
+        assert rig.s.updates is .Some(u) && u.phase is .UpToDate { .. }
+
+        // Window 1 lands second with worker-assigned bucket 5 (< 20 -> would have been Available),
+        // but main-thread authoritative resolution re-evaluates against bucket 80 -> UpToDate!
+        let r1 = satchel.update.CheckResult {
+            status: .Outcome(.Available(release(true)))
+            assigned_bucket: .Some(5)
+            manifest: .Some(manifest)
+        }
+        let lane1 = rig.more[0].lanes.updates
+        let _ = rig.more[0].land(mut rig.app, lane1, rig.app.desk.wanted(lane1), .Update(.Checked(.Ok(move r1))))
+        rig.carry()
+        assert rig.app.auto_update.rollout_bucket == .Some(80)
+        assert rig.more[0].settings.updates_rollout_bucket == .Some(80)
+        assert rig.more[0].updates is .Some(u1) && u1.phase is .UpToDate { .. }
+        rig.app.desk.hold(false)
     }
 }

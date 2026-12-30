@@ -64,14 +64,14 @@ pub fn State.copy_info_path(mut s: State) {
 
 /// Starts the process-wide background updater once after first paint and boot settings settle.
 pub fn App.start_auto_update(mut app: App, settings: satchel.config.Settings, now_ns: u64) -> bool needs { satchel.Os } {
-    let .Some(ask) = app.auto_update.start_after_boot(settings.updates_auto, settings.updates_include_prereleases, now_ns) else { return false }
+    let .Some(ask) = app.auto_update.start_after_boot(settings.updates_auto, settings.updates_rollout_bucket, now_ns) else { return false }
     let _ = app.ask(app.own.update, .Update(move ask))
     true
 }
 
-/// Applies changes to `updates.auto` and `updates.include_prereleases` immediately.
-pub fn App.configure_auto_update(mut app: App, enabled: bool, include_prereleases: bool, now_ns: u64) needs { satchel.Os } {
-    let (cancel, next) = app.auto_update.configure(enabled, include_prereleases, now_ns)
+/// Applies changes to `updates.auto` and `updates.rollout_bucket` immediately.
+pub fn App.configure_auto_update(mut app: App, enabled: bool, rollout_bucket: Option<u64>, now_ns: u64) needs { satchel.Os } {
+    let (cancel, next) = app.auto_update.configure(enabled, rollout_bucket, now_ns)
     if cancel { app.cancel(app.own.update) }
     if move next is .Some(ask) { let _ = app.ask(app.own.update, .Update(move ask)) }
 }
@@ -88,6 +88,31 @@ pub fn App.auto_update_wait_ms(app: App, now_ns: u64) -> Option<i32> {
     app.auto_update.wait_ms(now_ns)
 }
 
+/// Resolves any rollout cohort decision against the single process-wide authoritative bucket so
+/// concurrent manual/auto checks never disagree or evaluate against a discarded random bucket.
+priv fn App.resolve_check(mut app: App, res: satchel.update.CheckResult, from_win: u64) -> satchel.update.CheckResult needs { satchel.Os } {
+    if res.manifest is .Some(m) && m.version != satchel.update.current_version() && !m.required && m.rollout_percent > 0 && m.rollout_percent < 100 {
+        let bucket = match app.auto_update.rollout_bucket {
+            .Some(b) => b
+            .None => {
+                let b = res.assigned_bucket ?? satchel.update.random_rollout_bucket()
+                app.auto_update.rollout_bucket = .Some(b)
+                app.settings_saver.save(satchel.config.Change { section: "updates", name: "rollout_bucket", value: "$b" })
+                app.tell_others(from_win, .RolloutBucket(b))
+                b
+            }
+        }
+        let outcome = satchel.update.pick_manifest(m.clone(), satchel.update.current_version(), satchel.update.Target.current(), bucket)
+        return satchel.update.CheckResult { status: .Outcome(outcome), etag: res.etag.clone(), assigned_bucket: .Some(bucket), manifest: .Some(m.clone()) }
+    }
+    if res.assigned_bucket is .Some(b) && app.auto_update.rollout_bucket is .None {
+        app.auto_update.rollout_bucket = .Some(b)
+        app.settings_saver.save(satchel.config.Change { section: "updates", name: "rollout_bucket", value: "$b" })
+        app.tell_others(from_win, .RolloutBucket(b))
+    }
+    res.clone()
+}
+
 /// Handles an answer from `app.own.update`: dispatches automatic download/install when a newer
 /// release is found, syncs progress/installing/failure to open Updates cards, and broadcasts
 /// `Mail.UpdateReady` to every window once installed.
@@ -101,6 +126,10 @@ pub fn App.land_auto_update(mut app: App, move got: satchel.update.Got, now_ns: 
     let progress: Option<u64> = if was_manual && got is .Downloaded(n) && n != prev_done { .Some(n) } else { .None }
     let installing: Option<str> = if (was_manual || app.auto_update_watched) && got is .Installing(v) { .Some(v.clone()) } else { .None }
     let failed: Option<str> = if got is .Installed(.Err(e)) { .Some(e.say.clone()) } else { .None }
+    let got: satchel.update.Got = match move got {
+        .Checked(.Ok(res)) => .Checked(.Ok(app.resolve_check(res, NO_WINDOW)))
+        other => other
+    }
     let (next, ready) = app.auto_update.land(move got, now_ns)
     if move next is .Some(ask) { let _ = app.ask(app.own.update, .Update(move ask)) }
     if progress is .Some(n) {
@@ -203,7 +232,8 @@ pub fn State.check_updates(mut s: State, mut app: App) needs { satchel.Os } {
     if s.attach_active_update(mut app) { return }
     app.cancel_auto_for_manual(std.sys.Clock.now())
     s.updates = .Some(satchel.update.UpdateBox.new())
-    let _ = app.ask(s.lanes.updates, .Update(.Check { include_prereleases: s.settings.updates_include_prereleases }))
+    let bucket: Option<u64> = if s.settings.updates_rollout_bucket is .Some(b) { .Some(b) } else { app.auto_update.rollout_bucket }
+    let _ = app.ask(s.lanes.updates, .Update(.Check { channel: satchel.update.current_channel(), etag: .None, rollout_bucket: bucket }))
 }
 
 /// The card goes, along with any manual check or manual download (when no other card watches it).
@@ -215,7 +245,18 @@ pub fn State.close_updates(mut s: State, mut app: App) needs { satchel.Os } {
     app.unwatch_manual_download(s.win, std.sys.Clock.now())
 }
 
-fn State.land_update(mut s: State, mut app: App, move got: satchel.update.Got) -> bool {
+fn State.land_update(mut s: State, mut app: App, move got: satchel.update.Got) -> bool needs { satchel.Os } {
+    let got: satchel.update.Got = match move got {
+        .Checked(.Ok(res)) => {
+            if s.settings.updates_rollout_bucket is .Some(b) && app.auto_update.rollout_bucket is .None {
+                app.auto_update.rollout_bucket = .Some(b)
+            }
+            let resolved = app.resolve_check(res, s.win)
+            if app.auto_update.rollout_bucket is .Some(b) { s.settings.updates_rollout_bucket = .Some(b) }
+            .Checked(.Ok(move resolved))
+        }
+        other => other
+    }
     let ready: Option<satchel.update.ReadyUpdate> = if got is .Installed(.Ok((version, launch_target))) {
         .Some(satchel.update.ReadyUpdate { version: version.clone(), launch_target: launch_target.clone() })
     } else { .None }

@@ -9,6 +9,10 @@ priv fn put(p: std.path.OsPath, text: str) needs { satchel.Os } fails { satchel.
 /// What's in the file at `p`, or that it isn't there.
 priv fn held(p: std.path.OsPath) -> str needs { satchel.Os } { (try satchel.fs.read_to_string(p)).ok() ?? "(none)" }
 
+priv const HASH_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const HASH_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const HASH_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
 test "version ordering handles pre-releases and numeric ids" {
     assert before("v0.1.0-alpha.8", "v0.1.0-alpha.9")
     assert before("v0.1.0-alpha.9", "v0.1.0-alpha.10")
@@ -24,92 +28,151 @@ test "version ordering handles pre-releases and numeric ids" {
     // What this build says it is can be compared, and unstamped builds are not release builds.
     assert SemVer.parse(current_version()) is .Some(_)
     assert !STAMPED && !is_release_build()
+    assert current_channel() == "stable"
+    assert manifest_url("stable") == "https://satchel.smr.gg/release/desktop/stable.json"
+    assert manifest_url("preview-feat") == "https://satchel.smr.gg/release/desktop/preview-feat.json"
 }
 
-priv const ANSWER: str = """
-    [
-        {
-            "tag_name": "coldstart-probe-2", "name": "Probe", "draft": false, "prerelease": true,
-            "html_url": "https://github.com/smrdotgg/satchel/releases/tag/coldstart-probe-2",
-            "body": "", "published_at": "2026-11-12T00:00:00Z", "assets": []
-        },
-        {
-            "tag_name": "v0.2.0-beta.1", "name": "Satchel 0.2.0-beta.1", "draft": false, "prerelease": true,
-            "html_url": "https://github.com/smrdotgg/satchel/releases/tag/v0.2.0-beta.1",
-            "body": "- Added Drives view\\n- Added \\"in-app\\" updates \\u2713",
-            "published_at": "2026-12-21T19:00:00Z",
-            "assets": [
-                {"name": "satchel-0.2.0-windows-x86_64.zip", "browser_download_url": "https://github.com/smrdotgg/satchel/releases/download/v0.2.0-beta.1/satchel-0.2.0-windows-x86_64.zip", "size": 8400000},
-                {"name": "Satchel-0.2.0-macos-universal.zip", "browser_download_url": "https://github.com/smrdotgg/satchel/releases/download/v0.2.0-beta.1/Satchel-0.2.0-macos-universal.zip", "size": 12000000},
-                {"name": "satchel-0.2.0-linux-x86_64.tar.gz", "browser_download_url": "https://github.com/smrdotgg/satchel/releases/download/v0.2.0-beta.1/satchel-0.2.0-linux-x86_64.tar.gz", "size": 9100000}
-            ]
-        },
-        {
-            "tag_name": "v0.1.0-alpha.8", "name": "Satchel 0.1.0-alpha.8", "draft": false, "prerelease": true,
-            "html_url": "https://github.com/smrdotgg/satchel/releases/tag/v0.1.0-alpha.8",
-            "body": "Old release", "published_at": "2026-11-14T15:00:00Z", "assets": []
+priv const MANIFEST_JSON: str = """
+    {
+        "app": "satchel",
+        "artifact": "desktop",
+        "channel": "stable",
+        "version": "1.2.0",
+        "published_at": "2026-12-30T09:00:00.000Z",
+        "notes_url": "https://github.com/smrdotgg/satchel/releases/tag/v1.2.0",
+        "rollout_percent": 100,
+        "required": false,
+        "future_field": {"nested": [1, 2, 3]},
+        "targets": {
+            "macos-arm64": {
+                "url": "https://satchel.smr.gg/release/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Satchel-1.2.0-macos-arm64.zip",
+                "size": 6600129,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "extra": true
+            },
+            "linux-x64": {
+                "url": "https://satchel.smr.gg/release/files/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/satchel-1.2.0-linux-x86_64.tar.gz",
+                "size": 9100000,
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "windows-x64": {
+                "url": "https://satchel.smr.gg/release/files/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/satchel-1.2.0-windows-x86_64.zip",
+                "size": 8400000,
+                "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
         }
-    ]
+    }
     """
 
 priv fn on(os: str, arch: str) -> Target { Target { os: os.clone(), arch: arch.clone() } }
 
-priv fn offered(rels: Vec<Release>, current: str, t: Target) -> Option<AvailableRelease> {
-    if pick_release(rels, current, true, t) is .Available(r) { .Some(r) } else { .None }
+test "Target.key maps every supported platform and rejects unknown ones" {
+    assert on("macos", "arm64").key() == .Some("macos-arm64")
+    assert on("macos", "x86_64").key() is .None
+    assert on("windows", "x86_64").key() == .Some("windows-x64")
+    assert on("windows", "arm64").key() is .None
+    assert on("linux", "x86_64").key() == .Some("linux-x64")
+    assert on("linux", "arm64").key() == .Some("linux-arm64")
+    assert on("freebsd", "x86_64").key() is .None
 }
 
-/// The package it picks: "-" for a release without one.
-priv fn picked(rels: Vec<Release>, t: Target) -> str {
-    let .Some(r) = offered(rels, "0.1.0", t) else { return "" }
-    match r.asset { .Some(a) => a.name.clone(), .None => "-" }
-}
+test "parse_manifest parses full manifests, missing notes_url, unknown fields, and rejects bad JSON" {
+    let m = parse_manifest(MANIFEST_JSON)?
+    assert m.version == "1.2.0" && m.published_at == "2026-12-30T09:00:00.000Z"
+    assert m.notes_url == .Some("https://github.com/smrdotgg/satchel/releases/tag/v1.2.0")
+    assert m.rollout_percent == 100 && !m.required && m.targets.len() == 3
 
-test "GitHub's releases are read, and each platform picks its own package" {
-    let rels = parse_releases(ANSWER)?
-    assert rels.len() == 3
-    let win = on("windows", "x86_64")
-    let .Some(r) = offered(rels, "0.1.0", win) else { fail refused("nothing offered") }
-    assert r.version == "0.2.0-beta.1" && r.prerelease && r.published == "2026-12-21"
-    assert r.notes.contains("in-app") && r.notes.contains("✓")
-    let .Some(a) = r.asset else { fail refused("no package") }
-    assert a.name == "satchel-0.2.0-windows-x86_64.zip" && a.size == 8_400_000
-    // Excluding pre-releases skips beta.1 and reports up to date.
-    assert pick_release(rels, "0.1.0", false, win) == .UpToDate { latest: .None, url: RELEASES_PAGE }
-    // The same version reports up to date, and so does a newer one.
-    assert pick_release(rels, "0.2.0-beta.1", true, win) is .UpToDate { .. }
-    assert pick_release(rels, "0.2.0", true, win) is .UpToDate { .. }
-    // macOS and Linux pick their own packages (both arm64 and legacy universal on macOS).
-    for (t, name) in [(on("macos", "arm64"), "Satchel-0.2.0-macos-universal.zip"), (on("linux", "x86_64"), "satchel-0.2.0-linux-x86_64.tar.gz")] {
-        assert picked(rels, t) == name
+    // Minimal manifest without notes_url, rollout_percent, or required uses safe defaults.
+    let minimal = parse_manifest("{\"version\": \"0.0.0-preview.7\", \"targets\": {}, \"unknown\": 42}")?
+    assert minimal.version == "0.0.0-preview.7" && minimal.notes_url is .None
+    assert minimal.rollout_percent == 100 && !minimal.required && minimal.targets.is_empty()
+
+    // Invalid JSON or missing version fails cleanly.
+    for bad in ["<html>", "[]", "{}", "{\"version\": \"\"}", "{\"version\": 123}"] {
+        assert (try parse_manifest(bad)) is .Err(_)
     }
-    assert on("macos", "arm64").matches_asset("Satchel-0.2.0-macos-arm64.zip")
-    assert on("linux", "arm64").matches_asset("satchel-0.2.0-linux-arm64.tar.gz")
-    // One with no package for this computer is still offered, to be read about.
-    assert picked(rels, on("linux", "arm64")) == "-"
 }
 
-/// Why this isn't an answer.
-priv fn unread(json: str) -> str { try { let _ = parse_releases(json)?; "" } catch { satchel.Refused { say } => say } }
+test "pick_manifest handles upgrade, rollback, up-to-date, rollout_percent, required, and missing target" {
+    let m = parse_manifest(MANIFEST_JSON)?
+    let win = on("windows", "x86_64")
 
-test "what GitHub says instead of releases is passed on" {
-    assert unread("{\"message\": \"API rate limit exceeded\"}") == "GitHub API: API rate limit exceeded"
-    assert unread("{}") == "unexpected response from GitHub Releases"
-    assert unread("<html>").starts_with("couldn't read GitHub's answer: ")
+    // Upgrade
+    let .Available(r) = pick_manifest(m.clone(), "1.1.0", win, 0) else { fail refused("expected upgrade") }
+    assert r.version == "1.2.0" && r.tag == "v1.2.0" && r.published == "2026-12-30" && !r.required
+    assert r.html_url == "https://github.com/smrdotgg/satchel/releases/tag/v1.2.0"
+    let .Some(a) = r.asset else { fail refused("expected asset") }
+    assert a.name == "satchel-1.2.0-windows-x86_64.zip" && a.size == 8_400_000 && a.sha256 == HASH_C
+
+    // Rollback: lower manifest version than currently installed is still offered!
+    let .Available(rb) = pick_manifest(m.clone(), "1.3.0", on("macos", "arm64"), 0) else { fail refused("expected rollback") }
+    assert rb.version == "1.2.0"
+    assert rb.asset is .Some(ma) && ma.name == "Satchel-1.2.0-macos-arm64.zip" && ma.sha256 == HASH_A
+
+    // Same version is UpToDate
+    assert pick_manifest(m.clone(), "1.2.0", win, 0) == .UpToDate {
+        latest: .Some("1.2.0")
+        url: "https://github.com/smrdotgg/satchel/releases/tag/v1.2.0"
+    }
+
+    // Missing target still offers release with asset: None
+    let .Available(miss) = pick_manifest(m.clone(), "1.1.0", on("linux", "arm64"), 0) else { fail refused("expected available") }
+    assert miss.asset is .None
+
+    // rollout_percent == 0 holds the release unless required == true
+    let held_m = m.clone()
+    held_m.rollout_percent = 0
+    assert pick_manifest(held_m.clone(), "1.1.0", win, 0) == .UpToDate {
+        latest: .Some("1.1.0")
+        url: "https://github.com/smrdotgg/satchel/releases/tag/v1.2.0"
+    }
+    held_m.required = true
+    let .Available(req_rel) = pick_manifest(held_m, "1.1.0", win, 99) else { fail refused("required should override 0% rollout") }
+    assert req_rel.required && req_rel.version == "1.2.0"
+
+    // rollout_percent == 25 honors bucket < 25 vs bucket >= 25
+    let staged = m.clone()
+    staged.rollout_percent = 25
+    assert pick_manifest(staged.clone(), "1.1.0", win, 0) is .Available(_)
+    assert pick_manifest(staged.clone(), "1.1.0", win, 24) is .Available(_)
+    assert pick_manifest(staged.clone(), "1.1.0", win, 25) is .UpToDate { .. }
+    assert pick_manifest(staged.clone(), "1.1.0", win, 99) is .UpToDate { .. }
+    staged.required = true
+    assert pick_manifest(staged, "1.1.0", win, 99) is .Available(_)
 }
 
-test "a package from anywhere else isn't offered or fetched" {
-    for url in ["http://github.com/x", "https://github.com.evil.example/x", "https://example.com/", "file:///etc/passwd", "-o/tmp/x"] { assert !is_safe_download_url(url) }
-    let json = "[{\"tag_name\": \"v9.0.0\", \"html_url\": \"javascript:x\", \"assets\": [{\"name\": \"satchel-9.0.0-linux-x86_64.tar.gz\", \"browser_download_url\": \"https://example.com/satchel.tar.gz\"}]}]"
-    let .Some(r) = offered(parse_releases(json)?, "0.1.0", on("linux", "x86_64")) else { fail refused("nothing offered") }
-    assert r.asset is .None && r.html_url == RELEASES_PAGE && r.title == "v9.0.0"
+test "a package or link from anywhere else isn't offered or fetched" {
+    for url in [
+        "http://satchel.smr.gg/release/files/a/b",
+        "https://satchel.smr.gg.evil.example/release/files/a/b",
+        "https://github.com/smrdotgg/satchel/releases/download/v1.0.0/x.tar.gz",
+        "https://example.com/",
+        "file:///etc/passwd",
+        "-o/tmp/x",
+    ] { assert !is_safe_download_url(url) }
+    assert is_safe_download_url("https://satchel.smr.gg/release/files/$HASH_A/satchel.tar.gz")
+    assert is_safe_download_url("https://satchel.smr.gg/release/preview-files/$HASH_A/satchel.tar.gz")
+
+    assert is_safe_page_url("https://github.com/smrdotgg/satchel/releases/tag/v1.0.0")
+    assert is_safe_page_url("https://satchel.smr.gg/changelog")
+    assert !is_safe_page_url("javascript:alert(1)")
+    assert !is_safe_page_url("https://example.com/notes")
+
+    let json = "{\"version\": \"9.0.0\", \"notes_url\": \"javascript:x\", \"targets\": {\"linux-x64\": {\"url\": \"https://example.com/satchel.tar.gz\", \"size\": 10, \"sha256\": \"$HASH_A\"}}}"
+    let .Available(r) = pick_manifest(parse_manifest(json)?, "0.1.0", on("linux", "x86_64"), 0) else { fail refused("nothing offered") }
+    assert r.asset is .None && r.html_url == RELEASES_PAGE && r.title == "Satchel 9.0.0"
 }
 
-test "release notes are cut to what fits" {
-    assert trim_notes("a  \r\n\r\n   \nb\n") == "a\nb"
-    assert trim_notes("x\n".repeat(30)) == "x\nx\nx\nx\nx\nx\nx\nx\nx\nx"
-    let long = trim_notes("é".repeat(1000))
-    assert long == "${"é".repeat(400)}…"
-    assert trim_notes("a${"é".repeat(1000)}") == "a${"é".repeat(399)}…"
+test "sha256_file computes standard SHA-256 digests" {
+    provide { satchel.Live, std.Unsafe } { std.r#test.with_temp_dir("satchel_update_sha256") { d =>
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        put(at(d, "empty"), "")?
+        put(at(d, "abc"), "abc")?
+        assert sha256_file(at(d, "empty"), stop)? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_file(at(d, "abc"), stop)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }? }
 }
 
 /// A `.tar.gz` of these files.
@@ -233,14 +296,19 @@ priv fn release(move asset: Option<Asset>) -> AvailableRelease {
     AvailableRelease { version: "9.0.0", tag: "v9.0.0", title: "Satchel 9", html_url: "https://github.com/r", notes: "", prerelease: false, published: "2026-12-23", asset }
 }
 
+priv fn checked(move outcome: CheckOutcome) -> Got {
+    .Checked(.Ok(CheckResult { status: .Outcome(move outcome) }))
+}
+
 test "the panel follows what the worker says" {
-    let asset = Asset { name: "a.zip", url: "https://github.com/a.zip", size: 10 }
+    let asset = Asset { name: "a.zip", url: "https://satchel.smr.gg/release/files/$HASH_A/a.zip", size: 10, sha256: HASH_A }
     let u = UpdateBox.new()
     assert u.phase == .Checking && u.enter() == .Nothing
-    assert u.land(.Checked(.Ok(.UpToDate { latest: .Some("1.0.0"), url: "https://github.com/x" }))) && u.enter() == .Close
+    assert u.land(checked(.UpToDate { latest: .Some("1.0.0"), url: "https://github.com/x" })) && u.enter() == .Close
+    assert u.land(.Checked(.Ok(CheckResult { status: .NotModified }))) && u.phase is .UpToDate { .. }
     assert u.install() is .None && u.phase is .UpToDate { .. }
     assert u.land(.Checked(.Err(refused("no network")))) && u.phase == .Error { message: "no network", url: RELEASES_PAGE } && u.enter() == .CheckAgain
-    assert u.land(.Checked(.Ok(.Available(release(.Some(asset.clone())))))) && u.enter() == .Install
+    assert u.land(checked(.Available(release(.Some(asset.clone()))))) && u.enter() == .Install
     assert u.install() is .Some(.Install { .. })
     assert u.phase == .Downloading { release: release(.Some(asset.clone())), done: 0, total: 10 } && u.enter() == .Nothing
     assert u.land(.Downloaded(4)) && !u.land(.Downloaded(4))
@@ -270,4 +338,36 @@ test "starts what was installed" {
         assert held(at(d, "said")) == "started\n"
         assert failed(try relaunch(at(d, "not-there"))) != ""
     }? } }
+}
+
+test "manifest target verification fails closed on zero size or missing SHA-256" {
+    provide { satchel.Live, std.Unsafe } {
+        let tgt = Target { os: "linux", arch: "x86_64" }
+        let url = "https://satchel.smr.gg/release/files/$HASH_A/satchel.tar.gz"
+        let zero_size = Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 100, required: false
+            targets: [ManifestTarget { key: "linux-x64", url: url.clone(), size: 0, sha256: HASH_A }]
+        }
+        assert pick_manifest(zero_size, "0.1.0", tgt, 0) is .Available(r) && r.asset is .None
+        let no_sha = Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 100, required: false
+            targets: [ManifestTarget { key: "linux-x64", url: url.clone(), size: 123, sha256: "" }]
+        }
+        assert pick_manifest(no_sha, "0.1.0", tgt, 0) is .Available(r) && r.asset is .None
+        let bad_sha = Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 100, required: false
+            targets: [ManifestTarget { key: "linux-x64", url: url.clone(), size: 123, sha256: "not-hex" }]
+        }
+        assert pick_manifest(bad_sha, "0.1.0", tgt, 0) is .Available(r) && r.asset is .None
+
+        // install_with also refuses zero size or empty SHA-256 before downloading.
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let f = Fetcher { curl: "/nonexistent-curl", wget: .None }
+        let exe = std.path.OsPath.from_str("/tmp/satchel-unused")
+        let rel_zero = release(.Some(Asset { name: "a.tar.gz", url: url.clone(), size: 0, sha256: HASH_A }))
+        assert failed(try { let _ = install_with(f, rel_zero, exe, stop, false, { _ => })?; () }).contains("size or SHA-256")
+        let rel_nosha = release(.Some(Asset { name: "a.tar.gz", url, size: 10, sha256: "" }))
+        assert failed(try { let _ = install_with(f, rel_nosha, exe, stop, false, { _ => })?; () }).contains("size or SHA-256")
+    }
 }
