@@ -483,11 +483,41 @@ test "clicking empty space during inline rename commits and deselects, or keeps 
             d.key("f2")
             assert d.rig.s.rename is .Some(_)
             d.type("blocked")
-            d.click(below)
-            assert d.rig.s.rename is .Some(_) && d.picked() == " f00.txt" && !d.rig.s.panes[0].f.selection.none && d.rig.s.band is .None
+            d.down(below)
+            if on_press {
+                assert d.rig.s.rename is .Some(_) && d.picked() == " f00.txt" && !d.rig.s.panes[0].f.selection.none && d.rig.s.band is .None && d.rig.s.held is .None
+            }
+            d.up(below)
+            assert d.rig.s.rename is .Some(_) && d.picked() == " f00.txt" && !d.rig.s.panes[0].f.selection.none && d.rig.s.band is .None && d.rig.s.held is .None
             d.rig.app.desk.hold(false)
             d.settle()
             d.key("escape")
+            // Pressing empty space while renaming commits the rename and still lets a drag-select begin.
+            if on_press {
+                d.click(d.on_row("f00.txt").0)
+                d.key("f2")
+                d.type("dragged")
+                let from = below
+                let to = (d.on_row("f02.txt").0.0, d.on_row("f02.txt").0.1)
+                d.down(from)
+                assert d.rig.s.rename is .None && d.rig.s.band is .Some(_)
+                d.glide((from.0, from.1 - 12.0))
+                d.glide(to)
+                assert d.rig.s.band is .Some(b) && b.moved && !d.rig.s.panes[0].f.selection.none
+                d.up(to)
+                d.settle()
+                assert d.has("d/dragged.txt")
+            } else {
+                // With click_on_press=false, releasing outside the list bounds without dragging doesn't deselect.
+                d.click(d.on_row("f00.txt").0)
+                assert d.picked() == " f00.txt"
+                let list = d.place("list-0")
+                let edge = (list.x + 80.0, list.bottom() - 2.0)
+                let outside = (list.x + 80.0, list.bottom() + 2.0)
+                d.down(edge)
+                d.up(outside)
+                assert d.picked() == " f00.txt" && !d.rig.s.panes[0].f.selection.none && d.rig.s.band is .None
+            }
         }
         // Clicking empty space in search results takes keyboard focus out of the search box and deselects.
         let d = many("satchel-a11y-empty-search", 4)?

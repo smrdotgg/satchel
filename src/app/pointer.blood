@@ -227,18 +227,29 @@ fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel
     if s.panes[ix].f.version != version { return }
     let on_press = s.settings.click_on_press
     let (cmd, shift) = (p.mods.cmd || p.mods.ctrl, p.mods.shift)
-    let held = Held { on: .Room { pane: id, i: p.item, version }, x, y }
-    if p.item is .Some(i) && grab { held.on = .Item { pane: id, i, version } }
+    let .Some(i) = p.item else {
+        if on_press {
+            // Commit an active inline rename before arming the band so a busy op abandons the
+            // gesture cleanly and a committed rename's version bump doesn't invalidate dragging.
+            if !s.rename_let_go(mut app) { return }
+            s.focus_results(ix)
+        }
+        let version = s.panes[ix].f.version
+        let f = s.panes[ix].f
+        let how: satchel.band.Layout = match f.view.geom(s.icon_size, body.w) { .Some(g) => .Grid(g), .None => .List { row_h: satchel.view.ROW_H } }
+        let b = satchel.band.Band.press(id, version, [x, y], satchel.band.Mode.of(cmd, shift), how, [body.x, body.y, body.w, body.h], f.scroll, true, on_press, f.selection)
+        if s.clicks.click_down(on_press) { s.deselect_room(ix, b) }
+        s.band = .Some(move b)
+        s.held = .Some(Held { on: .Room { pane: id, i: .None, version }, x, y })
+        return
+    }
+    let held = Held { on: .Room { pane: id, i: .Some(i), version }, x, y }
+    if grab { held.on = .Item { pane: id, i, version } }
     if held.on is .Room { .. } {
         // The rectangle first: it notes the selection the click changes, to start from.
         let f = s.panes[ix].f
         let how: satchel.band.Layout = match f.view.geom(s.icon_size, body.w) { .Some(g) => .Grid(g), .None => .List { row_h: satchel.view.ROW_H } }
-        s.band = .Some(satchel.band.Band.press(id, version, [x, y], satchel.band.Mode.of(cmd, shift), how, [body.x, body.y, body.w, body.h], f.scroll, p.item is .None, on_press, f.selection))
-    }
-    let .Some(i) = p.item else {
-        s.held = .Some(held)
-        if s.clicks.click_down(on_press) { s.click_room(mut app, ix) }
-        return
+        s.band = .Some(satchel.band.Band.press(id, version, [x, y], satchel.band.Mode.of(cmd, shift), how, [body.x, body.y, body.w, body.h], f.scroll, false, on_press, f.selection))
     }
     s.clicks.clicks_done()
     // ⌘ on a selected item waits for the release: it may be starting a drag of the selection.
@@ -250,15 +261,16 @@ fn State.list_down(mut s: State, mut app: App, id: u64, version: u64, p: satchel
     s.held = .Some(held)
 }
 
-/// A click in a list's empty space: commits an inline rename first, takes keyboard focus out of the
-/// search box, then deselects. Stops while a rename can't commit (another file op is running).
-priv fn State.click_room(mut s: State, mut app: App, ix: u64) needs { satchel.Os } {
-    if !s.rename_let_go(mut app) { return }
-    s.focus_results(ix)
-    if std.mem.take(mut s.band) is .Some(took) {
-        let b = move took
-        b.click_empty(mut s.panes[ix].f.selection)
-        s.band = .Some(move b)
+/// Applies an empty-space click: deselects the current selection and any pending listing read so
+/// an unread column or reload doesn't re-select an item when it lands.
+priv fn State.deselect_room(mut s: State, ix: u64, b: satchel.band.Band) {
+    b.click_empty(mut s.panes[ix].f.selection)
+    if b.mode is .Replace && s.panes[ix].f.pending is .Some(_) {
+        let .Some(took) = std.mem.take(mut s.panes[ix].f.pending) else { return }
+        let pend = move took
+        pend.select.clear()
+        pend.none = true
+        s.panes[ix].f.pending = .Some(move pend)
     }
 }
 
@@ -336,9 +348,10 @@ fn State.list_up(mut s: State, mut app: App, id: u64, p: satchel.view.Spot, x: f
             if std.mem.take(mut s.band) is .Some(took) {
                 let b = move took
                 if !b.moved && b.on_empty {
-                    if !s.clicks.click_over(p.now) && s.panes[ix].f.version == b.version && s.rename_let_go(mut app) {
+                    let inside = satchel.view.holds(ui.Rect.new(b.view[0], b.view[1], b.view[2], b.view[3]), x, y)
+                    if inside && p.item is .None && !s.clicks.click_over(p.now) && s.panes[ix].f.version == b.version && s.rename_let_go(mut app) {
                         s.focus_results(ix)
-                        b.click_empty(mut s.panes[ix].f.selection)
+                        s.deselect_room(ix, b)
                     }
                     return
                 }
