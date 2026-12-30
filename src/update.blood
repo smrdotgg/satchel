@@ -117,13 +117,14 @@ pub enum CheckStatus {
     NotModified
 }
 
-/// Worker response for an update check, carrying the session `ETag` and any lazily assigned
-/// rollout bucket (`0..99`) to persist.
+/// Worker response for an update check, carrying the session `ETag`, any lazily assigned rollout
+/// bucket (`0..99`), and the parsed manifest for authoritative main-thread cohort resolution.
 @derive(Eq, Show)
 pub struct CheckResult {
     pub status: CheckStatus
     pub etag: Option<str> = .None
     pub assigned_bucket: Option<u64> = .None
+    pub manifest: Option<Manifest> = .None
 }
 
 /// Only HTTPS URLs under `https://satchel.smr.gg/release/` are accepted for downloads.
@@ -221,7 +222,7 @@ pub fn pick_manifest(manifest: Manifest, current: str, target: Target, rollout_b
     let asset: Option<Asset> = .None
     if target.key() is .Some(want_key) {
         for t in manifest.targets {
-            if t.key == want_key && is_safe_download_url(t.url) && (t.sha256.is_empty() || is_valid_sha256(t.sha256)) {
+            if t.key == want_key && is_safe_download_url(t.url) && t.size > 0 && is_valid_sha256(t.sha256) {
                 let name = url_file_name(t.url, t.key)
                 asset = .Some(Asset { name, url: t.url.clone(), size: t.size, sha256: t.sha256.clone() })
                 break
@@ -328,8 +329,8 @@ pub fn check_at(f: Fetcher, url: str, current: str, target: Target, etag: Option
                 assigned = .Some(b)
                 b
             } else { 0 }
-            let outcome = pick_manifest(manifest, current, target, bucket)
-            CheckResult { status: .Outcome(outcome), etag: new_etag, assigned_bucket: assigned }
+            let outcome = pick_manifest(manifest.clone(), current, target, bucket)
+            CheckResult { status: .Outcome(outcome), etag: new_etag, assigned_bucket: assigned, manifest: .Some(manifest) }
         }
     }
 }
@@ -345,6 +346,9 @@ pub fn install(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath, stop
 /// the main event loop is not woken every 80 ms).
 pub fn install_with(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath, stop: satchel.Stop, report_progress: bool, tell: (Got) -> ()) -> (str, std.path.OsPath) needs { satchel.Os } fails { satchel.Refused } {
     let .Some(asset) = release.asset else { fail refused(NO_PACKAGE) }
+    if asset.size == 0 || !is_valid_sha256(asset.sha256) {
+        fail refused("Update manifest is missing valid package size or SHA-256")
+    }
     // A folder of its own, that nobody else can put anything in.
     let name = "satchel-update-${std.sys.Process.pid()}-${satchel.fs.random_hex() catch { e => fail refused("Couldn't create temp folder: ${e.say}") }}"
     let temp = std.path.OsPath.from_str(std.sys.temp_dir()).join_str(name)
@@ -354,18 +358,14 @@ pub fn install_with(f: Fetcher, release: AvailableRelease, exe: std.path.OsPath,
     let archive = temp.join_str(if std.os.target() is .Linux { "update.tar.gz" } else { "update.zip" })
     download_with(f, asset.url, satchel.fs.lossy(archive), stop, report_progress, { n => tell(.Downloaded(n)) })?
     if stop.now() { fail cancelled() }
-    if asset.size > 0 {
-        let meta = satchel.fs.metadata(archive) catch { e => fail refused("Couldn't inspect downloaded update: ${e.say}") }
-        if meta.len != asset.size {
-            fail refused("Downloaded update size mismatch (got ${meta.len} bytes, expected ${asset.size})")
-        }
+    let meta = satchel.fs.metadata(archive) catch { e => fail refused("Couldn't inspect downloaded update: ${e.say}") }
+    if meta.len != asset.size {
+        fail refused("Downloaded update size mismatch (got ${meta.len} bytes, expected ${asset.size})")
     }
-    if !asset.sha256.is_empty() {
-        let got_sha = sha256_file(archive, stop)?
-        let want_sha = std.text.ascii_lower_str(std.text.trim(asset.sha256))
-        if got_sha != want_sha {
-            fail refused("Downloaded update checksum mismatch")
-        }
+    let got_sha = sha256_file(archive, stop)?
+    let want_sha = std.text.ascii_lower_str(std.text.trim(asset.sha256))
+    if got_sha != want_sha {
+        fail refused("Downloaded update checksum mismatch")
     }
     if stop.now() { fail cancelled() }
     tell(.Installing(release.version.clone()))

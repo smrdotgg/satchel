@@ -171,13 +171,15 @@ test "configure disables cleanly without interrupting Installing or discarding R
     assert !c5 && a5 is .None
     assert u.phase == .Ready(r)
 
-    // Reconfiguring while enabled with a pending schedule keeps the schedule instead of re-checking.
+    // Reconfiguring while enabled with a pending schedule keeps the schedule instead of re-checking,
+    // and clears any cached ETag when rollout_bucket changes so a newly eligible bucket isn't stuck on 304.
     let sched = AutoUpdate.new()
     let _ = sched.start_after_boot(true, .None, 1_000)
-    let _ = sched.land(ok_outcome(.UpToDate { latest: .None, url: RELEASES_PAGE }), 2_000)
+    let _ = sched.land(ok_outcome(.UpToDate { latest: .None, url: RELEASES_PAGE }, .Some("\"etag-old\"")), 2_000)
+    assert sched.etag == .Some("\"etag-old\"")
     let (c6, a6) = sched.configure(true, .Some(33), 3_000)
     assert !c6 && a6 is .None
-    assert sched.phase is .Idle && sched.next_check_ns == .Some(2_000 + AUTO_CHECK_INTERVAL_NS) && sched.rollout_bucket == .Some(33)
+    assert sched.phase is .Idle && sched.next_check_ns == .Some(2_000 + AUTO_CHECK_INTERVAL_NS) && sched.rollout_bucket == .Some(33) && sched.etag is .None
 }
 
 test "cancel_for_manual and cancel_for_quit leave Installing and Ready untouched" {

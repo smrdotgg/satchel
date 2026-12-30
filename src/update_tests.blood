@@ -339,3 +339,35 @@ test "starts what was installed" {
         assert failed(try relaunch(at(d, "not-there"))) != ""
     }? } }
 }
+
+test "manifest target verification fails closed on zero size or missing SHA-256" {
+    provide { satchel.Live, std.Unsafe } {
+        let tgt = Target { os: "linux", arch: "x86_64" }
+        let url = "https://satchel.smr.gg/release/files/$HASH_A/satchel.tar.gz"
+        let zero_size = Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 100, required: false
+            targets: [ManifestTarget { key: "linux-x64", url: url.clone(), size: 0, sha256: HASH_A }]
+        }
+        assert pick_manifest(zero_size, "0.1.0", tgt, 0) is .Available(r) && r.asset is .None
+        let no_sha = Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 100, required: false
+            targets: [ManifestTarget { key: "linux-x64", url: url.clone(), size: 123, sha256: "" }]
+        }
+        assert pick_manifest(no_sha, "0.1.0", tgt, 0) is .Available(r) && r.asset is .None
+        let bad_sha = Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 100, required: false
+            targets: [ManifestTarget { key: "linux-x64", url: url.clone(), size: 123, sha256: "not-hex" }]
+        }
+        assert pick_manifest(bad_sha, "0.1.0", tgt, 0) is .Available(r) && r.asset is .None
+
+        // install_with also refuses zero size or empty SHA-256 before downloading.
+        let stop = satchel.Stop.new()
+        defer satchel.Stop.release(move stop)
+        let f = Fetcher { curl: "/nonexistent-curl", wget: .None }
+        let exe = std.path.OsPath.from_str("/tmp/satchel-unused")
+        let rel_zero = release(.Some(Asset { name: "a.tar.gz", url: url.clone(), size: 0, sha256: HASH_A }))
+        assert failed(try { let _ = install_with(f, rel_zero, exe, stop, false, { _ => })?; () }).contains("size or SHA-256")
+        let rel_nosha = release(.Some(Asset { name: "a.tar.gz", url, size: 10, sha256: "" }))
+        assert failed(try { let _ = install_with(f, rel_nosha, exe, stop, false, { _ => })?; () }).contains("size or SHA-256")
+    }
+}

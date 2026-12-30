@@ -534,3 +534,49 @@ test "lazily assigned rollout bucket persists to settings.json and broadcasts to
         assert saved.errors == [] && saved.settings.updates_rollout_bucket == .Some(37)
     }
 }
+
+test "concurrent manual checks resolve against one authoritative process-wide rollout bucket" {
+    provide { satchel.Live, std.Unsafe } {
+        let rig = Rig.new("satchel-concurrent-rollout")?
+        defer rig.close()
+        rig.app.desk.hold(true)
+        rig.run(.NewWindow)
+        // Both windows start a manual check before any rollout bucket exists.
+        rig.can(.CheckUpdates)
+        rig.more[0].open_updates(mut rig.app)
+        rig.carry()
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let manifest = satchel.update.Manifest {
+            version: "9.0.0", published_at: "2026-12-30", notes_url: .None, rollout_percent: 20, required: false
+            targets: [satchel.update.ManifestTarget {
+                key: satchel.update.Target.current().key() ?? "linux-x64"
+                url: "https://satchel.smr.gg/release/files/$h/satchel.tar.gz"
+                size: 1024, sha256: h
+            }]
+        }
+        // Window 0 lands first with worker-assigned bucket 80 (>= 20 -> UpToDate), which becomes authoritative.
+        let r0 = satchel.update.CheckResult {
+            status: .Outcome(.UpToDate { latest: .Some(satchel.update.current_version()), url: satchel.update.RELEASES_PAGE })
+            assigned_bucket: .Some(80)
+            manifest: .Some(manifest.clone())
+        }
+        answer(mut rig, .Checked(.Ok(move r0)))
+        assert rig.app.auto_update.rollout_bucket == .Some(80)
+        assert rig.s.updates is .Some(u) && u.phase is .UpToDate { .. }
+
+        // Window 1 lands second with worker-assigned bucket 5 (< 20 -> would have been Available),
+        // but main-thread authoritative resolution re-evaluates against bucket 80 -> UpToDate!
+        let r1 = satchel.update.CheckResult {
+            status: .Outcome(.Available(release(true)))
+            assigned_bucket: .Some(5)
+            manifest: .Some(manifest)
+        }
+        let lane1 = rig.more[0].lanes.updates
+        let _ = rig.more[0].land(mut rig.app, lane1, rig.app.desk.wanted(lane1), .Update(.Checked(.Ok(move r1))))
+        rig.carry()
+        assert rig.app.auto_update.rollout_bucket == .Some(80)
+        assert rig.more[0].settings.updates_rollout_bucket == .Some(80)
+        assert rig.more[0].updates is .Some(u1) && u1.phase is .UpToDate { .. }
+        rig.app.desk.hold(false)
+    }
+}

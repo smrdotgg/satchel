@@ -361,6 +361,13 @@ jobs:
             # A version with a suffix (0.1.0-alpha.11) is published as a pre-release.
             pre=(); [[ "$version" == *-* ]] && pre=(--prerelease)
             gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Satchel $version" --generate-notes "${pre[@]}"
+          else
+            # Reuse the exact bytes already published on GitHub Releases so a rerun cannot publish
+            # differently timestamped archives for the same version to release.smr.gg.
+            rm -rf dist && mkdir -p dist
+            gh release download "$tag" -D dist
+            test "$(find dist -type f | wc -l)" -eq 4
+            test "$(find dist -type f -name "*-$version-*" | wc -l)" -eq 4
           fi
           # Always publish to release.smr.gg (even if the GitHub Release already existed on a retry).
           curl -fsSL --retry 5 https://release.smr.gg/client.sh -o "$RUNNER_TEMP/release.sh"

@@ -91,7 +91,22 @@ parse_manifest() {
 						else if (esc == "n") val = val "\n"
 						else if (esc == "r") val = val "\r"
 						else if (esc == "t") val = val "\t"
-						else val = val esc
+						else if (esc == "u") {
+							hex = substr(s, i + 1, 4)
+							if (hex ~ /^[0-9a-fA-F]{4}$/) {
+								h = tolower(hex)
+								if (substr(h, 1, 2) == "00") {
+									cp = (index("0123456789abcdef", substr(h, 3, 1)) - 1) * 16 + (index("0123456789abcdef", substr(h, 4, 1)) - 1)
+									if (cp >= 32 && cp <= 126) val = val sprintf("%c", cp)
+									else exit 2
+								} else {
+									exit 2
+								}
+								i += 4
+							} else {
+								exit 2
+							}
+						} else val = val esc
 						i++
 					} else if (ch == "\"") {
 						i++
@@ -215,7 +230,7 @@ main() {
 	trap 'exit 1' HUP INT TERM
 
 	manifest_url="$origin/desktop/$channel.json"
-	curl -fsSL --proto =https --proto-redir =https --retry 3 "$manifest_url" >"$tmp/manifest.json" ||
+	curl -q --no-insecure -fsSL --proto =https --proto-redir =https --retry 3 "$manifest_url" >"$tmp/manifest.json" ||
 		fail "couldn't reach $manifest_url; try again later"
 
 	fields=$(parse_manifest "$target" <"$tmp/manifest.json")
@@ -249,7 +264,7 @@ EOF
 	echo "Downloading Satchel $version ($url)"
 	progress=-s
 	[ ! -t 2 ] || progress=--progress-bar
-	curl -fSL --proto =https --proto-redir =https --retry 3 "$progress" -o "$tmp/package" "$url" ||
+	curl -q --no-insecure -fSL --proto =https --proto-redir =https --retry 3 "$progress" -o "$tmp/package" "$url" ||
 		fail "the download failed; try again"
 	verify_package "$tmp/package" "$size" "$sha256"
 
