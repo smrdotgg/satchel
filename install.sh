@@ -247,7 +247,9 @@ main() {
 $fields
 EOF
 
-	[ -n "$version" ] && [ -n "$url" ] || fail "found no package for $target in $manifest_url"
+	if [ -z "$version" ] || [ -z "$url" ]; then
+		fail "found no package for $target in $manifest_url"
+	fi
 	case $url in
 	"$origin"/*) ;;
 	*) fail "refused download URL outside $origin/" ;;
@@ -255,6 +257,9 @@ EOF
 	case $size in
 	'' | *[!0-9]*) fail "invalid package size in manifest" ;;
 	esac
+	if [ "$size" -le 0 ]; then
+		fail "invalid package size in manifest"
+	fi
 	sha256=$(printf '%s' "$sha256" | LC_ALL=C tr 'A-F' 'a-f')
 	case $sha256 in
 	*[!0-9a-f]*) fail "invalid SHA-256 in manifest" ;;
